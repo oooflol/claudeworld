@@ -137,7 +137,9 @@ fn trace_pixel(gid: vec2<u32>) -> PixelResult {
         1.0 - (f32(gid.y) + 0.5 + frame.jitter.y) / f32(size.y) * 2.0,
     );
     let d = ray_dir(ndc);
-    let h = trace(frame.camera_pos.xyz, d, 1.0e5, vec4<f32>(frame.lod.xy, 0.0, 256.0));
+    // Stable per-pixel threshold (interleaved gradient noise) for the dithered LOD switches.
+    r_thr = fract(52.9829189 * fract(0.06711056 * f32(gid.x) + 0.00583715 * f32(gid.y)));
+    let h = trace(frame.camera_pos.xyz, d, 1.0e5, vec4<f32>(frame.lod.xy, 0.0, 256.0), frame.lod_mid.xy);
     var depth_m = -1.0;
     var packed = vec4<i32>(0);
     if (h.hit) {

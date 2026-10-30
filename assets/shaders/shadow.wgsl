@@ -18,6 +18,9 @@ const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
 // into a full cube would cast false shadows over the surface next to it.
 const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
 
+// Shadow rays have no mid LOD and dither per brick.
+const NO_MID: vec2<f32> = vec2<f32>(1.0e30, 1.0);
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let shift = frame.out_screen.z;
@@ -42,6 +45,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ncode = u32(g.w) >> 16u;
     let sun = frame.sun_dir.xyz;
     var vis = 0.0;
+    r_thr = -1.0;
     let d = pixel_ray(px);
     if (gb_is_far(g.w)) {
         // Height field hit: smooth normal, no voxel to snap to; start the ray clear of the
@@ -49,17 +53,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let nf = gb_far_normal(g);
         if (dot(nf, sun) > 0.0) {
             let p = frame.camera_pos.xyz + d * (depth_m / VOXEL_M);
-            let sh = trace(p + nf * FAR_SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
+            let sh = trace(p + nf * FAR_SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
             vis = select(1.0, 0.0, sh.hit);
         }
     } else {
         let n = decode_normal(ncode);
         let nf = vec3<f32>(n);
         if (dot(nf, sun) > 0.0) {
-            let is_lod = (u32(g.w) & LOD_HIT_FLAG) != 0u;
-            let extent = select(1.0, 8.0, is_lod);
+            let extent = gb_extent(g.w);
             let p = surface_point(g.xyz, n, d, depth_m / VOXEL_M, extent);
-            let sh = trace(p + nf * SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
+            let sh = trace(p + nf * SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
             vis = select(1.0, 0.0, sh.hit);
         }
     }

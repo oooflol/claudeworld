@@ -144,8 +144,10 @@ fn sun_visibility(px: vec2<i32>, depth_m: f32, ncode: u32, shadow_origin: vec3<f
     if (wsum > 0.05) {
         return acc / wsum;
     }
+    r_thr = -1.0;
     let sh = trace(shadow_origin, frame.sun_dir.xyz, SHADOW_MAX_VOXELS,
-        vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
+        vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS),
+        vec2<f32>(1.0e30, 1.0));
     return select(1.0, 0.0, sh.hit);
 }
 
@@ -181,8 +183,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var v = g.xyz;
     let mat = u32(g.w) & MATERIAL_MASK;
     // Coarse (LOD) hit: `v` is the brick's minimum corner and the face spans 8 voxels.
-    let is_lod = (u32(g.w) & LOD_HIT_FLAG) != 0u;
-    let extent = select(1.0, 8.0, is_lod);
+    let extent = gb_extent(g.w);
+    let is_lod = extent > 1.5;
     let ncode = u32(g.w) >> 16u;
     var n = decode_normal(ncode);
     var nf = vec3<f32>(n);

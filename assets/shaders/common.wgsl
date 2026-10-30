@@ -42,6 +42,8 @@ struct Frame {
     far_origin: vec4<f32>,
     // Offsets of the far max-height mip levels (levels 0..3 in [0], 4..7 in [1]).
     far_levels: array<vec4<u32>, 2>,
+    // x: mid LOD start (voxels from the camera), y: its fade width, zw: unused.
+    lod_mid: vec4<f32>,
 }
 
 struct MaterialGpu {
@@ -64,6 +66,8 @@ struct MaterialGpu {
 
 // Set on the material of a primary hit that came from a coarse (LOD) brick.
 const LOD_HIT_FLAG: u32 = 0x8000u;
+// Set on the material of a primary hit on a mid-LOD cell (2x2x2 voxels).
+const MID_HIT_FLAG: u32 = 0x2000u;
 // Set on the material of a hit on the plan height field (far terrain or an unloaded chunk). The
 // G-buffer then holds the smooth normal (bit cast floats) instead of the hit voxel.
 const FAR_FLAG: u32 = 0x4000u;
@@ -226,6 +230,11 @@ var<private> r_hit: Hit;
 // receiver, where a coarse neighbour brick would cause false self-shadowing),
 // w = solid voxel count (of 512) from which a coarse brick counts as solid.
 var<private> r_lod: vec4<f32>;
+// Mid LOD of the current ray: x = start (voxels from the camera, huge = off), y = fade width.
+var<private> r_mid: vec2<f32>;
+// Stable per-pixel dither threshold in [0, 1) of the current primary ray; negative = dither per
+// brick (shadow rays).
+var<private> r_thr: f32;
 // Smooth normal of the last height field hit (placeholder chunks).
 var<private> r_far_n: vec3<f32>;
 
@@ -273,6 +282,55 @@ fn trace_brick(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u3
     return false;
 }
 
+// Material of a mid-LOD cell: its palette entry, or the brick's dominant material for dense bricks.
+fn mid_material(slot_base: u32, cell: u32) -> u32 {
+    let desc = pool[slot_base + DESC_OFFSET];
+    if ((desc & DESC_DENSE_FLAG) != 0u) {
+        return (desc >> DESC_DOMINANT_SHIFT) & MATERIAL_MASK;
+    }
+    let k = (pool[slot_base + MID_INDEX_OFFSET + (cell >> 3u)] >> ((cell & 7u) * 4u)) & 15u;
+    return (pool[slot_base + PALETTE_OFFSET + (k >> 1u)] >> ((k & 1u) * 16u)) & 0xFFFFu;
+}
+
+// Walks the 4x4x4 mid-LOD cells (2x2x2 voxels each, solid when at least half of the voxels are)
+// of one data brick. Same contract as trace_brick; the hit voxel is the cell's minimum corner.
+fn trace_brick_mid(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u32) -> bool {
+    let cmin = bc * 4;
+    let cmax = cmin + vec3<i32>(3);
+    var cc = clamp(vec3<i32>(floor((r_o + r_d * t_in) * 0.5)), cmin, cmax);
+    var t_cur = t_in;
+    var axis = axis_in;
+    var n = 0u;
+    let fwd = r_stp > vec3<i32>(0);
+    let m_lo = pool[slot_base + MID_MASK_OFFSET];
+    let m_hi = pool[slot_base + MID_MASK_OFFSET + 1u];
+    for (var i = 0u; i < 16u; i++) {
+        n += 1u;
+        let lc = cc - cmin;
+        let bit = u32(lc.x + 4 * lc.y + 16 * lc.z);
+        let word = select(m_hi, m_lo, bit < 32u);
+        if (((word >> (bit & 31u)) & 1u) != 0u) {
+            set_hit(t_cur, cc * 2, axis, mid_material(slot_base, bit) | MID_HIT_FLAG);
+            r_hit.steps += n;
+            return true;
+        }
+        let tn = (vec3<f32>(cc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 2.0 - r_o) * r_inv;
+        let ax = argmin3(tn);
+        let t_next = min3(tn);
+        if (t_next >= t_out) {
+            break;
+        }
+        axis = ax;
+        t_cur = max(t_cur, t_next);
+        if (ax == 0u) { cc.x += r_stp.x; } else if (ax == 1u) { cc.y += r_stp.y; } else { cc.z += r_stp.z; }
+        if (any(cc < cmin) || any(cc > cmax)) {
+            break;
+        }
+    }
+    r_hit.steps += n;
+    return false;
+}
+
 // Walks the bricks of one occupied chunk between t_in and t_end.
 fn trace_chunk(cc: vec3<i32>, block: u32, t_in: f32, t_end: f32, axis_in: u32) -> bool {
     let bdims = vec3<i32>(frame.brick_dims.xyz);
@@ -309,25 +367,49 @@ fn trace_chunk(cc: vec3<i32>, block: u32, t_in: f32, t_end: f32, axis_in: u32) -
                 return true;
             }
             let slot_base = (e - 1u) * SLOT_WORDS;
-            var detailed = true;
-            // Distance LOD: far from the camera a mixed brick is one 0.8 m voxel (solid if at
-            // least half of it is). The per-brick hash dithers the switch over the fade band.
+            // Distance LOD: far from the camera a data brick is traced as 2x2x2-voxel cells
+            // (mid) and further out as one 0.8 m voxel (solid if at least half of it is). Each
+            // switch is dithered over its fade band with the pixel's stable threshold. Bricks
+            // holding liquid never go below mid, so the water level stays accurate.
+            var level = 0u;
             let dv = vec3<f32>(bc) * 8.0 + vec3<f32>(4.0) - frame.camera_pos.xyz;
             let dist = sqrt(dot(dv, dv));
-            if (dist > r_lod.x && t_cur > r_lod.z) {
-                let f = clamp((dist - r_lod.x) / max(r_lod.y, 1.0), 0.0, 1.0);
-                if (f >= 1.0 || hash3(bc + frame.origin_brick.xyz) < f) {
-                    detailed = false;
-                    let desc = pool[slot_base + DESC_OFFSET];
-                    if (f32(desc & DESC_SOLID_MASK) >= r_lod.w) {
-                        let dominant = (desc >> DESC_DOMINANT_SHIFT) & MATERIAL_MASK;
-                        set_hit(t_cur, bc * 8, axis, dominant | LOD_HIT_FLAG);
-                        r_hit.steps += n;
-                        return true;
+            if (dist > min(r_mid.x, r_lod.x)) {
+                var thr = r_thr;
+                if (thr < 0.0) {
+                    thr = hash3(bc + frame.origin_brick.xyz);
+                }
+                if (dist > r_lod.x && t_cur > r_lod.z) {
+                    let f = clamp((dist - r_lod.x) / max(r_lod.y, 1.0), 0.0, 1.0);
+                    if (f >= 1.0 || thr < f) {
+                        level = 2u;
+                    }
+                }
+                if (level == 0u && dist > r_mid.x) {
+                    let f = clamp((dist - r_mid.x) / max(r_mid.y, 1.0), 0.0, 1.0);
+                    if (f >= 1.0 || thr < f) {
+                        level = 1u;
                     }
                 }
             }
-            if (detailed && trace_brick(bc, slot_base, t_cur, min(t_out, t_end), axis)) {
+            let desc = pool[slot_base + DESC_OFFSET];
+            if (level == 2u && r_mid.x < 1.0e20 && (desc & DESC_LIQUID_FLAG) != 0u) {
+                level = 1u;
+            }
+            if (level == 2u) {
+                if (f32(desc & DESC_SOLID_MASK) >= r_lod.w) {
+                    let dominant = (desc >> DESC_DOMINANT_SHIFT) & MATERIAL_MASK;
+                    set_hit(t_cur, bc * 8, axis, dominant | LOD_HIT_FLAG);
+                    r_hit.steps += n;
+                    return true;
+                }
+            } else if (level == 1u) {
+                if (trace_brick_mid(bc, slot_base, t_cur, min(t_out, t_end), axis)) {
+                    r_hit.steps += n;
+                    return true;
+                }
+            }
+            if (level == 0u && trace_brick(bc, slot_base, t_cur, min(t_out, t_end), axis)) {
                 r_hit.steps += n;
                 return true;
             }
@@ -394,8 +476,9 @@ fn trace_region(rc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
 }
 
 // Closest hit along the unit ray o + d*t, 0 <= t <= t_max (voxels).
-fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32, lod: vec4<f32>) -> Hit {
+fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32, lod: vec4<f32>, mid: vec2<f32>) -> Hit {
     r_lod = lod;
+    r_mid = mid;
     r_hit.hit = false;
     r_hit.t = t_max;
     r_hit.steps = 0u;
@@ -586,6 +669,15 @@ fn trace_placeholder(t_in: f32, t_out: f32) -> bool {
     r_hit.normal = vec3<i32>(0, 1, 0);
     r_hit.material = mat | FAR_FLAG;
     return true;
+}
+
+// Edge length in voxels of the cell a G-buffer hit refers to: 8 (coarse brick), 2 (mid cell), 1.
+fn gb_extent(w: i32) -> f32 {
+    let f = u32(w);
+    if ((f & LOD_HIT_FLAG) != 0u) {
+        return 8.0;
+    }
+    return select(1.0, 2.0, (f & MID_HIT_FLAG) != 0u);
 }
 
 fn gb_is_far(w: i32) -> bool {

@@ -71,6 +71,7 @@ fn gpu_primary_rays_match_cpu_raycast() {
     // LOD 0 everywhere: the CPU raycast is the exact reference.
     let settings = RenderSettings {
         lod_distance_m: 1.0e9,
+        lod_mid_distance_m: 1.0e9,
         taa: false,
         ..RenderSettings::default()
     };
@@ -314,6 +315,7 @@ fn windowed_layout_with_wraparound_matches_cpu_raycast() {
     let view = target_view(&device, size);
     let settings = RenderSettings {
         lod_distance_m: 1.0e9,
+        lod_mid_distance_m: 1.0e9,
         taa: false,
         ..RenderSettings::default()
     };
@@ -495,6 +497,7 @@ fn unloaded_chunks_and_far_terrain_match_a_cpu_height_field_march() {
     let view = target_view(&device, size);
     let settings = RenderSettings {
         lod_distance_m: 1.0e9,
+        lod_mid_distance_m: 1.0e9,
         taa: false,
         ..RenderSettings::default()
     };

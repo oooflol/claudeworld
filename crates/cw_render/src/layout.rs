@@ -25,8 +25,13 @@ pub const SLOT_PALETTE_OFFSET: usize = SLOT_BITMASK_WORDS;
 pub const SLOT_INDEX_OFFSET: usize = SLOT_PALETTE_OFFSET + SLOT_PALETTE_WORDS;
 /// Word offset of the descriptor word inside a slot.
 pub const SLOT_DESC_OFFSET: usize = SLOT_INDEX_OFFSET + SLOT_INDEX_WORDS;
-/// Size of one pool slot in `u32` words: 16 mask + 8 palette + 64 indices + 1 descriptor = 89.
-pub const SLOT_WORDS: usize = SLOT_DESC_OFFSET + 1;
+/// Word offset of the mid-LOD occupancy mask (4x4x4 cells of 2x2x2 voxels, 64 bits).
+pub const SLOT_MID_MASK_OFFSET: usize = SLOT_DESC_OFFSET + 1;
+/// Word offset of the mid-LOD palette indices (one 4-bit index per cell, 8 words).
+pub const SLOT_MID_INDEX_OFFSET: usize = SLOT_MID_MASK_OFFSET + 2;
+/// Size of one pool slot in `u32` words: 16 mask + 8 palette + 64 indices + 1 descriptor + 2 mid
+/// mask + 8 mid indices = 99.
+pub const SLOT_WORDS: usize = SLOT_MID_INDEX_OFFSET + 8;
 /// Size of one pool slot in bytes.
 pub const SLOT_BYTES: u64 = (SLOT_WORDS * 4) as u64;
 /// `u32` words of one dense-fallback material record (512 x `u16`).
@@ -36,6 +41,9 @@ pub const DENSE_BYTES: u64 = (DENSE_WORDS * 4) as u64;
 /// Slot descriptor bit: this brick has more than 16 materials; the index of its dense record
 /// is stored in the slot's first palette word and the materials live in the dense pool.
 pub const DESC_DENSE_FLAG: u32 = 0x8000_0000;
+/// Slot descriptor bit: the brick holds at least one liquid voxel. Such bricks never degrade
+/// below the mid LOD, so the water level stays within 0.1 m of the true one.
+pub const DESC_LIQUID_FLAG: u32 = 0x4000_0000;
 /// Bits of the descriptor holding the number of solid voxels (0..=512).
 pub const DESC_SOLID_MASK: u32 = 0x3FF;
 /// Bit offset of the dominant solid material (12 bits) in the descriptor.
@@ -88,25 +96,45 @@ impl GridEntry {
 #[derive(Clone, Debug)]
 pub struct OpaqueTable {
     opaque: Box<[bool; MAX_MATERIALS]>,
+    liquid: Box<[bool; MAX_MATERIALS]>,
 }
 
 impl OpaqueTable {
     /// Builds the table from the registry: every non-gas material is hit by rays.
     pub fn from_registry(registry: &MaterialRegistry) -> Self {
         let mut opaque = Box::new([false; MAX_MATERIALS]);
+        let mut liquid = Box::new([false; MAX_MATERIALS]);
         for (id, material) in registry.iter() {
             opaque[id.index() & (MAX_MATERIALS - 1)] = material.phase != Phase::Gas;
+            liquid[id.index() & (MAX_MATERIALS - 1)] = material.phase == Phase::Liquid;
         }
-        Self { opaque }
+        Self { opaque, liquid }
     }
 
-    /// Builds a table from an explicit predicate (tests).
+    /// Builds a table from an explicit predicate (tests); no material is a liquid.
     pub fn from_fn(f: impl Fn(MaterialId) -> bool) -> Self {
         let mut opaque = Box::new([false; MAX_MATERIALS]);
         for (i, o) in opaque.iter_mut().enumerate() {
             *o = f(MaterialId(i as u16));
         }
-        Self { opaque }
+        Self {
+            opaque,
+            liquid: Box::new([false; MAX_MATERIALS]),
+        }
+    }
+
+    /// Marks the materials for which `f` is true as liquids (tests).
+    pub fn with_liquids(mut self, f: impl Fn(MaterialId) -> bool) -> Self {
+        for (i, l) in self.liquid.iter_mut().enumerate() {
+            *l = f(MaterialId(i as u16));
+        }
+        self
+    }
+
+    /// Whether this material is a liquid.
+    #[inline]
+    pub fn is_liquid(&self, m: MaterialId) -> bool {
+        self.liquid[m.index() & (MAX_MATERIALS - 1)]
     }
 
     /// Whether rays hit voxels of this material.
@@ -174,7 +202,11 @@ pub struct PackedBrick {
 ///   sorted by descending voxel count so entry 0 is the dominant material;
 /// - words 24..88: one 4-bit palette index per voxel (voxel `i` in word `24 + i / 8`, nibble
 ///   `i % 8`; non-solid voxels use index 0);
-/// - word 88: descriptor, `solid_count | dominant << 12 | DESC_DENSE_FLAG`.
+/// - word 88: descriptor, `solid_count | dominant << 12 | DESC_LIQUID_FLAG | DESC_DENSE_FLAG`;
+/// - words 89..91: mid-LOD occupancy, 4x4x4 cells of 2x2x2 voxels (bit `x + 4y + 16z`), a cell is
+///   solid when at least 4 of its 8 voxels are;
+/// - words 91..99: one 4-bit palette index per mid cell (the most common solid material of the
+///   cell, ties to the lower index; all zero for dense bricks, whose cells use the dominant).
 ///
 /// If more than 16 distinct solid materials occur, the palette and index words stay zero, the
 /// dense flag is set and `dense_out` receives one `u16` material id per voxel (two per word).
@@ -225,11 +257,55 @@ pub fn pack_brick(
             }
         }
     }
+    if voxels.iter().any(|v| table.is_liquid(v.material())) {
+        desc |= DESC_LIQUID_FLAG;
+    }
     out[SLOT_DESC_OFFSET] = desc;
+    pack_mid_lod(voxels, table, &counts, dense, out);
     PackedBrick {
         solid,
         dominant,
         dense,
+    }
+}
+
+/// Fills the mid-LOD words of a slot (see [`pack_brick`]). `palette` is the slot's palette order.
+fn pack_mid_lod(
+    voxels: &BrickArray,
+    table: &OpaqueTable,
+    palette: &[(u16, u32)],
+    dense: bool,
+    out: &mut [u32],
+) {
+    for cz in 0..4usize {
+        for cy in 0..4usize {
+            for cx in 0..4usize {
+                let mut solid = 0u32;
+                let mut votes = [0u8; SLOT_PALETTE_ENTRIES];
+                for k in 0..8usize {
+                    let (x, y, z) = (cx * 2 + (k & 1), cy * 2 + ((k >> 1) & 1), cz * 2 + (k >> 2));
+                    let m = voxels[x + 8 * y + 64 * z].material();
+                    if table.is_opaque(m) {
+                        solid += 1;
+                        if !dense && let Some(p) = palette.iter().position(|(id, _)| *id == m.0) {
+                            votes[p] += 1;
+                        }
+                    }
+                }
+                if solid < 4 {
+                    continue;
+                }
+                let c = cx + 4 * cy + 16 * cz;
+                out[SLOT_MID_MASK_OFFSET + (c >> 5)] |= 1 << (c & 31);
+                let mut best = 0usize;
+                for (p, v) in votes.iter().enumerate() {
+                    if *v > votes[best] {
+                        best = p;
+                    }
+                }
+                out[SLOT_MID_INDEX_OFFSET + (c >> 3)] |= (best as u32) << ((c & 7) * 4);
+            }
+        }
     }
 }
 
@@ -486,10 +562,12 @@ mod tests {
         assert_eq!(SLOT_BITMASK_WORDS, 16);
         assert_eq!(SLOT_PALETTE_WORDS, 8);
         assert_eq!(SLOT_INDEX_WORDS, 64);
-        // 88 words of voxel data plus the one-word LOD descriptor.
+        // 88 words of voxel data, the one-word LOD descriptor, 2 + 8 mid-LOD words.
         assert_eq!(SLOT_DESC_OFFSET, 88);
-        assert_eq!(SLOT_WORDS, 89);
-        assert_eq!(SLOT_BYTES, 356);
+        assert_eq!(SLOT_MID_MASK_OFFSET, 89);
+        assert_eq!(SLOT_MID_INDEX_OFFSET, 91);
+        assert_eq!(SLOT_WORDS, 99);
+        assert_eq!(SLOT_BYTES, 396);
         assert_eq!(DENSE_WORDS, 256);
     }
 
@@ -530,6 +608,35 @@ mod tests {
         assert_eq!(desc & DESC_SOLID_MASK, 5);
         assert_eq!((desc >> DESC_DOMINANT_SHIFT) & 0xFFF, 4000);
         assert_eq!(desc & DESC_DENSE_FLAG, 0);
+    }
+
+    #[test]
+    fn pack_brick_mid_lod_majority_and_liquid_flag() {
+        let table = OpaqueTable::from_fn(|m| m.0 != 0).with_liquids(|m| m.0 == 9);
+        let mut voxels = [Voxel::AIR; BRICK_VOLUME];
+        // Cell (1, 2, 3): voxels (2..4, 4..6, 6..8). Fill 4 of 8 with material 5 and 1 with 6.
+        let cell = [(2, 4, 6), (3, 4, 6), (2, 5, 6), (3, 5, 6), (2, 4, 7)];
+        for (n, (x, y, z)) in cell.iter().enumerate() {
+            let m = if n < 4 { 5 } else { 6 };
+            voxels[x + 8 * y + 64 * z] = Voxel::from_material(mat(m));
+        }
+        // Cell (0, 0, 0): only 3 solid voxels, below the majority threshold.
+        for v in voxels.iter_mut().take(3) {
+            *v = Voxel::from_material(mat(7));
+        }
+        let (out, _, p) = pack(&voxels, &table);
+        assert_eq!(p.solid, 8);
+        let c = 1 + 4 * 2 + 16 * 3;
+        let mask =
+            u64::from(out[SLOT_MID_MASK_OFFSET]) | (u64::from(out[SLOT_MID_MASK_OFFSET + 1]) << 32);
+        assert_eq!(mask, 1u64 << c);
+        // Palette order: 5 (4 voxels), then 6 / 7 by count and id.
+        let k = (out[SLOT_MID_INDEX_OFFSET + (c >> 3)] >> ((c & 7) * 4)) & 15;
+        assert_eq!(k, 0);
+        assert_eq!(out[SLOT_DESC_OFFSET] & DESC_LIQUID_FLAG, 0);
+        voxels[0] = Voxel::from_material(mat(9));
+        let (out, _, _) = pack(&voxels, &table);
+        assert_ne!(out[SLOT_DESC_OFFSET] & DESC_LIQUID_FLAG, 0);
     }
 
     #[test]
