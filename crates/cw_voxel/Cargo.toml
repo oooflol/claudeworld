@@ -1,0 +1,23 @@
+[package]
+name = "cw_voxel"
+description = "Sparse brick/chunk voxel storage, edits, dirty tracking and raycasting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+rustc-hash.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "voxel"
+harness = false
+
+[lints]
+workspace = true

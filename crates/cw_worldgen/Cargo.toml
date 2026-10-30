@@ -1,0 +1,20 @@
+[package]
+name = "cw_worldgen"
+description = "Deterministic world generation (M1: test scene only)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_voxel.workspace = true
+fastnoise-lite.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

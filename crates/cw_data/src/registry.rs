@@ -2,6 +2,7 @@
 
 use crate::error::{DataError, ValidationKind};
 use crate::material::Material;
+use cw_core::consts::MAX_MATERIALS;
 use cw_core::ids::MaterialId;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -79,7 +80,7 @@ impl MaterialRegistry {
         let mut materials = Vec::with_capacity(defined.len() + 1);
         materials.push(air);
         materials.extend(defined.into_iter().map(|(_, m)| m));
-        if MaterialId::from_index(materials.len() - 1).is_none() {
+        if materials.len() > MAX_MATERIALS {
             return Err(DataError::TooManyMaterials(materials.len()));
         }
         let by_name = materials
