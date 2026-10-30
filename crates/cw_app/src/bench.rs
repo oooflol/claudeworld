@@ -1,0 +1,107 @@
+//! `--bench-render`: a scripted camera flight and timing statistics.
+
+use cw_core::glam::DVec3;
+
+/// Frames excluded from the statistics while pipelines and caches warm up.
+pub const WARMUP_FRAMES: u32 = 60;
+/// Frames measured.
+pub const BENCH_FRAMES: u32 = 600;
+
+/// Scripted camera pose for measured frame `frame` (0-based): one lap around the scene centre
+/// with the radius, height above ground and look-at point varying so cliffs, the lake, the
+/// open sky and the structure all pass through the view.
+///
+/// `ground_m` returns the terrain height at a world (x, z) position in metres.
+pub fn camera_pose(
+    frame: u32,
+    centre_xz_m: (f64, f64),
+    half_extent_m: f64,
+    ground_m: impl Fn(f64, f64) -> f64,
+) -> (DVec3, f32, f32) {
+    let u = f64::from(frame) / f64::from(BENCH_FRAMES);
+    let tau = std::f64::consts::TAU;
+    let angle = tau * u;
+    let radius = half_extent_m * (0.55 + 0.2 * (tau * 2.0 * u).sin());
+    let x = centre_xz_m.0 + radius * angle.cos();
+    let z = centre_xz_m.1 + radius * angle.sin();
+    let height = ground_m(x, z) + 8.0 + 14.0 * (0.5 + 0.5 * (tau * 3.0 * u).sin());
+    // Look at a point that drifts around the centre.
+    let tx = centre_xz_m.0 + 0.25 * half_extent_m * (tau * 2.0 * u).cos();
+    let tz = centre_xz_m.1 + 0.25 * half_extent_m * (tau * 3.0 * u).sin();
+    let ty = ground_m(tx, tz);
+    let to = DVec3::new(tx - x, ty - height, tz - z);
+    let yaw = to.x.atan2(to.z) as f32;
+    let horizontal = (to.x * to.x + to.z * to.z).sqrt();
+    let pitch = (to.y.atan2(horizontal) as f32).clamp(-0.6, 0.2);
+    (
+        DVec3::new(x, height, z),
+        yaw.to_degrees(),
+        pitch.to_degrees(),
+    )
+}
+
+/// Collected per-frame timings.
+#[derive(Default)]
+pub struct BenchStats {
+    /// Wall time between frame starts, in ms.
+    pub frame_ms: Vec<f64>,
+    /// CPU time spent inside the frame function, in ms.
+    pub cpu_ms: Vec<f64>,
+    /// GPU time per frame in ms (all passes), when timestamp queries exist.
+    pub gpu_ms: Vec<f64>,
+    /// GPU time of the primary-ray pass in ms.
+    pub primary_ms: Vec<f64>,
+    /// GPU time of the lighting pass in ms.
+    pub lighting_ms: Vec<f64>,
+}
+
+/// Average and 95th percentile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Summary {
+    /// Mean.
+    pub avg: f64,
+    /// 95th percentile (nearest rank).
+    pub p95: f64,
+    /// Sample count.
+    pub n: usize,
+}
+
+/// Summarises samples; `None` if empty.
+pub fn summarize(samples: &[f64]) -> Option<Summary> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let rank = ((sorted.len() as f64) * 0.95).ceil() as usize;
+    Some(Summary {
+        avg: samples.iter().sum::<f64>() / samples.len() as f64,
+        p95: sorted[rank.clamp(1, sorted.len()) - 1],
+        n: samples.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_of_known_samples() {
+        let s: Vec<f64> = (1..=100).map(f64::from).collect();
+        let r = summarize(&s).expect("non-empty");
+        assert_eq!(r.n, 100);
+        assert!((r.avg - 50.5).abs() < 1e-9);
+        assert_eq!(r.p95, 95.0);
+        assert!(summarize(&[]).is_none());
+    }
+
+    #[test]
+    fn path_stays_near_the_scene() {
+        for frame in (0..BENCH_FRAMES).step_by(7) {
+            let (p, _, pitch) = camera_pose(frame, (128.0, 128.0), 128.0, |_, _| 40.0);
+            assert!((0.0..=256.0).contains(&p.x) && (0.0..=256.0).contains(&p.z));
+            assert!(p.y > 40.0);
+            assert!((-35.0..=12.0).contains(&pitch));
+        }
+    }
+}

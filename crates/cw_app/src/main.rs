@@ -1,15 +1,31 @@
-//! Claudeworld application entry point: window, main loop and debug overlay.
+//! Claudeworld application entry point: window, main loop, fly camera, editing and debug overlay.
 
 mod app;
+mod bench;
+mod camera;
+mod editing;
 mod stats;
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
+use app::{Options, StartCamera};
+use cw_render::ViewMode;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 // egui_wgpu warns that it prefers a non-sRGB surface format; the spec asks for sRGB.
 const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,egui_wgpu=error";
+
+const USAGE: &str = "\
+claudeworld [options]
+  --smoke-test               render 120 frames and exit 0
+  --bench-render             fly a scripted path for 600 frames, print timings, exit 0
+  --camera x,y,z,yaw,pitch   start camera (metres, degrees; yaw 0 looks along +z)
+  --view MODE                lit | albedo | normals | ao | steps
+  --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5)
+  --sun az,el                sun azimuth and elevation in degrees
+  --debug-dig                dig a 2.5 m sphere at the crosshair on the first frame
+  --help                     this text";
 
 fn init_tracing() {
     let filter =
@@ -22,8 +38,102 @@ fn init_tracing() {
     registry.init();
 }
 
+fn parse_floats<const N: usize>(flag: &str, text: &str) -> Result<[f64; N]> {
+    let values: Vec<f64> = text
+        .split(',')
+        .map(|s| s.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .with_context(|| format!("{flag}: cannot parse `{text}` as numbers"))?;
+    values.try_into().map_err(|v: Vec<f64>| {
+        anyhow!(
+            "{flag}: expected {N} comma-separated values, got {}",
+            v.len()
+        )
+    })
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
+    let mut opts = Options::default();
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        let mut value = |flag: &str| args.next().ok_or_else(|| anyhow!("{flag} needs a value"));
+        match arg.as_str() {
+            "--smoke-test" => opts.smoke_test = true,
+            "--bench-render" => opts.bench_render = true,
+            "--debug-dig" => opts.debug_dig = true,
+            "--camera" => {
+                let [x, y, z, yaw, pitch] = parse_floats::<5>("--camera", &value("--camera")?)?;
+                opts.camera = Some(StartCamera {
+                    position_m: [x, y, z],
+                    yaw_deg: yaw as f32,
+                    pitch_deg: pitch as f32,
+                });
+            }
+            "--view" => {
+                let name = value("--view")?;
+                opts.view = Some(
+                    ViewMode::parse(&name)
+                        .ok_or_else(|| anyhow!("--view: unknown mode `{name}`"))?,
+                );
+            }
+            "--render-scale" => {
+                let [scale] = parse_floats::<1>("--render-scale", &value("--render-scale")?)?;
+                opts.render_scale = Some((scale as f32).clamp(0.25, 1.0));
+            }
+            "--sun" => {
+                let [az, el] = parse_floats::<2>("--sun", &value("--sun")?)?;
+                opts.sun = Some((az as f32, el as f32));
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => bail!("unknown argument `{other}`\n{USAGE}"),
+        }
+    }
+    Ok(opts)
+}
+
 fn main() -> Result<()> {
     init_tracing();
-    let smoke_test = std::env::args().skip(1).any(|a| a == "--smoke-test");
-    app::run(smoke_test)
+    let opts = parse_args(std::env::args().skip(1))?;
+    app::run(opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options> {
+        parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn parses_camera_and_flags() {
+        let o = parse(&[
+            "--camera",
+            "1,2.5,-3,90,-20",
+            "--view",
+            "steps",
+            "--debug-dig",
+            "--render-scale",
+            "2",
+        ])
+        .expect("valid");
+        let cam = o.camera.expect("camera");
+        assert_eq!(cam.position_m, [1.0, 2.5, -3.0]);
+        assert_eq!(cam.yaw_deg, 90.0);
+        assert_eq!(cam.pitch_deg, -20.0);
+        assert_eq!(o.view, Some(ViewMode::Steps));
+        assert!(o.debug_dig);
+        assert_eq!(o.render_scale, Some(1.0));
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse(&["--camera", "1,2,3"]).is_err());
+        assert!(parse(&["--view", "nope"]).is_err());
+        assert!(parse(&["--bogus"]).is_err());
+        assert!(parse(&["--sun"]).is_err());
+    }
 }

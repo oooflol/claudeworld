@@ -567,7 +567,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cw_core",
+ "cw_data",
  "cw_gpu",
+ "cw_render",
+ "cw_voxel",
+ "cw_worldgen",
  "egui",
  "egui-wgpu",
  "egui-winit",
