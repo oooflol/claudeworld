@@ -53,8 +53,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let nf = gb_far_normal(g);
         if (dot(nf, sun) > 0.0) {
             let p = frame.camera_pos.xyz + d * (depth_m / VOXEL_M);
-            let sh = trace(p + nf * FAR_SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
-            vis = select(1.0, 0.0, sh.hit);
+            let po = p + nf * FAR_SHADOW_BIAS_VOXELS;
+            let sh = trace(po, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
+            vis = select(1.0, 0.0, sh.hit || far_shadow_hit(po, sun));
         }
     } else {
         let n = decode_normal(ncode);
@@ -62,8 +63,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (dot(nf, sun) > 0.0) {
             let extent = gb_extent(g.w);
             let p = surface_point(g.xyz, n, d, depth_m / VOXEL_M, extent);
-            let sh = trace(p + nf * SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
-            vis = select(1.0, 0.0, sh.hit);
+            let po = p + nf * SHADOW_BIAS_VOXELS;
+            let sh = trace(po, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
+            vis = select(1.0, 0.0, sh.hit || far_shadow_hit(po, sun));
         }
     }
     textureStore(out_shadow, out_px, vec4<f32>(vis, depth_m, f32(ncode), 0.0));

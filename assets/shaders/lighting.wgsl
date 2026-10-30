@@ -148,7 +148,7 @@ fn sun_visibility(px: vec2<i32>, depth_m: f32, ncode: u32, shadow_origin: vec3<f
     let sh = trace(shadow_origin, frame.sun_dir.xyz, SHADOW_MAX_VOXELS,
         vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS),
         vec2<f32>(1.0e30, 1.0));
-    return select(1.0, 0.0, sh.hit);
+    return select(1.0, 0.0, sh.hit || far_shadow_hit(shadow_origin, frame.sun_dir.xyz));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -219,7 +219,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let m = materials[mat];
     let abs_voxel = v + frame.origin_brick.xyz * 8;
     let jitter = 1.0 + (hash3(abs_voxel) - 0.5) * 2.0 * JITTER;
-    let albedo = m.albedo_flags.rgb * jitter;
+    var albedo = m.albedo_flags.rgb * jitter;
+    if (is_far && mat != frame.far_a.w) {
+        albedo = far_albedo(p * VOXEL_M + frame.far_origin.xyz);
+    }
     if (view == VIEW_ALBEDO) {
         textureStore(out_color, px, vec4<f32>(albedo,depth_m));
         return;

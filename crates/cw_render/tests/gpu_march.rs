@@ -560,8 +560,14 @@ fn unloaded_chunks_and_far_terrain_match_a_cpu_height_field_march() {
             match cpu {
                 Some(c) if c > 0.0 => {
                     ground += 1;
-                    let tol = 0.05 + c * 0.004;
-                    if gpu_depth < 0.0 || (gpu_depth - c).abs() > tol {
+                    let tol = 0.03 + c * 0.0005;
+                    // The coarse CPU steps can skip a grazing bump the exact GPU intersection
+                    // finds: an earlier GPU hit is right if it is a genuine crossing.
+                    let genuine_earlier = gpu_depth >= 0.0
+                        && gpu_depth < c
+                        && !below((gpu_depth - 0.03).max(0.0))
+                        && below(gpu_depth + 0.03);
+                    if !genuine_earlier && (gpu_depth < 0.0 || (gpu_depth - c).abs() > tol) {
                         bad += 1;
                         if bad <= 12 {
                             eprintln!("px {i} yaw {yaw}: cpu {c:.2} gpu {gpu_depth:.2}");
@@ -589,5 +595,5 @@ fn unloaded_chunks_and_far_terrain_match_a_cpu_height_field_march() {
     }
     eprintln!("{total} rays, {ground} ground hits, {bad} bad");
     assert!(ground > total / 2, "most rays should see the ground");
-    assert!(bad * 200 <= total, "{bad} of {total} rays are wrong");
+    assert!(bad * 1000 <= total, "{bad} of {total} rays are wrong");
 }
