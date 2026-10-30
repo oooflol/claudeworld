@@ -17,6 +17,7 @@ cw_data = { path = "crates/cw_data" }
 cw_gpu = { path = "crates/cw_gpu" }
 cw_persist = { path = "crates/cw_persist" }
 cw_render = { path = "crates/cw_render" }
+cw_stream = { path = "crates/cw_stream" }
 cw_voxel = { path = "crates/cw_voxel" }
 cw_worldgen = { path = "crates/cw_worldgen" }
 
@@ -35,6 +36,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 ron = "0.12.3"
 rustc-hash = "2.1.3"
 rayon = "1.12.0"
+crossbeam-channel = "0.5.15"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 fastnoise-lite = "1.1.1"
 zstd = "0.13.3"
