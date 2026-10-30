@@ -22,6 +22,13 @@ const CHUNK_M: f32 = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
 const BEHIND_PENALTY: f32 = 1.7;
 /// Most heap entries examined by one dispatch call.
 const MAX_POPS_PER_DISPATCH: usize = 2048;
+/// The queue is re-prioritised once the camera has moved this many chunks (or turned by
+/// [`REKEY_TURN_COS`]) since the last time and enough work is queued to make order matter.
+const REKEY_DISTANCE_CHUNKS: f32 = 4.0;
+/// Cosine of the camera turn that triggers a re-prioritisation of the queue.
+const REKEY_TURN_COS: f32 = 0.7;
+/// Entries re-prioritised per update (spreads the work of a re-key over several frames).
+const REKEY_SLICE: usize = 4096;
 /// Seconds over which per-second rates are averaged.
 const RATE_WINDOW_S: f64 = 1.0;
 
@@ -86,6 +93,11 @@ pub struct StreamStats {
     pub load_errors: u64,
     /// Longest main-thread time spent in one `update`, in milliseconds.
     pub max_update_ms: f32,
+    /// Longest main-thread time of one update spent in each phase, in milliseconds:
+    /// `[rescan, re-key, unload, dispatch, insert]`.
+    pub max_phase_ms: [f32; 5],
+    /// Total main-thread time spent in each phase (same order), in milliseconds.
+    pub total_phase_ms: [f64; 5],
     /// Approximate memory of the loaded chunks in bytes.
     pub memory_bytes: usize,
     /// Modified chunks waiting for the next save.
@@ -131,11 +143,23 @@ impl PartialOrd for Queued {
     }
 }
 
-/// Per-column vertical chunk range of the shell around the surface.
+/// Vertical chunk ranges of one column for the two tiers (the top is shared).
+#[derive(Clone, Copy)]
+struct ColumnRange {
+    /// Lowest chunk y of the near tier.
+    near_lo: u16,
+    /// Lowest chunk y of the surface tier.
+    surface_lo: u16,
+    /// Highest chunk y of both tiers; `surface_lo > hi` for columns outside the world.
+    hi: u16,
+    /// Lowest chunk y that is certainly air.
+    air_lo: u16,
+}
+
+/// Per-column vertical chunk ranges of the shells around the surface.
 struct ColumnTable {
     size: (i32, i32, i32),
-    /// `(lowest, highest)` chunk y, inclusive; `lo > hi` for columns outside the world.
-    range: Vec<(u16, u16)>,
+    range: Vec<ColumnRange>,
 }
 
 impl ColumnTable {
@@ -143,32 +167,48 @@ impl ColumnTable {
         use rayon::prelude::*;
         let size = surface.size_chunks();
         let (sx, sy, sz) = size;
-        let range: Vec<(u16, u16)> = (0..sx * sz)
+        let range: Vec<ColumnRange> = (0..sx * sz)
             .into_par_iter()
             .map(|i| {
                 let (cx, cz) = (i % sx, i / sx);
                 let Some(col) = surface.column(cx, cz) else {
-                    return (1, 0);
+                    return ColumnRange {
+                        near_lo: 1,
+                        surface_lo: 1,
+                        hi: 0,
+                        air_lo: 0,
+                    };
                 };
-                let top = if col.water_level_m.is_nan() {
-                    col.max_surface_m
-                } else {
-                    col.max_surface_m.max(col.water_level_m)
-                };
-                let lo = ((col.min_surface_m - cfg.shell_below_surface_m) / CHUNK_M).floor() as i32;
-                let hi = ((top + cfg.shell_above_surface_m) / CHUNK_M).floor() as i32;
-                (lo.clamp(0, sy - 1) as u16, hi.clamp(0, sy - 1) as u16)
+                let t = cfg.tier_chunk_ranges(&col, sy);
+                ColumnRange {
+                    near_lo: t.near_lo,
+                    surface_lo: t.surface_lo,
+                    hi: t.hi,
+                    air_lo: t.air_lo,
+                }
             })
             .collect();
         Self { size, range }
     }
 
-    fn get(&self, cx: i32, cz: i32) -> Option<(i32, i32)> {
+    fn entry(&self, cx: i32, cz: i32) -> Option<ColumnRange> {
         if cx < 0 || cz < 0 || cx >= self.size.0 || cz >= self.size.2 {
             return None;
         }
-        let (lo, hi) = self.range[(cz * self.size.0 + cx) as usize];
-        (lo <= hi).then_some((i32::from(lo), i32::from(hi)))
+        let r = self.range[(cz * self.size.0 + cx) as usize];
+        (r.surface_lo <= r.hi).then_some(r)
+    }
+
+    /// Inclusive chunk y range of the surface tier.
+    fn surface(&self, cx: i32, cz: i32) -> Option<(i32, i32)> {
+        self.entry(cx, cz)
+            .map(|r| (i32::from(r.surface_lo), i32::from(r.hi)))
+    }
+
+    /// Inclusive chunk y range of the near tier.
+    fn near(&self, cx: i32, cz: i32) -> Option<(i32, i32)> {
+        self.entry(cx, cz)
+            .map(|r| (i32::from(r.near_lo), i32::from(r.hi)))
     }
 
     fn in_world(&self, p: ChunkPos) -> bool {
@@ -186,6 +226,8 @@ impl ColumnTable {
 struct Radii {
     load: f32,
     keep: f32,
+    near_load: f32,
+    near_keep: f32,
     box_load: i32,
     box_keep: i32,
 }
@@ -197,6 +239,8 @@ impl Radii {
         Self {
             load,
             keep,
+            near_load: cfg.near_radius_m / CHUNK_M,
+            near_keep: (cfg.near_radius_m + cfg.unload_hysteresis_m) / CHUNK_M,
             box_load: (cfg.camera_box_half_m / CHUNK_M).ceil() as i32,
             box_keep: ((cfg.camera_box_half_m + cfg.unload_hysteresis_m) / CHUNK_M).ceil() as i32,
         }
@@ -290,6 +334,10 @@ pub struct Streamer {
     flush_running: bool,
     queued: FxHashSet<ChunkPos>,
     heap: BinaryHeap<Queued>,
+    /// Entries still to be re-prioritised by an incremental re-key (stale keys).
+    old_heap: BinaryHeap<Queued>,
+    /// Camera chunk and direction of the last re-key.
+    rekey_at: Option<(IVec3, Vec3)>,
     in_flight: FxHashSet<ChunkPos>,
     failed: FxHashSet<ChunkPos>,
     unload_queue: Vec<ChunkPos>,
@@ -355,6 +403,8 @@ impl Streamer {
             flush_running: false,
             queued: FxHashSet::default(),
             heap: BinaryHeap::new(),
+            old_heap: BinaryHeap::new(),
+            rekey_at: None,
             in_flight: FxHashSet::default(),
             failed: FxHashSet::default(),
             unload_queue: Vec::new(),
@@ -391,6 +441,7 @@ impl Streamer {
     /// Whether no chunk is queued or in flight (everything desired is loaded).
     pub fn is_idle(&self) -> bool {
         self.heap.is_empty()
+            && self.old_heap.is_empty()
             && self.in_flight.is_empty()
             && self.rx.is_empty()
             && self.unload_queue.is_empty()
@@ -401,34 +452,49 @@ impl Streamer {
         (camera_m / f64::from(CHUNK_M)).floor().as_ivec3()
     }
 
-    /// Whether `pos` should be loaded for a camera in chunk `c`.
-    fn desired_at(&self, pos: ChunkPos, c: IVec3) -> bool {
+    /// Whether `pos` is in one of the tiers (or the camera box) for the given radii.
+    fn in_tiers(
+        &self,
+        pos: ChunkPos,
+        c: IVec3,
+        surface_r: f32,
+        near_r: f32,
+        box_half: i32,
+    ) -> bool {
         if !self.columns.in_world(pos) {
             return false;
         }
         let d = pos.0 - c;
-        if in_box(d, self.radii.box_load) {
+        if in_box(d, box_half) {
             return true;
         }
-        in_disc(d.x, d.z, self.radii.load)
+        let y = pos.0.y;
+        if in_disc(d.x, d.z, near_r)
             && self
                 .columns
-                .get(pos.0.x, pos.0.z)
-                .is_some_and(|(lo, hi)| pos.0.y >= lo && pos.0.y <= hi)
+                .near(pos.0.x, pos.0.z)
+                .is_some_and(|(lo, hi)| y >= lo && y <= hi)
+        {
+            return true;
+        }
+        in_disc(d.x, d.z, surface_r)
+            && self
+                .columns
+                .surface(pos.0.x, pos.0.z)
+                .is_some_and(|(lo, hi)| y >= lo && y <= hi)
+    }
+
+    /// Whether `pos` should be loaded for a camera in chunk `c`.
+    fn desired_at(&self, pos: ChunkPos, c: IVec3) -> bool {
+        let r = &self.radii;
+        self.in_tiers(pos, c, r.load, r.near_load, r.box_load)
     }
 
     /// Whether a loaded chunk may stay for a camera in chunk `c` (the load region grown by the
     /// hysteresis).
     fn keep_at(&self, pos: ChunkPos, c: IVec3) -> bool {
-        let d = pos.0 - c;
-        if in_box(d, self.radii.box_keep) {
-            return true;
-        }
-        in_disc(d.x, d.z, self.radii.keep)
-            && self
-                .columns
-                .get(pos.0.x, pos.0.z)
-                .is_some_and(|(lo, hi)| pos.0.y >= lo && pos.0.y <= hi)
+        let r = &self.radii;
+        self.in_tiers(pos, c, r.keep, r.near_keep, r.box_keep)
     }
 
     /// Every chunk that should be loaded for a camera in chunk `camera_chunk`, sorted.
@@ -442,7 +508,12 @@ impl Streamer {
                     continue;
                 }
                 let (cx, cz) = (camera_chunk.x + dx, camera_chunk.z + dz);
-                if let Some((lo, hi)) = self.columns.get(cx, cz) {
+                let range = if in_disc(dx, dz, self.radii.near_load) {
+                    self.columns.near(cx, cz)
+                } else {
+                    self.columns.surface(cx, cz)
+                };
+                if let Some((lo, hi)) = range {
                     out.extend((lo..=hi).map(|y| ChunkPos::new(cx, y, cz)));
                 }
             }
@@ -466,12 +537,29 @@ impl Streamer {
         (d2 * if behind { BEHIND_PENALTY } else { 1.0 } * 16.0) as u32
     }
 
-    fn enqueue(&mut self, world: &VoxelWorld, pos: ChunkPos) {
+    /// Whether the source certainly generates nothing for `pos` (above the highest surface and
+    /// water point of its column).
+    fn certainly_air(&self, pos: ChunkPos) -> bool {
+        self.columns
+            .entry(pos.0.x, pos.0.z)
+            .is_some_and(|r| pos.0.y >= i32::from(r.air_lo))
+    }
+
+    fn enqueue(&mut self, world: &mut VoxelWorld, pos: ChunkPos) {
         if world.is_loaded(pos)
             || self.queued.contains(&pos)
             || self.in_flight.contains(&pos)
             || self.failed.contains(&pos)
         {
+            return;
+        }
+        // Sky chunks need no worker: unless the save holds an edit there (a structure built in
+        // the air), they are marked loaded right away.
+        if self.certainly_air(pos) && matches!(self.save.has_chunk(pos), Ok(false)) {
+            world.mark_loaded_air(pos);
+            self.kinds[2] += 1;
+            self.rate_inserts += 1;
+            self.stats.total_inserted += 1;
             return;
         }
         self.queued.insert(pos);
@@ -481,7 +569,7 @@ impl Streamer {
 
     /// Reacts to the camera entering a new chunk: queues chunks that entered the load region
     /// and collects loaded chunks that left the keep region.
-    fn rescan(&mut self, world: &VoxelWorld, prev: Option<IVec3>, cur: IVec3) {
+    fn rescan(&mut self, world: &mut VoxelWorld, prev: Option<IVec3>, cur: IVec3) {
         let radii = self.radii;
         let r = radii.load.ceil() as i32;
         for dz in -r..=r {
@@ -490,10 +578,19 @@ impl Streamer {
                     continue;
                 }
                 let (cx, cz) = (cur.x + dx, cur.z + dz);
-                if prev.is_some_and(|p| in_disc(cx - p.x, cz - p.z, radii.load)) {
-                    continue;
-                }
-                if let Some((lo, hi)) = self.columns.get(cx, cz) {
+                // Columns that just entered the near disc load their deep part; columns that
+                // just entered only the surface disc load the surface shell.
+                let was_near = prev.is_some_and(|p| in_disc(cx - p.x, cz - p.z, radii.near_load));
+                let was_surface = prev.is_some_and(|p| in_disc(cx - p.x, cz - p.z, radii.load));
+                let near = in_disc(dx, dz, radii.near_load);
+                let range = if near && !was_near {
+                    self.columns.near(cx, cz)
+                } else if !was_surface {
+                    self.columns.surface(cx, cz)
+                } else {
+                    None
+                };
+                if let Some((lo, hi)) = range {
                     for y in lo..=hi {
                         self.enqueue(world, ChunkPos::new(cx, y, cz));
                     }
@@ -532,12 +629,70 @@ impl Streamer {
                 }
             }
         }
+        // Columns that left the near keep disc but stay in the surface keep disc lose their deep
+        // chunks.
+        let nr = radii.near_keep.ceil() as i32;
+        for dz in -nr..=nr {
+            for dx in -nr..=nr {
+                if !in_disc(dx, dz, radii.near_keep) {
+                    continue;
+                }
+                let (cx, cz) = (prev.x + dx, prev.z + dz);
+                if in_disc(cx - cur.x, cz - cur.z, radii.near_keep)
+                    || !in_disc(cx - cur.x, cz - cur.z, radii.keep)
+                {
+                    continue;
+                }
+                for y in 0..size_y {
+                    let pos = ChunkPos::new(cx, y, cz);
+                    if world.is_loaded(pos)
+                        && !self.keep_at(pos, cur)
+                        && self.unload_set.insert(pos)
+                    {
+                        self.unload_queue.push(pos);
+                    }
+                }
+            }
+        }
         let mut left = Vec::new();
         box_difference(prev, Some(cur), radii.box_keep, |p| left.push(ChunkPos(p)));
         for pos in left {
             if world.is_loaded(pos) && !self.keep_at(pos, cur) && self.unload_set.insert(pos) {
                 self.unload_queue.push(pos);
             }
+        }
+    }
+
+    /// Starts an incremental re-prioritisation of the queue when the camera moved or turned
+    /// enough for the keys (computed when a chunk was queued) to be stale. The old heap is
+    /// drained [`REKEY_SLICE`] entries per frame into the live one, so no frame pays for a full
+    /// rebuild.
+    fn rekey_step(&mut self, world: &VoxelWorld, cur: IVec3) {
+        if self.old_heap.is_empty() {
+            let stale = match self.rekey_at {
+                None => true,
+                Some((c, f)) => {
+                    (cur - c).as_vec3().length() >= REKEY_DISTANCE_CHUNKS
+                        || f.dot(self.forward) < REKEY_TURN_COS
+                }
+            };
+            if stale {
+                self.rekey_at = Some((cur, self.forward));
+                if self.heap.len() > self.cfg.max_in_flight * 2 {
+                    self.old_heap = std::mem::take(&mut self.heap);
+                }
+            }
+        }
+        for _ in 0..REKEY_SLICE {
+            let Some(Queued { pos, .. }) = self.old_heap.pop() else {
+                break;
+            };
+            if world.is_loaded(pos) || !self.desired_at(pos, cur) {
+                self.queued.remove(&pos);
+                continue;
+            }
+            let key = self.priority(pos);
+            self.heap.push(Queued { key, pos });
         }
     }
 
@@ -681,16 +836,34 @@ impl Streamer {
         self.camera_m = camera_m;
         self.forward = forward;
         let cur = Self::camera_chunk(camera_m);
+        let mut phase = [0.0f64; 5];
+        let mut lap = Instant::now();
+        let mut mark = |slot: usize, phase: &mut [f64; 5]| {
+            let now = Instant::now();
+            phase[slot] += now.duration_since(lap).as_secs_f64() * 1000.0;
+            lap = now;
+        };
         if self.centre != Some(cur) {
             let prev = self.centre.replace(cur);
             self.rescan(world, prev, cur);
         }
+        mark(0, &mut phase);
+        self.rekey_step(world, cur);
+        mark(1, &mut phase);
         self.poll_flush();
         let unloaded = self.unload(world, cur, deadline);
+        mark(2, &mut phase);
         self.dispatch(world, cur);
+        mark(3, &mut phase);
         let inserted = self.insert_results(world, cur, deadline);
+        mark(4, &mut phase);
         // Refill the workers right away instead of waiting a frame.
         self.dispatch(world, cur);
+        mark(3, &mut phase);
+        for (i, ms) in phase.iter().enumerate() {
+            self.stats.max_phase_ms[i] = self.stats.max_phase_ms[i].max(*ms as f32);
+            self.stats.total_phase_ms[i] += ms;
+        }
 
         if self.last_autosave.elapsed().as_secs_f32() >= self.cfg.autosave_interval_s {
             self.last_autosave = Instant::now();
@@ -704,7 +877,7 @@ impl Streamer {
 
     fn refresh_stats(&mut self, world: &VoxelWorld) {
         self.stats.in_flight = self.in_flight.len();
-        self.stats.queued = self.heap.len();
+        self.stats.queued = self.heap.len() + self.old_heap.len();
         self.stats.modified = world.modified_count();
         let since = self.rate_since.elapsed().as_secs_f64();
         if since >= RATE_WINDOW_S {

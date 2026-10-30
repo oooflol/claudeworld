@@ -1,12 +1,12 @@
 //! The winit application: window lifecycle, input, fixed-timestep simulation, editing and
 //! rendering.
 
-use crate::bench::{self, BENCH_FRAMES, BenchStats, WARMUP_FRAMES};
+use crate::bench::{self, BENCH_FRAMES, BenchStats, FramePhases, WARMUP_FRAMES};
 use crate::camera::{FlyCamera, MoveInput};
 use crate::editing::{self, Brush};
 use crate::stats::FrameStats;
 use crate::world::{self, Flight, WorldSetup};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use cw_core::consts::{CHUNK_SIZE, TICK_RATE_HZ, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::DVec3;
@@ -89,6 +89,8 @@ pub struct Options {
     pub sun: Option<(f32, f32)>,
     /// `--set key=value` render setting overrides (see `apply_setting`).
     pub overrides: Vec<(String, f32)>,
+    /// `--stream key=value` streaming overrides (see `apply_stream_setting`).
+    pub stream_overrides: Vec<(String, f32)>,
     /// Frames to render before `--screenshot` saves the image.
     pub screenshot_after_frames: Option<u32>,
     /// Dig a sphere at the crosshair on the first frame.
@@ -181,6 +183,8 @@ struct App {
     bench: Option<BenchRun>,
     error: Option<anyhow::Error>,
     stats: FrameStats,
+    /// CPU phase timings of the last frame.
+    phases: FramePhases,
     last_frame: Instant,
     accumulator_s: f64,
     tick: SimTick,
@@ -188,6 +192,25 @@ struct App {
     smoke_start: Option<Instant>,
     started: Instant,
     screenshot_done: bool,
+}
+
+/// Applies one `--stream key=value` override to the streaming configuration. Returns whether
+/// the key is known.
+fn apply_stream_setting(cfg: &mut StreamConfig, key: &str, value: f32) -> bool {
+    match key {
+        "radius" => cfg.horizontal_radius_m = value,
+        "near_radius" => cfg.near_radius_m = value,
+        "surface_below" => cfg.surface_shell_below_m = value,
+        "near_below" => cfg.shell_below_surface_m = value,
+        "above" => cfg.shell_above_surface_m = value,
+        "box" => cfg.camera_box_half_m = value,
+        "hysteresis" => cfg.unload_hysteresis_m = value,
+        "in_flight" => cfg.max_in_flight = value as usize,
+        "workers" => cfg.worker_threads = value as usize,
+        "insert_budget_ms" => cfg.insert_budget_ms = value,
+        _ => return false,
+    }
+    true
 }
 
 /// Applies one `--set key=value` override to the render settings. Returns whether the key is
@@ -234,6 +257,7 @@ pub fn run(opts: Options) -> Result<()> {
         }),
         error: None,
         stats: FrameStats::default(),
+        phases: FramePhases::default(),
         last_frame: Instant::now(),
         accumulator_s: 0.0,
         tick: SimTick(0),
@@ -354,10 +378,15 @@ impl Game {
 
         // The main thread inserts finished chunks within this budget; 2 ms cannot keep up with
         // 300 m/s flight, so the app spends more (still well under a frame).
-        let stream_cfg = StreamConfig {
+        let mut stream_cfg = StreamConfig {
             insert_budget_ms: 5.0,
             ..StreamConfig::default()
         };
+        for (key, value) in &opts.stream_overrides {
+            if !apply_stream_setting(&mut stream_cfg, key, *value) {
+                bail!("--stream: unknown key `{key}`");
+            }
+        }
         let chunk_m = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
         let window_xz = (2.0
             * (stream_cfg.horizontal_radius_m + stream_cfg.unload_hysteresis_m + WINDOW_MARGIN_M)
@@ -738,6 +767,7 @@ impl App {
                 .set_window_centre(chunk_of(game.camera.position_m));
         }
         let stream_ms = stream_started.elapsed().as_secs_f64() * 1000.0;
+        self.phases.stream_ms = stream_ms;
         if game.debug_dig_pending {
             let ready = game.session.as_ref().is_none_or(|s| s.streamer.is_idle());
             if ready {
@@ -770,6 +800,7 @@ impl App {
         if let Some(n) = game.frames_since_dig.as_mut() {
             *n += 1;
         }
+        let sync_started = Instant::now();
         game.last_sync = if game.session.is_some() {
             game.renderer
                 .sync_world_budgeted(&gfx.gpu.queue, &mut game.world, SYNC_BUDGET)
@@ -777,6 +808,7 @@ impl App {
             game.renderer.sync_world(&gfx.gpu.queue, &mut game.world)
         };
         let sync_ms = game.renderer.uploader().last_sync_time().as_secs_f64() * 1000.0;
+        self.phases.sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
         if stream_ms + sync_ms > 40.0 {
             tracing::warn!(stream_ms, sync_ms, sync = ?game.last_sync, "slow frame");
         }
@@ -786,6 +818,7 @@ impl App {
         }
 
         // Debug UI.
+        let egui_started = Instant::now();
         let looked_at = editing::pick(
             &game.world,
             &game.registry,
@@ -1054,6 +1087,8 @@ impl App {
         // into an offscreen target and only skip the present.
         let headless_ok =
             self.opts.smoke_test || self.opts.bench_render || self.opts.screenshot.is_some();
+        self.phases.egui_ms = egui_started.elapsed().as_secs_f64() * 1000.0;
+        let acquire_started = Instant::now();
         let frame = match gfx.gpu.acquire_frame()? {
             Frame::Ready(frame) => Some(frame),
             Frame::Skip if headless_ok => None,
@@ -1066,6 +1101,8 @@ impl App {
             }
         };
 
+        self.phases.acquire_ms = acquire_started.elapsed().as_secs_f64() * 1000.0;
+        let encode_started = Instant::now();
         let device = &gfx.gpu.device;
         let queue = &gfx.gpu.queue;
         let internal = Renderer::internal_size(
@@ -1141,7 +1178,10 @@ impl App {
             let mut pass = pass.forget_lifetime();
             gfx.egui_renderer.render(&mut pass, &paint_jobs, &screen);
         }
-        queue.submit(extra_buffers.into_iter().chain(Some(encoder.finish())));
+        let finished = encoder.finish();
+        self.phases.encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
+        let submit_started = Instant::now();
+        queue.submit(extra_buffers.into_iter().chain(Some(finished)));
         game.renderer.end_frame(device);
         if let Some(frame) = frame {
             gfx.window.pre_present_notify();
@@ -1150,6 +1190,7 @@ impl App {
         for id in &output.textures_delta.free {
             gfx.egui_renderer.free_texture(id);
         }
+        self.phases.submit_ms = submit_started.elapsed().as_secs_f64() * 1000.0;
 
         let want_frames = self
             .opts
@@ -1250,6 +1291,20 @@ impl App {
                     if f <= flight_frames {
                         run.stats.frame_ms.push(dt_s * 1000.0);
                         run.stats.cpu_ms.push(cpu_ms);
+                        run.stats.phases.push(self.phases);
+                        if f % 240 == 0 {
+                            let st = session.streamer.stats();
+                            tracing::debug!(
+                                frame = f,
+                                queued = st.queued,
+                                in_flight = st.in_flight,
+                                inserts_per_s = st.inserts_per_s,
+                                unloads_per_s = st.unloads_per_s,
+                                mixed = st.loaded_mixed,
+                                air = st.loaded_air,
+                                "flight streaming state"
+                            );
+                        }
                     }
                     // A few extra frames let the last GPU timestamps arrive.
                     if f < flight_frames + 6 {
@@ -1261,6 +1316,7 @@ impl App {
             if run.frame > WARMUP_FRAMES && run.frame <= WARMUP_FRAMES + BENCH_FRAMES {
                 run.stats.frame_ms.push(dt_s * 1000.0);
                 run.stats.cpu_ms.push(cpu_ms);
+                run.stats.phases.push(self.phases);
             }
             // A few extra frames let the last GPU timestamps arrive.
             if run.frame < WARMUP_FRAMES + BENCH_FRAMES + 6 {
@@ -1295,6 +1351,19 @@ impl App {
             run.stats.frame_ms.iter().copied().fold(0.0, f64::max),
             run.stats.cpu_ms.iter().copied().fold(0.0, f64::max)
         );
+        println!("cpu phases (avg / p95 / max ms):");
+        for i in 0..run.stats.phases.first().map_or(0, |p| p.named().len()) {
+            let samples: Vec<f64> = run.stats.phases.iter().map(|p| p.named()[i].1).collect();
+            let label = run.stats.phases[0].named()[i].0;
+            if let Some(s) = bench::summarize(&samples) {
+                println!(
+                    "  {label}: {:.3} / {:.3} / {:.1}",
+                    s.avg,
+                    s.p95,
+                    samples.iter().copied().fold(0.0, f64::max)
+                );
+            }
+        }
         fmt("gpu total", bench::summarize(&run.stats.gpu_ms));
         fmt("gpu primary rays", bench::summarize(&run.stats.primary_ms));
         fmt("gpu shadow", bench::summarize(&run.stats.shadow_ms));
@@ -1326,6 +1395,13 @@ impl App {
                 st.total_from_save,
                 st.load_errors,
                 st.max_update_ms
+            );
+            println!(
+                "streamer phases (max / total ms; rescan, re-key, unload, dispatch, insert): {}",
+                (0..5)
+                    .map(|i| format!("{:.1} / {:.0}", st.max_phase_ms[i], st.total_phase_ms[i]))
+                    .collect::<Vec<_>>()
+                    .join("  |  ")
             );
             println!(
                 "loaded: {} mixed, {} uniform, {} air chunks, voxel RAM {:.0} MiB; GPU pool {} / {}                  slots, {} / {} blocks",

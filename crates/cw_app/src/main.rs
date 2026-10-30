@@ -32,6 +32,8 @@ claudeworld [options]
   --sun az,el                sun azimuth and elevation in degrees
   --set key=value            render setting override (lod, lod_fade, shadow_lod, taa, taa_history,
                              shadow_half, ao, ambient, exposure, sun_intensity, fog); repeatable
+  --stream key=value         streaming override (radius, near_radius, surface_below, near_below, above,
+                             box, hysteresis, in_flight, workers, insert_budget_ms); repeatable
   --screenshot-after-frames N  frames to render before --screenshot saves (default 30; with
                              --bench-render this is a frame of the scripted flight)
   --debug-dig                dig a 2.5 m sphere at the crosshair on the first frame
@@ -105,6 +107,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                     .ok_or_else(|| anyhow!("--set: expected key=value, got `{text}`"))?;
                 let [num] = parse_floats::<1>("--set", num)?;
                 opts.overrides.push((key.to_owned(), num as f32));
+            }
+            "--stream" => {
+                let text = value("--stream")?;
+                let (key, num) = text
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("--stream: expected key=value, got `{text}`"))?;
+                let [num] = parse_floats::<1>("--stream", num)?;
+                opts.stream_overrides.push((key.to_owned(), num as f32));
             }
             "--screenshot-after-frames" => {
                 let [n] = parse_floats::<1>(
