@@ -326,7 +326,7 @@ impl WorldUploader {
             let ri = self.layout.region_index(rel);
             let old = GridEntry::decode(self.grid_cpu[gi]);
             let brick = world.brick(pos);
-            let new = match classify_brick(brick, &self.table) {
+            let new = match classify_brick(&brick, &self.table) {
                 BrickClass::Empty => GridEntry::Empty,
                 BrickClass::Solid(m) => GridEntry::Solid(m),
                 BrickClass::Data => {

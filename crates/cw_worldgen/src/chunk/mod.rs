@@ -567,7 +567,7 @@ impl ChunkSource for PlanChunkSource {
             self.carve_caves(pos, &columns, &mut buf, max_ceiling.min(top_of_chunk_j));
         }
 
-        let mut chunk = Chunk::new();
+        let mut bricks: Vec<Brick> = Vec::with_capacity(cw_core::consts::CHUNK_BRICK_VOLUME);
         let mut arr: BrickArray = [Voxel::AIR; cw_core::consts::BRICK_VOLUME];
         let bs = BRICK_SIZE as usize;
         let nb = CHUNK_BRICKS as usize;
@@ -584,11 +584,12 @@ impl ChunkSource for PlanChunkSource {
                             }
                         }
                     }
-                    let index = (bz * nb + by) * nb + bx;
-                    chunk.set_brick(index, Brick::from_array(&arr));
+                    bricks.push(Brick::from_array(&arr));
                 }
             }
         }
+        let bricks: [Brick; cw_core::consts::CHUNK_BRICK_VOLUME] = bricks.try_into().ok()?;
+        let chunk = Chunk::from_bricks(bricks);
         if chunk.is_all_air() {
             None
         } else {
