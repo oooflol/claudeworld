@@ -16,6 +16,7 @@ cw_core = { path = "crates/cw_core" }
 cw_data = { path = "crates/cw_data" }
 cw_gpu = { path = "crates/cw_gpu" }
 cw_voxel = { path = "crates/cw_voxel" }
+cw_worldgen = { path = "crates/cw_worldgen" }
 
 # GPU / windowing / UI. egui 0.35 is the newest release whose MSRV (1.92) matches our toolchain;
 # it depends on wgpu ^29 and winit ^0.30.13, which are the exact versions pinned here.
@@ -32,6 +33,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 ron = "0.12.3"
 rustc-hash = "2.1.3"
 rayon = "1.12.0"
+fastnoise-lite = "1.1.1"
 
 # Errors / logging
 thiserror = "2.0.21"
