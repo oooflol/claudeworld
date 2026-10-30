@@ -313,6 +313,9 @@ pub fn brick_bit_in_chunk(rel: UVec3) -> u32 {
     l.x + 4 * l.y + 16 * l.z
 }
 
+/// Bricks per chunk (4 x 4 x 4).
+pub const BRICKS_PER_CHUNK: usize = (CHUNK_BRICKS * CHUNK_BRICKS * CHUNK_BRICKS) as usize;
+
 /// Chunks per region edge in the GPU's coarsest skip level (not the persistence region).
 pub const REGION_CHUNKS_GPU: u32 = 4;
 
@@ -352,11 +355,17 @@ impl VolumeLayout {
             .then(|| rel.as_uvec3())
     }
 
-    /// Linear x-fastest index of a relative brick coordinate in the brick grid.
+    /// Index of a relative brick coordinate in the brick grid. The grid is stored chunk by
+    /// chunk: the 64 bricks of a chunk (x-fastest within the chunk) are contiguous, so a ray
+    /// walking through a chunk touches one or two cache lines instead of up to four.
     pub fn grid_index(&self, rel: UVec3) -> usize {
-        rel.x as usize
-            + self.brick_dims.x as usize
-                * (rel.y as usize + self.brick_dims.y as usize * rel.z as usize)
+        self.chunk_index(rel) * BRICKS_PER_CHUNK + brick_bit_in_chunk(rel) as usize
+    }
+
+    /// Number of `u32` entries of the brick grid (whole chunks, so partially covered chunks at
+    /// the volume edge are padded).
+    pub fn grid_len(&self) -> usize {
+        self.chunk_count() * BRICKS_PER_CHUNK
     }
 
     /// Linear x-fastest index of the chunk containing a relative brick coordinate.
@@ -571,9 +580,15 @@ mod tests {
         );
         assert_eq!(l.relative(BrickPos::new(320, 0, 0)), None);
         assert_eq!(l.relative(BrickPos::new(-1, 0, 0)), None);
+        // Chunk-blocked layout: bricks of one chunk are contiguous.
         assert_eq!(l.grid_index(UVec3::new(1, 0, 0)), 1);
-        assert_eq!(l.grid_index(UVec3::new(0, 1, 0)), 320);
-        assert_eq!(l.grid_index(UVec3::new(0, 0, 1)), 320 * 128);
+        assert_eq!(l.grid_index(UVec3::new(0, 1, 0)), 4);
+        assert_eq!(l.grid_index(UVec3::new(0, 0, 1)), 16);
+        assert_eq!(l.grid_index(UVec3::new(3, 3, 3)), 63);
+        assert_eq!(l.grid_index(UVec3::new(4, 0, 0)), 64);
+        assert_eq!(l.grid_index(UVec3::new(0, 4, 0)), 80 * 64);
+        assert_eq!(l.grid_index(UVec3::new(0, 0, 4)), 80 * 32 * 64);
+        assert_eq!(l.grid_len(), 80 * 32 * 80 * 64);
         assert_eq!(l.chunk_index(UVec3::new(4, 0, 0)), 1);
         assert_eq!(l.chunk_index(UVec3::new(3, 3, 3)), 0);
     }

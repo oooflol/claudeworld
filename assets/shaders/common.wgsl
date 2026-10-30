@@ -62,9 +62,13 @@ struct Hit {
     steps: u32,
 }
 
+// Index of a volume-relative brick in the brick grid, stored chunk by chunk (the 64 bricks of a
+// chunk are contiguous, x-fastest): see `VolumeLayout::grid_index`.
 fn grid_index(b: vec3<i32>) -> u32 {
-    let d = vec3<i32>(frame.brick_dims.xyz);
-    return u32(b.x + d.x * (b.y + d.y * b.z));
+    let c = b >> vec3<u32>(2u);
+    let cd = vec3<i32>(frame.chunk_dims.xyz);
+    let l = b & vec3<i32>(3);
+    return u32(c.x + cd.x * (c.y + cd.y * c.z)) * 64u + u32(l.x + 4 * l.y + 16 * l.z);
 }
 
 // Grid entry of a volume-relative brick coordinate; 0 outside the volume.

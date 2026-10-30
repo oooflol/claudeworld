@@ -140,7 +140,7 @@ impl WorldUploader {
         // Pass 1 (sequential, cheap): classify every brick, build the grid and chunk counts,
         // and list the bricks that need a pool slot. Slots are assigned in list order, so the
         // result is deterministic.
-        let mut grid_cpu = vec![0u32; layout.brick_count()];
+        let mut grid_cpu = vec![0u32; layout.grid_len()];
         let mut chunk_masks = vec![0u64; layout.chunk_count()];
         let mut region_counts = vec![0u32; layout.region_count()];
         let mut pooled: Vec<(usize, &Brick)> = Vec::new();
@@ -172,7 +172,7 @@ impl WorldUploader {
         let headroom = (pooled.len() / HEADROOM_FRACTION).max(MIN_HEADROOM_SLOTS);
         let capacity = pooled.len() + headroom;
         let pool_bytes = capacity as u64 * SLOT_BYTES;
-        let grid_bytes = layout.brick_count() as u64 * 4;
+        let grid_bytes = layout.grid_len() as u64 * 4;
         let binding_limit = limits.max_storage_buffer_binding_size;
         for (what, bytes) in [("brick pool", pool_bytes), ("brick grid", grid_bytes)] {
             if bytes > binding_limit || bytes > limits.max_buffer_size {

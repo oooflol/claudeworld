@@ -28,6 +28,7 @@ const SHADOW_MAX_VOXELS: f32 = 3000.0;
 const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
 const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
 const JITTER: f32 = 0.06;
+const AO_MAX_VOXELS: f32 = 600.0;
 
 fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
@@ -186,8 +187,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t_vox = depth_m / VOXEL_M;
     let p = surface_point(v, n, d, t_vox, extent);
 
+    // Beyond AO_MAX_VOXELS a voxel is under two pixels wide and its AO is just noise; use the
+    // mean value of a flat surface there (saves eight brick lookups per pixel).
     var ao_f = 0.85;
-    if (!is_lod) {
+    if (!is_lod && t_vox < AO_MAX_VOXELS) {
         ao_f = face_ao(v, n, p);
     }
     if (view == VIEW_AO) {
