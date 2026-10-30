@@ -34,6 +34,8 @@ const SMOKE_TEST_FRAMES: u32 = 120;
 const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Minimum frames between recomputing the (full-scan) world statistics after edits.
 const WORLD_STATS_INTERVAL_FRAMES: u32 = 60;
+/// Frames rendered before `--screenshot` saves the image (lets edits and pipelines settle).
+const SCREENSHOT_FRAMES: u32 = 30;
 /// Seed of the M1 test scene.
 const SCENE_SEED: u64 = 1;
 /// Seconds between repeated edits while a mouse button is held.
@@ -55,7 +57,7 @@ pub struct StartCamera {
 }
 
 /// Command-line options.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Render a fixed number of frames and exit.
     pub smoke_test: bool,
@@ -71,6 +73,8 @@ pub struct Options {
     pub sun: Option<(f32, f32)>,
     /// Dig a sphere at the crosshair on the first frame.
     pub debug_dig: bool,
+    /// Save the rendered image to this PNG after a few frames and exit.
+    pub screenshot: Option<std::path::PathBuf>,
 }
 
 /// Everything that exists only while a window is open.
@@ -133,19 +137,21 @@ struct App {
     frames_presented: u32,
     smoke_start: Option<Instant>,
     started: Instant,
+    screenshot_done: bool,
 }
 
 /// Runs the application until the window closes (or the smoke test / benchmark completes).
 pub fn run(opts: Options) -> Result<()> {
     let event_loop = EventLoop::new().context("cannot create event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
+    let (smoke_test, bench_render) = (opts.smoke_test, opts.bench_render);
     let mut app = App {
         opts,
         gfx: None,
         game: None,
         input: Input::default(),
         grabbed: false,
-        bench: opts.bench_render.then(|| BenchRun {
+        bench: bench_render.then(|| BenchRun {
             frame: 0,
             reported: false,
             stats: BenchStats::default(),
@@ -158,10 +164,11 @@ pub fn run(opts: Options) -> Result<()> {
         frames_presented: 0,
         smoke_start: None,
         started: Instant::now(),
+        screenshot_done: false,
     };
     tracing::info!(
-        smoke_test = opts.smoke_test,
-        bench_render = opts.bench_render,
+        smoke_test,
+        bench_render,
         tick_rate_hz = TICK_RATE_HZ,
         "starting claudeworld"
     );
@@ -400,6 +407,9 @@ impl App {
                 self.frames_presented += 1;
                 if self.opts.smoke_test {
                     self.smoke_progress(event_loop);
+                }
+                if self.screenshot_done {
+                    event_loop.exit();
                 }
                 if self.bench.is_some() {
                     self.bench_progress(event_loop, dt_s, frame_start);
@@ -700,6 +710,16 @@ impl App {
             gfx.egui_renderer.free_texture(id);
         }
 
+        if let Some(path) = self.opts.screenshot.clone()
+            && self.frames_presented + 1 >= SCREENSHOT_FRAMES
+        {
+            let (w, h, rgba) = game.renderer.read_lit_image_srgb8(device, queue);
+            crate::png::write_rgba8(&path, w, h, &rgba)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            tracing::info!(path = %path.display(), width = w, height = h, "screenshot saved");
+            self.screenshot_done = true;
+            self.opts.screenshot = None;
+        }
         if let Some(run) = self.bench.as_mut() {
             let timings = game.renderer.drain_gpu_timings();
             if run.frame >= WARMUP_FRAMES + 3 {
@@ -716,7 +736,7 @@ impl App {
     fn smoke_progress(&mut self, event_loop: &ActiveEventLoop) {
         // Timing starts at the first presented frame, which excludes window/GPU setup.
         let start = *self.smoke_start.get_or_insert_with(Instant::now);
-        if self.frames_presented >= SMOKE_TEST_FRAMES {
+        if self.frames_presented == SMOKE_TEST_FRAMES {
             let intervals = f64::from(self.frames_presented - 1).max(1.0);
             let avg_ms = start.elapsed().as_secs_f64() * 1000.0 / intervals;
             tracing::info!(

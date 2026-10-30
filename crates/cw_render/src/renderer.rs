@@ -148,6 +148,7 @@ struct Targets {
     depth: wgpu::Texture,
     voxel: wgpu::Texture,
     steps: wgpu::Texture,
+    color: wgpu::Texture,
     primary_bind: wgpu::BindGroup,
     lighting_bind: wgpu::BindGroup,
     present_bind: wgpu::BindGroup,
@@ -508,6 +509,7 @@ impl Renderer {
             depth: depth_tex,
             voxel: voxel_tex,
             steps: steps_tex,
+            color: color_tex,
             primary_bind,
             lighting_bind,
             present_bind,
@@ -717,58 +719,113 @@ impl Renderer {
         }
     }
 
+    /// Copies a target texture back to the CPU (tightly packed rows), blocking until done.
+    fn read_texture(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        bytes_per_pixel: u32,
+    ) -> Vec<u8> {
+        let (w, h) = (self.targets.width, self.targets.height);
+        let unpadded = w * bytes_per_pixel;
+        let padded = unpadded.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("texture readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("texture readback"),
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let data = buffer.slice(..).get_mapped_range();
+        let mut out = Vec::with_capacity((unpadded * h) as usize);
+        for row in data.chunks(padded as usize) {
+            out.extend_from_slice(&row[..unpadded as usize]);
+        }
+        out
+    }
+
     /// Copies the primary-ray G-buffer back to the CPU, blocking until done. For tests and
     /// tooling only. Row `y = 0` is the top of the image.
     pub fn read_gbuffer(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> GBufferReadback {
-        let (w, h) = (self.targets.width, self.targets.height);
-        let read = |texture: &wgpu::Texture, bytes_per_pixel: u32| -> Vec<u8> {
-            let unpadded = w * bytes_per_pixel;
-            let padded = unpadded.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gbuffer readback"),
-                size: u64::from(padded) * u64::from(h),
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("gbuffer readback"),
-            });
-            encoder.copy_texture_to_buffer(
-                texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(padded),
-                        rows_per_image: Some(h),
-                    },
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            queue.submit(Some(encoder.finish()));
-            buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            let data = buffer.slice(..).get_mapped_range();
-            let mut out = Vec::with_capacity((unpadded * h) as usize);
-            for row in data.chunks(padded as usize) {
-                out.extend_from_slice(&row[..unpadded as usize]);
-            }
-            out
-        };
-        let depth_bytes = read(&self.targets.depth, 4);
-        let voxel_bytes = read(&self.targets.voxel, 16);
-        let steps_bytes = read(&self.targets.steps, 4);
+        let depth_bytes = self.read_texture(device, queue, &self.targets.depth, 4);
+        let voxel_bytes = self.read_texture(device, queue, &self.targets.voxel, 16);
+        let steps_bytes = self.read_texture(device, queue, &self.targets.steps, 4);
         GBufferReadback {
-            width: w,
-            height: h,
+            width: self.targets.width,
+            height: self.targets.height,
             depth_m: bytemuck::cast_slice(&depth_bytes).to_vec(),
             voxel: bytemuck::cast_slice(&voxel_bytes).to_vec(),
             steps: bytemuck::cast_slice(&steps_bytes).to_vec(),
         }
+    }
+
+    /// Copies the last lit image (internal resolution, before upscaling) back as tightly packed
+    /// RGBA8 with sRGB encoding, exactly what the swapchain would show. Blocking; for
+    /// screenshots and tests. Returns `(width, height, pixels)`.
+    pub fn read_lit_image_srgb8(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<u8>) {
+        let raw = self.read_texture(device, queue, &self.targets.color, 8);
+        let halves: &[u16] = bytemuck::cast_slice(&raw);
+        let encode = |linear: f32| -> u8 {
+            let c = linear.clamp(0.0, 1.0);
+            let s = if c <= 0.003_130_8 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            };
+            (s * 255.0 + 0.5) as u8
+        };
+        let mut rgba = Vec::with_capacity(halves.len());
+        for px in halves.chunks_exact(4) {
+            rgba.push(encode(f16_to_f32(px[0])));
+            rgba.push(encode(f16_to_f32(px[1])));
+            rgba.push(encode(f16_to_f32(px[2])));
+            rgba.push(255);
+        }
+        (self.targets.width, self.targets.height, rgba)
+    }
+}
+
+/// Converts IEEE half-precision bits to `f32`.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((bits >> 10) & 0x1F);
+    let frac = f32::from(bits & 0x3FF);
+    match exp {
+        0 => sign * frac * 2f32.powi(-24),
+        31 => {
+            if frac == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
+        _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
     }
 }
 
@@ -784,4 +841,19 @@ pub struct GBufferReadback {
     pub voxel: Vec<[i32; 4]>,
     /// Traversal steps per pixel.
     pub steps: Vec<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::f16_to_f32;
+
+    #[test]
+    fn half_conversion() {
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0xC000), -2.0);
+        assert_eq!(f16_to_f32(0x3800), 0.5);
+        assert_eq!(f16_to_f32(0), 0.0);
+        assert!((f16_to_f32(0x0001) - 5.960_464_5e-8).abs() < 1e-12);
+        assert!(f16_to_f32(0x7C00).is_infinite());
+    }
 }

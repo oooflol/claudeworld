@@ -4,6 +4,7 @@ mod app;
 mod bench;
 mod camera;
 mod editing;
+mod png;
 mod stats;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -25,6 +26,7 @@ claudeworld [options]
   --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5)
   --sun az,el                sun azimuth and elevation in degrees
   --debug-dig                dig a 2.5 m sphere at the crosshair on the first frame
+  --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
 
 fn init_tracing() {
@@ -61,6 +63,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--smoke-test" => opts.smoke_test = true,
             "--bench-render" => opts.bench_render = true,
             "--debug-dig" => opts.debug_dig = true,
+            "--screenshot" => opts.screenshot = Some(value("--screenshot")?.into()),
             "--camera" => {
                 let [x, y, z, yaw, pitch] = parse_floats::<5>("--camera", &value("--camera")?)?;
                 opts.camera = Some(StartCamera {

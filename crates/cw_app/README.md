@@ -1,13 +1,19 @@
 # cw_app
 
-The `claudeworld` binary: winit window, fixed-timestep main loop and the egui debug overlay.
+The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, voxel editing and the egui debug overlay.
 
 **Behaviour**
-- Window "Claudeworld", 1600x900 logical, resizable. Clears to a sky colour, then draws an egui "Debug" window (smoothed FPS, frame ms, sim tick, adapter and backend).
-- Simulation runs at `TICK_RATE_HZ` via a fixed-timestep accumulator (max 5 ticks per frame). `sim_tick` is empty for now.
-- Vsync on (`AutoVsync`). Escape or closing the window exits.
-- `--smoke-test`: renders 120 frames, logs the average frame time, exits 0.
-- Logging: `tracing` with `RUST_LOG` (default `info,wgpu_core=warn,wgpu_hal=warn,naga=warn,egui_wgpu=error`).
-- Cargo feature `tracy` (off by default) adds the Tracy tracing layer.
+- Startup: loads `cw_data` materials, generates the M1 test scene (`cw_worldgen`, 256 m x 256 m), uploads it through `cw_render` and logs the timings.
+- Controls: click grabs the mouse (Tab releases, Escape quits). WASD move, Space/Shift up/down, Ctrl x4 boost, mouse wheel changes speed (1 to 200 m/s, log scale). Left click digs a sphere, right click places the selected material on the empty side of the hit face (nothing when starting inside solid); holding repeats. `[` `]` change the brush radius (0.1 to 3 m), `1`-`9` select from the first nine non-gas materials.
+- Debug overlay: FPS, CPU frame ms, GPU pass times (timestamp queries, "n/a" without), camera, looked-at voxel and material, brush and palette, render scale 0.25 to 1.0, view mode (lit, albedo, normals, ao, step count), sun angle, fov, `WorldStats`, GPU memory and brick slots, last upload sync. A crosshair marks the screen centre.
+- Simulation runs at `TICK_RATE_HZ` via a fixed-timestep accumulator (max 5 ticks per frame). `sim_tick` is empty for now. Camera and editing use the render frame dt.
+- Vsync on except for `--bench-render`.
 
-**Depends on:** `cw_core`, `cw_gpu`, `winit`, `egui`, `egui-wgpu`, `egui-winit`, `anyhow`, `tracing`.
+**Command line** (`--help` lists everything)
+- `--smoke-test`: renders 120 frames (scene included), exits 0.
+- `--bench-render`: no vsync, scripted camera lap, 60 warm-up and 600 measured frames; prints avg/p95 frame interval, CPU frame, GPU total/primary/lighting times, startup and GPU memory; exits 0.
+- `--camera x,y,z,yaw,pitch`, `--view`, `--sun az,el`, `--render-scale`, `--debug-dig` (digs a 2.5 m sphere at the crosshair on the first frame).
+- `--screenshot PATH.png`: after 30 frames reads back the lit image (no UI) at the internal resolution, writes a PNG and exits. Combine with `--render-scale 1.0` for full resolution.
+- Logging: `tracing` with `RUST_LOG` (default `info,wgpu_core=warn,wgpu_hal=warn,naga=warn,egui_wgpu=error`). Cargo feature `tracy` (off by default) adds the Tracy layer.
+
+**Depends on:** `cw_core`, `cw_data`, `cw_gpu`, `cw_render`, `cw_voxel`, `cw_worldgen`, `winit`, `egui`, `egui-wgpu`, `egui-winit`, `anyhow`, `tracing`.
