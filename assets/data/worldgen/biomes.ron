@@ -1,0 +1,129 @@
+#![enable(implicit_some)]
+// Biomes and surface materials. Biomes are tested in order and the first whose conditions all
+// hold wins, so the final entry must have no conditions. Conditions are inclusive ranges:
+//   temperature_k / precipitation_mm_yr : annual means
+//   elevation_m  : above sea level
+//   slope        : rise over run of the terrain
+//   wetness      : topographic wetness index ln(A / tan(slope)), high in valley bottoms and flats
+// `surface` lists soil layers top-down as (material, depth in metres). Soil thins linearly to
+// nothing as the slope approaches max_soil_slope, exposing the rock below.
+(
+    snow_material: "snow",
+    beds: (
+        river: [("gravel", 0.8)],
+        lake: [("silt", 2.5)],
+        ocean_shallow: [("sand", 1.5)],
+        ocean_deep: [("silt", 4.0)],
+        // Water deeper than this gets the deep bed.
+        ocean_deep_below_m: 25.0,
+    ),
+    // Alluvium (valley fill and deltas) takes its grain size from the local slope: the first
+    // entry whose min_slope is not above the slope applies. Sorted by descending min_slope.
+    alluvium: (
+        min_depth_m: 0.5,
+        by_slope: [(0.10, "gravel"), (0.03, "sand"), (0.0, "silt")],
+    ),
+    biomes: [
+        (
+            name: "ocean",
+            color_srgb: (24, 58, 120),
+            conditions: (elevation_m: (-1000.0, 0.0)),
+            surface: [("sand", 1.5)],
+            max_soil_slope: 1.0,
+        ),
+        (
+            name: "beach",
+            color_srgb: (226, 210, 160),
+            conditions: (elevation_m: (0.0, 3.0), slope: (0.0, 0.16)),
+            surface: [("sand", 2.5)],
+            max_soil_slope: 0.3,
+        ),
+        (
+            name: "ice_cap",
+            color_srgb: (236, 242, 250),
+            conditions: (temperature_k: (0.0, 269.5), elevation_m: (150.0, 5000.0)),
+            surface: [("gravel", 0.2)],
+            max_soil_slope: 0.6,
+            snow_below_temp_k: 272.0,
+            snow_depth_m: 1.2,
+        ),
+        (
+            name: "bare_rock",
+            color_srgb: (128, 124, 120),
+            conditions: (slope: (1.15, 10.0)),
+            surface: [],
+            max_soil_slope: 1.0,
+            snow_below_temp_k: 271.0,
+            snow_depth_m: 0.4,
+        ),
+        (
+            name: "alpine",
+            color_srgb: (170, 168, 160),
+            conditions: (elevation_m: (250.0, 5000.0)),
+            surface: [("gravel", 0.25), ("loam", 0.3)],
+            max_soil_slope: 0.7,
+            snow_below_temp_k: 274.0,
+            snow_depth_m: 0.8,
+        ),
+        (
+            name: "wetland",
+            color_srgb: (88, 110, 70),
+            conditions: (slope: (0.0, 0.03), wetness: (9.0, 100.0), elevation_m: (0.0, 80.0)),
+            surface: [("peat", 0.7), ("silt", 1.0)],
+            max_soil_slope: 0.1,
+        ),
+        (
+            name: "tundra",
+            color_srgb: (150, 160, 130),
+            conditions: (temperature_k: (0.0, 277.0)),
+            surface: [("peat", 0.2), ("loam", 0.6)],
+            max_soil_slope: 0.8,
+            snow_below_temp_k: 272.0,
+            snow_depth_m: 0.5,
+        ),
+        (
+            name: "desert",
+            color_srgb: (220, 190, 120),
+            conditions: (precipitation_mm: (0.0, 330.0)),
+            surface: [("sand", 1.8)],
+            max_soil_slope: 0.7,
+        ),
+        (
+            name: "steppe",
+            color_srgb: (186, 180, 100),
+            conditions: (precipitation_mm: (330.0, 650.0)),
+            surface: [("loam", 0.4), ("sand", 0.6)],
+            max_soil_slope: 0.8,
+        ),
+        (
+            name: "boreal_forest",
+            color_srgb: (46, 92, 66),
+            conditions: (temperature_k: (277.0, 283.0)),
+            surface: [("topsoil", 0.25), ("loam", 0.7)],
+            max_soil_slope: 0.85,
+            snow_below_temp_k: 272.0,
+            snow_depth_m: 0.3,
+        ),
+        (
+            name: "grassland",
+            color_srgb: (130, 170, 80),
+            conditions: (precipitation_mm: (650.0, 1000.0)),
+            surface: [("topsoil", 0.4), ("loam", 1.0)],
+            max_soil_slope: 0.85,
+        ),
+        (
+            name: "temperate_forest",
+            color_srgb: (60, 130, 60),
+            conditions: (temperature_k: (283.0, 292.0)),
+            surface: [("topsoil", 0.35), ("loam", 1.2), ("clay", 0.8)],
+            max_soil_slope: 0.85,
+        ),
+        (
+            name: "rainforest",
+            color_srgb: (20, 100, 50),
+            conditions: (),
+            surface: [("topsoil", 0.25), ("clay", 2.5)],
+            max_soil_slope: 0.85,
+        ),
+    ],
+)

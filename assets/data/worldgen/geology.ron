@@ -1,0 +1,87 @@
+// Rock provinces and strata. Each province is a low-frequency 2D region of the world with its
+// own stratigraphic column. Layer boundaries sit at absolute elevations (so cliffs show the
+// beds) and are shifted by one shared fold surface plus a small 3D bedding warp.
+//
+// A column is built from the datum downwards: the `top` layers (one each), then the repeating
+// `cycle` until the basement contact is reached, then the basement material for ever. The
+// first layer extends upward without limit. Thickness ranges are drawn once per layer from the
+// world seed. An empty `top` and `cycle` makes the whole column basement.
+(
+    fold: (
+        frequency_per_m: 0.0011,
+        amplitude_m: 24.0,
+        octaves: 3,
+        // Fine bedding undulation (3D noise, metres of boundary displacement).
+        bedding_warp_amplitude_m: 0.7,
+        bedding_warp_frequency_per_m: 0.09,
+    ),
+    // Province cells are roughly 1 / province_frequency_per_m across.
+    province_frequency_per_m: 0.0011,
+    province_warp_amplitude_m: 140.0,
+    province_warp_frequency_per_m: 0.002,
+    provinces: [
+        (
+            name: "granite_massif",
+            weight: 2.0,
+            datum_m: 0.0,
+            top: [],
+            cycle: [],
+            basement_m: 0.0,
+            basement: "granite",
+            fold_scale: 1.0,
+        ),
+        (
+            name: "basalt_plateau",
+            weight: 1.0,
+            datum_m: 150.0,
+            top: [("basalt", (60.0, 110.0))],
+            cycle: [],
+            basement_m: 0.0,
+            basement: "granite",
+            fold_scale: 0.4,
+        ),
+        (
+            name: "sedimentary_basin",
+            weight: 3.0,
+            datum_m: 440.0,
+            top: [],
+            cycle: [("sandstone", (18.0, 40.0)), ("shale", (8.0, 22.0)), ("limestone", (12.0, 30.0)), ("shale", (6.0, 14.0))],
+            basement_m: 55.0,
+            basement: "granite",
+            fold_scale: 1.0,
+        ),
+        (
+            name: "carbonate_platform",
+            weight: 1.5,
+            datum_m: 420.0,
+            top: [],
+            cycle: [("limestone", (25.0, 70.0)), ("shale", (5.0, 15.0)), ("sandstone", (10.0, 25.0))],
+            basement_m: 40.0,
+            basement: "granite",
+            fold_scale: 0.7,
+        ),
+        (
+            name: "clastic_foldbelt",
+            weight: 1.5,
+            datum_m: 460.0,
+            top: [],
+            cycle: [("sandstone", (10.0, 25.0)), ("shale", (10.0, 30.0))],
+            basement_m: 30.0,
+            basement: "granite",
+            fold_scale: 2.0,
+        ),
+    ],
+    // 3D worm caves: the intersection of two noise zero-surfaces. Rock-specific factor scales the
+    // tube radius (limestone dissolves, granite barely does).
+    caves: (
+        frequency_per_m: 0.010,
+        // Half-thickness of each noise slab; the tube radius is about threshold / (2 pi f).
+        threshold: 0.070,
+        // Minimum rock between a cave and the surface, and between a cave and a river or lake bed.
+        roof_m: 5.0,
+        water_roof_m: 9.0,
+        // Radius scale for materials not listed below.
+        default_factor: 0.0,
+        factors: [("limestone", 1.8), ("sandstone", 0.9), ("shale", 0.6), ("granite", 0.5), ("basalt", 0.7)],
+    ),
+)

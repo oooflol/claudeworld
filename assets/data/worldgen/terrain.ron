@@ -1,0 +1,55 @@
+// Base relief and static climate for the world plan. Lengths in metres, frequencies in 1/m,
+// temperatures in kelvin. See docs/milestones/M2.md (Task A) for how the stages use these.
+(
+    relief: (
+        // Domain warp applied to the mountain and hill noise so ranges bend instead of looking
+        // like straight noise ridges.
+        warp_amplitude_m: 260.0,
+        warp_frequency_per_m: 0.0010,
+        // The coast runs at this fraction of the half-size from the world edge, perturbed by
+        // fractal noise. Everything outside is sea, so the finite edge is always ocean.
+        coast_inset: 0.17,
+        coast_noise_amplitude: 0.13,
+        coast_noise_frequency_per_m: 0.00065,
+        coast_width: 0.12,
+        sea_floor_depth_m: 38.0,
+        lowland_height_m: 55.0,
+        hills_amplitude_m: 60.0,
+        hills_frequency_per_m: 0.0032,
+        hills_octaves: 5,
+        // Mountains grow where the low-frequency mask noise exceeds the threshold.
+        mountain_mask_frequency_per_m: 0.00048,
+        mountain_mask_threshold: -0.05,
+        mountain_mask_width: 0.45,
+        ridge_frequency_per_m: 0.0013,
+        ridge_octaves: 6,
+        mountain_height_m: 330.0,
+        // The highest peak is rescaled to this height above sea level after erosion.
+        peak_height_m: 370.0,
+    ),
+    climate: (
+        // Annual mean sea-level temperature at the south (z = max) and north (z = 0) edges.
+        sea_level_temperature_south_k: 296.0,
+        sea_level_temperature_north_k: 274.0,
+        lapse_rate_k_per_m: 0.0065,
+        // Direction the wind blows towards, in degrees from +x (towards +z). Moisture is carried
+        // in from the western ocean.
+        wind_angle_deg: 14.0,
+        // Precipitable moisture an air parcel holds over the sea at the reference temperature,
+        // expressed as the rain (mm/yr) it would yield if it all condensed.
+        ocean_moisture_mm: 7000.0,
+        reference_temperature_k: 288.0,
+        // Clausius-Clapeyron: fractional change of sea-surface moisture per kelvin.
+        saturation_gain_per_k: 0.07,
+        // Fraction of the parcel's moisture that rains out per metre of ascent over terrain.
+        orographic_loss_per_m: 0.0008,
+        // Large-scale texture that breaks up the straight south-north / west-east gradients.
+        temperature_noise_k: 1.6,
+        precipitation_noise_fraction: 0.35,
+        noise_frequency_per_m: 0.0007,
+        // Fraction of the parcel's moisture that drizzles out per kilometre travelled.
+        drizzle_per_km: 0.15,
+        // Fraction of moisture recovered per kilometre over open water.
+        evaporation_per_km: 0.6,
+    ),
+)

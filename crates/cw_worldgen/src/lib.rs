@@ -1,9 +1,23 @@
 //! World generation.
 //!
-//! For milestone M1 this crate only contains [`test_scene`], a throwaway procedural scene used
-//! to exercise voxel storage and rendering. **M2 replaces it** with the real geology and terrain
-//! generator.
+//! Two stages: the [`WorldPlan`] (coarse 2D maps for the whole world: relief carved by
+//! pre-aging erosion, rivers and lakes, climate, biomes, rock provinces, alluvium) and the
+//! chunk generator (`PlanChunkSource`) that turns the plan into voxels for any chunk
+//! independently. [`test_scene`] is the throwaway M1 scene kept for benchmarks.
 
+pub mod chunk;
+pub mod config;
+pub mod data;
+pub mod error;
+pub mod grid;
+pub mod noise;
+pub mod plan;
 pub mod test_scene;
 
-pub use test_scene::{DEFAULT_SIZE_M, WorldgenError, generate};
+pub use chunk::{OreBody, OreTonnage, PlanChunkSource};
+pub use config::WorldConfig;
+pub use data::{WorldgenData, worldgen_dir};
+pub use error::WorldgenError;
+pub use grid::Grid;
+pub use plan::{FLAG_CHANNEL, FLAG_LAKE, FLAG_OCEAN, FLAG_RIVER, PlanSummary, WorldPlan};
+pub use test_scene::{DEFAULT_SIZE_M, generate};

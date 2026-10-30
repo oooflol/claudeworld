@@ -1,0 +1,54 @@
+// Pre-aging erosion, river and lake constants. SI units: metres, seconds (years where named).
+(
+    water_material: "water",
+    erosion: (
+        // Total modelled time is steps * dt_years.
+        steps: 80,
+        dt_years: 500.0,
+        // Rock uplift: uplift_m_per_year at the highest initial terrain, scaling down with
+        // initial elevation to uplift_floor_fraction of that at sea level.
+        uplift_m_per_year: 0.003,
+        uplift_floor_fraction: 0.04,
+        // Stream-power law E = K A^m S (n = 1). K in 1/year when A is in m^2 and m = 0.5.
+        stream_power_k_per_year: 0.00012,
+        area_exponent: 0.5,
+        // Sediment transport capacity as a multiple of the detachment coefficient; sediment
+        // beyond capacity is deposited at deposition_fraction per step.
+        transport_capacity_ratio: 1.2,
+        deposition_fraction: 0.5,
+        max_deposit_m_per_step: 0.5,
+        // Hillslope diffusion D (m^2/year) and a thermal talus cap (slope as rise over run).
+        hillslope_diffusivity_m2_per_year: 0.01,
+        talus_slope: 1.0,
+        talus_rate: 0.12,
+        hillslope_substeps: 3,
+    ),
+    // Fraction of precipitation that runs off.
+    runoff_fraction: 0.45,
+    // Model scale, not a physical coefficient: the world is a 4 km island whose real catchments
+    // would only feed brooks. Discharge (bankfull, m^3/s) is runoff times upstream area times
+    // this factor, so that the hydraulic-geometry laws below give channels of playable size.
+    discharge_scale: 3000.0,
+    rivers: (
+        // Cells with at least this bankfull discharge (m^3/s) hold a river.
+        min_discharge_m3_s: 2.0,
+        // Hydraulic geometry: width = a Q^b, depth = c Q^d (Leopold & Maddock).
+        width_coefficient: 4.2,
+        width_exponent: 0.5,
+        depth_coefficient: 0.55,
+        depth_exponent: 0.4,
+        min_width_m: 4.0,
+        max_width_m: 36.0,
+        // Banks stand this fraction of the depth above the water surface.
+        freeboard_fraction: 0.35,
+    ),
+    lakes: (
+        // Depressions shallower than this, or smaller than min_area_cells, are filled in.
+        min_depth_m: 3.0,
+        min_area_cells: 24,
+        // Fraction of incoming sediment settling per cell when passing through a lake.
+        sediment_trap_fraction: 0.35,
+    ),
+    // Sediment depth cap (m): thicker deposits are clamped for the chunk generator.
+    max_alluvium_m: 30.0,
+)

@@ -1,0 +1,705 @@
+//! The chunk generator: turns a [`WorldPlan`] into voxels for any chunk independently.
+//!
+//! Every voxel is a pure function of its world position and the immutable plan, so chunks can be
+//! generated in any order on any thread and neighbours always agree on their shared border.
+//! Smooth 3D fields (bedding warp, cave noise) are sampled on a 0.4 m lattice at absolute world
+//! positions and trilinearly interpolated, which keeps chunk borders consistent and cheap.
+//!
+//! Per column: surface height (bicubic plan height plus at most 1 m of detail), water up to the
+//! plan water surface, then from the top down snow, biome soil, alluvium and the rock of the
+//! local province folded by the shared fold surface. Ore bodies replace host rock; caves are
+//! carved last and never come within a configurable roof thickness of the surface or any river,
+//! lake or sea bed.
+
+mod ores;
+mod strata;
+
+pub use ores::{OreBody, OreTonnage};
+
+use crate::data::{BiomeData, WorldgenData};
+use crate::error::WorldgenError;
+use crate::noise::{Fractal, simplex, smoothstep, stream};
+use crate::plan::{FLAG_LAKE, FLAG_OCEAN, WorldPlan};
+use cw_core::consts::{BRICK_SIZE, CHUNK_BRICKS, CHUNK_SIZE, VOXEL_SIZE_M};
+use cw_core::coords::ChunkPos;
+use cw_data::MaterialRegistry;
+use cw_voxel::{Brick, BrickArray, Chunk, ChunkSource, Voxel};
+use fastnoise_lite::FastNoiseLite;
+use ores::{OreContext, OreIndex};
+use rayon::prelude::*;
+use std::sync::Arc;
+use strata::Strata;
+
+const CS: usize = CHUNK_SIZE as usize;
+/// Lattice spacing in voxels for interpolated 3D fields.
+const LATTICE_STEP: usize = 4;
+/// Lattice points per axis (covers the chunk including its far border).
+const LATTICE_N: usize = CS / LATTICE_STEP + 1;
+const LATTICE_LEN: usize = LATTICE_N * LATTICE_N * LATTICE_N;
+/// Maximum soil layers per column (beds, snow, soil, alluvium).
+const MAX_LAYERS: usize = 8;
+/// Largest surface detail amplitude in metres (the spec allows up to about 1 m).
+const MAX_DETAIL_M: f32 = 0.9;
+/// Horizontal jitter (m) of the province and biome lookup that hides the plan-cell staircase.
+const EDGE_WARP_M: f32 = 5.0;
+
+/// A biome with its layers resolved to voxels.
+struct BiomeRt {
+    layers: Vec<(f32, Voxel)>,
+    max_soil_slope: f32,
+    snow_below_temp_k: Option<f32>,
+    snow_depth_m: f32,
+}
+
+/// Bed layers under water, resolved.
+struct BedsRt {
+    river: Vec<(f32, Voxel)>,
+    lake: Vec<(f32, Voxel)>,
+    ocean_shallow: Vec<(f32, Voxel)>,
+    ocean_deep: Vec<(f32, Voxel)>,
+    ocean_deep_below_m: f32,
+}
+
+/// Everything about one voxel column of a chunk.
+#[derive(Clone, Copy)]
+struct Column {
+    /// Surface height in metres.
+    h_m: f32,
+    /// Highest solid voxel index (global).
+    top_j: i32,
+    /// Highest water voxel index (global); below `top_j + 1` means no water.
+    water_j: i32,
+    /// Highest voxel index in which caves may be carved.
+    ceiling_j: i32,
+    /// Fold displacement of the beds (metres, including the province scale).
+    fold_m: f32,
+    /// Unscaled fold displacement (for conformable ore bodies).
+    fold_raw_m: f32,
+    province: u8,
+    layer_count: u8,
+    /// `(cumulative depth below the surface in metres, voxel)`, top-down.
+    layers: [(f32, Voxel); MAX_LAYERS],
+}
+
+/// Deterministic generator of chunks from a [`WorldPlan`].
+pub struct PlanChunkSource {
+    plan: Arc<WorldPlan>,
+    strata: Strata,
+    ores: OreIndex,
+    ores_data: crate::data::OresData,
+    host_mask: Vec<Vec<bool>>,
+    water: Voxel,
+    snow: Voxel,
+    biomes: Vec<BiomeRt>,
+    beds: BedsRt,
+    alluvium: Vec<(f32, Voxel)>,
+    alluvium_min_depth_m: f32,
+    max_alluvium_m: f32,
+    cave_a: FastNoiseLite,
+    cave_b: FastNoiseLite,
+    cave_threshold: f32,
+    cave_factor: Vec<f32>,
+    cave_max_factor: f32,
+    detail: FastNoiseLite,
+    edge_warp_x: FastNoiseLite,
+    edge_warp_z: FastNoiseLite,
+    cave_ceiling_m: Vec<f32>,
+    chunks_xz: (i32, i32),
+    chunks_y: i32,
+}
+
+fn voxel_of(
+    reg: &MaterialRegistry,
+    file: &'static str,
+    name: &str,
+) -> Result<Voxel, WorldgenError> {
+    reg.id_of(name)
+        .map(Voxel::from_material)
+        .ok_or_else(|| WorldgenError::UnknownMaterial {
+            file,
+            name: name.to_owned(),
+        })
+}
+
+fn cumulative(
+    reg: &MaterialRegistry,
+    file: &'static str,
+    layers: &[(String, f32)],
+) -> Result<Vec<(f32, Voxel)>, WorldgenError> {
+    let mut depth = 0.0;
+    layers
+        .iter()
+        .map(|(m, d)| {
+            depth += d;
+            Ok((depth, voxel_of(reg, file, m)?))
+        })
+        .collect()
+}
+
+impl PlanChunkSource {
+    /// Builds the generator for `plan`. Resolves all material names, enumerates the ore bodies
+    /// and derives the cave ceiling map (a second or two for the default world).
+    pub fn new(
+        plan: Arc<WorldPlan>,
+        registry: &MaterialRegistry,
+        data: &WorldgenData,
+    ) -> Result<Self, WorldgenError> {
+        let cfg = plan.config().clone();
+        let seed = cfg.seed;
+        let strata = Strata::new(seed, &data.geology, registry)?;
+        let ctx = OreContext {
+            plan: &plan,
+            strata: &strata,
+            data: &data.ores,
+            registry,
+        };
+        let ores = OreIndex::build(&ctx)?;
+
+        let host_mask = data
+            .ores
+            .ores
+            .iter()
+            .map(|o| {
+                registry
+                    .iter()
+                    .map(|(_, m)| m.tags.iter().any(|t| o.host_tags.contains(t)))
+                    .collect()
+            })
+            .collect();
+
+        let biomes = data
+            .biomes
+            .biomes
+            .iter()
+            .map(|b: &BiomeData| {
+                Ok(BiomeRt {
+                    layers: cumulative(registry, "biomes.ron", &b.surface)?,
+                    max_soil_slope: b.max_soil_slope,
+                    snow_below_temp_k: b.snow_below_temp_k,
+                    snow_depth_m: b.snow_depth_m,
+                })
+            })
+            .collect::<Result<Vec<_>, WorldgenError>>()?;
+        let beds = BedsRt {
+            river: cumulative(registry, "biomes.ron", &data.biomes.beds.river)?,
+            lake: cumulative(registry, "biomes.ron", &data.biomes.beds.lake)?,
+            ocean_shallow: cumulative(registry, "biomes.ron", &data.biomes.beds.ocean_shallow)?,
+            ocean_deep: cumulative(registry, "biomes.ron", &data.biomes.beds.ocean_deep)?,
+            ocean_deep_below_m: data.biomes.beds.ocean_deep_below_m,
+        };
+        let alluvium = data
+            .biomes
+            .alluvium
+            .by_slope
+            .iter()
+            .map(|(s, m)| Ok((*s, voxel_of(registry, "biomes.ron", m)?)))
+            .collect::<Result<Vec<_>, WorldgenError>>()?;
+
+        let caves = &data.geology.caves;
+        let mut cave_factor = vec![caves.default_factor; registry.len()];
+        for (name, f) in &caves.factors {
+            if let Some(id) = registry.id_of(name) {
+                cave_factor[id.index()] = *f;
+            }
+        }
+        let cave_max_factor = cave_factor.iter().fold(0.0f32, |a, &b| a.max(b));
+        let cave_ceiling_m = cave_ceiling(&plan, caves.roof_m, caves.water_roof_m);
+
+        let (w, h) = plan.cells();
+        let _ = (w, h);
+        Ok(Self {
+            strata,
+            ores,
+            ores_data: data.ores.clone(),
+            host_mask,
+            water: voxel_of(registry, "hydrology.ron", &data.hydrology.water_material)?,
+            snow: voxel_of(registry, "biomes.ron", &data.biomes.snow_material)?,
+            biomes,
+            beds,
+            alluvium,
+            alluvium_min_depth_m: data.biomes.alluvium.min_depth_m,
+            max_alluvium_m: data.hydrology.max_alluvium_m,
+            cave_a: simplex(
+                seed,
+                stream::CAVE_A,
+                caves.frequency_per_m,
+                Fractal::None,
+                1,
+            ),
+            cave_b: simplex(
+                seed,
+                stream::CAVE_B,
+                caves.frequency_per_m,
+                Fractal::None,
+                1,
+            ),
+            cave_threshold: caves.threshold,
+            cave_factor,
+            cave_max_factor,
+            detail: simplex(seed, stream::DETAIL, 0.21, Fractal::Fbm, 4),
+            edge_warp_x: simplex(seed, stream::EDGE_WARP_X, 0.09, Fractal::Fbm, 2),
+            edge_warp_z: simplex(seed, stream::EDGE_WARP_Z, 0.09, Fractal::Fbm, 2),
+            cave_ceiling_m,
+            chunks_xz: (
+                (cfg.size_m.0 / (CHUNK_SIZE as f32 * VOXEL_SIZE_M)).floor() as i32,
+                (cfg.size_m.1 / (CHUNK_SIZE as f32 * VOXEL_SIZE_M)).floor() as i32,
+            ),
+            chunks_y: (cfg.height_m / (CHUNK_SIZE as f32 * VOXEL_SIZE_M)).floor() as i32,
+            plan,
+        })
+    }
+
+    /// The plan this generator reads.
+    pub fn plan(&self) -> &Arc<WorldPlan> {
+        &self.plan
+    }
+
+    /// All ore bodies of the world.
+    pub fn ore_bodies(&self) -> &[OreBody] {
+        self.ores.bodies()
+    }
+
+    /// Mass per ore kind (geometric body volume times bulk density).
+    pub fn ore_tonnage(&self) -> Vec<OreTonnage> {
+        self.ores.tonnage(&self.ores_data)
+    }
+
+    /// World extent in chunks `(x, y, z)`.
+    pub fn size_chunks(&self) -> (i32, i32, i32) {
+        (self.chunks_xz.0, self.chunks_y, self.chunks_xz.1)
+    }
+
+    /// Surface height in voxels used for a column (exposed for tests and tools).
+    pub fn surface_height_m(&self, x_m: f32, z_m: f32) -> f32 {
+        self.column_surface(x_m, z_m).0
+    }
+
+    /// `(surface height m, wet)`; the surface includes the small detail noise.
+    fn column_surface(&self, x_m: f32, z_m: f32) -> (f32, f32) {
+        let base = self.plan.height_m(x_m, z_m);
+        let wl = self.plan.water_level_m(x_m, z_m);
+        let slope = self.plan.slope(x_m, z_m);
+        let near_water = if wl.is_nan() {
+            1.0
+        } else {
+            smoothstep(0.0, 1.5, base - wl)
+        };
+        let amp = MAX_DETAIL_M * (0.35 + 0.65 * smoothstep(0.1, 0.7, slope)) * near_water;
+        (base + amp * self.detail.get_noise_2d(x_m, z_m), wl)
+    }
+
+    /// Conservative test for chunks that are entirely air, using only plan cells.
+    fn certainly_air(&self, pos: ChunkPos) -> bool {
+        let cell = self.plan.config().plan_cell_m;
+        let chunk_m = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
+        let (x0, z0) = (pos.0.x as f32 * chunk_m, pos.0.z as f32 * chunk_m);
+        let y0 = pos.0.y as f32 * chunk_m;
+        let (w, h) = self.plan.cells();
+        let i0 = ((x0 / cell).floor() as i64 - 2).max(0) as usize;
+        let i1 = (((x0 + chunk_m) / cell).floor() as i64 + 2).clamp(0, w as i64 - 1) as usize;
+        let j0 = ((z0 / cell).floor() as i64 - 2).max(0) as usize;
+        let j1 = (((z0 + chunk_m) / cell).floor() as i64 + 2).clamp(0, h as i64 - 1) as usize;
+        let (hg, wg) = (self.plan.height_grid(), self.plan.water_grid());
+        let mut top = f32::MIN;
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                top = top.max(hg.at(i, j) + MAX_DETAIL_M + 3.0);
+                let wl = wg.at(i, j);
+                if !wl.is_nan() {
+                    top = top.max(wl);
+                }
+            }
+        }
+        y0 > top
+    }
+
+    fn column(&self, pos: ChunkPos, lx: usize, lz: usize) -> Column {
+        let vx = pos.0.x * CHUNK_SIZE + lx as i32;
+        let vz = pos.0.z * CHUNK_SIZE + lz as i32;
+        let (xm, zm) = (
+            (vx as f32 + 0.5) * VOXEL_SIZE_M,
+            (vz as f32 + 0.5) * VOXEL_SIZE_M,
+        );
+        let (h_m, wl) = self.column_surface(xm, zm);
+        let top_j = (h_m * 10.0 - 0.5).floor() as i32;
+        let water_j = if wl.is_nan() {
+            i32::MIN
+        } else {
+            (wl * 10.0 - 0.5).floor() as i32
+        };
+        let wet = water_j > top_j;
+
+        // Province and biome lookups use jittered coordinates to hide the 4 m plan staircase.
+        let xs = xm + EDGE_WARP_M * self.edge_warp_x.get_noise_2d(xm, zm);
+        let zs = zm + EDGE_WARP_M * self.edge_warp_z.get_noise_2d(xm, zm);
+        let province = self.plan.rock_id(xs, zs).min(self.strata.len() as u8 - 1);
+        let fold_raw_m = self.strata.fold_raw_m(xm, zm);
+        let fold_m = fold_raw_m * self.strata.fold_scale(usize::from(province));
+
+        let mut layers = [(0.0f32, Voxel::AIR); MAX_LAYERS];
+        let mut n = 0usize;
+        let push = |layers: &mut [(f32, Voxel); MAX_LAYERS], n: &mut usize, end: f32, v: Voxel| {
+            if *n < MAX_LAYERS && end > layers.get(n.wrapping_sub(1)).map_or(0.0, |l| l.0) {
+                layers[*n] = (end, v);
+                *n += 1;
+            }
+        };
+        if wet {
+            let flags = self.plan.flags_at(xs, zs);
+            let bed = if flags & FLAG_LAKE != 0 {
+                &self.beds.lake
+            } else if flags & FLAG_OCEAN != 0 {
+                if wl - h_m >= self.beds.ocean_deep_below_m {
+                    &self.beds.ocean_deep
+                } else {
+                    &self.beds.ocean_shallow
+                }
+            } else {
+                &self.beds.river
+            };
+            for &(end, v) in bed {
+                push(&mut layers, &mut n, end, v);
+            }
+        } else {
+            let slope = self.plan.slope(xm, zm);
+            let biome =
+                &self.biomes[usize::from(self.plan.biome_id(xs, zs)).min(self.biomes.len() - 1)];
+            let mut depth = 0.0f32;
+            if let Some(limit) = biome.snow_below_temp_k {
+                let t = self.plan.temperature_k(xm, zm);
+                if t < limit {
+                    let cover =
+                        ((limit - t) / 5.0).clamp(0.2, 1.0) * (1.0 - smoothstep(0.6, 1.4, slope));
+                    let d = biome.snow_depth_m * cover;
+                    if d > 0.05 {
+                        depth += d;
+                        push(&mut layers, &mut n, depth, self.snow);
+                    }
+                }
+            }
+            let thin = (1.0 - slope / biome.max_soil_slope).clamp(0.0, 1.0);
+            let mut prev = 0.0f32;
+            for &(end, v) in &biome.layers {
+                let d = (end - prev) * thin;
+                prev = end;
+                if d > 0.02 {
+                    depth += d;
+                    push(&mut layers, &mut n, depth, v);
+                }
+            }
+            let sed = self.plan.sediment_m(xm, zm).min(self.max_alluvium_m);
+            if sed >= self.alluvium_min_depth_m {
+                let v = self
+                    .alluvium
+                    .iter()
+                    .find(|(min_slope, _)| slope >= *min_slope)
+                    .map_or(self.alluvium[self.alluvium.len() - 1].1, |e| e.1);
+                push(&mut layers, &mut n, depth + sed, v);
+            }
+        }
+        let cell = self.plan.config().plan_cell_m;
+        let (w, _) = self.plan.cells();
+        let ci = ((xm / cell) as usize).min(w - 1);
+        let cj = ((zm / cell) as usize).min(self.cave_ceiling_m.len() / w - 1);
+        Column {
+            h_m,
+            top_j,
+            water_j,
+            ceiling_j: (self.cave_ceiling_m[cj * w + ci] * 10.0).floor() as i32,
+            fold_m,
+            fold_raw_m,
+            province,
+            layer_count: n as u8,
+            layers,
+        }
+    }
+}
+
+/// Fills `lat` with `amp * noise3` at the lattice nodes of the chunk (absolute positions).
+fn fill_lattice(noise: &FastNoiseLite, pos: ChunkPos, amp: f32, lat: &mut [f32; LATTICE_LEN]) {
+    let o = pos.0 * CHUNK_SIZE;
+    for c in 0..LATTICE_N {
+        for b in 0..LATTICE_N {
+            for a in 0..LATTICE_N {
+                let p = [
+                    (o.x as f32 + (a * LATTICE_STEP) as f32) * VOXEL_SIZE_M,
+                    (o.y as f32 + (b * LATTICE_STEP) as f32) * VOXEL_SIZE_M,
+                    (o.z as f32 + (c * LATTICE_STEP) as f32) * VOXEL_SIZE_M,
+                ];
+                lat[(c * LATTICE_N + b) * LATTICE_N + a] =
+                    amp * noise.get_noise_3d(p[0], p[1], p[2]);
+            }
+        }
+    }
+}
+
+/// Per-axis interpolation table: lattice cell and weight of each voxel centre.
+fn axis_weights() -> [(usize, f32); CS] {
+    std::array::from_fn(|l| {
+        (
+            l / LATTICE_STEP,
+            ((l % LATTICE_STEP) as f32 + 0.5) / LATTICE_STEP as f32,
+        )
+    })
+}
+
+#[inline]
+fn trilinear(lat: &[f32; LATTICE_LEN], x: (usize, f32), y: (usize, f32), z: (usize, f32)) -> f32 {
+    let at = |a: usize, b: usize, c: usize| lat[(c * LATTICE_N + b) * LATTICE_N + a];
+    let (xi, xt) = x;
+    let (yi, yt) = y;
+    let (zi, zt) = z;
+    let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let c00 = l(at(xi, yi, zi), at(xi + 1, yi, zi), xt);
+    let c10 = l(at(xi, yi + 1, zi), at(xi + 1, yi + 1, zi), xt);
+    let c01 = l(at(xi, yi, zi + 1), at(xi + 1, yi, zi + 1), xt);
+    let c11 = l(at(xi, yi + 1, zi + 1), at(xi + 1, yi + 1, zi + 1), xt);
+    l(l(c00, c10, yt), l(c01, c11, yt), zt)
+}
+
+/// Lowest elevation (m) up to which caves may reach in each plan cell: the minimum terrain in
+/// a 5 x 5 neighbourhood minus the roof, with the thicker roof near any water.
+fn cave_ceiling(plan: &WorldPlan, roof_m: f32, water_roof_m: f32) -> Vec<f32> {
+    let (w, h) = plan.cells();
+    let (hg, wg) = (plan.height_grid(), plan.water_grid());
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
+        for (i, o) in row.iter_mut().enumerate() {
+            let mut m = f32::MAX;
+            for dj in -2i64..=2 {
+                for di in -2i64..=2 {
+                    let (ii, jj) = (i as i64 + di, j as i64 + dj);
+                    let height = hg.at_clamped(ii, jj);
+                    let wet = !wg.at_clamped(ii, jj).is_nan();
+                    m = m.min(height - if wet { water_roof_m } else { roof_m });
+                }
+            }
+            *o = m;
+        }
+    });
+    out
+}
+
+impl ChunkSource for PlanChunkSource {
+    fn generate_chunk(&self, pos: ChunkPos) -> Option<Chunk> {
+        let p = pos.0;
+        if p.x < 0
+            || p.y < 0
+            || p.z < 0
+            || p.x >= self.chunks_xz.0
+            || p.z >= self.chunks_xz.1
+            || p.y >= self.chunks_y
+        {
+            return None;
+        }
+        if self.certainly_air(pos) {
+            return None;
+        }
+        let base_j = p.y * CHUNK_SIZE;
+        let top_of_chunk_j = base_j + CHUNK_SIZE - 1;
+
+        let columns: Vec<Column> = (0..CS * CS)
+            .map(|c| self.column(pos, c % CS, c / CS))
+            .collect();
+        let highest = columns
+            .iter()
+            .map(|c| c.top_j.max(c.water_j))
+            .max()
+            .unwrap_or(i32::MIN);
+        if highest < base_j {
+            return None;
+        }
+        let max_ceiling = columns
+            .iter()
+            .map(|c| c.ceiling_j)
+            .max()
+            .unwrap_or(i32::MIN);
+
+        let w3 = axis_weights();
+        let mut bed_lat = [0.0f32; LATTICE_LEN];
+        let use_bedding = self.strata.bedding_amplitude_m > 0.0 && base_j <= highest;
+        if use_bedding {
+            fill_lattice(
+                &self.strata.bedding,
+                pos,
+                self.strata.bedding_amplitude_m,
+                &mut bed_lat,
+            );
+        }
+
+        // Dense buffer laid out [z][x][y] so each column is contiguous.
+        let mut buf = vec![Voxel::AIR; CS * CS * CS];
+        for lz in 0..CS {
+            for lx in 0..CS {
+                let col = &columns[lz * CS + lx];
+                let out = &mut buf[(lz * CS + lx) * CS..(lz * CS + lx + 1) * CS];
+                for (ly, slot) in out.iter_mut().enumerate() {
+                    let j = base_j + ly as i32;
+                    *slot = if j > col.top_j {
+                        if j <= col.water_j {
+                            self.water
+                        } else {
+                            Voxel::AIR
+                        }
+                    } else {
+                        let y_m = (j as f32 + 0.5) * VOXEL_SIZE_M;
+                        let depth = col.h_m - y_m;
+                        let n = usize::from(col.layer_count);
+                        match col.layers[..n].iter().find(|l| depth < l.0) {
+                            Some(l) => l.1,
+                            None => {
+                                let warp = if use_bedding {
+                                    trilinear(&bed_lat, w3[lx], w3[ly], w3[lz])
+                                } else {
+                                    0.0
+                                };
+                                self.strata
+                                    .rock(usize::from(col.province), y_m - col.fold_m - warp)
+                            }
+                        }
+                    };
+                }
+            }
+        }
+
+        self.stamp_ores(pos, &columns, &mut buf);
+        if base_j <= max_ceiling {
+            self.carve_caves(pos, &columns, &mut buf, max_ceiling.min(top_of_chunk_j));
+        }
+
+        let mut chunk = Chunk::new();
+        let mut arr: BrickArray = [Voxel::AIR; cw_core::consts::BRICK_VOLUME];
+        let bs = BRICK_SIZE as usize;
+        let nb = CHUNK_BRICKS as usize;
+        for bz in 0..nb {
+            for by in 0..nb {
+                for bx in 0..nb {
+                    for lz in 0..bs {
+                        for lx in 0..bs {
+                            let col = ((bz * bs + lz) * CS + bx * bs + lx) * CS + by * bs;
+                            let row = &buf[col..col + bs];
+                            let dst = (lz * bs * bs) + lx;
+                            for (ly, v) in row.iter().enumerate() {
+                                arr[dst + ly * bs] = *v;
+                            }
+                        }
+                    }
+                    let index = (bz * nb + by) * nb + bx;
+                    chunk.set_brick(index, Brick::from_array(&arr));
+                }
+            }
+        }
+        if chunk.is_all_air() {
+            None
+        } else {
+            Some(chunk)
+        }
+    }
+}
+
+impl PlanChunkSource {
+    fn stamp_ores(&self, pos: ChunkPos, columns: &[Column], buf: &mut [Voxel]) {
+        let chunk_m = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
+        let (x0, y0, z0) = (
+            pos.0.x as f32 * chunk_m,
+            pos.0.y as f32 * chunk_m,
+            pos.0.z as f32 * chunk_m,
+        );
+        let bodies = self.ores.query(x0, z0, x0 + chunk_m, z0 + chunk_m);
+        for b in bodies {
+            if b.y_range[1] < y0 || b.y_range[0] > y0 + chunk_m {
+                continue;
+            }
+            let mask = &self.host_mask[b.kind];
+            for lz in 0..CS {
+                for lx in 0..CS {
+                    let col = &columns[lz * CS + lx];
+                    let (xm, zm) = (
+                        x0 + (lx as f32 + 0.5) * VOXEL_SIZE_M,
+                        z0 + (lz as f32 + 0.5) * VOXEL_SIZE_M,
+                    );
+                    if !b.overlaps_xz(xm, zm, xm, zm) {
+                        continue;
+                    }
+                    for ly in 0..CS {
+                        let slot = &mut buf[(lz * CS + lx) * CS + ly];
+                        if !mask.get(slot.material().index()).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let ym = y0 + (ly as f32 + 0.5) * VOXEL_SIZE_M;
+                        if b.contains(xm, ym, zm, col.fold_raw_m) {
+                            *slot = b.voxel;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn carve_caves(&self, pos: ChunkPos, columns: &[Column], buf: &mut [Voxel], max_j: i32) {
+        let mut la = [0.0f32; LATTICE_LEN];
+        let mut lb = [0.0f32; LATTICE_LEN];
+        fill_lattice(&self.cave_a, pos, 1.0, &mut la);
+        fill_lattice(&self.cave_b, pos, 1.0, &mut lb);
+        let w3 = axis_weights();
+        let base_j = pos.0.y * CHUNK_SIZE;
+        let thr_max = self.cave_threshold * self.cave_max_factor;
+        let bs = BRICK_SIZE as usize;
+        let cells_per_brick = bs / LATTICE_STEP;
+        for bz in 0..CS / bs {
+            for by in 0..CS / bs {
+                for bx in 0..CS / bs {
+                    // Cheap rejection: over the 3 x 3 x 3 lattice nodes touching the brick, one
+                    // of the two noise fields keeps one sign with magnitude above the maximum
+                    // threshold, so no voxel can be in a tube.
+                    let (mut min_a, mut max_a, mut min_b, mut max_b) =
+                        (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                    for c in bz * cells_per_brick..=(bz + 1) * cells_per_brick {
+                        for b in by * cells_per_brick..=(by + 1) * cells_per_brick {
+                            for a in bx * cells_per_brick..=(bx + 1) * cells_per_brick {
+                                let i = (c * LATTICE_N + b) * LATTICE_N + a;
+                                min_a = min_a.min(la[i]);
+                                max_a = max_a.max(la[i]);
+                                min_b = min_b.min(lb[i]);
+                                max_b = max_b.max(lb[i]);
+                            }
+                        }
+                    }
+                    let clear = |lo: f32, hi: f32| lo >= thr_max || hi <= -thr_max;
+                    if clear(min_a, max_a) || clear(min_b, max_b) {
+                        continue;
+                    }
+                    for lz in bz * bs..(bz + 1) * bs {
+                        for lx in bx * bs..(bx + 1) * bs {
+                            let col = &columns[lz * CS + lx];
+                            for ly in by * bs..(by + 1) * bs {
+                                let j = base_j + ly as i32;
+                                if j > max_j.min(col.ceiling_j) {
+                                    break;
+                                }
+                                let slot = &mut buf[(lz * CS + lx) * CS + ly];
+                                let factor = self
+                                    .cave_factor
+                                    .get(slot.material().index())
+                                    .copied()
+                                    .unwrap_or(0.0);
+                                if factor <= 0.0 {
+                                    continue;
+                                }
+                                let thr = self.cave_threshold * factor;
+                                let a = trilinear(&la, w3[lx], w3[ly], w3[lz]);
+                                if a.abs() >= thr {
+                                    continue;
+                                }
+                                let b = trilinear(&lb, w3[lx], w3[ly], w3[lz]);
+                                if b.abs() < thr {
+                                    *slot = Voxel::AIR;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

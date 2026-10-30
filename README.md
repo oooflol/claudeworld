@@ -30,7 +30,7 @@ scripts/check.sh           # rustfmt, clippy -D warnings, tests
 - `crates/cw_core`: constants, coordinates, deterministic RNG, time, ids.
 - `crates/cw_data`: RON data registries (materials) in `assets/data/`.
 - `crates/cw_voxel`: sparse brick/chunk voxel storage, edits, dirty tracking, raycast.
-- `crates/cw_worldgen`: world generation (M1: throwaway test scene).
+- `crates/cw_worldgen`: world generation: world plan (relief, erosion, rivers, climate, biomes, geology), chunk generator, ore bodies (plus the M1 test scene).
 - `crates/cw_gpu`: wgpu context.
 - `crates/cw_render`: GPU brick pool upload and compute ray marcher (shaders in `assets/shaders/`).
 - `crates/cw_app`: the `claudeworld` binary.

@@ -1,6 +1,6 @@
 [package]
 name = "cw_worldgen"
-description = "Deterministic world generation (M1: test scene only)"
+description = "Deterministic world generation: world plan (relief, erosion, rivers, climate, biomes, geology) and chunk generator"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,16 @@ cw_core.workspace = true
 cw_data.workspace = true
 cw_voxel.workspace = true
 fastnoise-lite.workspace = true
+lz4_flex.workspace = true
 rayon.workspace = true
+ron.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

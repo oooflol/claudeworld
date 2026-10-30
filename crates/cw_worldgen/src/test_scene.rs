@@ -14,6 +14,7 @@
 //! Generation is parallel over chunk columns but every voxel is a pure function of
 //! `(seed, position)`, so the result is bit-identical for any thread count.
 
+use crate::error::WorldgenError;
 use cw_core::consts::{BRICK_SIZE, BRICK_VOLUME, CHUNK_BRICKS, CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{BrickPos, VoxelPos};
 use cw_core::glam::IVec3;
@@ -38,17 +39,6 @@ const STRUCTURE_MIN_SIZE_M: f32 = 64.0;
 
 /// Stratigraphic cycle (material key, thickness in metres) repeated with elevation.
 const STRATA: [(usize, f32); 6] = [(0, 2.2), (1, 1.4), (0, 3.1), (1, 2.0), (0, 1.1), (1, 3.4)];
-
-/// Errors from scene generation.
-#[derive(Debug, thiserror::Error)]
-pub enum WorldgenError {
-    /// A material the scene needs is not in the registry.
-    #[error("material `{0}` required by the test scene is missing from the registry")]
-    MissingMaterial(&'static str),
-    /// The requested size is not a finite value in `(0, 4096]` metres.
-    #[error("invalid scene size {0} x {1} m (each edge must be in 0..=4096)")]
-    InvalidSize(f32, f32),
-}
 
 /// Material ids the scene uses.
 #[derive(Clone, Copy)]
