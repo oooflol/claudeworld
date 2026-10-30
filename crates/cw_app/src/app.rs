@@ -88,6 +88,9 @@ struct Gfx {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+    /// Render target used instead of the swapchain when the surface is occluded and the run is
+    /// headless-capable (smoke test, benchmark, screenshot): `(texture, size)`.
+    offscreen: Option<(wgpu::Texture, (u32, u32))>,
 }
 
 /// The world, its renderer and the player-facing state.
@@ -355,6 +358,7 @@ impl App {
             egui_ctx,
             egui_state,
             egui_renderer,
+            offscreen: None,
         })
     }
 
@@ -690,8 +694,14 @@ impl App {
             gfx.egui_renderer
                 .update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
         }
+        // Smoke test, benchmark and screenshot runs must work with no visible window (display
+        // asleep, window hidden): when the surface is skipped they still render everything
+        // into an offscreen target and only skip the present.
+        let headless_ok =
+            self.opts.smoke_test || self.opts.bench_render || self.opts.screenshot.is_some();
         let frame = match gfx.gpu.acquire_frame()? {
-            Frame::Ready(frame) => frame,
+            Frame::Ready(frame) => Some(frame),
+            Frame::Skip if headless_ok => None,
             Frame::Skip => {
                 for id in &output.textures_delta.free {
                     gfx.egui_renderer.free_texture(id);
@@ -714,9 +724,35 @@ impl App {
             size_in_pixels: [gfx.gpu.config.width, gfx.gpu.config.height],
             pixels_per_point: output.pixels_per_point,
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = match frame.as_ref() {
+            Some(f) => f
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default()),
+            None => {
+                let size = (gfx.gpu.config.width, gfx.gpu.config.height);
+                if gfx.offscreen.as_ref().is_none_or(|(_, s)| *s != size) {
+                    let texture = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("offscreen target"),
+                        size: wgpu::Extent3d {
+                            width: size.0,
+                            height: size.1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: gfx.gpu.config.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    });
+                    gfx.offscreen = Some((texture, size));
+                }
+                gfx.offscreen
+                    .as_ref()
+                    .map(|(t, _)| t.create_view(&wgpu::TextureViewDescriptor::default()))
+                    .ok_or_else(|| anyhow!("offscreen target missing"))?
+            }
+        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("frame encoder"),
         });
@@ -752,8 +788,10 @@ impl App {
         }
         queue.submit(extra_buffers.into_iter().chain(Some(encoder.finish())));
         game.renderer.end_frame(device);
-        gfx.window.pre_present_notify();
-        frame.present();
+        if let Some(frame) = frame {
+            gfx.window.pre_present_notify();
+            frame.present();
+        }
         for id in &output.textures_delta.free {
             gfx.egui_renderer.free_texture(id);
         }
