@@ -4,7 +4,7 @@ use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::glam::{DVec3, Vec3};
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
-use cw_voxel::{RayHit, Voxel, VoxelWorld, raycast};
+use cw_voxel::{RayHit, UnloadedPolicy, Voxel, VoxelWorld, raycast_with};
 
 /// Maximum picking distance in metres.
 pub const PICK_DISTANCE_M: f32 = 100.0;
@@ -76,16 +76,24 @@ fn is_gas(registry: &MaterialRegistry, v: Voxel) -> bool {
         .is_none_or(|m| m.phase == Phase::Gas)
 }
 
-/// Casts a pick ray from the eye along `forward` and returns the first non-gas voxel.
+/// Casts a pick ray from the eye along `forward` and returns the first non-gas voxel. With
+/// [`UnloadedPolicy::Hit`] the ray also stops at chunks that are not loaded yet (the hit voxel is
+/// then in an unloaded chunk: check [`VoxelWorld::is_loaded`] before editing it).
 pub fn pick(
     world: &VoxelWorld,
     registry: &MaterialRegistry,
     eye_m: DVec3,
     forward: Vec3,
+    unloaded: UnloadedPolicy,
 ) -> Option<RayHit> {
-    raycast(world, eye_m.as_vec3(), forward, PICK_DISTANCE_M, |v| {
-        !is_gas(registry, v)
-    })
+    raycast_with(
+        world,
+        eye_m.as_vec3(),
+        forward,
+        PICK_DISTANCE_M,
+        |v| !is_gas(registry, v),
+        unloaded,
+    )
 }
 
 /// Removes a sphere of the brush radius centred on the hit surface. Returns the number of
@@ -153,12 +161,12 @@ mod tests {
         brush.radius_m = 0.5;
         let eye = DVec3::new(3.2, 5.0, 3.2);
         let down = Vec3::NEG_Y;
-        let hit = pick(&world, &registry, eye, down).expect("hit ground");
+        let hit = pick(&world, &registry, eye, down, UnloadedPolicy::Air).expect("hit ground");
         assert_eq!(hit.normal.y, 1);
         let changed = dig(&mut world, &hit, eye, down, &brush);
         assert!(changed > 0);
         assert!(world.get(hit.voxel).is_air());
-        let hit2 = pick(&world, &registry, eye, down).expect("hit crater");
+        let hit2 = pick(&world, &registry, eye, down, UnloadedPolicy::Air).expect("hit crater");
         assert!(hit2.distance_m > hit.distance_m);
         let placed = place(&mut world, &registry, &hit2, &brush);
         assert!(placed > 0);
@@ -170,7 +178,7 @@ mod tests {
         let (mut world, registry) = setup();
         let brush = Brush::new(&registry);
         let eye = DVec3::new(3.2, 1.0, 3.2);
-        let hit = pick(&world, &registry, eye, Vec3::X).expect("inside solid");
+        let hit = pick(&world, &registry, eye, Vec3::X, UnloadedPolicy::Air).expect("inside solid");
         assert_eq!(hit.distance_m, 0.0);
         assert_eq!(place(&mut world, &registry, &hit, &brush), 0);
     }

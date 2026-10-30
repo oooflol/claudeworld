@@ -6,6 +6,7 @@ mod camera;
 mod editing;
 mod png;
 mod stats;
+mod world;
 
 use anyhow::{Context, Result, anyhow, bail};
 use app::{Options, StartCamera};
@@ -19,8 +20,12 @@ const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,eg
 
 const USAGE: &str = "\
 claudeworld [options]
+  --world DIR                persistent world: open DIR if it exists, else create it (default saves/default)
+  --seed N                   seed of a new world (ignored if the world exists)
+  --test-scene               run the 256 m M1 test scene instead of a world
   --smoke-test               render 120 frames and exit 0
-  --bench-render             fly a scripted path for 600 frames, print timings, exit 0
+  --bench-render             test scene: scripted lap, 600 frames. World: 2 km flight at 50 m/s,
+                             40 m above the terrain, then 60 frames hovering; prints timings, exit 0
   --camera x,y,z,yaw,pitch   start camera (metres, degrees; yaw 0 looks along +z)
   --view MODE                lit | albedo | normals | ao | steps
   --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5)
@@ -67,6 +72,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--smoke-test" => opts.smoke_test = true,
             "--bench-render" => opts.bench_render = true,
             "--debug-dig" => opts.debug_dig = true,
+            "--test-scene" => opts.test_scene = true,
+            "--world" => opts.world_dir = Some(value("--world")?.into()),
+            "--seed" => {
+                let [seed] = parse_floats::<1>("--seed", &value("--seed")?)?;
+                opts.seed = Some(seed as u64);
+            }
             "--screenshot" => opts.screenshot = Some(value("--screenshot")?.into()),
             "--camera" => {
                 let [x, y, z, yaw, pitch] = parse_floats::<5>("--camera", &value("--camera")?)?;

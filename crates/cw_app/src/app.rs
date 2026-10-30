@@ -5,16 +5,20 @@ use crate::bench::{self, BENCH_FRAMES, BenchStats, WARMUP_FRAMES};
 use crate::camera::{FlyCamera, MoveInput};
 use crate::editing::{self, Brush};
 use crate::stats::FrameStats;
+use crate::world::{self, Flight, WorldSetup};
 use anyhow::{Context, Result, anyhow};
-use cw_core::consts::{TICK_RATE_HZ, VOXEL_SIZE_M};
-use cw_core::coords::VoxelPos;
+use cw_core::consts::{CHUNK_SIZE, TICK_RATE_HZ, VOXEL_SIZE_M};
+use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::DVec3;
 use cw_core::time::{SimTick, TICK_DT_S};
 use cw_data::MaterialRegistry;
 use cw_gpu::{Frame, GpuConfig, GpuContext};
-use cw_render::{RenderSettings, Renderer, SyncStats, ViewMode};
-use cw_voxel::VoxelWorld;
+use cw_render::{RenderSettings, Renderer, SyncStats, ViewMode, WindowConfig};
+use cw_stream::{StreamConfig, Streamer};
+use cw_voxel::{UnloadedPolicy, VoxelBounds, VoxelWorld};
+use cw_worldgen::WorldConfig;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -44,6 +48,18 @@ const EDIT_REPEAT_S: f32 = 0.12;
 const DEBUG_DIG_RADIUS_M: f32 = 2.5;
 /// Camera height above the terrain for the default start pose, in metres.
 const START_HEIGHT_ABOVE_GROUND_M: f64 = 18.0;
+/// Time per frame the renderer may spend uploading streamed chunks.
+const SYNC_BUDGET: Duration = Duration::from_millis(4);
+/// Frames with nothing left to stream or upload before a world screenshot is taken.
+const SETTLE_FRAMES: u32 = 30;
+/// Frames with nothing left to stream before the world benchmark flight starts.
+const PRELOAD_IDLE_FRAMES: u32 = 60;
+/// Give up preloading the surroundings of the flight start after this long.
+const PRELOAD_TIMEOUT: Duration = Duration::from_secs(240);
+/// Frames of hovering at the end of the world benchmark flight.
+const HOVER_FRAMES: u32 = 60;
+/// Window margin beyond the unload distance, in metres (the window moves in 12.8 m steps).
+const WINDOW_MARGIN_M: f32 = 16.0;
 
 /// Start camera from `--camera`.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +95,12 @@ pub struct Options {
     pub debug_dig: bool,
     /// Save the rendered image to this PNG after a few frames and exit.
     pub screenshot: Option<std::path::PathBuf>,
+    /// Save directory of the persistent world (default `saves/default`).
+    pub world_dir: Option<PathBuf>,
+    /// Seed of a new world (ignored when the world already exists).
+    pub seed: Option<u64>,
+    /// Run the M1 test scene instead of a persistent world.
+    pub test_scene: bool,
 }
 
 /// Everything that exists only while a window is open.
@@ -107,8 +129,21 @@ struct Game {
     world_stats_age: u32,
     stats_stale: bool,
     debug_dig_pending: bool,
+    /// Frames since `--debug-dig` dug (so a screenshot can wait for the upload to settle).
+    frames_since_dig: Option<u32>,
     scene_gen_s: f64,
     upload_s: f64,
+    /// The persistent streamed world (`None` for the test scene).
+    session: Option<Session>,
+}
+
+/// A persistent world: its save, plan and streamer.
+struct Session {
+    streamer: Streamer,
+    setup: WorldSetup,
+    flight: Flight,
+    /// Consecutive frames with nothing left to stream or upload.
+    idle_frames: u32,
 }
 
 /// Keyboard and mouse state.
@@ -127,6 +162,14 @@ struct BenchRun {
     frame: u32,
     reported: bool,
     stats: BenchStats,
+    /// World flight: frames since the flight started; `None` while the surroundings of the
+    /// start are still streaming in.
+    flight_frame: Option<u32>,
+    preload_started: Instant,
+    preload_s: f64,
+    flight_started: Option<Instant>,
+    inserted_at_start: u64,
+    unloaded_at_start: u64,
 }
 
 struct App {
@@ -182,6 +225,12 @@ pub fn run(opts: Options) -> Result<()> {
             frame: 0,
             reported: false,
             stats: BenchStats::default(),
+            flight_frame: None,
+            preload_started: Instant::now(),
+            preload_s: 0.0,
+            flight_started: None,
+            inserted_at_start: 0,
+            unloaded_at_start: 0,
         }),
         error: None,
         stats: FrameStats::default(),
@@ -199,11 +248,32 @@ pub fn run(opts: Options) -> Result<()> {
         tick_rate_hz = TICK_RATE_HZ,
         "starting claudeworld"
     );
-    event_loop.run_app(&mut app).context("event loop failed")?;
-    match app.error {
-        Some(e) => Err(e),
-        None => Ok(()),
+    let loop_result = event_loop.run_app(&mut app).context("event loop failed");
+    // Save the world (modified chunks and the region files) before anything else can fail.
+    let saved = app
+        .game
+        .as_mut()
+        .and_then(|g| {
+            g.session
+                .as_mut()
+                .map(|s| s.streamer.shutdown(&mut g.world))
+        })
+        .transpose();
+    loop_result?;
+    if let Some(e) = app.error {
+        return Err(e);
     }
+    saved.context("saving the world failed")?;
+    Ok(())
+}
+
+/// The chunk containing a position in metres.
+fn chunk_of(position_m: DVec3) -> ChunkPos {
+    ChunkPos(
+        (position_m / (f64::from(CHUNK_SIZE) * f64::from(VOXEL_SIZE_M)))
+            .floor()
+            .as_ivec3(),
+    )
 }
 
 /// Height in metres of the highest non-air voxel in the column at world (x, z) metres.
@@ -219,31 +289,154 @@ fn terrain_top_m(world: &VoxelWorld, x_m: f64, z_m: f64) -> f64 {
     f64::from(bounds.min.0.y) * f64::from(VOXEL_SIZE_M)
 }
 
+fn make_settings(opts: &Options) -> RenderSettings {
+    let mut settings = RenderSettings::default();
+    if let Some(scale) = opts.render_scale {
+        settings.render_scale = scale;
+    }
+    if let Some(view) = opts.view {
+        settings.view_mode = view;
+    }
+    for (key, value) in &opts.overrides {
+        if !apply_setting(&mut settings, key, *value) {
+            tracing::warn!(key, "unknown --set key");
+        }
+    }
+    if let Some((az, el)) = opts.sun {
+        settings.sun_azimuth_deg = az;
+        settings.sun_elevation_deg = el;
+    }
+    settings
+}
+
 impl Game {
-    /// Loads materials, generates the test scene and uploads it to the GPU.
+    /// Starts the persistent world, or the test scene with `--test-scene`.
     fn new(gpu: &GpuContext, opts: &Options) -> Result<Self> {
+        if opts.test_scene {
+            Self::new_scene(gpu, opts)
+        } else {
+            Self::new_world(gpu, opts)
+        }
+    }
+
+    /// Opens or creates the persistent world, builds the renderer window and the streamer.
+    fn new_world(gpu: &GpuContext, opts: &Options) -> Result<Self> {
+        let started = Instant::now();
+        let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
+        let dir = opts
+            .world_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(world::DEFAULT_WORLD_DIR));
+        let setup = world::open_or_create(&dir, opts.seed, &registry, WorldConfig::default())?;
+        tracing::info!(
+            dir = %dir.display(),
+            seed = setup.config.seed,
+            created = setup.created,
+            plan_generated = setup.plan_generated,
+            plan_s = format!("{:.2}", setup.plan_s),
+            source_s = format!("{:.2}", setup.source_s),
+            "world ready"
+        );
+        let settings = make_settings(opts);
+
+        let cfg = &setup.config;
+        let to_voxels = |m: f32| (m / VOXEL_SIZE_M).round() as i32;
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(
+                to_voxels(cfg.size_m.0),
+                to_voxels(cfg.height_m),
+                to_voxels(cfg.size_m.1),
+            ),
+        ));
+        // A streamed world must never invent a chunk that holds only an edit.
+        world.set_edits_need_loaded(true);
+
+        // The main thread inserts finished chunks within this budget; 2 ms cannot keep up with
+        // 300 m/s flight, so the app spends more (still well under a frame).
+        let stream_cfg = StreamConfig {
+            insert_budget_ms: 5.0,
+            ..StreamConfig::default()
+        };
+        let chunk_m = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
+        let window_xz = (2.0
+            * (stream_cfg.horizontal_radius_m + stream_cfg.unload_hysteresis_m + WINDOW_MARGIN_M)
+            / chunk_m)
+            .ceil() as u32;
+        let window_y = (cfg.height_m / chunk_m).ceil() as u32;
+        let internal =
+            Renderer::internal_size((gpu.config.width, gpu.config.height), settings.render_scale);
+        let upload_start = Instant::now();
+        let mut renderer = Renderer::new_windowed(
+            &gpu.device,
+            &gpu.queue,
+            gpu.config.format,
+            &mut world,
+            &registry,
+            internal,
+            WindowConfig::streaming(cw_core::glam::UVec3::new(window_xz, window_y, window_xz)),
+        )
+        .context("cannot create the renderer")?;
+        renderer
+            .set_far_terrain(&gpu.device, &gpu.queue, &world::far_terrain(&setup))
+            .context("cannot upload the far terrain")?;
+        let upload_s = upload_start.elapsed().as_secs_f64();
+
+        let streamer = Streamer::new(
+            stream_cfg,
+            setup.source.clone(),
+            &*setup.source,
+            setup.save.clone(),
+        )
+        .context("cannot start the chunk streamer")?;
+
+        let spawn = world::find_spawn(&setup.plan);
+        let flight = world::plan_flight(&setup.plan, spawn);
+        let camera = match opts.camera {
+            Some(c) => FlyCamera::new(DVec3::from_array(c.position_m), c.yaw_deg, c.pitch_deg),
+            None => FlyCamera::new(spawn, 30.0, -12.0),
+        };
+        renderer.set_window_centre(chunk_of(camera.position_m));
+        tracing::info!(
+            spawn = ?camera.position_m,
+            window = ?(window_xz, window_y),
+            startup_s = format!("{:.2}", started.elapsed().as_secs_f64()),
+            "streaming world ready"
+        );
+        let brush = Brush::new(&registry);
+        Ok(Self {
+            world,
+            registry,
+            renderer,
+            camera,
+            brush,
+            settings,
+            last_sync: SyncStats::default(),
+            world_stats: cw_voxel::WorldStats::default(),
+            world_stats_age: 0,
+            stats_stale: false,
+            debug_dig_pending: opts.debug_dig,
+            frames_since_dig: None,
+            scene_gen_s: setup.plan_s + setup.source_s,
+            upload_s,
+            session: Some(Session {
+                streamer,
+                setup,
+                flight,
+                idle_frames: 0,
+            }),
+        })
+    }
+
+    /// Loads materials, generates the test scene and uploads it to the GPU.
+    fn new_scene(gpu: &GpuContext, opts: &Options) -> Result<Self> {
         let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
         let gen_start = Instant::now();
         let mut world = cw_worldgen::generate(&registry, SCENE_SEED, cw_worldgen::DEFAULT_SIZE_M)
             .context("cannot generate the test scene")?;
         let scene_gen_s = gen_start.elapsed().as_secs_f64();
 
-        let mut settings = RenderSettings::default();
-        if let Some(scale) = opts.render_scale {
-            settings.render_scale = scale;
-        }
-        if let Some(view) = opts.view {
-            settings.view_mode = view;
-        }
-        for (key, value) in &opts.overrides {
-            if !apply_setting(&mut settings, key, *value) {
-                tracing::warn!(key, "unknown --set key");
-            }
-        }
-        if let Some((az, el)) = opts.sun {
-            settings.sun_azimuth_deg = az;
-            settings.sun_elevation_deg = el;
-        }
+        let settings = make_settings(opts);
         let internal =
             Renderer::internal_size((gpu.config.width, gpu.config.height), settings.render_scale);
         let upload_start = Instant::now();
@@ -294,18 +487,39 @@ impl Game {
             world_stats_age: 0,
             stats_stale: false,
             debug_dig_pending: opts.debug_dig,
+            frames_since_dig: None,
             scene_gen_s,
             upload_s,
+            session: None,
         })
+    }
+
+    /// How picking treats chunks that are not loaded: in the streamed world they are solid
+    /// (you cannot dig into or place through terrain that has not arrived yet).
+    fn pick_policy(&self) -> UnloadedPolicy {
+        if self.session.is_some() {
+            UnloadedPolicy::Hit
+        } else {
+            UnloadedPolicy::Air
+        }
     }
 
     /// Dig (`left`) or place (`!left`) at the crosshair.
     fn edit(&mut self, left: bool) {
         let eye = self.camera.position_m;
         let forward = self.camera.forward();
-        let Some(hit) = editing::pick(&self.world, &self.registry, eye, forward) else {
+        let Some(hit) = editing::pick(
+            &self.world,
+            &self.registry,
+            eye,
+            forward,
+            self.pick_policy(),
+        ) else {
             return;
         };
+        if !self.world.is_loaded(hit.voxel.chunk()) {
+            return;
+        }
         if left {
             editing::dig(&mut self.world, &hit, eye, forward, &self.brush);
         } else {
@@ -459,24 +673,31 @@ impl App {
         let (fps, frame_ms, tick) = (self.stats.fps(), self.stats.frame_ms(), self.tick.0);
         let move_input = self.move_input();
         let grabbed = self.grabbed;
-        let bench_frame = self.bench.as_ref().map(|b| b.frame);
+        let bench_info = self.bench.as_ref().map(|b| (b.frame, b.flight_frame));
         let (Some(gfx), Some(game)) = (self.gfx.as_mut(), self.game.as_mut()) else {
             return Ok(false);
         };
 
         // Player and editing.
-        if let Some(frame) = bench_frame {
-            let bounds = game.world.bounds();
-            let half = f64::from(bounds.max.0.x - bounds.min.0.x) * f64::from(VOXEL_SIZE_M) * 0.5;
-            let centre = (
-                f64::from(bounds.max.0.x + bounds.min.0.x) * 0.5 * f64::from(VOXEL_SIZE_M),
-                f64::from(bounds.max.0.z + bounds.min.0.z) * 0.5 * f64::from(VOXEL_SIZE_M),
-            );
-            let world = &game.world;
-            let (pos, yaw, pitch) =
+        if let Some((frame, flight_frame)) = bench_info {
+            let (pos, yaw, pitch) = if let Some(session) = game.session.as_ref() {
+                let plan = &session.setup.plan;
+                world::flight_pose(&session.flight, flight_frame.unwrap_or(0), |x, z| {
+                    world::surface_m(plan, x, z)
+                })
+            } else {
+                let bounds = game.world.bounds();
+                let half =
+                    f64::from(bounds.max.0.x - bounds.min.0.x) * f64::from(VOXEL_SIZE_M) * 0.5;
+                let centre = (
+                    f64::from(bounds.max.0.x + bounds.min.0.x) * 0.5 * f64::from(VOXEL_SIZE_M),
+                    f64::from(bounds.max.0.z + bounds.min.0.z) * 0.5 * f64::from(VOXEL_SIZE_M),
+                );
+                let world = &game.world;
                 bench::camera_pose(frame.saturating_sub(WARMUP_FRAMES), centre, half, |x, z| {
                     terrain_top_m(world, x, z)
-                });
+                })
+            };
             game.camera = FlyCamera {
                 position_m: pos,
                 yaw: yaw.to_radians(),
@@ -505,20 +726,64 @@ impl App {
             self.input.mouse_delta = (0.0, 0.0);
             self.input.wheel_notches = 0.0;
         }
+        // Streaming: load and unload chunks around the camera, move the render window.
+        let stream_started = Instant::now();
+        if let Some(session) = game.session.as_mut() {
+            session.streamer.update(
+                &mut game.world,
+                game.camera.position_m,
+                game.camera.forward(),
+            );
+            game.renderer
+                .set_window_centre(chunk_of(game.camera.position_m));
+        }
+        let stream_ms = stream_started.elapsed().as_secs_f64() * 1000.0;
         if game.debug_dig_pending {
-            game.debug_dig_pending = false;
-            let eye = game.camera.position_m;
-            let forward = game.camera.forward();
-            if let Some(hit) = editing::pick(&game.world, &game.registry, eye, forward) {
-                let brush = Brush {
-                    radius_m: DEBUG_DIG_RADIUS_M,
-                    ..game.brush.clone()
-                };
-                let changed = editing::dig(&mut game.world, &hit, eye, forward, &brush);
-                tracing::info!(changed_voxels = changed, "debug dig");
+            let ready = game.session.as_ref().is_none_or(|s| s.streamer.is_idle());
+            if ready {
+                let eye = game.camera.position_m;
+                let forward = game.camera.forward();
+                let hit = editing::pick(
+                    &game.world,
+                    &game.registry,
+                    eye,
+                    forward,
+                    game.pick_policy(),
+                );
+                match hit {
+                    Some(hit) if game.world.is_loaded(hit.voxel.chunk()) => {
+                        let brush = Brush {
+                            radius_m: DEBUG_DIG_RADIUS_M,
+                            ..game.brush.clone()
+                        };
+                        let changed = editing::dig(&mut game.world, &hit, eye, forward, &brush);
+                        tracing::info!(changed_voxels = changed, voxel = ?hit.voxel.0, "debug dig");
+                        game.debug_dig_pending = false;
+                        game.frames_since_dig = Some(0);
+                    }
+                    // The streamed world keeps trying until the terrain under the crosshair
+                    // has arrived; the test scene digs once.
+                    _ => game.debug_dig_pending = game.session.is_some(),
+                }
             }
         }
-        game.last_sync = game.renderer.sync_world(&gfx.gpu.queue, &mut game.world);
+        if let Some(n) = game.frames_since_dig.as_mut() {
+            *n += 1;
+        }
+        game.last_sync = if game.session.is_some() {
+            game.renderer
+                .sync_world_budgeted(&gfx.gpu.queue, &mut game.world, SYNC_BUDGET)
+        } else {
+            game.renderer.sync_world(&gfx.gpu.queue, &mut game.world)
+        };
+        let sync_ms = game.renderer.uploader().last_sync_time().as_secs_f64() * 1000.0;
+        if stream_ms + sync_ms > 40.0 {
+            tracing::warn!(stream_ms, sync_ms, sync = ?game.last_sync, "slow frame");
+        }
+        if let Some(session) = game.session.as_mut() {
+            let busy = !session.streamer.is_idle() || game.world.pending_dirty_chunks() > 0;
+            session.idle_frames = if busy { 0 } else { session.idle_frames + 1 };
+        }
 
         // Debug UI.
         let looked_at = editing::pick(
@@ -526,10 +791,14 @@ impl App {
             &game.registry,
             game.camera.position_m,
             game.camera.forward(),
+            game.pick_policy(),
         );
         let looked_at_text = looked_at.map_or_else(
             || "nothing in range".to_owned(),
             |hit| {
+                if !game.world.is_loaded(hit.voxel.chunk()) {
+                    return format!("unloaded terrain, {:.1} m", hit.distance_m);
+                }
                 let name = game
                     .registry
                     .get(game.world.get(hit.voxel).material())
@@ -540,9 +809,81 @@ impl App {
                 )
             },
         );
+        let plan_lines: Option<[String; 3]> = game.session.as_ref().map(|s| {
+            let plan = &s.setup.plan;
+            let (x, z) = (
+                game.camera.position_m.x as f32,
+                game.camera.position_m.z as f32,
+            );
+            let biome = plan
+                .biome_names()
+                .get(usize::from(plan.biome_id(x, z)))
+                .map_or("?", String::as_str);
+            let rock = plan
+                .province_names()
+                .get(usize::from(plan.rock_id(x, z)))
+                .map_or("?", String::as_str);
+            let water = plan.water_level_m(x, z);
+            [
+                format!("Plan: {biome} biome, {rock} rock"),
+                format!(
+                    "Ground {:.1} m, water {}, sediment {:.1} m",
+                    plan.height_m(x, z),
+                    if water.is_nan() {
+                        "none".to_owned()
+                    } else {
+                        format!("{water:.1} m")
+                    },
+                    plan.sediment_m(x, z)
+                ),
+                format!(
+                    "{:.1} C, {:.0} mm/yr, slope {:.2}",
+                    plan.temperature_k(x, z) - 273.15,
+                    plan.precipitation_mm(x, z),
+                    plan.slope(x, z)
+                ),
+            ]
+        });
+        let stream_lines: Option<[String; 4]> = game.session.as_ref().map(|s| {
+            let st = s.streamer.stats();
+            let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+            let save = match &st.last_save {
+                None => "no save yet".to_owned(),
+                Some(save) => match &save.error {
+                    Some(e) => format!("SAVE FAILED: {e}"),
+                    None => format!(
+                        "saved {} chunks in {:.0} ms, {:.0} s ago",
+                        save.chunks,
+                        save.duration.as_secs_f64() * 1000.0,
+                        save.finished.elapsed().as_secs_f64()
+                    ),
+                },
+            };
+            [
+                format!(
+                    "Chunks: {} mixed, {} uniform, {} air ({:.0} MiB)",
+                    st.loaded_mixed,
+                    st.loaded_uniform,
+                    st.loaded_air,
+                    mib(st.memory_bytes)
+                ),
+                format!(
+                    "Streaming: {} in flight, {} queued, +{:.0}/s -{:.0}/s, {} errors",
+                    st.in_flight, st.queued, st.inserts_per_s, st.unloads_per_s, st.load_errors
+                ),
+                format!(
+                    "Modified {} chunks, max stream update {:.1} ms",
+                    st.modified, st.max_update_ms
+                ),
+                save,
+            ]
+        });
         game.world_stats_age += 1;
         game.stats_stale |= game.last_sync.bricks_examined > 0;
-        if game.world_stats_age >= WORLD_STATS_INTERVAL_FRAMES && game.stats_stale {
+        if game.session.is_none()
+            && game.world_stats_age >= WORLD_STATS_INTERVAL_FRAMES
+            && game.stats_stale
+        {
             game.world_stats_age = 0;
             game.stats_stale = false;
             game.world_stats = game.world.stats();
@@ -659,20 +1000,34 @@ impl App {
                     ui.add(egui::Slider::new(&mut game.settings.ao_strength, 0.0..=1.0).text("AO"));
                     ui.separator();
                     let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
-                    ui.label(format!(
-                        "World: {} chunks, bricks u/p/d {}/{}/{}, {:.0} MiB RAM",
-                        world_stats.chunks,
-                        world_stats.bricks_by_kind[0],
-                        world_stats.bricks_by_kind[1],
-                        world_stats.bricks_by_kind[2],
-                        mib(world_stats.memory_bytes as u64)
-                    ));
+                    if let Some(lines) = &stream_lines {
+                        for line in lines {
+                            ui.label(line);
+                        }
+                    } else {
+                        ui.label(format!(
+                            "World: {} chunks, bricks u/p/d {}/{}/{}, {:.0} MiB RAM",
+                            world_stats.chunks,
+                            world_stats.bricks_by_kind[0],
+                            world_stats.bricks_by_kind[1],
+                            world_stats.bricks_by_kind[2],
+                            mib(world_stats.memory_bytes as u64)
+                        ));
+                    }
+                    if let Some(lines) = &plan_lines {
+                        ui.separator();
+                        for line in lines {
+                            ui.label(line);
+                        }
+                    }
                     let up = game.renderer.uploader();
                     ui.label(format!(
-                        "GPU: {:.0} MiB, brick slots {} / {}",
+                        "GPU: {:.0} MiB, brick slots {} / {}, blocks {} / {}",
                         mib(game.renderer.gpu_bytes()),
                         up.used_slots(),
-                        up.pool_capacity()
+                        up.pool_capacity(),
+                        up.used_blocks(),
+                        up.block_capacity()
                     ));
                     ui.label(format!(
                         "Last sync: {} bricks, {} slots, {} grid",
@@ -796,23 +1151,39 @@ impl App {
             gfx.egui_renderer.free_texture(id);
         }
 
+        let want_frames = self
+            .opts
+            .screenshot_after_frames
+            .unwrap_or(SCREENSHOT_FRAMES);
+        let screenshot_ready = match (self.bench.as_ref(), game.session.as_ref()) {
+            // World benchmark: a frame of the flight (counted from the start of the flight).
+            (Some(b), Some(_)) => b.flight_frame.is_some_and(|f| f + 1 >= want_frames),
+            // Persistent world: wait until everything has streamed in and been uploaded.
+            (None, Some(s)) => {
+                self.frames_presented + 1 >= want_frames
+                    && s.idle_frames >= SETTLE_FRAMES
+                    && game.frames_since_dig.is_none_or(|n| n >= SETTLE_FRAMES)
+                    && !game.debug_dig_pending
+            }
+            _ => self.frames_presented + 1 >= want_frames,
+        };
         if let Some(path) = self.opts.screenshot.clone()
-            && self.frames_presented + 1
-                >= self
-                    .opts
-                    .screenshot_after_frames
-                    .unwrap_or(SCREENSHOT_FRAMES)
+            && screenshot_ready
         {
             let (w, h, rgba) = game.renderer.read_lit_image_srgb8(device, queue);
             crate::png::write_rgba8(&path, w, h, &rgba)
                 .with_context(|| format!("cannot write {}", path.display()))?;
-            tracing::info!(path = %path.display(), width = w, height = h, "screenshot saved");
+            tracing::info!(path = %path.display(), width = w, height = h, camera = ?game.camera.position_m, yaw = game.camera.yaw.to_degrees(), "screenshot saved");
             self.screenshot_done = true;
             self.opts.screenshot = None;
         }
         if let Some(run) = self.bench.as_mut() {
             let timings = game.renderer.drain_gpu_timings();
-            if run.frame >= WARMUP_FRAMES + 3 {
+            let measuring = match run.flight_frame {
+                Some(f) if game.session.is_some() => f >= 3,
+                _ => game.session.is_none() && run.frame >= WARMUP_FRAMES + 3,
+            };
+            if measuring {
                 for t in timings {
                     run.stats.gpu_ms.push(f64::from(t.total_ms));
                     run.stats.primary_ms.push(f64::from(t.primary_ms));
@@ -847,13 +1218,54 @@ impl App {
             return;
         };
         run.frame += 1;
-        if run.frame > WARMUP_FRAMES && run.frame <= WARMUP_FRAMES + BENCH_FRAMES {
-            run.stats.frame_ms.push(dt_s * 1000.0);
-            run.stats.cpu_ms.push(cpu_ms);
-        }
-        // A few extra frames let the last GPU timestamps arrive.
-        if run.frame < WARMUP_FRAMES + BENCH_FRAMES + 6 {
-            return;
+        let flight_frames = (world::FLIGHT_LENGTH_M
+            / (world::FLIGHT_SPEED_M_S * world::FLIGHT_DT_S)) as u32
+            + HOVER_FRAMES;
+        if let Some(session) = self.game.as_ref().and_then(|g| g.session.as_ref()) {
+            // World flight: first wait for the surroundings of the start to stream in.
+            match run.flight_frame {
+                None => {
+                    let loaded = session.idle_frames >= PRELOAD_IDLE_FRAMES;
+                    let timed_out = run.preload_started.elapsed() > PRELOAD_TIMEOUT;
+                    if loaded || timed_out {
+                        if timed_out {
+                            tracing::warn!("preload timed out; starting the flight anyway");
+                        }
+                        run.preload_s = run.preload_started.elapsed().as_secs_f64();
+                        let st = session.streamer.stats();
+                        run.inserted_at_start = st.total_inserted;
+                        run.unloaded_at_start = st.total_unloaded;
+                        run.flight_started = Some(Instant::now());
+                        run.flight_frame = Some(0);
+                        tracing::info!(
+                            preload_s = format!("{:.1}", run.preload_s),
+                            "flight starts"
+                        );
+                    }
+                    return;
+                }
+                Some(f) => {
+                    let f = f + 1;
+                    run.flight_frame = Some(f);
+                    if f <= flight_frames {
+                        run.stats.frame_ms.push(dt_s * 1000.0);
+                        run.stats.cpu_ms.push(cpu_ms);
+                    }
+                    // A few extra frames let the last GPU timestamps arrive.
+                    if f < flight_frames + 6 {
+                        return;
+                    }
+                }
+            }
+        } else {
+            if run.frame > WARMUP_FRAMES && run.frame <= WARMUP_FRAMES + BENCH_FRAMES {
+                run.stats.frame_ms.push(dt_s * 1000.0);
+                run.stats.cpu_ms.push(cpu_ms);
+            }
+            // A few extra frames let the last GPU timestamps arrive.
+            if run.frame < WARMUP_FRAMES + BENCH_FRAMES + 6 {
+                return;
+            }
         }
         run.reported = true;
         let (Some(gfx), Some(game)) = (self.gfx.as_ref(), self.game.as_ref()) else {
@@ -878,6 +1290,11 @@ impl App {
         );
         fmt("frame interval", bench::summarize(&run.stats.frame_ms));
         fmt("cpu frame", bench::summarize(&run.stats.cpu_ms));
+        println!(
+            "max frame interval (hitch): {:.1} ms, max cpu frame {:.1} ms",
+            run.stats.frame_ms.iter().copied().fold(0.0, f64::max),
+            run.stats.cpu_ms.iter().copied().fold(0.0, f64::max)
+        );
         fmt("gpu total", bench::summarize(&run.stats.gpu_ms));
         fmt("gpu primary rays", bench::summarize(&run.stats.primary_ms));
         fmt("gpu shadow", bench::summarize(&run.stats.shadow_ms));
@@ -889,6 +1306,49 @@ impl App {
             game.upload_s,
             game.renderer.gpu_bytes() as f64 / (1024.0 * 1024.0)
         );
+        if let Some(session) = game.session.as_ref() {
+            let st = session.streamer.stats();
+            let secs = run
+                .flight_started
+                .map_or(1.0, |t| t.elapsed().as_secs_f64())
+                .max(1e-3);
+            let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+            println!(
+                "flight: {} frames in {secs:.1} s wall (preload {:.1} s, {} chunks loaded before it)",
+                flight_frames, run.preload_s, run.inserted_at_start
+            );
+            println!(
+                "chunks: +{} inserted ({:.0}/s), -{} unloaded ({:.0}/s), {} from save, {} errors,                  max streamer update {:.1} ms",
+                st.total_inserted - run.inserted_at_start,
+                (st.total_inserted - run.inserted_at_start) as f64 / secs,
+                st.total_unloaded - run.unloaded_at_start,
+                (st.total_unloaded - run.unloaded_at_start) as f64 / secs,
+                st.total_from_save,
+                st.load_errors,
+                st.max_update_ms
+            );
+            println!(
+                "loaded: {} mixed, {} uniform, {} air chunks, voxel RAM {:.0} MiB; GPU pool {} / {}                  slots, {} / {} blocks",
+                st.loaded_mixed,
+                st.loaded_uniform,
+                st.loaded_air,
+                st.memory_bytes as f64 / (1024.0 * 1024.0),
+                game.renderer.uploader().used_slots(),
+                game.renderer.uploader().pool_capacity(),
+                game.renderer.uploader().used_blocks(),
+                game.renderer.uploader().block_capacity()
+            );
+            println!(
+                "memory: peak RSS {:.0} MiB, GPU {:.0} MiB",
+                mib(bench::peak_rss_bytes()),
+                mib(game.renderer.gpu_bytes())
+            );
+        } else {
+            println!(
+                "memory: peak RSS {:.0} MiB",
+                bench::peak_rss_bytes() as f64 / (1024.0 * 1024.0)
+            );
+        }
         event_loop.exit();
     }
 

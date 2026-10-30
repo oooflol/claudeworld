@@ -10,7 +10,7 @@ use cw_core::coords::{
 use cw_core::glam::{IVec3, UVec3, Vec3};
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Chunk and brick sizes are powers of two, so floor division is an arithmetic shift and the
 // local offset is a mask. This is the hot path of every voxel access.
@@ -152,7 +152,7 @@ pub struct VoxelWorld {
     /// Mixed chunks that went from clean to dirty since the last `take_dirty_chunks`.
     dirty_chunks: Vec<ChunkPos>,
     /// Dirty state detached from chunks (removed, demoted or inserted chunks).
-    pending: FxHashMap<ChunkPos, Pending>,
+    pending: BTreeMap<ChunkPos, Pending>,
     modified: BTreeSet<ChunkPos>,
     edits_need_loaded: bool,
 }
@@ -172,7 +172,7 @@ impl VoxelWorld {
             bounds,
             chunks: FxHashMap::default(),
             dirty_chunks: Vec::new(),
-            pending: FxHashMap::default(),
+            pending: BTreeMap::new(),
             modified: BTreeSet::new(),
             edits_need_loaded: false,
         }
@@ -634,6 +634,12 @@ impl VoxelWorld {
         }
     }
 
+    /// Number of chunks whose changes have not been taken yet (zero when the renderer is up to
+    /// date).
+    pub fn pending_dirty_chunks(&self) -> usize {
+        self.dirty_chunks.len() + self.pending.len()
+    }
+
     /// Returns up to `limit` changed chunks sorted ascending by position and clears their
     /// dirty state; the rest stays pending for the next call. Every chunk that was edited,
     /// inserted, removed, demoted or promoted since the last call is reported once.
@@ -641,18 +647,18 @@ impl VoxelWorld {
         for cp in std::mem::take(&mut self.dirty_chunks) {
             self.detach_dirty(cp);
         }
-        let mut keys: Vec<ChunkPos> = self.pending.keys().copied().collect();
-        keys.sort_unstable();
-        keys.truncate(limit);
-        keys.into_iter()
-            .filter_map(|pos| {
-                self.pending.remove(&pos).map(|p| ChunkDelta {
-                    pos,
-                    bricks: p.mask,
-                    structural: p.structural,
-                })
-            })
-            .collect()
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some((pos, p)) = self.pending.pop_first() else {
+                break;
+            };
+            out.push(ChunkDelta {
+                pos,
+                bricks: p.mask,
+                structural: p.structural,
+            });
+        }
+        out
     }
 
     /// Returns all bricks changed since the last call, sorted ascending and deduplicated,

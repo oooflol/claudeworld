@@ -40,6 +40,10 @@ use std::time::{Duration, Instant};
 const NO_DENSE: u32 = u32::MAX;
 /// Chunks prepared (classified and packed) per parallel batch.
 const PREPARE_BATCH: usize = 1024;
+/// Chunks per batch in a steady-state sync (small, so the time budget is honoured).
+const SYNC_BATCH: usize = 128;
+/// Batches smaller than this are prepared serially.
+const PARALLEL_MIN_CHUNKS: usize = 512;
 /// Extra pool slots reserved for edits in fixed windows: at least this many ...
 const MIN_HEADROOM_SLOTS: usize = 65_536;
 /// ... or this fraction of the initial slot count, whichever is larger.
@@ -845,11 +849,21 @@ impl WorldUploader {
         let table = &self.table;
         let layout = self.layout;
         let origin = self.origin;
-        let prepared: Vec<Prepared> = deltas
-            .into_par_iter()
-            .filter(|d| layout.contains(origin, d.pos))
-            .map(|d| prepare(world, table, d))
-            .collect();
+        // Small batches are prepared on this thread: with the generator threads busy, waking
+        // the rayon pool costs more than the work.
+        let prepared: Vec<Prepared> = if deltas.len() < PARALLEL_MIN_CHUNKS {
+            deltas
+                .into_iter()
+                .filter(|d| layout.contains(origin, d.pos))
+                .map(|d| prepare(world, table, d))
+                .collect()
+        } else {
+            deltas
+                .into_par_iter()
+                .filter(|d| layout.contains(origin, d.pos))
+                .map(|d| prepare(world, table, d))
+                .collect()
+        };
         for p in prepared {
             self.apply(p, w, stats);
         }
@@ -959,16 +973,26 @@ impl WorldUploader {
         // Defaults for the entering columns, and their dirty runs.
         let mut region_cells: Vec<(i32, i32)> = Vec::new();
         let mut columns: Vec<(i32, i32)> = Vec::new();
+        let mut column_runs: Vec<usize> = Vec::new();
         for rect in &entering {
             for (ax, az) in rect.columns() {
                 self.fill_column_defaults(ax, az);
-                let base = self.layout.chunk_slot(ChunkPos::new(ax, self.origin.y, az));
-                w.chunks.extend(base..base + dims.y as usize);
+                let base = self.layout.chunk_slot(ChunkPos::new(ax, 0, az));
+                column_runs.push(base);
                 region_cells.push((ax.div_euclid(4), az.div_euclid(4)));
                 columns.push((ax, az));
             }
         }
         stats.columns_scrolled += columns.len();
+        // Every entering column is rewritten completely (y fastest: one contiguous run each).
+        // The window spans the full height and never wraps vertically.
+        for &base in &column_runs {
+            queue.write_buffer(
+                &self.chunk_buf,
+                (base * 4) as u64,
+                bytemuck::cast_slice(&self.chunk_cpu[base..base + dims.y as usize]),
+            );
+        }
         region_cells.sort_unstable();
         region_cells.dedup();
         for (rx, rz) in region_cells {
@@ -992,23 +1016,29 @@ impl WorldUploader {
         let y0 = self.origin.y;
         let ydims = dims.y as i32;
         let world_ref: &VoxelWorld = world;
-        let found: Vec<ChunkDelta> = columns
-            .par_iter()
-            .flat_map_iter(|&(ax, az)| {
-                (0..ydims).filter_map(move |ry| {
-                    let pos = ChunkPos::new(ax, y0 + ry, az);
-                    world_ref.is_loaded(pos).then_some(ChunkDelta {
+        // Only chunks up to the terrain can differ from the defaults (everything above is air
+        // either way), so the lookups stop at the column top.
+        let mut found: Vec<ChunkDelta> = Vec::new();
+        for &(ax, az) in &columns {
+            let top = match (&self.far, self.streaming) {
+                (Some(f), true) => (f.gpu.column_top_chunk(ax, az) - y0).clamp(-1, ydims - 1),
+                _ => ydims - 1,
+            };
+            for ry in 0..=top {
+                let pos = ChunkPos::new(ax, y0 + ry, az);
+                if world_ref.is_loaded(pos) {
+                    found.push(ChunkDelta {
                         pos,
                         bricks: !0,
                         structural: true,
-                    })
-                })
-            })
-            .collect();
+                    });
+                }
+            }
+        }
         let mut sub = SyncStats::default();
         let table = &self.table;
         let prepared: Vec<Prepared> = found
-            .into_par_iter()
+            .into_iter()
             .map(|d| prepare(world_ref, table, d))
             .collect();
         for p in prepared {
@@ -1039,7 +1069,7 @@ impl WorldUploader {
         }
         let mut w = Writes::default();
         loop {
-            let deltas = world.take_dirty_chunks(PREPARE_BATCH);
+            let deltas = world.take_dirty_chunks(SYNC_BATCH);
             if deltas.is_empty() {
                 break;
             }

@@ -6,7 +6,7 @@ use cw_render::CameraView;
 /// Slowest fly speed in m/s.
 pub const MIN_SPEED_M_S: f64 = 1.0;
 /// Fastest fly speed in m/s.
-pub const MAX_SPEED_M_S: f64 = 200.0;
+pub const MAX_SPEED_M_S: f64 = 300.0;
 /// Speed multiplier while Ctrl is held.
 pub const BOOST: f64 = 4.0;
 /// Mouse look sensitivity in radians per pixel of raw mouse motion.
@@ -88,7 +88,7 @@ impl FlyCamera {
     }
 
     /// Changes the speed by `notches` mouse-wheel notches (positive = faster), clamped to
-    /// 1 to 200 m/s.
+    /// 1 to 300 m/s.
     pub fn scroll_speed(&mut self, notches: f64) {
         self.log_speed = (self.log_speed + notches * WHEEL_LOG_STEP)
             .clamp(MIN_SPEED_M_S.ln(), MAX_SPEED_M_S.ln());

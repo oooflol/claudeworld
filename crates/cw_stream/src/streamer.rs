@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 const CHUNK_M: f32 = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
 /// Distance factor applied to chunks behind the camera when ordering loads.
 const BEHIND_PENALTY: f32 = 1.7;
+/// Most heap entries examined by one dispatch call.
+const MAX_POPS_PER_DISPATCH: usize = 2048;
 /// Seconds over which per-second rates are averaged.
 const RATE_WINDOW_S: f64 = 1.0;
 
@@ -211,16 +213,62 @@ fn in_box(d: IVec3, half: i32) -> bool {
     d.abs().max_element() <= half
 }
 
-/// Calls `f` for every chunk of the box `centre +- half` that is not in the box around `prev`.
+/// Calls `f` for every chunk of the box `centre +- half` that is not in the box around `prev`
+/// (only the entering slabs are visited).
 fn box_difference(centre: IVec3, prev: Option<IVec3>, half: i32, mut f: impl FnMut(IVec3)) {
     let lo = centre - IVec3::splat(half);
     let hi = centre + IVec3::splat(half);
-    for z in lo.z..=hi.z {
-        for y in lo.y..=hi.y {
-            for x in lo.x..=hi.x {
-                let p = IVec3::new(x, y, z);
-                if prev.is_none_or(|q| !in_box(p - q, half)) {
-                    f(p);
+    let Some(prev) = prev else {
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    f(IVec3::new(x, y, z));
+                }
+            }
+        }
+        return;
+    };
+    let (plo, phi) = (prev - IVec3::splat(half), prev + IVec3::splat(half));
+    // Inclusive ranges of `lo..=hi` that lie outside `plo..=phi` (at most two).
+    let outside = |a: i32, b: i32, pa: i32, pb: i32| -> [(i32, i32); 2] {
+        let none = (1, 0);
+        if pb < a || pa > b {
+            return [(a, b), none];
+        }
+        [
+            if a < pa { (a, pa - 1) } else { none },
+            if b > pb { (pb + 1, b) } else { none },
+        ]
+    };
+    let inside = |a: i32, b: i32, pa: i32, pb: i32| (a.max(pa), b.min(pb));
+    // x outside the previous box: all y and z of the new box.
+    for (x0, x1) in outside(lo.x, hi.x, plo.x, phi.x) {
+        for x in x0..=x1 {
+            for y in lo.y..=hi.y {
+                for z in lo.z..=hi.z {
+                    f(IVec3::new(x, y, z));
+                }
+            }
+        }
+    }
+    // x inside, y outside: all z.
+    let (ix0, ix1) = inside(lo.x, hi.x, plo.x, phi.x);
+    for (y0, y1) in outside(lo.y, hi.y, plo.y, phi.y) {
+        for x in ix0..=ix1 {
+            for y in y0..=y1 {
+                for z in lo.z..=hi.z {
+                    f(IVec3::new(x, y, z));
+                }
+            }
+        }
+    }
+    // x and y inside, z outside.
+    let (iy0, iy1) = inside(lo.y, hi.y, plo.y, phi.y);
+    for (z0, z1) in outside(lo.z, hi.z, plo.z, phi.z) {
+        for x in ix0..=ix1 {
+            for y in iy0..=iy1 {
+                for z in z0..=z1 {
+                    f(IVec3::new(x, y, z));
                 }
             }
         }
@@ -255,7 +303,9 @@ pub struct Streamer {
     rate_inserts: u64,
     rate_unloads: u64,
     stats: StreamStats,
-    stats_refreshed: Instant,
+    /// Loaded chunks by kind `[mixed, uniform, air]` and the memory of the mixed ones.
+    kinds: [usize; 3],
+    mixed_bytes: usize,
 }
 
 impl Streamer {
@@ -318,7 +368,8 @@ impl Streamer {
             rate_inserts: 0,
             rate_unloads: 0,
             stats: StreamStats::default(),
-            stats_refreshed: now,
+            kinds: [0; 3],
+            mixed_bytes: 0,
         })
     }
 
@@ -491,7 +542,11 @@ impl Streamer {
     }
 
     fn dispatch(&mut self, world: &VoxelWorld, cur: IVec3) {
-        while self.in_flight.len() < self.cfg.max_in_flight {
+        // Stale entries (chunks the camera has left behind) are dropped here; cap the work per
+        // call so a huge backlog cannot stall a frame.
+        let mut pops = 0;
+        while self.in_flight.len() < self.cfg.max_in_flight && pops < MAX_POPS_PER_DISPATCH {
+            pops += 1;
             let Some(Queued { pos, .. }) = self.heap.pop() else {
                 break;
             };
@@ -523,6 +578,8 @@ impl Streamer {
                 continue;
             }
             let modified = world.is_modified(pos);
+            let kind = Self::kind_of(world, pos);
+            let bytes = world.chunk(pos).map_or(0, |c| c.memory_bytes());
             let Some(chunk) = world.remove_chunk(pos) else {
                 continue;
             };
@@ -539,6 +596,8 @@ impl Streamer {
                     }
                 }
             }
+            self.kinds[kind] = self.kinds[kind].saturating_sub(1);
+            self.mixed_bytes = self.mixed_bytes.saturating_sub(bytes);
             done += 1;
             self.rate_unloads += 1;
             self.stats.total_unloaded += 1;
@@ -547,6 +606,15 @@ impl Streamer {
             }
         }
         done
+    }
+
+    /// `0` mixed, `1` uniform non-air, `2` air.
+    fn kind_of(world: &VoxelWorld, pos: ChunkPos) -> usize {
+        match world.slot(pos) {
+            Some(cw_voxel::ChunkSlot::Mixed(_)) | None => 0,
+            Some(cw_voxel::ChunkSlot::Uniform(v)) if *v == cw_voxel::Voxel::AIR => 2,
+            Some(cw_voxel::ChunkSlot::Uniform(_)) => 1,
+        }
     }
 
     fn record_save_error(&mut self, message: String) {
@@ -584,6 +652,8 @@ impl Streamer {
                             world.mark_loaded_air(pos);
                         }
                     }
+                    self.kinds[Self::kind_of(world, pos)] += 1;
+                    self.mixed_bytes += world.chunk(pos).map_or(0, |c| c.memory_bytes());
                     inserted += 1;
                     self.rate_inserts += 1;
                     self.stats.total_inserted += 1;
@@ -644,15 +714,11 @@ impl Streamer {
             self.rate_unloads = 0;
             self.rate_since = Instant::now();
         }
-        // The full scan is too slow to run every frame.
-        if self.stats_refreshed.elapsed() >= Duration::from_secs(1) {
-            self.stats_refreshed = Instant::now();
-            let s = world.stats();
-            self.stats.loaded_mixed = s.chunks - s.uniform_chunks;
-            self.stats.loaded_uniform = s.uniform_chunks;
-            self.stats.loaded_air = s.air_chunks;
-            self.stats.memory_bytes = s.memory_bytes;
-        }
+        self.stats.loaded_mixed = self.kinds[0];
+        self.stats.loaded_uniform = self.kinds[1];
+        self.stats.loaded_air = self.kinds[2];
+        self.stats.memory_bytes = self.mixed_bytes
+            + (self.kinds[1] + self.kinds[2]) * std::mem::size_of::<cw_voxel::ChunkSlot>();
     }
 
     /// Collects the result of a finished background flush.

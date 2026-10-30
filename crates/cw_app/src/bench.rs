@@ -40,6 +40,25 @@ pub fn camera_pose(
     )
 }
 
+/// Peak resident set size of this process in bytes.
+pub fn peak_rss_bytes() -> u64 {
+    // SAFETY: `getrusage` only writes into the zero-initialised struct we pass it.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
+            return 0;
+        }
+        // macOS reports bytes, Linux kilobytes.
+        let max = usage.ru_maxrss as u64;
+        if cfg!(target_os = "macos") {
+            max
+        } else {
+            max * 1024
+        }
+    }
+}
+
 /// Collected per-frame timings.
 #[derive(Default)]
 pub struct BenchStats {
