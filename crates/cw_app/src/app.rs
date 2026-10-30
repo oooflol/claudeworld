@@ -194,6 +194,38 @@ struct App {
     screenshot_done: bool,
 }
 
+/// Chunks with mixed content per surface-tier column (a thin shell: soil, strata boundaries).
+const MIXED_CHUNKS_PER_SURFACE_COLUMN: f32 = 3.0;
+/// Chunks with mixed content per near-tier column (the shell reaches 32 m down through strata).
+const MIXED_CHUNKS_PER_NEAR_COLUMN: f32 = 6.0;
+/// Mixed chunks of the camera box (caves, ore) and of everything the estimate misses.
+const MIXED_CHUNKS_BOX: f32 = 8_000.0;
+/// Safety factor on the estimated number of mixed chunks (rugged terrain, caves).
+const MIXED_CHUNKS_HEADROOM: f32 = 2.0;
+/// Brick pool slots per estimated mixed chunk (the estimate already carries 2x headroom; the bench
+/// flight uses 7 to 17 slots per loaded mixed chunk and about a seventh of the estimated chunks; a chunk
+/// can hold up to 64).
+const SLOTS_PER_MIXED_CHUNK: f32 = 8.0;
+
+/// Renderer capacities for the streaming window, sized from the stream configuration instead of
+/// a fixed worst case: the mixed chunks of both tiers and the camera box, with headroom, and a
+/// brick pool slot budget per mixed chunk. (Exhausting them drops bricks, which the renderer
+/// reports in its sync statistics.)
+fn window_config(dims: cw_core::glam::UVec3, cfg: &StreamConfig) -> WindowConfig {
+    let chunk_m = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
+    let disc = |r_m: f32| std::f32::consts::PI * (r_m / chunk_m).powi(2);
+    let surface = disc(cfg.horizontal_radius_m + cfg.unload_hysteresis_m);
+    let near = disc(cfg.near_radius_m + cfg.unload_hysteresis_m);
+    let mixed = (surface * MIXED_CHUNKS_PER_SURFACE_COLUMN
+        + near * MIXED_CHUNKS_PER_NEAR_COLUMN
+        + MIXED_CHUNKS_BOX)
+        * MIXED_CHUNKS_HEADROOM;
+    let mut window = WindowConfig::streaming(dims);
+    window.max_blocks = (mixed as u32).min(window.max_blocks);
+    window.max_slots = ((mixed * SLOTS_PER_MIXED_CHUNK) as u32).min(window.max_slots);
+    window
+}
+
 /// Applies one `--stream key=value` override to the streaming configuration. Returns whether
 /// the key is known.
 fn apply_stream_setting(cfg: &mut StreamConfig, key: &str, value: f32) -> bool {
@@ -403,7 +435,10 @@ impl Game {
             &mut world,
             &registry,
             internal,
-            WindowConfig::streaming(cw_core::glam::UVec3::new(window_xz, window_y, window_xz)),
+            window_config(
+                cw_core::glam::UVec3::new(window_xz, window_y, window_xz),
+                &stream_cfg,
+            ),
         )
         .context("cannot create the renderer")?;
         renderer
@@ -813,7 +848,9 @@ impl App {
             tracing::warn!(stream_ms, sync_ms, sync = ?game.last_sync, "slow frame");
         }
         if let Some(session) = game.session.as_mut() {
-            let busy = !session.streamer.is_idle() || game.world.pending_dirty_chunks() > 0;
+            let busy = !session.streamer.is_idle()
+                || game.world.pending_dirty_chunks() > 0
+                || game.renderer.uploader().backlog_len() > 0;
             session.idle_frames = if busy { 0 } else { session.idle_frames + 1 };
         }
 
@@ -1302,6 +1339,19 @@ impl App {
                                 unloads_per_s = st.unloads_per_s,
                                 mixed = st.loaded_mixed,
                                 air = st.loaded_air,
+                                sync_examined = self
+                                    .game
+                                    .as_ref()
+                                    .map_or(0, |g| g.last_sync.chunks_examined),
+                                sync_bricks = self
+                                    .game
+                                    .as_ref()
+                                    .map_or(0, |g| g.last_sync.bricks_examined),
+                                sync_ms = self.phases.sync_ms,
+                                pending_upload = self
+                                    .game
+                                    .as_ref()
+                                    .map_or(0, |g| g.renderer.uploader().backlog_len()),
                                 "flight streaming state"
                             );
                         }
