@@ -25,3 +25,7 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 - Debug UI: streaming stats, save status, plan info (biome, rock, height, water, climate) under the camera. Camera speed up to 300 m/s.
 - `--bench-render` with a world: preloads the surroundings, then a scripted 2 km flight at 50 m/s, 40 m above the terrain (fixed 1/60 s steps), then 60 hover frames; prints GPU/CPU avg/p95, max frame hitch, chunk throughput, peak RSS and GPU memory. `--screenshot-after-frames N` is then a flight frame. In a world, `--screenshot` waits until streaming and upload have settled; `--debug-dig` waits for the terrain under the crosshair.
 - Smoke, bench and screenshot runs render offscreen when the surface is occluded, so they work with the display asleep.
+
+## M2.5 task P
+
+- `--bench-render` prints per-phase CPU timings (stream update, upload/sync, egui, present wait, encode, submit) and streamer phase times. `--stream key=value` overrides the streaming config (radius, near_radius, surface_below, near_below, above, box, hysteresis, in_flight, workers, insert_budget_ms). The brick pool and block capacities are sized from the stream config.

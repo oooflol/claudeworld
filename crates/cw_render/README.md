@@ -37,3 +37,8 @@ M2 measurements (render scale 0.5, 3200x1800 window, bench flight; primary ~6.2 
 - GPU layout: **chunk grid** (one `u32` per chunk, *toroidal*, slot = absolute chunk coordinate mod window size, y fastest: `0` air, `UNLOADED`, `UNIFORM | material`, else brick block index + 1) -> **brick blocks** (66 words: 64-bit brick mask + 64 brick pointers per mixed chunk) -> the Task C brick pool. Region occupancy (4^3 chunks) sits above the chunk grid. Slots are packed in parallel and written in coalesced runs.
 - `set_far_terrain(&FarTerrainData)` (plain height / water / surface-material maps, built by `cw_app` from the plan; `cw_render` does not depend on `cw_worldgen`): chunks that are not loaded are solid below the bilinear height field with smooth normals and the biome surface material (no holes or flicker while streaming), and rays that leave the window continue in `far.wgsl`, a hierarchical DDA over a max-height mip chain with fog (no shadows beyond the window). Both use the same field, so the window edge is seamless.
 - Tests: `gpu_march` compares the windowed layout (with wrap-around and a scroll) against the CPU raycast and the height field passes against a brute-force CPU march.
+
+## M2.5 task P
+
+- The uploader keeps its own backlog of changed chunks (merged per chunk, nearest the window centre first); `WorldUploader::backlog_len()`. Chunks of columns entering on a scroll join it instead of being prepared inline.
+- Tried and rejected: a per-tile start-distance prepass for primary rays (no gain: the cost is rays that hit nearby voxel terrain), early-out of the placeholder march above the plan maximum, parallel chunk preparation in the uploader (starves behind generator threads).
