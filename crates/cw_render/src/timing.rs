@@ -4,8 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Query slots written per frame: begin/end of the primary, lighting and present passes.
-pub const QUERY_COUNT: u32 = 6;
+/// Query slots written per frame: begin/end of the primary, shadow, lighting and TAA (resolve +
+/// present) passes.
+pub const QUERY_COUNT: u32 = 8;
 const RING: usize = 4;
 const IDLE: u8 = 0;
 const RECORDED: u8 = 1;
@@ -19,10 +20,12 @@ pub struct GpuTimings {
     pub total_ms: f32,
     /// Primary ray pass.
     pub primary_ms: f32,
+    /// Sun shadow pass.
+    pub shadow_ms: f32,
     /// Lighting pass.
     pub lighting_ms: f32,
-    /// Present pass.
-    pub present_ms: f32,
+    /// Temporal resolve and present pass (TAA / upscale, writes the swapchain).
+    pub taa_ms: f32,
 }
 
 struct Slot {
@@ -119,10 +122,13 @@ impl GpuTimer {
                 let ms =
                     |a: usize, b: usize| ts[b].saturating_sub(ts[a]) as f32 * self.period_ns * 1e-6;
                 let timings = GpuTimings {
-                    total_ms: ms(0, 5),
+                    total_ms: ms(0, 7),
                     primary_ms: ms(0, 1),
-                    lighting_ms: ms(2, 3),
-                    present_ms: ms(4, 5),
+                    shadow_ms: ms(2, 3),
+                    lighting_ms: ms(4, 5),
+                    // Render-pass timestamps are not reliable on Metal (the begin stamp can precede
+                    // earlier compute passes), so the resolve + present pass is the remainder.
+                    taa_ms: (ms(0, 7) - ms(0, 1) - ms(2, 3) - ms(4, 5)).max(0.0),
                 };
                 self.latest = Some(timings);
                 self.fresh.push(timings);

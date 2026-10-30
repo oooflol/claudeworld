@@ -51,8 +51,12 @@ pub struct BenchStats {
     pub gpu_ms: Vec<f64>,
     /// GPU time of the primary-ray pass in ms.
     pub primary_ms: Vec<f64>,
+    /// GPU time of the sun shadow pass in ms.
+    pub shadow_ms: Vec<f64>,
     /// GPU time of the lighting pass in ms.
     pub lighting_ms: Vec<f64>,
+    /// GPU time of the temporal resolve pass in ms.
+    pub taa_ms: Vec<f64>,
 }
 
 /// Average and 95th percentile.

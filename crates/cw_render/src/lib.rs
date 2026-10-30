@@ -10,6 +10,6 @@ pub mod uniforms;
 pub mod uploader;
 
 pub use error::RenderError;
-pub use renderer::{CameraView, GBufferReadback, RenderSettings, Renderer, ViewMode};
+pub use renderer::{CameraView, GBufferReadback, RenderSettings, Renderer, ViewMode, taa_jitter};
 pub use timing::GpuTimings;
 pub use uploader::{SyncStats, UploadReport, WorldUploader};

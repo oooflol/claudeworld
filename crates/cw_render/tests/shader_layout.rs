@@ -38,7 +38,8 @@ fn struct_layout(module: &Module, name: &str) -> (u32, Vec<(String, u32)>) {
 fn shaders_validate() {
     parse("primary", &shaders::primary());
     parse("lighting", &shaders::lighting());
-    parse("present", shaders::PRESENT);
+    parse("taa", &shaders::taa());
+    parse("shadow", &shaders::shadow());
 }
 
 #[test]
@@ -55,6 +56,11 @@ fn frame_uniform_matches_shader() {
         ("chunk_dims", offset_of!(FrameUniform, chunk_dims)),
         ("screen", offset_of!(FrameUniform, screen)),
         ("params", offset_of!(FrameUniform, params)),
+        ("lod", offset_of!(FrameUniform, lod)),
+        ("jitter", offset_of!(FrameUniform, jitter)),
+        ("prev_view_proj", offset_of!(FrameUniform, prev_view_proj)),
+        ("prev_camera_pos", offset_of!(FrameUniform, prev_camera_pos)),
+        ("out_screen", offset_of!(FrameUniform, out_screen)),
     ];
     assert_eq!(members.len(), expected.len());
     for ((name, offset), (want_name, want_offset)) in members.iter().zip(expected) {
@@ -75,7 +81,7 @@ fn material_struct_matches_shader() {
 #[test]
 fn slot_constants_are_generated_from_rust() {
     let header = shaders::header();
-    assert!(header.contains("const SLOT_WORDS: u32 = 272u;"));
+    assert!(header.contains("const SLOT_WORDS: u32 = 89u;"));
     assert!(header.contains("const SOLID_FLAG: u32 = 0x80000000u;"));
     assert!(header.contains("const MATERIAL_MASK: u32 = 0xfffu;"));
 }

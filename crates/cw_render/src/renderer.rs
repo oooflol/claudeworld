@@ -17,8 +17,21 @@ const TARGET_FORMAT_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const TARGET_FORMAT_VOXEL: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Sint;
 const TARGET_FORMAT_STEPS: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 const TARGET_FORMAT_COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Bytes per internal pixel over all targets (4 + 16 + 4 + 8).
-const TARGET_BYTES_PER_PIXEL: u64 = 32;
+/// Sun visibility texture: x visibility, y depth, z normal code (all exact enough in f16).
+const TARGET_FORMAT_SHADOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// TAA history: rgb tonemapped colour, a = hit distance in metres.
+const TARGET_FORMAT_HISTORY: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Length of the Halton jitter sequence in frames.
+const TAA_JITTER_PERIOD: u32 = 16;
+/// Camera movement per frame (metres) beyond which the history is discarded (teleport).
+const CAMERA_CUT_DISTANCE_M: f64 = 25.0;
+/// Cosine of the view-direction change per frame beyond which the history is discarded.
+const CAMERA_CUT_COS_ANGLE: f32 = 0.5;
+/// Bytes per internal pixel over all internal targets (depth 4, voxel 16, steps 4, shadow 8,
+/// colour 8).
+const TARGET_BYTES_PER_INTERNAL_PIXEL: u64 = 40;
+/// Bytes per output pixel (two history textures of 8 bytes).
+const TARGET_BYTES_PER_OUTPUT_PIXEL: u64 = 16;
 
 /// What the lighting pass shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +116,18 @@ pub struct RenderSettings {
     pub ao_strength: f32,
     /// Sky ambient light multiplier.
     pub ambient: f32,
+    /// Distance beyond which mixed bricks render as one 0.8 m voxel (metres).
+    pub lod_distance_m: f32,
+    /// Width of the dithered LOD transition band (metres).
+    pub lod_fade_m: f32,
+    /// Distance beyond which shadow rays use coarse bricks (metres).
+    pub shadow_lod_distance_m: f32,
+    /// Temporal anti-aliasing / upscaling (sub-pixel jitter plus history resolve).
+    pub taa: bool,
+    /// Fraction of the history kept per frame when it is valid (0 to 0.98).
+    pub taa_history_weight: f32,
+    /// Trace sun shadows at half the internal resolution (depth-aware upsample).
+    pub shadow_half_res: bool,
 }
 
 impl Default for RenderSettings {
@@ -114,10 +139,16 @@ impl Default for RenderSettings {
             sun_elevation_deg: 38.0,
             sun_intensity: 3.2,
             fov_y_deg: 70.0,
-            exposure: 1.0,
+            exposure: 1.6,
             fog_density_per_m: 1.0 / 700.0,
             ao_strength: 0.85,
             ambient: 0.9,
+            lod_distance_m: 96.0,
+            lod_fade_m: 24.0,
+            shadow_lod_distance_m: 48.0,
+            taa: true,
+            taa_history_weight: 0.9,
+            shadow_half_res: true,
         }
     }
 }
@@ -142,16 +173,42 @@ pub struct CameraView {
     pub forward: Vec3,
 }
 
+struct Layouts {
+    primary: wgpu::BindGroupLayout,
+    shadow: wgpu::BindGroupLayout,
+    lighting: wgpu::BindGroupLayout,
+    taa: wgpu::BindGroupLayout,
+}
+
 struct Targets {
+    /// Internal (ray) resolution.
     width: u32,
     height: u32,
+    /// Output (history / swapchain) resolution.
+    out_width: u32,
+    out_height: u32,
     depth: wgpu::Texture,
     voxel: wgpu::Texture,
     steps: wgpu::Texture,
-    color: wgpu::Texture,
+    _shadow: wgpu::Texture,
+    _color: wgpu::Texture,
+    history: [wgpu::Texture; 2],
+    history_views: [wgpu::TextureView; 2],
     primary_bind: wgpu::BindGroup,
+    shadow_bind: wgpu::BindGroup,
     lighting_bind: wgpu::BindGroup,
-    present_bind: wgpu::BindGroup,
+    /// `taa_bind[i]` reads `history[i]`; the pass renders into `history[1 - i]`.
+    taa_bind: [wgpu::BindGroup; 2],
+}
+
+/// Camera state of the previous frame, used for temporal reprojection.
+#[derive(Clone, Copy)]
+struct PrevFrame {
+    position_m: DVec3,
+    forward: Vec3,
+    /// Camera-relative position in voxels to clip space (see `FrameUniform::prev_view_proj`).
+    view_proj: Mat4,
+    camera_vox: [f32; 3],
 }
 
 /// Brick-map ray marcher.
@@ -159,16 +216,20 @@ pub struct Renderer {
     uploader: WorldUploader,
     frame_buffer: wgpu::Buffer,
     scene_bind: wgpu::BindGroup,
-    primary_bgl: wgpu::BindGroupLayout,
-    lighting_bgl: wgpu::BindGroupLayout,
-    present_bgl: wgpu::BindGroupLayout,
+    layouts: Layouts,
     primary_pipeline: wgpu::ComputePipeline,
+    shadow_pipeline: wgpu::ComputePipeline,
     lighting_pipeline: wgpu::ComputePipeline,
-    present_pipeline: wgpu::RenderPipeline,
+    taa_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     targets: Targets,
     timer: Option<GpuTimer>,
     frame_index: u32,
+    /// Which history texture holds the latest resolved frame.
+    history_index: usize,
+    /// Whether the history holds a usable previous frame.
+    history_valid: bool,
+    prev: Option<PrevFrame>,
 }
 
 fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -239,9 +300,29 @@ fn create_target(
     })
 }
 
+/// Halton sequence value of `index` (1-based) in `base`.
+fn halton(mut index: u32, base: u32) -> f32 {
+    let (mut f, mut r) = (1.0f32, 0.0f32);
+    while index > 0 {
+        f /= base as f32;
+        r += f * (index % base) as f32;
+        index /= base;
+    }
+    r
+}
+
+/// Sub-pixel jitter in internal pixels, each component in `(-0.5, 0.5)`: Halton(2, 3) with a
+/// period of 16 frames.
+pub fn taa_jitter(frame_index: u32) -> [f32; 2] {
+    let i = frame_index % TAA_JITTER_PERIOD + 1;
+    [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
+}
+
 impl Renderer {
-    /// Uploads `world` and builds all pipelines. `width`/`height` are the internal render size
-    /// in pixels; `surface_format` is the swapchain format the present pass writes to.
+    /// Uploads `world` and builds all pipelines. `internal_size` is the ray-tracing resolution
+    /// in pixels; the output (history) resolution starts equal to it, see
+    /// [`Renderer::set_output_size`]. `surface_format` is the swapchain format the present pass
+    /// writes to.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -264,7 +345,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
+                    visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -277,6 +358,7 @@ impl Renderer {
                 storage_buffer_entry(3, true),
                 storage_buffer_entry(4, true),
                 storage_buffer_entry(5, true),
+                storage_buffer_entry(6, true),
             ],
         });
         let scene_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -307,47 +389,65 @@ impl Renderer {
                     binding: 5,
                     resource: uploader.region_buffer().as_entire_binding(),
                 },
-            ],
-        });
-
-        let primary_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("primary bgl"),
-            entries: &[
-                storage_texture_entry(0, TARGET_FORMAT_DEPTH),
-                storage_texture_entry(1, TARGET_FORMAT_VOXEL),
-                storage_texture_entry(2, TARGET_FORMAT_STEPS),
-            ],
-        });
-        let compute = wgpu::ShaderStages::COMPUTE;
-        let lighting_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lighting bgl"),
-            entries: &[
-                sampled_texture_entry(
-                    0,
-                    compute,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                ),
-                sampled_texture_entry(1, compute, wgpu::TextureSampleType::Sint),
-                sampled_texture_entry(2, compute, wgpu::TextureSampleType::Uint),
-                storage_texture_entry(3, TARGET_FORMAT_COLOR),
-            ],
-        });
-        let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("present bgl"),
-            entries: &[
-                sampled_texture_entry(
-                    0,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                ),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: uploader.dense_pool_buffer().as_entire_binding(),
                 },
             ],
         });
+
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let nonfilterable = wgpu::TextureSampleType::Float { filterable: false };
+        let layouts = Layouts {
+            primary: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("primary bgl"),
+                entries: &[
+                    storage_texture_entry(0, TARGET_FORMAT_DEPTH),
+                    storage_texture_entry(1, TARGET_FORMAT_VOXEL),
+                    storage_texture_entry(2, TARGET_FORMAT_STEPS),
+                ],
+            }),
+            shadow: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("shadow bgl"),
+                entries: &[
+                    sampled_texture_entry(0, compute, nonfilterable),
+                    sampled_texture_entry(1, compute, wgpu::TextureSampleType::Sint),
+                    storage_texture_entry(2, TARGET_FORMAT_SHADOW),
+                ],
+            }),
+            lighting: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("lighting bgl"),
+                entries: &[
+                    sampled_texture_entry(0, compute, nonfilterable),
+                    sampled_texture_entry(1, compute, wgpu::TextureSampleType::Sint),
+                    sampled_texture_entry(2, compute, wgpu::TextureSampleType::Uint),
+                    storage_texture_entry(3, TARGET_FORMAT_COLOR),
+                    sampled_texture_entry(4, compute, nonfilterable),
+                ],
+            }),
+            taa: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("taa bgl"),
+                entries: &[
+                    sampled_texture_entry(
+                        0,
+                        fragment,
+                        wgpu::TextureSampleType::Float { filterable: true },
+                    ),
+                    sampled_texture_entry(
+                        1,
+                        fragment,
+                        wgpu::TextureSampleType::Float { filterable: true },
+                    ),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: fragment,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            }),
+        };
 
         let make_compute = |label: &str, source: String, group1: &wgpu::BindGroupLayout| {
             // SAFETY: the voxel shaders only index with values derived from the uploaded grid
@@ -378,23 +478,24 @@ impl Renderer {
                 cache: None,
             })
         };
-        let primary_pipeline = make_compute("primary rays", shaders::primary(), &primary_bgl);
-        let lighting_pipeline = make_compute("lighting", shaders::lighting(), &lighting_bgl);
+        let primary_pipeline = make_compute("primary rays", shaders::primary(), &layouts.primary);
+        let shadow_pipeline = make_compute("sun shadows", shaders::shadow(), &layouts.shadow);
+        let lighting_pipeline = make_compute("lighting", shaders::lighting(), &layouts.lighting);
 
-        let present_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("present"),
-            source: wgpu::ShaderSource::Wgsl(shaders::PRESENT.into()),
+        let taa_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("taa resolve"),
+            source: wgpu::ShaderSource::Wgsl(shaders::taa().into()),
         });
-        let present_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("present"),
-            bind_group_layouts: &[Some(&present_bgl)],
+        let taa_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("taa resolve"),
+            bind_group_layouts: &[Some(&scene_bgl), Some(&layouts.taa)],
             immediate_size: 0,
         });
-        let present_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("present"),
-            layout: Some(&present_layout),
+        let taa_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("taa resolve"),
+            layout: Some(&taa_layout),
             vertex: wgpu::VertexState {
-                module: &present_module,
+                module: &taa_module,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 buffers: &[],
@@ -403,20 +504,27 @@ impl Renderer {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &present_module,
+                module: &taa_module,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: TARGET_FORMAT_HISTORY,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
             }),
             multiview_mask: None,
             cache: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("present sampler"),
+            label: Some("linear clamp sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
@@ -430,93 +538,123 @@ impl Renderer {
             .then(|| GpuTimer::new(device, queue));
         tracing::info!(gpu_timing = timer.is_some(), "renderer ready");
 
-        let targets = Self::create_targets(
-            device,
-            &primary_bgl,
-            &lighting_bgl,
-            &present_bgl,
-            &sampler,
-            internal_size,
-        );
+        let targets =
+            Self::create_targets(device, &layouts, &sampler, internal_size, internal_size);
         Ok(Self {
             uploader,
             frame_buffer,
             scene_bind,
-            primary_bgl,
-            lighting_bgl,
-            present_bgl,
+            layouts,
             primary_pipeline,
+            shadow_pipeline,
             lighting_pipeline,
-            present_pipeline,
+            taa_pipeline,
             sampler,
             targets,
             timer,
             frame_index: 0,
+            history_index: 0,
+            history_valid: false,
+            prev: None,
         })
     }
 
     fn create_targets(
         device: &wgpu::Device,
-        primary_bgl: &wgpu::BindGroupLayout,
-        lighting_bgl: &wgpu::BindGroupLayout,
-        present_bgl: &wgpu::BindGroupLayout,
+        layouts: &Layouts,
         sampler: &wgpu::Sampler,
         (width, height): (u32, u32),
+        (out_width, out_height): (u32, u32),
     ) -> Targets {
         let (width, height) = (width.max(1), height.max(1));
+        let (out_width, out_height) = (out_width.max(1), out_height.max(1));
         let depth_tex = create_target(device, "gb depth", width, height, TARGET_FORMAT_DEPTH);
         let voxel_tex = create_target(device, "gb voxel", width, height, TARGET_FORMAT_VOXEL);
         let steps_tex = create_target(device, "gb steps", width, height, TARGET_FORMAT_STEPS);
+        let shadow_tex = create_target(device, "sun shadow", width, height, TARGET_FORMAT_SHADOW);
         let color_tex = create_target(device, "lit color", width, height, TARGET_FORMAT_COLOR);
+        let history_target = |label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: out_width,
+                    height: out_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: TARGET_FORMAT_HISTORY,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let history_tex = [history_target("history 0"), history_target("history 1")];
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let (depth, voxel, steps, color) = (
+        let (depth, voxel, steps, shadow, color) = (
             view(&depth_tex),
             view(&voxel_tex),
             view(&steps_tex),
+            view(&shadow_tex),
             view(&color_tex),
         );
+        let history = [view(&history_tex[0]), view(&history_tex[1])];
         fn entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
                 binding,
                 resource: wgpu::BindingResource::TextureView(view),
             }
         }
+        let sampler_entry = |binding: u32| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::Sampler(sampler),
+        };
         let primary_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("primary targets"),
-            layout: primary_bgl,
+            layout: &layouts.primary,
             entries: &[entry(0, &depth), entry(1, &voxel), entry(2, &steps)],
+        });
+        let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow targets"),
+            layout: &layouts.shadow,
+            entries: &[entry(0, &depth), entry(1, &voxel), entry(2, &shadow)],
         });
         let lighting_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lighting targets"),
-            layout: lighting_bgl,
+            layout: &layouts.lighting,
             entries: &[
                 entry(0, &depth),
                 entry(1, &voxel),
                 entry(2, &steps),
                 entry(3, &color),
+                entry(4, &shadow),
             ],
         });
-        let present_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present source"),
-            layout: present_bgl,
-            entries: &[
-                entry(0, &color),
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
+        let taa_bind = [0usize, 1].map(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("taa targets"),
+                layout: &layouts.taa,
+                entries: &[entry(0, &color), entry(1, &history[i]), sampler_entry(2)],
+            })
         });
         Targets {
             width,
             height,
+            out_width,
+            out_height,
             depth: depth_tex,
             voxel: voxel_tex,
             steps: steps_tex,
-            color: color_tex,
+            _shadow: shadow_tex,
+            _color: color_tex,
+            history: history_tex,
+            history_views: history,
             primary_bind,
+            shadow_bind,
             lighting_bind,
-            present_bind,
+            taa_bind,
         }
     }
 
@@ -529,25 +667,47 @@ impl Renderer {
         )
     }
 
-    /// Recreates the internal targets if the size changed.
+    /// Recreates the targets if the internal (ray) size changed. Resets the temporal history.
     pub fn resize(&mut self, device: &wgpu::Device, internal_size: (u32, u32)) {
         let size = (internal_size.0.max(1), internal_size.1.max(1));
         if size == (self.targets.width, self.targets.height) {
             return;
         }
-        self.targets = Self::create_targets(
-            device,
-            &self.primary_bgl,
-            &self.lighting_bgl,
-            &self.present_bgl,
-            &self.sampler,
-            size,
-        );
+        let output = (self.targets.out_width, self.targets.out_height);
+        self.rebuild_targets(device, size, output);
+    }
+
+    /// Sets the output resolution (the swapchain size): the TAA history and the present source
+    /// have this size. Defaults to the internal size. Resets the temporal history on change.
+    pub fn set_output_size(&mut self, device: &wgpu::Device, output_size: (u32, u32)) {
+        let size = (output_size.0.max(1), output_size.1.max(1));
+        if size == (self.targets.out_width, self.targets.out_height) {
+            return;
+        }
+        let internal = (self.targets.width, self.targets.height);
+        self.rebuild_targets(device, internal, size);
+    }
+
+    fn rebuild_targets(&mut self, device: &wgpu::Device, internal: (u32, u32), output: (u32, u32)) {
+        self.targets = Self::create_targets(device, &self.layouts, &self.sampler, internal, output);
+        self.history_valid = false;
+        self.history_index = 0;
+    }
+
+    /// Discards the temporal history (call after a teleport; large camera jumps and
+    /// resolution changes are detected automatically).
+    pub fn reset_history(&mut self) {
+        self.history_valid = false;
     }
 
     /// Current internal render size.
     pub fn internal_dimensions(&self) -> (u32, u32) {
         (self.targets.width, self.targets.height)
+    }
+
+    /// Current output (history) size.
+    pub fn output_dimensions(&self) -> (u32, u32) {
+        (self.targets.out_width, self.targets.out_height)
     }
 
     /// Uploads bricks the world changed since the last call.
@@ -562,10 +722,11 @@ impl Renderer {
 
     /// Total GPU memory held by the renderer in bytes (voxel buffers plus targets).
     pub fn gpu_bytes(&self) -> u64 {
+        let internal = u64::from(self.targets.width) * u64::from(self.targets.height);
+        let output = u64::from(self.targets.out_width) * u64::from(self.targets.out_height);
         self.uploader.gpu_bytes()
-            + u64::from(self.targets.width)
-                * u64::from(self.targets.height)
-                * TARGET_BYTES_PER_PIXEL
+            + internal * TARGET_BYTES_PER_INTERNAL_PIXEL
+            + output * TARGET_BYTES_PER_OUTPUT_PIXEL
     }
 
     /// Whether GPU timestamp queries are active.
@@ -586,28 +747,73 @@ impl Renderer {
             .unwrap_or_default()
     }
 
-    /// Builds the per-frame uniform block.
-    pub fn frame_uniform(&self, camera: &CameraView, settings: &RenderSettings) -> FrameUniform {
-        let layout = self.uploader.layout();
-        let (w, h) = (self.targets.width, self.targets.height);
-        let aspect = w as f32 / h as f32;
-        // Inverse of a translation-free view-projection, written out directly: NDC (x, y, 1)
-        // maps to forward + right * x * tan(fov/2) * aspect + up * y * tan(fov/2).
+    /// Camera basis for the projection: `(forward, right, up, tan(fov/2), aspect)`.
+    fn camera_basis(
+        &self,
+        camera: &CameraView,
+        settings: &RenderSettings,
+    ) -> (Vec3, Vec3, Vec3, f32, f32) {
+        let aspect = self.targets.width as f32 / self.targets.height as f32;
         let forward = camera.forward.normalize_or(Vec3::NEG_Z);
         let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
         let up = right.cross(forward);
         let tan_y = (settings.fov_y_deg.to_radians() * 0.5).tan();
+        (forward, right, up, tan_y, aspect)
+    }
+
+    /// Camera position in voxels relative to the volume origin, computed in f64.
+    fn camera_voxels(&self, camera: &CameraView) -> DVec3 {
+        let layout = self.uploader.layout();
+        let origin_vox = layout.origin_brick.as_dvec3() * f64::from(BRICK_SIZE);
+        camera.position_m / f64::from(VOXEL_SIZE_M) - origin_vox
+    }
+
+    /// Whether the temporal history can be reused for `camera` (false after a camera cut).
+    fn history_usable(&self, camera: &CameraView, settings: &RenderSettings) -> bool {
+        let Some(prev) = self.prev else {
+            return false;
+        };
+        settings.taa
+            && self.history_valid
+            && (camera.position_m - prev.position_m).length() < CAMERA_CUT_DISTANCE_M
+            && camera.forward.dot(prev.forward) > CAMERA_CUT_COS_ANGLE
+    }
+
+    /// Builds the per-frame uniform block.
+    pub fn frame_uniform(&self, camera: &CameraView, settings: &RenderSettings) -> FrameUniform {
+        let layout = self.uploader.layout();
+        let (w, h) = (self.targets.width, self.targets.height);
+        // Inverse of a translation-free view-projection, written out directly: NDC (x, y, 1)
+        // maps to forward + right * x * tan(fov/2) * aspect + up * y * tan(fov/2).
+        let (forward, right, up, tan_y, aspect) = self.camera_basis(camera, settings);
         let inv = Mat4::from_cols(
             (right * (tan_y * aspect)).extend(0.0),
             (up * tan_y).extend(0.0),
             forward.extend(0.0),
             Vec4::W,
         );
-        // Camera in voxels relative to the volume origin, computed in f64.
-        let origin_vox = layout.origin_brick.as_dvec3() * f64::from(BRICK_SIZE);
-        let cam_vox = camera.position_m / f64::from(VOXEL_SIZE_M) - origin_vox;
+        let cam_vox = self.camera_voxels(camera);
         let sun = settings.sun_direction();
         let o = layout.origin_brick;
+        let (jitter, history_weight) = if settings.taa {
+            (
+                taa_jitter(self.frame_index),
+                if self.history_usable(camera, settings) {
+                    settings.taa_history_weight.clamp(0.0, 0.98)
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            ([0.0; 2], 0.0)
+        };
+        let (prev_view_proj, prev_cam) = match self.prev {
+            Some(p) => (p.view_proj, p.camera_vox),
+            None => (
+                Mat4::IDENTITY,
+                [cam_vox.x as f32, cam_vox.y as f32, cam_vox.z as f32],
+            ),
+        };
         FrameUniform {
             inv_view_proj: inv.to_cols_array_2d(),
             camera_pos: [cam_vox.x as f32, cam_vox.y as f32, cam_vox.z as f32, 0.0],
@@ -632,11 +838,27 @@ impl Renderer {
                 settings.ao_strength,
                 settings.ambient,
             ],
+            lod: [
+                settings.lod_distance_m / VOXEL_SIZE_M,
+                settings.lod_fade_m / VOXEL_SIZE_M,
+                settings.shadow_lod_distance_m / VOXEL_SIZE_M,
+                settings.lod_fade_m / VOXEL_SIZE_M,
+            ],
+            jitter: [jitter[0], jitter[1], history_weight, 0.0],
+            prev_view_proj: prev_view_proj.to_cols_array_2d(),
+            prev_camera_pos: [prev_cam[0], prev_cam[1], prev_cam[2], 0.0],
+            out_screen: [
+                self.targets.out_width,
+                self.targets.out_height,
+                u32::from(settings.shadow_half_res),
+                0,
+            ],
         }
     }
 
-    /// Records the primary, lighting and present passes into `encoder`, rendering to `target`
-    /// (the swapchain view, cleared and fully overwritten).
+    /// Records the primary, shadow, lighting, TAA and present passes into `encoder`, rendering
+    /// to `target` (the swapchain view, cleared and fully overwritten). The swapchain should have
+    /// the size given to [`Renderer::set_output_size`].
     pub fn render(
         &mut self,
         queue: &wgpu::Queue,
@@ -647,11 +869,14 @@ impl Renderer {
     ) {
         let uniform = self.frame_uniform(camera, settings);
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
-        self.frame_index = self.frame_index.wrapping_add(1);
 
-        let groups = (
-            self.targets.width.div_ceil(WORKGROUP_X),
-            self.targets.height.div_ceil(WORKGROUP_Y),
+        let (w, h) = (self.targets.width, self.targets.height);
+        let shift = u32::from(settings.shadow_half_res);
+        let shadow_dims = (w.div_ceil(1 << shift), h.div_ceil(1 << shift));
+        let groups = (w.div_ceil(WORKGROUP_X), h.div_ceil(WORKGROUP_Y));
+        let shadow_groups = (
+            shadow_dims.0.div_ceil(WORKGROUP_X),
+            shadow_dims.1.div_ceil(WORKGROUP_Y),
         );
         let ts = |begin: u32, end: u32| {
             self.timer
@@ -674,46 +899,90 @@ impl Renderer {
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("lighting"),
+                label: Some("sun shadows"),
                 timestamp_writes: ts(2, 3),
+            });
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_bind_group(0, &self.scene_bind, &[]);
+            pass.set_bind_group(1, &self.targets.shadow_bind, &[]);
+            pass.dispatch_workgroups(shadow_groups.0, shadow_groups.1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lighting"),
+                timestamp_writes: ts(4, 5),
             });
             pass.set_pipeline(&self.lighting_pipeline);
             pass.set_bind_group(0, &self.scene_bind, &[]);
             pass.set_bind_group(1, &self.targets.lighting_bind, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
+        let read = self.history_index;
         {
+            // Resolve into the other history texture and write the swapchain in the same pass.
             let timestamp_writes = self
                 .timer
                 .as_ref()
                 .map(|t| wgpu::RenderPassTimestampWrites {
                     query_set: &t.query_set,
-                    beginning_of_pass_write_index: Some(4),
-                    end_of_pass_write_index: Some(5),
+                    beginning_of_pass_write_index: Some(6),
+                    end_of_pass_write_index: Some(7),
                 });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("present"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
+            fn attachment(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Store,
                     },
-                })],
+                })
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("taa resolve + present"),
+                color_attachments: &[
+                    attachment(&self.targets.history_views[1 - read]),
+                    attachment(target),
+                ],
                 depth_stencil_attachment: None,
                 timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.present_pipeline);
-            pass.set_bind_group(0, &self.targets.present_bind, &[]);
+            pass.set_pipeline(&self.taa_pipeline);
+            pass.set_bind_group(0, &self.scene_bind, &[]);
+            pass.set_bind_group(1, &self.targets.taa_bind[read], &[]);
             pass.draw(0..3, 0..1);
         }
+        self.history_index = 1 - read;
         if let Some(timer) = self.timer.as_mut() {
             timer.record(encoder);
         }
+
+        // Remember this frame's camera for the next frame's reprojection.
+        let (forward, right, up, tan_y, aspect) = self.camera_basis(camera, settings);
+        let rows = [
+            (right / (tan_y * aspect)).extend(0.0),
+            (up / tan_y).extend(0.0),
+            Vec4::ZERO,
+            forward.extend(0.0),
+        ];
+        let view_proj = Mat4::from_cols(
+            Vec4::new(rows[0].x, rows[1].x, rows[2].x, rows[3].x),
+            Vec4::new(rows[0].y, rows[1].y, rows[2].y, rows[3].y),
+            Vec4::new(rows[0].z, rows[1].z, rows[2].z, rows[3].z),
+            Vec4::W,
+        );
+        let cam_vox = self.camera_voxels(camera);
+        self.prev = Some(PrevFrame {
+            position_m: camera.position_m,
+            forward: camera.forward,
+            view_proj,
+            camera_vox: [cam_vox.x as f32, cam_vox.y as f32, cam_vox.z as f32],
+        });
+        self.history_valid = settings.taa;
+        self.frame_index = self.frame_index.wrapping_add(1);
     }
 
     /// Call after `queue.submit`: collects finished GPU timings.
@@ -723,15 +992,16 @@ impl Renderer {
         }
     }
 
-    /// Copies a target texture back to the CPU (tightly packed rows), blocking until done.
+    /// Copies a texture of `width` x `height` back to the CPU (tightly packed rows), blocking
+    /// until done.
     fn read_texture(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
+        (w, h): (u32, u32),
         bytes_per_pixel: u32,
     ) -> Vec<u8> {
-        let (w, h) = (self.targets.width, self.targets.height);
         let unpadded = w * bytes_per_pixel;
         let padded = unpadded.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -773,9 +1043,10 @@ impl Renderer {
     /// Copies the primary-ray G-buffer back to the CPU, blocking until done. For tests and
     /// tooling only. Row `y = 0` is the top of the image.
     pub fn read_gbuffer(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> GBufferReadback {
-        let depth_bytes = self.read_texture(device, queue, &self.targets.depth, 4);
-        let voxel_bytes = self.read_texture(device, queue, &self.targets.voxel, 16);
-        let steps_bytes = self.read_texture(device, queue, &self.targets.steps, 4);
+        let size = (self.targets.width, self.targets.height);
+        let depth_bytes = self.read_texture(device, queue, &self.targets.depth, size, 4);
+        let voxel_bytes = self.read_texture(device, queue, &self.targets.voxel, size, 16);
+        let steps_bytes = self.read_texture(device, queue, &self.targets.steps, size, 4);
         GBufferReadback {
             width: self.targets.width,
             height: self.targets.height,
@@ -785,7 +1056,7 @@ impl Renderer {
         }
     }
 
-    /// Copies the last lit image (internal resolution, before upscaling) back as tightly packed
+    /// Copies the last resolved image (output resolution, after TAA) back as tightly packed
     /// RGBA8 with sRGB encoding, exactly what the swapchain would show. Blocking; for
     /// screenshots and tests. Returns `(width, height, pixels)`.
     pub fn read_lit_image_srgb8(
@@ -793,7 +1064,14 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> (u32, u32, Vec<u8>) {
-        let raw = self.read_texture(device, queue, &self.targets.color, 8);
+        let size = (self.targets.out_width, self.targets.out_height);
+        let raw = self.read_texture(
+            device,
+            queue,
+            &self.targets.history[self.history_index],
+            size,
+            8,
+        );
         let halves: &[u16] = bytemuck::cast_slice(&raw);
         let encode = |linear: f32| -> u8 {
             let c = linear.clamp(0.0, 1.0);
@@ -811,7 +1089,7 @@ impl Renderer {
             rgba.push(encode(f16_to_f32(px[2])));
             rgba.push(255);
         }
-        (self.targets.width, self.targets.height, rgba)
+        (size.0, size.1, rgba)
     }
 }
 

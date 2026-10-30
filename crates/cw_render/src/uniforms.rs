@@ -24,6 +24,16 @@ pub struct FrameUniform {
     pub screen: [u32; 4],
     /// x: exposure. y: fog density per voxel. z: AO strength. w: sky ambient strength.
     pub params: [f32; 4],
+    /// x: primary-ray LOD start in voxels. y: LOD fade width. z, w: the same for shadow rays.
+    pub lod: [f32; 4],
+    /// xy: sub-pixel jitter of the primary rays in internal pixels. z: TAA history weight.
+    pub jitter: [f32; 4],
+    /// Previous frame: camera-relative position in voxels to clip space.
+    pub prev_view_proj: [[f32; 4]; 4],
+    /// xyz: previous camera position in voxels relative to the volume origin.
+    pub prev_camera_pos: [f32; 4],
+    /// xy: output (history) size in pixels.
+    pub out_screen: [u32; 4],
 }
 
 /// One entry of the material table (`struct MaterialGpu` in `common.wgsl`).
@@ -40,7 +50,10 @@ mod tests {
 
     #[test]
     fn sizes_and_offsets() {
-        assert_eq!(std::mem::size_of::<FrameUniform>(), 176);
+        assert_eq!(
+            std::mem::size_of::<FrameUniform>(),
+            176 + 16 + 16 + 64 + 16 + 16
+        );
         assert_eq!(std::mem::size_of::<MaterialGpu>(), 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, camera_pos), 64);
         assert_eq!(std::mem::offset_of!(FrameUniform, params), 160);

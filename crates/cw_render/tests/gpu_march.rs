@@ -56,8 +56,8 @@ fn gpu_primary_rays_match_cpu_raycast() {
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("target"),
         size: wgpu::Extent3d {
-            width: 64,
-            height: 64,
+            width: size.0,
+            height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -68,7 +68,12 @@ fn gpu_primary_rays_match_cpu_raycast() {
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let settings = RenderSettings::default();
+    // LOD 0 everywhere: the CPU raycast is the exact reference.
+    let settings = RenderSettings {
+        lod_distance_m: 1.0e9,
+        taa: false,
+        ..RenderSettings::default()
+    };
 
     // (position m, yaw deg, pitch deg): from above, grazing along the ground, inside the
     // volume looking at a cliff, and from outside the volume looking in.
@@ -174,8 +179,8 @@ fn step_statistics() {
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("target"),
         size: wgpu::Extent3d {
-            width: 64,
-            height: 64,
+            width: size.0,
+            height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,

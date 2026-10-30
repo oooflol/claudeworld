@@ -6,6 +6,7 @@
 @group(1) @binding(1) var gb_voxel: texture_2d<i32>;
 @group(1) @binding(2) var gb_steps: texture_2d<u32>;
 @group(1) @binding(3) var out_color: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(4) var shadow_tex: texture_2d<f32>;
 
 const VIEW_LIT: u32 = 0u;
 const VIEW_ALBEDO: u32 = 1u;
@@ -16,17 +17,29 @@ const VIEW_STEPS: u32 = 4u;
 const SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.93, 0.80);
 const SKY_HORIZON: vec3<f32> = vec3<f32>(0.62, 0.76, 0.93);
 const SKY_ZENITH: vec3<f32> = vec3<f32>(0.10, 0.26, 0.64);
-const AMBIENT_SKY: vec3<f32> = vec3<f32>(0.30, 0.43, 0.65);
-const AMBIENT_GROUND: vec3<f32> = vec3<f32>(0.22, 0.19, 0.16);
+// Irradiance (as radiance of a white Lambertian surface) from the whole sky onto an upward
+// facing surface: the cosine-weighted mean of the sky gradient above. A surface facing sideways
+// sees half of it; the other half of its hemisphere sees the ground.
+const SKY_IRRADIANCE_UP: vec3<f32> = vec3<f32>(0.45, 0.60, 0.85);
+// Mean albedo of the terrain seen as a bounce light source below the horizon.
+const GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.22, 0.19, 0.15);
 const SHADOW_BIAS_VOXELS: f32 = 0.02;
 const SHADOW_MAX_VOXELS: f32 = 3000.0;
+const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
+const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
 const JITTER: f32 = 0.06;
+const AO_MAX_VOXELS: f32 = 600.0;
+
+// The sky dome is displayed at this fraction of its radiance. The default exposure is raised so
+// that dim terrain albedo and ambient-only faces clear the toe of the tone curve; this keeps the
+// visible sky from washing out. (Ambient light uses SKY_IRRADIANCE_UP, unscaled.)
+const SKY_DISPLAY_SCALE: f32 = 0.62;
 
 fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
     var col = mix(SKY_HORIZON, SKY_ZENITH, pow(up, 0.5));
     col = mix(col, SKY_HORIZON * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
-    return col;
+    return col * SKY_DISPLAY_SCALE;
 }
 
 fn sky(dir: vec3<f32>) -> vec3<f32> {
@@ -47,14 +60,6 @@ fn aces(x: vec3<f32>) -> vec3<f32> {
     let d = 0.59;
     let e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn hash3(p: vec3<i32>) -> f32 {
-    var x = bitcast<u32>(p.x) * 0x8da6b343u ^ bitcast<u32>(p.y) * 0xd8163841u ^ bitcast<u32>(p.z) * 0xcb1ab31fu;
-    x = (x ^ (x >> 16u)) * 0x7feb352du;
-    x = (x ^ (x >> 15u)) * 0x846ca68bu;
-    x = x ^ (x >> 16u);
-    return f32(x) * (1.0 / 4294967295.0);
 }
 
 fn corner_ao(s1: bool, s2: bool, c: bool) -> f32 {
@@ -108,6 +113,41 @@ fn heat(t: f32) -> vec3<f32> {
     ), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Sun visibility (0 / 1) of the pixel's surface point, read from the shadow texture. With a
+// half-resolution shadow texture the four nearest texels are blended with weights that require
+// the same face and a similar depth; if none qualifies a shadow ray is traced here.
+fn sun_visibility(px: vec2<i32>, depth_m: f32, ncode: u32, p: vec3<f32>, nf: vec3<f32>) -> f32 {
+    let shift = frame.out_screen.z;
+    if (shift == 0u) {
+        return textureLoad(shadow_tex, px, 0).x;
+    }
+    let sdim = vec2<i32>((frame.screen.xy + vec2<u32>((1u << shift) - 1u)) >> vec2<u32>(shift));
+    // Texel (i, j) was traced at pixel (2i + ox, 2j + oy); its bilinear footprint centre is at
+    // pixel coordinate 2i + 0.5 + (ox, oy)-averaged = 2i + 1 in the pixel grid (cell centres).
+    let q = (vec2<f32>(px) + 0.5) * 0.5 - 0.5;
+    let base = vec2<i32>(floor(q));
+    let fr = q - vec2<f32>(base);
+    let tol = 0.03 * depth_m + 0.05;
+    var acc = 0.0;
+    var wsum = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1);
+        let tc = clamp(base + o, vec2<i32>(0), sdim - vec2<i32>(1));
+        let s = textureLoad(shadow_tex, tc, 0);
+        let wb = select(1.0 - fr.x, fr.x, o.x == 1) * select(1.0 - fr.y, fr.y, o.y == 1);
+        if (u32(s.z) == ncode && abs(s.y - depth_m) < tol) {
+            acc += wb * s.x;
+            wsum += wb;
+        }
+    }
+    if (wsum > 0.05) {
+        return acc / wsum;
+    }
+    let sh = trace(p + nf * SHADOW_BIAS_VOXELS, frame.sun_dir.xyz, SHADOW_MAX_VOXELS,
+        vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
+    return select(1.0, 0.0, sh.hit);
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let size = frame.screen.xy;
@@ -117,16 +157,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = vec2<i32>(gid.xy);
     let view = frame.screen.z;
     let exposure = frame.params.x;
-    let ndc = vec2<f32>(
-        (f32(gid.x) + 0.5) / f32(size.x) * 2.0 - 1.0,
-        1.0 - (f32(gid.y) + 0.5) / f32(size.y) * 2.0,
-    );
-    let d = ray_dir(ndc);
+    let d = pixel_ray(px);
     let depth_m = textureLoad(gb_depth, px, 0).x;
 
     if (view == VIEW_STEPS) {
         let steps = f32(textureLoad(gb_steps, px, 0).x);
-        textureStore(out_color, px, vec4<f32>(heat(steps / 160.0), 1.0));
+        textureStore(out_color, px, vec4<f32>(heat(steps / 160.0),depth_m));
         return;
     }
     if (depth_m < 0.0) {
@@ -134,37 +170,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (view != VIEW_LIT && view != VIEW_ALBEDO) {
             sky_col = vec3<f32>(0.02);
         }
-        textureStore(out_color, px, vec4<f32>(sky_col, 1.0));
+        textureStore(out_color, px, vec4<f32>(sky_col,depth_m));
         return;
     }
 
     let g = textureLoad(gb_voxel, px, 0);
     let v = g.xyz;
-    let mat = u32(g.w) & 0xFFFFu;
+    let mat = u32(g.w) & MATERIAL_MASK;
+    // Coarse (LOD) hit: `v` is the brick's minimum corner and the face spans 8 voxels.
+    let is_lod = (u32(g.w) & LOD_HIT_FLAG) != 0u;
+    let extent = select(1.0, 8.0, is_lod);
     let ncode = u32(g.w) >> 16u;
-    var n = vec3<i32>(0);
-    if (ncode == 0u) { n.x = 1; } else if (ncode == 1u) { n.x = -1; }
-    else if (ncode == 2u) { n.y = 1; } else if (ncode == 3u) { n.y = -1; }
-    else if (ncode == 4u) { n.z = 1; } else { n.z = -1; }
+    let n = decode_normal(ncode);
     let nf = vec3<f32>(n);
 
     if (view == VIEW_NORMALS) {
-        textureStore(out_color, px, vec4<f32>(nf * 0.5 + 0.5, 1.0));
+        textureStore(out_color, px, vec4<f32>(nf * 0.5 + 0.5,depth_m));
         return;
     }
 
-    // Hit point in voxel units, snapped onto the face plane and clamped into the face so the
-    // (large-coordinate) float error of camera + d * t cannot leave the voxel.
     let t_vox = depth_m / VOXEL_M;
-    let lo = vec3<f32>(v);
-    var p = clamp(frame.camera_pos.xyz + d * t_vox, lo + vec3<f32>(0.001), lo + vec3<f32>(0.999));
-    if (n.x != 0) { p.x = f32(v.x + max(n.x, 0)); }
-    else if (n.y != 0) { p.y = f32(v.y + max(n.y, 0)); }
-    else { p.z = f32(v.z + max(n.z, 0)); }
+    let p = surface_point(v, n, d, t_vox, extent);
 
-    let ao_f = face_ao(v, n, p);
+    // Beyond AO_MAX_VOXELS a voxel is under two pixels wide and its AO is just noise; use the
+    // mean value of a flat surface there (saves eight brick lookups per pixel).
+    var ao_f = 0.85;
+    if (!is_lod && t_vox < AO_MAX_VOXELS) {
+        ao_f = face_ao(v, n, p);
+    }
     if (view == VIEW_AO) {
-        textureStore(out_color, px, vec4<f32>(vec3<f32>(ao_f), 1.0));
+        textureStore(out_color, px, vec4<f32>(vec3<f32>(ao_f),depth_m));
         return;
     }
 
@@ -173,22 +208,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let jitter = 1.0 + (hash3(abs_voxel) - 0.5) * 2.0 * JITTER;
     let albedo = m.albedo_flags.rgb * jitter;
     if (view == VIEW_ALBEDO) {
-        textureStore(out_color, px, vec4<f32>(albedo, 1.0));
+        textureStore(out_color, px, vec4<f32>(albedo,depth_m));
         return;
     }
 
-    // Sun with a hard shadow ray started just outside the face.
+    // Sun: hard shadow from the shadow pass (or a ray of our own where the half-resolution
+    // texels do not match this pixel's surface).
     let sun = frame.sun_dir.xyz;
     let ndl = dot(nf, sun);
     var sun_light = 0.0;
     if (ndl > 0.0) {
-        let sh = trace(p + nf * SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS);
-        if (!sh.hit) {
-            sun_light = ndl * frame.sun_dir.w;
-        }
+        sun_light = ndl * frame.sun_dir.w * sun_visibility(px, depth_m, ncode, p, nf);
     }
     let ao = mix(1.0 - frame.params.z, 1.0, ao_f);
-    let ambient = mix(AMBIENT_GROUND, AMBIENT_SKY, 0.5 + 0.5 * nf.y) * frame.params.w * ao;
+    // Hemisphere ambient: sky from above, a bounce off the (sunlit) ground from below.
+    let sky_irr = SKY_IRRADIANCE_UP * frame.params.w;
+    let sun_horizontal = SUN_COLOR * (sun.y * frame.sun_dir.w);
+    let ground_bounce = GROUND_ALBEDO * (sun_horizontal + sky_irr);
+    let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * nf.y) * ao;
     var col = albedo * (SUN_COLOR * sun_light + ambient);
 
     // Water: a cheap Fresnel reflection of the sky.
@@ -199,5 +236,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let fog = 1.0 - exp(-t_vox * frame.params.y);
     col = mix(col, sky_base(d), fog);
-    textureStore(out_color, px, vec4<f32>(aces(col * exposure), 1.0));
+    textureStore(out_color, px, vec4<f32>(aces(col * exposure),depth_m));
 }

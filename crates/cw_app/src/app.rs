@@ -71,6 +71,10 @@ pub struct Options {
     pub render_scale: Option<f32>,
     /// Initial sun azimuth and elevation in degrees.
     pub sun: Option<(f32, f32)>,
+    /// `--set key=value` render setting overrides (see `apply_setting`).
+    pub overrides: Vec<(String, f32)>,
+    /// Frames to render before `--screenshot` saves the image.
+    pub screenshot_after_frames: Option<u32>,
     /// Dig a sphere at the crosshair on the first frame.
     pub debug_dig: bool,
     /// Save the rendered image to this PNG after a few frames and exit.
@@ -140,6 +144,26 @@ struct App {
     screenshot_done: bool,
 }
 
+/// Applies one `--set key=value` override to the render settings. Returns whether the key is
+/// known. Booleans are 0 or 1.
+fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
+    match key {
+        "lod" => settings.lod_distance_m = value,
+        "lod_fade" => settings.lod_fade_m = value,
+        "shadow_lod" => settings.shadow_lod_distance_m = value,
+        "taa" => settings.taa = value > 0.5,
+        "taa_history" => settings.taa_history_weight = value,
+        "shadow_half" => settings.shadow_half_res = value > 0.5,
+        "ao" => settings.ao_strength = value,
+        "ambient" => settings.ambient = value,
+        "exposure" => settings.exposure = value,
+        "sun_intensity" => settings.sun_intensity = value,
+        "fog" => settings.fog_density_per_m = value,
+        _ => return false,
+    }
+    true
+}
+
 /// Runs the application until the window closes (or the smoke test / benchmark completes).
 pub fn run(opts: Options) -> Result<()> {
     let event_loop = EventLoop::new().context("cannot create event loop")?;
@@ -207,6 +231,11 @@ impl Game {
         }
         if let Some(view) = opts.view {
             settings.view_mode = view;
+        }
+        for (key, value) in &opts.overrides {
+            if !apply_setting(&mut settings, key, *value) {
+                tracing::warn!(key, "unknown --set key");
+            }
         }
         if let Some((az, el)) = opts.sun {
             settings.sun_azimuth_deg = az;
@@ -537,8 +566,8 @@ impl App {
                     ui.label(format!("FPS: {fps:.0}   frame {frame_ms:.2} ms"));
                     match gpu_timings {
                         Some(t) => ui.label(format!(
-                            "GPU: {:.2} ms (rays {:.2}, light {:.2}, present {:.2})",
-                            t.total_ms, t.primary_ms, t.lighting_ms, t.present_ms
+                            "GPU: {:.2} ms (rays {:.2}, shadow {:.2}, light {:.2}, taa {:.2})",
+                            t.total_ms, t.primary_ms, t.shadow_ms, t.lighting_ms, t.taa_ms
                         )),
                         None => ui.label("GPU: n/a (no timestamp queries)"),
                     };
@@ -607,6 +636,23 @@ impl App {
                     ui.add(
                         egui::Slider::new(&mut game.settings.fov_y_deg, 40.0..=110.0).text("fov"),
                     );
+                    ui.checkbox(&mut game.settings.taa, "TAA (temporal upscale)");
+                    ui.add(
+                        egui::Slider::new(&mut game.settings.taa_history_weight, 0.0..=0.98)
+                            .text("TAA history"),
+                    );
+                    ui.checkbox(&mut game.settings.shadow_half_res, "half-res shadows");
+                    ui.add(
+                        egui::Slider::new(&mut game.settings.lod_distance_m, 24.0..=400.0)
+                            .logarithmic(true)
+                            .text("LOD distance (m)"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut game.settings.shadow_lod_distance_m, 16.0..=400.0)
+                            .logarithmic(true)
+                            .text("shadow LOD (m)"),
+                    );
+                    ui.add(egui::Slider::new(&mut game.settings.ao_strength, 0.0..=1.0).text("AO"));
                     ui.separator();
                     let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
                     ui.label(format!(
@@ -662,6 +708,8 @@ impl App {
             game.settings.render_scale,
         );
         game.renderer.resize(device, internal);
+        game.renderer
+            .set_output_size(device, (gfx.gpu.config.width, gfx.gpu.config.height));
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [gfx.gpu.config.width, gfx.gpu.config.height],
             pixels_per_point: output.pixels_per_point,
@@ -711,7 +759,11 @@ impl App {
         }
 
         if let Some(path) = self.opts.screenshot.clone()
-            && self.frames_presented + 1 >= SCREENSHOT_FRAMES
+            && self.frames_presented + 1
+                >= self
+                    .opts
+                    .screenshot_after_frames
+                    .unwrap_or(SCREENSHOT_FRAMES)
         {
             let (w, h, rgba) = game.renderer.read_lit_image_srgb8(device, queue);
             crate::png::write_rgba8(&path, w, h, &rgba)
@@ -726,7 +778,9 @@ impl App {
                 for t in timings {
                     run.stats.gpu_ms.push(f64::from(t.total_ms));
                     run.stats.primary_ms.push(f64::from(t.primary_ms));
+                    run.stats.shadow_ms.push(f64::from(t.shadow_ms));
                     run.stats.lighting_ms.push(f64::from(t.lighting_ms));
+                    run.stats.taa_ms.push(f64::from(t.taa_ms));
                 }
             }
         }
@@ -788,7 +842,9 @@ impl App {
         fmt("cpu frame", bench::summarize(&run.stats.cpu_ms));
         fmt("gpu total", bench::summarize(&run.stats.gpu_ms));
         fmt("gpu primary rays", bench::summarize(&run.stats.primary_ms));
+        fmt("gpu shadow", bench::summarize(&run.stats.shadow_ms));
         fmt("gpu lighting", bench::summarize(&run.stats.lighting_ms));
+        fmt("gpu taa", bench::summarize(&run.stats.taa_ms));
         println!(
             "startup: scene gen {:.2} s, upload {:.2} s, GPU memory {:.0} MiB",
             game.scene_gen_s,

@@ -2,18 +2,28 @@
 //! A header with constants generated from [`crate::layout`] is prepended so the CPU and GPU
 //! views of the pool layout cannot disagree.
 
-use crate::layout::{GRID_MATERIAL_MASK, GRID_SOLID_FLAG, SLOT_WORDS};
+use crate::layout::{
+    DENSE_WORDS, DESC_DENSE_FLAG, DESC_DOMINANT_SHIFT, DESC_SOLID_MASK, GRID_MATERIAL_MASK,
+    GRID_SOLID_FLAG, SLOT_DESC_OFFSET, SLOT_INDEX_OFFSET, SLOT_PALETTE_OFFSET, SLOT_WORDS,
+};
 
 const COMMON: &str = include_str!("../../../assets/shaders/common.wgsl");
 const PRIMARY: &str = include_str!("../../../assets/shaders/primary.wgsl");
+const SHADOW: &str = include_str!("../../../assets/shaders/shadow.wgsl");
 const LIGHTING: &str = include_str!("../../../assets/shaders/lighting.wgsl");
-/// Source of the present pass (standalone, no shared header).
-pub const PRESENT: &str = include_str!("../../../assets/shaders/present.wgsl");
+const TAA: &str = include_str!("../../../assets/shaders/taa.wgsl");
 
 /// Constants every voxel shader needs, generated from the Rust layout definitions.
 pub fn header() -> String {
     format!(
         "const SLOT_WORDS: u32 = {SLOT_WORDS}u;\n\
+         const PALETTE_OFFSET: u32 = {SLOT_PALETTE_OFFSET}u;\n\
+         const INDEX_OFFSET: u32 = {SLOT_INDEX_OFFSET}u;\n\
+         const DESC_OFFSET: u32 = {SLOT_DESC_OFFSET}u;\n\
+         const DENSE_WORDS: u32 = {DENSE_WORDS}u;\n\
+         const DESC_DENSE_FLAG: u32 = {DESC_DENSE_FLAG:#x}u;\n\
+         const DESC_SOLID_MASK: u32 = {DESC_SOLID_MASK:#x}u;\n\
+         const DESC_DOMINANT_SHIFT: u32 = {DESC_DOMINANT_SHIFT}u;\n\
          const SOLID_FLAG: u32 = {GRID_SOLID_FLAG:#x}u;\n\
          const MATERIAL_MASK: u32 = {GRID_MATERIAL_MASK:#x}u;\n\n"
     )
@@ -27,4 +37,14 @@ pub fn primary() -> String {
 /// Full source of the lighting pass.
 pub fn lighting() -> String {
     format!("{}{COMMON}\n{LIGHTING}", header())
+}
+
+/// Full source of the sun-shadow pass.
+pub fn shadow() -> String {
+    format!("{}{COMMON}\n{SHADOW}", header())
+}
+
+/// Full source of the temporal resolve + present pass (vertex and fragment entry points).
+pub fn taa() -> String {
+    format!("{}{COMMON}\n{TAA}", header())
 }
