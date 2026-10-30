@@ -61,10 +61,14 @@ fn bundled_assets_load_and_validate() {
         "hematite",
         "coal",
         "oak_wood",
+        "shale",
+        "snow",
+        "silt",
+        "peat",
     ] {
         assert!(reg.id_of(name).is_some(), "missing bundled material {name}");
     }
-    assert_eq!(reg.len(), 15);
+    assert_eq!(reg.len(), 19);
 }
 
 #[test]

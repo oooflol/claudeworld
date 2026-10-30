@@ -108,4 +108,44 @@
         composition: [("SiO2", 0.58), ("Al2O3", 0.12), ("organic_matter", 0.15), ("Fe2O3", 0.04), ("H2O", 0.04), ("CaO", 0.03), ("K2O", 0.02), ("MgO", 0.02)],
         tags: ["soil", "topsoil", "organic"],
     ),
+    (
+        name: "silt",
+        display_name: "Silt",
+        phase: Granular,
+        density_kg_m3: 1500.0,
+        color_srgb: (172, 152, 122),
+        hardness_mohs: 1.5, // aggregate hardness, see header
+        thermal: (
+            specific_heat_j_kgk: 850.0,
+            conductivity_w_mk: 0.8,
+        ),
+        granular: (
+            angle_of_repose_deg: 32.0,
+            cohesion_dry_pa: 5000.0,
+            cohesion_wet_pa: 8000.0,
+            erodibility: 1.0, // the most easily entrained grain size
+        ),
+        composition: [("SiO2", 0.75), ("Al2O3", 0.12), ("Fe2O3", 0.04), ("K2O", 0.03), ("CaO", 0.03), ("MgO", 0.02), ("H2O", 0.01)],
+        tags: ["soil", "silt", "sediment"],
+    ),
+    (
+        name: "peat",
+        display_name: "Peat",
+        phase: Granular,
+        density_kg_m3: 250.0, // dry bulk density of fibrous peat (range 100 to 400)
+        color_srgb: (60, 44, 32),
+        hardness_mohs: 0.5,
+        thermal: (
+            specific_heat_j_kgk: 1900.0,
+            conductivity_w_mk: 0.2,
+        ),
+        granular: (
+            angle_of_repose_deg: 40.0, // fibrous, interlocking
+            cohesion_dry_pa: 3000.0,
+            cohesion_wet_pa: 5000.0,
+            erodibility: 0.4,
+        ),
+        composition: [("C", 0.55), ("O", 0.33), ("H", 0.06), ("N", 0.02), ("ash", 0.04)],
+        tags: ["soil", "organic", "fuel", "peat"],
+    ),
 ]
