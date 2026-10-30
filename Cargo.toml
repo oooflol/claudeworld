@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# `tools/*` is added once the first tool crate exists (an empty glob is rejected by cargo).
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.92"
+license = "UNLICENSED"
+publish = false
+version = "0.1.0"
+
+[workspace.dependencies]
+# Internal crates
+cw_core = { path = "crates/cw_core" }
+cw_data = { path = "crates/cw_data" }
+cw_gpu = { path = "crates/cw_gpu" }
+
+# GPU / windowing / UI. egui 0.35 is the newest release whose MSRV (1.92) matches our toolchain;
+# it depends on wgpu ^29 and winit ^0.30.13, which are the exact versions pinned here.
+wgpu = { version = "29.0.4", default-features = false, features = ["metal", "wgsl", "std"] }
+winit = "0.30.13"
+egui = "0.35.0"
+egui-wgpu = { version = "0.35.0", features = ["winit"] }
+egui-winit = { version = "0.35.0", default-features = false, features = ["links"] }
+pollster = "1.0.1"
+
+# Math / data
+glam = { version = "0.34.1", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+ron = "0.12.3"
+
+# Errors / logging
+thiserror = "2.0.21"
+anyhow = "1.0.104"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-tracy = "0.12.0"
+
+# Testing
+proptest = "1.12.0"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.profiling]
+inherits = "release"
+debug = true
