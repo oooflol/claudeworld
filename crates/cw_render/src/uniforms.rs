@@ -26,7 +26,7 @@ pub struct FrameUniform {
     pub params: [f32; 4],
     /// x: primary-ray LOD start in voxels. y: LOD fade width. z, w: the same for shadow rays.
     pub lod: [f32; 4],
-    /// xy: sub-pixel jitter of the primary rays in internal pixels. z: TAA history weight.
+    /// xy: sub-pixel jitter of the primary rays in internal pixels. z: TAA history weight. w: 1 = checkerboard primary rays.
     pub jitter: [f32; 4],
     /// Previous frame: camera-relative position in voxels to clip space.
     pub prev_view_proj: [[f32; 4]; 4],

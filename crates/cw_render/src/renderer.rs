@@ -131,6 +131,10 @@ pub struct RenderSettings {
     pub taa_history_weight: f32,
     /// Trace sun shadows at half the internal resolution (depth-aware upsample).
     pub shadow_half_res: bool,
+    /// Checkerboard primary rays: half of the pixels are traced each frame (alternating), the
+    /// other half copy the depth-consistent neighbour of their 8 x 8 tile; the temporal resolve
+    /// accumulates the rest. Needs `taa`.
+    pub checkerboard: bool,
 }
 
 impl Default for RenderSettings {
@@ -152,6 +156,7 @@ impl Default for RenderSettings {
             taa: true,
             taa_history_weight: 0.9,
             shadow_half_res: true,
+            checkerboard: true,
         }
     }
 }
@@ -985,7 +990,12 @@ impl Renderer {
                 settings.shadow_lod_distance_m / VOXEL_SIZE_M,
                 settings.lod_fade_m / VOXEL_SIZE_M,
             ],
-            jitter: [jitter[0], jitter[1], history_weight, 0.0],
+            jitter: [
+                jitter[0],
+                jitter[1],
+                history_weight,
+                f32::from(u8::from(settings.checkerboard && settings.taa)),
+            ],
             prev_view_proj: prev_view_proj.to_cols_array_2d(),
             prev_camera_pos: [prev_cam[0], prev_cam[1], prev_cam[2], 0.0],
             out_screen: [
@@ -1048,7 +1058,12 @@ impl Renderer {
             pass.set_pipeline(&self.primary_pipeline);
             pass.set_bind_group(0, &self.scene_bind, &[]);
             pass.set_bind_group(1, &self.targets.primary_bind, &[]);
-            pass.dispatch_workgroups(groups.0, groups.1, 1);
+            if settings.checkerboard && settings.taa {
+                // A workgroup covers 16 x 8 pixels and traces half of them.
+                pass.dispatch_workgroups(w.div_ceil(2 * WORKGROUP_X), groups.1, 1);
+            } else {
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
+            }
             if self.uploader.far_params().is_some() {
                 // Rays that left the window continue over the plan height field.
                 pass.set_pipeline(&self.far_pipeline);

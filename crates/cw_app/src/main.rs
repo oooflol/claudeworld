@@ -31,7 +31,7 @@ claudeworld [options]
   --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5)
   --sun az,el                sun azimuth and elevation in degrees
   --set key=value            render setting override (lod, lod_fade, shadow_lod, taa, taa_history,
-                             shadow_half, ao, ambient, exposure, sun_intensity, fog); repeatable
+                             shadow_half, checker, ao, ambient, exposure, sun_intensity, fog); repeatable
   --stream key=value         streaming override (radius, near_radius, surface_below, near_below, above,
                              box, hysteresis, in_flight, workers, insert_budget_ms); repeatable
   --screenshot-after-frames N  frames to render before --screenshot saves (default 30; with

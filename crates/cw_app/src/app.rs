@@ -255,6 +255,7 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
         "taa" => settings.taa = value > 0.5,
         "taa_history" => settings.taa_history_weight = value,
         "shadow_half" => settings.shadow_half_res = value > 0.5,
+        "checker" => settings.checkerboard = value > 0.5,
         "ao" => settings.ao_strength = value,
         "ambient" => settings.ambient = value,
         "exposure" => settings.exposure = value,
