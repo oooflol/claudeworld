@@ -160,28 +160,54 @@ fn run_bench(source: &PlanChunkSource, plan: &WorldPlan) {
         .flat_map(|(cx, cz)| (2..6).map(move |y| ChunkPos::new(cx, y, cz)))
         .collect();
     for (name, set) in [("surface", &surface), ("deep", &deep)] {
-        // Warm-up pass, then timed.
-        set.par_iter().for_each(|&p| {
-            let _ = source.generate_chunk(p);
-        });
-        let t = Instant::now();
-        let (nonair, bytes): (usize, usize) = set
-            .par_iter()
-            .map(|&p| {
-                source
-                    .generate_chunk(p)
-                    .map_or((0, 0), |c| (1, c.memory_bytes()))
-            })
-            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        let s = t.elapsed().as_secs_f64();
-        println!(
-            "{name}: {} chunks ({} non-air, {:.1} MiB) in {:.3} s = {:.0} chunks/s on {} threads",
-            set.len(),
-            nonair,
-            bytes as f64 / 1048576.0,
-            s,
-            set.len() as f64 / s,
-            rayon::current_num_threads()
-        );
+        // Chunks of the same column batched, the way the streamer asks for them.
+        let mut columns: Vec<(i32, i32, Vec<i32>)> = Vec::new();
+        for p in set.iter() {
+            match columns.last_mut() {
+                Some((cx, cz, ys)) if *cx == p.0.x && *cz == p.0.z => ys.push(p.0.y),
+                _ => columns.push((p.0.x, p.0.z, vec![p.0.y])),
+            }
+        }
+        for (mode, grouped) in [("per chunk", false), ("per column", true)] {
+            let run = || -> (usize, usize) {
+                if grouped {
+                    columns
+                        .par_iter()
+                        .map(|(cx, cz, ys)| {
+                            let (mut nonair, mut bytes) = (0, 0);
+                            source.generate_column_chunks(*cx, *cz, ys, &mut |_, c| {
+                                if let Some(c) = c {
+                                    nonair += 1;
+                                    bytes += c.memory_bytes();
+                                }
+                            });
+                            (nonair, bytes)
+                        })
+                        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                } else {
+                    set.par_iter()
+                        .map(|&p| {
+                            source
+                                .generate_chunk(p)
+                                .map_or((0, 0), |c| (1, c.memory_bytes()))
+                        })
+                        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+                }
+            };
+            // Warm-up pass, then timed.
+            let _ = run();
+            let t = Instant::now();
+            let (nonair, bytes) = run();
+            let s = t.elapsed().as_secs_f64();
+            println!(
+                "{name} ({mode}): {} chunks ({} non-air, {:.1} MiB) in {:.3} s = {:.0} chunks/s on {} threads",
+                set.len(),
+                nonair,
+                bytes as f64 / 1048576.0,
+                s,
+                set.len() as f64 / s,
+                rayon::current_num_threads()
+            );
+        }
     }
 }

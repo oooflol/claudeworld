@@ -34,6 +34,9 @@ use cw_core::glam::{IVec3, UVec3};
 use cw_data::{MaterialRegistry, Phase};
 use cw_voxel::{BrickArray, ChunkDelta, ChunkSlot, Voxel, VoxelWorld};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::time::{Duration, Instant};
 
 /// Marks "no dense record" in the per-slot dense index table.
@@ -201,6 +204,12 @@ pub struct WorldUploader {
     warned_full: bool,
     warned_blocks: bool,
     last_sync: Duration,
+    /// Changed chunks taken from the world and not uploaded yet (merged per position).
+    backlog: FxHashMap<ChunkPos, ChunkDelta>,
+    /// The backlog ordered nearest the window centre first: `(distance, arrival, position)`.
+    backlog_order: BinaryHeap<Reverse<(u32, u64, ChunkPos)>>,
+    /// Arrival counter of backlog entries (older first among equal distances).
+    backlog_seq: u64,
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -496,6 +505,9 @@ impl WorldUploader {
             warned_full: false,
             warned_blocks: false,
             last_sync: Duration::ZERO,
+            backlog: FxHashMap::default(),
+            backlog_order: BinaryHeap::new(),
+            backlog_seq: 0,
         };
         up.rebuild(queue, world);
         up.report.seconds = started.elapsed().as_secs_f64();
@@ -874,6 +886,8 @@ impl WorldUploader {
     fn rebuild(&mut self, queue: &wgpu::Queue, world: &mut VoxelWorld) {
         self.origin = self.target_origin;
         let _ = world.take_dirty_chunks(usize::MAX);
+        self.backlog.clear();
+        self.backlog_order.clear();
         self.block_alloc = SlotAllocator::new(self.block_alloc.capacity());
         self.slot_alloc = SlotAllocator::new(self.slot_alloc.capacity());
         self.dense_alloc = SlotAllocator::new(self.dense_alloc.capacity());
@@ -1035,18 +1049,11 @@ impl WorldUploader {
                 }
             }
         }
-        let mut sub = SyncStats::default();
-        let table = &self.table;
-        let prepared: Vec<Prepared> = found
-            .into_iter()
-            .map(|d| prepare(world_ref, table, d))
-            .collect();
-        for p in prepared {
-            self.apply(p, &mut w, &mut sub);
+        // The loaded chunks of the entering columns join the backlog, which the budgeted sync
+        // works off nearest first (preparing them all here made a scroll a 40 ms frame).
+        for d in found {
+            self.enqueue_delta(d);
         }
-        stats.slots_written += sub.slots_written;
-        stats.dropped_bricks += sub.dropped_bricks;
-        stats.dropped_chunks += sub.dropped_chunks;
         self.flush_writes(queue, &mut w);
     }
 
@@ -1068,8 +1075,14 @@ impl WorldUploader {
             self.scroll(queue, world, &mut stats);
         }
         let mut w = Writes::default();
+        // Everything the world changed since the last call joins the backlog, which is worked
+        // off nearest the window centre first (the world hands changes out in position order,
+        // which would upload the far side of the window before the terrain around the camera).
+        for d in world.take_dirty_chunks(usize::MAX) {
+            self.enqueue_delta(d);
+        }
         loop {
-            let deltas = world.take_dirty_chunks(SYNC_BATCH);
+            let deltas = self.next_batch(SYNC_BATCH);
             if deltas.is_empty() {
                 break;
             }
@@ -1080,6 +1093,45 @@ impl WorldUploader {
         }
         self.last_sync = started.elapsed();
         stats
+    }
+
+    /// Adds a changed chunk to the backlog (merging with a pending change of the same chunk).
+    fn enqueue_delta(&mut self, d: ChunkDelta) {
+        match self.backlog.entry(d.pos) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let old = e.get_mut();
+                old.bricks |= d.bricks;
+                old.structural |= d.structural;
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(d);
+                let centre = self.origin + (self.layout.dims.as_ivec3() / 2);
+                let (dx, dz) = (d.pos.0.x - centre.x, d.pos.0.z - centre.z);
+                let dist = (dx * dx + dz * dz) as u32;
+                self.backlog_seq += 1;
+                self.backlog_order
+                    .push(Reverse((dist, self.backlog_seq, d.pos)));
+            }
+        }
+    }
+
+    /// Takes up to `limit` backlog entries, nearest first.
+    fn next_batch(&mut self, limit: usize) -> Vec<ChunkDelta> {
+        let mut out = Vec::with_capacity(limit.min(self.backlog.len()));
+        while out.len() < limit {
+            let Some(Reverse((_, _, pos))) = self.backlog_order.pop() else {
+                break;
+            };
+            if let Some(d) = self.backlog.remove(&pos) {
+                out.push(d);
+            }
+        }
+        out
+    }
+
+    /// Changed chunks waiting for upload (taken from the world, not yet written to the GPU).
+    pub fn backlog_len(&self) -> usize {
+        self.backlog.len()
     }
 
     /// The window layout (size in chunks).

@@ -93,8 +93,10 @@ impl Drop for TempDir {
 fn config() -> StreamConfig {
     StreamConfig {
         horizontal_radius_m: 20.0,
-        shell_below_surface_m: 6.4,
+        surface_shell_below_m: 3.2,
+        shell_below_surface_m: 9.6,
         shell_above_surface_m: 3.2,
+        near_radius_m: 9.0,
         camera_box_half_m: 6.4,
         unload_hysteresis_m: 6.4,
         max_in_flight: 32,
@@ -172,13 +174,19 @@ fn desired_set_geometry() {
                 let d = IVec3::new(x, y, z) - cam;
                 let in_box =
                     d.abs().max_element() <= (cfg.camera_box_half_m / chunk_m).ceil() as i32;
-                let r = cfg.horizontal_radius_m / chunk_m;
-                let in_disc = ((d.x * d.x + d.z * d.z) as f32) <= r * r;
+                let d2 = ((d.x * d.x + d.z * d.z) as f32).max(0.0);
+                let in_surface_disc = d2 <= (cfg.horizontal_radius_m / chunk_m).powi(2);
+                let in_near_disc = d2 <= (cfg.near_radius_m / chunk_m).powi(2);
                 let h = surface_m(x, z);
-                let lo = (((h - cfg.shell_below_surface_m) / chunk_m).floor() as i32).max(0);
+                let below = if in_near_disc {
+                    cfg.shell_below_surface_m
+                } else {
+                    cfg.surface_shell_below_m
+                };
+                let lo = (((h - below) / chunk_m).floor() as i32).max(0);
                 let hi =
                     (((h + cfg.shell_above_surface_m) / chunk_m).floor() as i32).min(SIZE.1 - 1);
-                if in_box || (in_disc && y >= lo && y <= hi) {
+                if in_box || ((in_near_disc || in_surface_disc) && y >= lo && y <= hi) {
                     expected.push(ChunkPos::new(x, y, z));
                 }
             }
@@ -189,6 +197,20 @@ fn desired_set_geometry() {
         desired == expected,
         "desired set differs from the brute-force set"
     );
+    // Two tiers: a far column holds only the thin surface shell, a near column the deep shell.
+    // (The synthetic surface of column (x, 8) is 14 m + 3 m * ((7 x + 24) mod 4); the camera
+    // box reaches 2 chunks around (8, 4, 8), so the probes are outside it.)
+    let (far_x, near_x) = (8 + 5, 8 + 1);
+    let surface_lo =
+        |x: i32| (((surface_m(x, 8) - cfg.surface_shell_below_m) / chunk_m).floor() as i32).max(0);
+    let near_lo =
+        |x: i32| (((surface_m(x, 8) - cfg.shell_below_surface_m) / chunk_m).floor() as i32).max(0);
+    assert!(desired.contains(&ChunkPos::new(far_x, surface_lo(far_x), 8)));
+    assert!(near_lo(near_x) < surface_lo(near_x));
+    assert!(desired.contains(&ChunkPos::new(near_x, near_lo(near_x), 8)));
+    if surface_lo(far_x) > 0 {
+        assert!(!desired.contains(&ChunkPos::new(far_x, surface_lo(far_x) - 1, 8)));
+    }
     // The shell hugs the surface: nothing 20 m above it in a far column, but the camera box
     // reaches up to the camera.
     assert!(!desired.contains(&ChunkPos::new(8 + 5, 11, 8)));
@@ -377,5 +399,54 @@ fn streaming_the_same_path_twice_gives_identical_content() {
     assert!(
         a.windows(2).any(|w| w[0] != w[1]),
         "the path actually moves"
+    );
+}
+
+#[test]
+fn deep_chunks_leave_with_the_near_tier_but_the_surface_shell_stays() {
+    let mut rig = Rig::new("tiers");
+    // Camera chunk (8, 5, 8): column (8, 8) has surface 14 m, near tier from chunk 1, surface
+    // tier from chunk 3.
+    rig.settle(pos_m(26.0, 17.0, 26.0));
+    for y in 1..=3 {
+        assert!(rig.world.is_loaded(ChunkPos::new(8, y, 8)), "near, y={y}");
+    }
+    // Six chunks east: column (8, 8) is inside the surface radius but outside the near radius.
+    rig.settle(pos_m(8.5 * 3.2 + 6.0 * 3.2, 17.0, 26.0));
+    assert!(rig.world.is_loaded(ChunkPos::new(8, 3, 8)), "surface shell");
+    for y in 1..=2 {
+        assert!(!rig.world.is_loaded(ChunkPos::new(8, y, 8)), "deep y={y}");
+    }
+    // And back: the deep chunks load again.
+    rig.settle(pos_m(26.0, 17.0, 26.0));
+    for y in 1..=3 {
+        assert!(rig.world.is_loaded(ChunkPos::new(8, y, 8)), "again y={y}");
+    }
+}
+
+#[test]
+fn a_saved_edit_in_the_sky_is_loaded_instead_of_fast_pathed_air() {
+    let dir = TempDir::new("sky");
+    let registry = MaterialRegistry::load_bundled().expect("materials");
+    let save = Arc::new(
+        WorldSave::create(&dir.0, SaveMeta::new(ron::Value::Unit), &registry).expect("create"),
+    );
+    // A floating stone brick high above the terrain of column (8, 8): chunk y = 9 is certainly
+    // air for the generator, so only the save knows about it.
+    let sky = ChunkPos::new(8, 9, 8);
+    let mut chunk = Chunk::new();
+    chunk.set(UVec3::new(3, 4, 5), stone());
+    chunk.take_dirty();
+    save.store_chunk(sky, &chunk).expect("store");
+    let mut rig = Rig::with_save(dir, registry, save);
+    rig.settle(pos_m(26.0, 24.0, 26.0));
+    let voxel = VoxelPos::new(8 * 32 + 3, 9 * 32 + 4, 8 * 32 + 5);
+    assert_eq!(rig.world.get(voxel), stone());
+    // Its neighbour below is plain loaded air.
+    assert!(rig.world.is_loaded(ChunkPos::new(8, 8, 8)));
+    assert!(
+        rig.world
+            .get(VoxelPos::new(8 * 32, 8 * 32, 8 * 32))
+            .is_air()
     );
 }

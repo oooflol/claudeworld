@@ -59,6 +59,37 @@ pub fn peak_rss_bytes() -> u64 {
     }
 }
 
+/// CPU time of the phases of one frame, in milliseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FramePhases {
+    /// Chunk streaming update (queue, insertion, unloading) and window scroll bookkeeping.
+    pub stream_ms: f64,
+    /// Upload of dirty chunks to the GPU, including scrolling the window.
+    pub sync_ms: f64,
+    /// Building and tessellating the egui overlay.
+    pub egui_ms: f64,
+    /// Waiting for the next drawable (the present wait).
+    pub acquire_ms: f64,
+    /// Recording the frame (renderer and egui passes) into the command encoder.
+    pub encode_ms: f64,
+    /// Queue submission and present.
+    pub submit_ms: f64,
+}
+
+impl FramePhases {
+    /// The phases as `(label, value)` pairs.
+    pub fn named(&self) -> [(&'static str, f64); 6] {
+        [
+            ("stream update", self.stream_ms),
+            ("upload/sync", self.sync_ms),
+            ("egui", self.egui_ms),
+            ("present wait (acquire)", self.acquire_ms),
+            ("encode", self.encode_ms),
+            ("submit+present", self.submit_ms),
+        ]
+    }
+}
+
 /// Collected per-frame timings.
 #[derive(Default)]
 pub struct BenchStats {
@@ -66,6 +97,8 @@ pub struct BenchStats {
     pub frame_ms: Vec<f64>,
     /// CPU time spent inside the frame function, in ms.
     pub cpu_ms: Vec<f64>,
+    /// CPU phase timings per frame.
+    pub phases: Vec<FramePhases>,
     /// GPU time per frame in ms (all passes), when timestamp queries exist.
     pub gpu_ms: Vec<f64>,
     /// GPU time of the primary-ray pass in ms.

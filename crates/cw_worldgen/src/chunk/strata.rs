@@ -124,6 +124,16 @@ impl Strata {
         p.voxels[idx]
     }
 
+    /// The rock of `province` if every fold-corrected elevation in `[y_eff_lo, y_eff_hi]` falls
+    /// in the same layer, `None` if a layer boundary lies inside the range.
+    #[inline]
+    pub fn rock_uniform(&self, province: usize, y_eff_lo: f32, y_eff_hi: f32) -> Option<Voxel> {
+        let p = &self.provinces[province];
+        let lowest = p.bounds.partition_point(|&b| b > y_eff_lo);
+        let highest = p.bounds.partition_point(|&b| b > y_eff_hi);
+        (lowest == highest).then(|| p.voxels[lowest])
+    }
+
     /// Elevation of the sediment/basement contact of a province before folding.
     pub fn contact_m(&self, province: usize) -> Option<f32> {
         self.provinces[province].contact_m

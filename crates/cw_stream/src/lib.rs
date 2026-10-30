@@ -9,6 +9,6 @@ mod config;
 mod streamer;
 mod surface;
 
-pub use config::StreamConfig;
+pub use config::{StreamConfig, TierRanges};
 pub use streamer::{SaveStatus, StreamError, StreamStats, Streamer, UpdateReport};
 pub use surface::{ColumnSurface, SurfaceQuery};

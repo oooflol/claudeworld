@@ -34,3 +34,7 @@ Sparse voxel storage: the hottest data structure in the project. Depends only on
 - `VoxelWorld` stores `ChunkSlot::{Uniform(Voxel), Mixed(Box<Chunk>)}` (a uniform chunk costs about 16 bytes; promoted on edit, demoted by `compact` and when a chunk becomes air). **Unloaded is not air**: `is_loaded`, `mark_loaded_air`, `insert_chunk` (marks every brick dirty, not modified), `remove_chunk`, `Chunk::from_bricks` (clean, version 0), `set_edits_need_loaded`, `raycast_with(.., UnloadedPolicy::Hit)`.
 - Two trackers: *dirty* for the renderer (`take_dirty_chunks(limit) -> Vec<ChunkDelta>`, ordered, `structural` when the slot kind changed; `take_dirty_bricks` is the old view) and *modified* for saving (`take_modified`, `is_modified`, `mark_modified`, `clear_modified`; only the edit APIs set it).
 - `chunk_count`/`stats().chunks` count non-empty chunks; `loaded_chunk_count` counts all loaded slots.
+
+## M2.5
+
+- `ChunkSource::generate_column_chunks(cx, cz, ys, sink)`: default loops over `generate_chunk`; sources override it to share per-column work.
