@@ -150,3 +150,69 @@ fn gpu_primary_rays_match_cpu_raycast() {
         "{mismatches} of {total} rays differ from the CPU reference"
     );
 }
+
+/// Diagnostic: average traversal steps per pixel along the benchmark-like flight on the full
+/// test scene. Run with `cargo test -p cw_render --release -- --ignored --nocapture steps`.
+#[test]
+#[ignore = "slow diagnostic, prints step statistics"]
+fn step_statistics() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let registry = MaterialRegistry::load_bundled().expect("materials");
+    let mut world = cw_worldgen::generate(&registry, 1, (256.0, 256.0)).expect("scene");
+    let size = (1600u32, 900u32);
+    let mut renderer = Renderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        &mut world,
+        &registry,
+        size,
+    )
+    .expect("renderer");
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("target"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let settings = RenderSettings::default();
+    for (position_m, yaw_deg, pitch_deg) in [
+        (DVec3::new(128.0, 44.0, 20.0), 0.0f32, -15.0f32),
+        (DVec3::new(60.0, 60.0, 60.0), 45.0, -20.0),
+        (DVec3::new(200.0, 50.0, 128.0), 250.0, -10.0),
+    ] {
+        let (yaw, pitch) = (yaw_deg.to_radians(), pitch_deg.to_radians());
+        let forward = Vec3::new(
+            pitch.cos() * yaw.sin(),
+            pitch.sin(),
+            pitch.cos() * yaw.cos(),
+        );
+        let camera = CameraView {
+            position_m,
+            forward,
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(&queue, &mut encoder, &view, &camera, &settings);
+        queue.submit(Some(encoder.finish()));
+        let g = renderer.read_gbuffer(&device, &queue);
+        let n = g.steps.len() as f64;
+        let hits = g.depth_m.iter().filter(|d| **d >= 0.0).count() as f64;
+        let mean = g.steps.iter().map(|&s| f64::from(s)).sum::<f64>() / n;
+        let max = g.steps.iter().max().copied().unwrap_or(0);
+        eprintln!(
+            "cam {position_m:?}: mean steps {mean:.1}, max {max}, hit fraction {:.2}",
+            hits / n
+        );
+    }
+}

@@ -4,7 +4,7 @@
 // brick grid), so they stay small and f32-exact for worlds up to a few thousand voxels. The
 // generated header (see cw_render::shaders) defines SLOT_WORDS, SOLID_FLAG, MATERIAL_MASK etc.
 //
-// Hierarchy: chunk (32 voxels, occupancy count) -> brick (8 voxels, grid pointer) -> voxel
+// Hierarchy: region (128 voxels) -> chunk (32 voxels, occupancy count) -> brick (8 voxels, grid pointer) -> voxel
 // (512-bit mask in a pool slot). Every level uses the same recipe: take the entry point of the
 // parent cell, clamp the child cell index into the parent's range, compute the next-boundary
 // times ANALYTICALLY from the ray origin (never accumulated), and step along the axis with the
@@ -31,6 +31,7 @@ struct MaterialGpu {
 @group(0) @binding(2) var<storage, read> chunk_occ: array<u32>;
 @group(0) @binding(3) var<storage, read> pool: array<u32>;
 @group(0) @binding(4) var<storage, read> materials: array<MaterialGpu>;
+@group(0) @binding(5) var<storage, read> region_occ: array<u32>;
 
 const VOXEL_M: f32 = 0.1;
 const MAX_STEPS_PER_LEVEL: u32 = 512u;
@@ -108,13 +109,8 @@ fn min3(v: vec3<f32>) -> f32 {
 
 // Axis (0..2) with the smallest component; ties prefer x, then y.
 fn argmin3(v: vec3<f32>) -> u32 {
-    if (v.x <= v.y && v.x <= v.z) {
-        return 0u;
-    }
-    if (v.y <= v.z) {
-        return 1u;
-    }
-    return 2u;
+    let m = min3(v);
+    return select(select(2u, 1u, v.y == m), 0u, v.x == m);
 }
 
 fn argmax3(v: vec3<f32>) -> u32 {
@@ -131,39 +127,48 @@ fn axis_unit(axis: u32) -> vec3<i32> {
     return vec3<i32>(i32(axis == 0u), i32(axis == 1u), i32(axis == 2u));
 }
 
-fn step_vec(step: vec3<i32>, axis: u32) -> i32 {
-    if (axis == 0u) { return step.x; }
-    if (axis == 1u) { return step.y; }
-    return step.z;
+fn step_vec(stp: vec3<i32>, axis: u32) -> i32 {
+    if (axis == 0u) { return stp.x; }
+    if (axis == 1u) { return stp.y; }
+    return stp.z;
 }
 
-// Walks the 512 voxels of one data brick. Returns a hit if any solid voxel is entered before
-// t_out (the brick exit time). `t_in` is where the ray enters the brick, `axis_in` the axis of
-// the face it entered through.
-fn trace_brick(
-    o: vec3<f32>, inv: vec3<f32>, step: vec3<i32>, bc: vec3<i32>, slot_base: u32,
-    t_in: f32, t_out: f32, axis_in: u32, d: vec3<f32>, h_in: Hit,
-) -> Hit {
-    var h = h_in;
+// Ray state shared by the traversal functions (module-scope private variables: cheaper than
+// passing and returning the whole state by value through every level on Apple GPUs).
+var<private> r_o: vec3<f32>;
+var<private> r_d: vec3<f32>;
+var<private> r_inv: vec3<f32>;
+var<private> r_stp: vec3<i32>;
+var<private> r_hit: Hit;
+
+fn set_hit(t: f32, voxel: vec3<i32>, axis: u32, material: u32) {
+    r_hit.hit = true;
+    r_hit.t = t;
+    r_hit.voxel = voxel;
+    r_hit.normal = -axis_unit(axis) * step_vec(r_stp, axis);
+    r_hit.material = material;
+}
+
+// Walks the 512 voxels of one data brick. Sets r_hit and returns true if any solid voxel is
+// entered before t_out (the brick exit time). `t_in` is where the ray enters the brick,
+// `axis_in` the axis of the face it entered through.
+fn trace_brick(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u32) -> bool {
     let vmin = bc * 8;
     let vmax = vmin + vec3<i32>(7);
-    var vc = clamp(vec3<i32>(floor(o + d * t_in)), vmin, vmax);
+    var vc = clamp(vec3<i32>(floor(r_o + r_d * t_in)), vmin, vmax);
     var t_cur = t_in;
     var axis = axis_in;
-    let fwd = step > vec3<i32>(0);
+    var n = 0u;
+    let fwd = r_stp > vec3<i32>(0);
     for (var i = 0u; i < 32u; i++) {
-        h.steps += 1u;
+        n += 1u;
         let local = vc - vmin;
         if (voxel_bit(slot_base, local)) {
-            h.hit = true;
-            h.t = t_cur;
-            h.voxel = vc;
-            h.normal = -axis_unit(axis) * step_vec(step, axis);
-            h.material = voxel_material_at(slot_base, local);
-            return h;
+            set_hit(t_cur, vc, axis, voxel_material_at(slot_base, local));
+            r_hit.steps += n;
+            return true;
         }
-        let vb = vec3<f32>(vc + select(vec3<i32>(0), vec3<i32>(1), fwd));
-        let tn = (vb - o) * inv;
+        let tn = (vec3<f32>(vc + select(vec3<i32>(0), vec3<i32>(1), fwd)) - r_o) * r_inv;
         let ax = argmin3(tn);
         let t_next = min3(tn);
         if (t_next >= t_out) {
@@ -171,46 +176,43 @@ fn trace_brick(
         }
         axis = ax;
         t_cur = max(t_cur, t_next);
-        if (ax == 0u) { vc.x += step.x; } else if (ax == 1u) { vc.y += step.y; } else { vc.z += step.z; }
+        if (ax == 0u) { vc.x += r_stp.x; } else if (ax == 1u) { vc.y += r_stp.y; } else { vc.z += r_stp.z; }
         if (any(vc < vmin) || any(vc > vmax)) {
             break;
         }
     }
-    return h;
+    r_hit.steps += n;
+    return false;
 }
 
 // Walks the bricks of one occupied chunk between t_in and t_end.
-fn trace_chunk(
-    o: vec3<f32>, d: vec3<f32>, inv: vec3<f32>, step: vec3<i32>, cc: vec3<i32>,
-    t_in: f32, t_end: f32, axis_in: u32, h_in: Hit,
-) -> Hit {
-    var h = h_in;
+fn trace_chunk(cc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
     let bdims = vec3<i32>(frame.brick_dims.xyz);
     let bmin = cc * 4;
     let bmax = min(bmin + vec3<i32>(3), bdims - vec3<i32>(1));
-    var bc = clamp(vec3<i32>(floor((o + d * t_in) * 0.125)), bmin, bmax);
+    var bc = clamp(vec3<i32>(floor((r_o + r_d * t_in) * 0.125)), bmin, bmax);
     var t_cur = t_in;
     var axis = axis_in;
-    let fwd = step > vec3<i32>(0);
+    var n = 0u;
+    let fwd = r_stp > vec3<i32>(0);
     for (var i = 0u; i < 16u; i++) {
-        h.steps += 1u;
+        n += 1u;
         let bb = vec3<f32>(bc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 8.0;
-        let tn = (bb - o) * inv;
+        let tn = (bb - r_o) * r_inv;
         let t_out = min3(tn);
         let e = brick_grid[grid_index(bc)];
         if (e != 0u) {
             if ((e & SOLID_FLAG) != 0u) {
                 let lo = bc * 8;
-                h.hit = true;
-                h.t = t_cur;
-                h.voxel = clamp(vec3<i32>(floor(o + d * t_cur)), lo, lo + vec3<i32>(7));
-                h.normal = -axis_unit(axis) * step_vec(step, axis);
-                h.material = e & MATERIAL_MASK;
-                return h;
+                let v = clamp(vec3<i32>(floor(r_o + r_d * t_cur)), lo, lo + vec3<i32>(7));
+                set_hit(t_cur, v, axis, e & MATERIAL_MASK);
+                r_hit.steps += n;
+                return true;
             }
-            h = trace_brick(o, inv, step, bc, (e - 1u) * SLOT_WORDS, t_cur, min(t_out, t_end), axis, d, h);
-            if (h.hit) {
-                return h;
+            let slot_base = (e - 1u) * SLOT_WORDS;
+            if (trace_brick(bc, slot_base, t_cur, min(t_out, t_end), axis)) {
+                r_hit.steps += n;
+                return true;
             }
         }
         if (t_out >= t_end) {
@@ -218,26 +220,63 @@ fn trace_chunk(
         }
         axis = argmin3(tn);
         t_cur = max(t_cur, t_out);
-        if (axis == 0u) { bc.x += step.x; } else if (axis == 1u) { bc.y += step.y; } else { bc.z += step.z; }
+        if (axis == 0u) { bc.x += r_stp.x; } else if (axis == 1u) { bc.y += r_stp.y; } else { bc.z += r_stp.z; }
         if (any(bc < bmin) || any(bc > bmax)) {
             break;
         }
     }
-    return h;
+    r_hit.steps += n;
+    return false;
+}
+
+// Walks the chunks of one occupied region between t_in and t_end.
+fn trace_region(rc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
+    let cdims = vec3<i32>(frame.chunk_dims.xyz);
+    let cmin = rc * 4;
+    let cmax = min(cmin + vec3<i32>(3), cdims - vec3<i32>(1));
+    var cc = clamp(vec3<i32>(floor((r_o + r_d * t_in) * (1.0 / 32.0))), cmin, cmax);
+    var t_cur = t_in;
+    var axis = axis_in;
+    let fwd = r_stp > vec3<i32>(0);
+    var n = 0u;
+    for (var i = 0u; i < 16u; i++) {
+        n += 1u;
+        let cb = vec3<f32>(cc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 32.0;
+        let tn = (cb - r_o) * r_inv;
+        let t_out = min3(tn);
+        let ci = u32(cc.x + cdims.x * (cc.y + cdims.y * cc.z));
+        if (chunk_occ[ci] != 0u) {
+            if (trace_chunk(cc, t_cur, min(t_out, t_end), axis)) {
+                { r_hit.steps += n; return true; }
+            }
+        }
+        if (t_out >= t_end) {
+            break;
+        }
+        axis = argmin3(tn);
+        t_cur = max(t_cur, t_out);
+        if (axis == 0u) { cc.x += r_stp.x; } else if (axis == 1u) { cc.y += r_stp.y; } else { cc.z += r_stp.z; }
+        if (any(cc < cmin) || any(cc > cmax)) {
+            break;
+        }
+    }
+    r_hit.steps += n;
+    return false;
 }
 
 // Closest hit along the unit ray o + d*t, 0 <= t <= t_max (voxels).
 fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> Hit {
-    var h: Hit;
-    h.hit = false;
-    h.t = t_max;
-    h.steps = 0u;
-    h.material = 0u;
-    h.voxel = vec3<i32>(0);
-    h.normal = vec3<i32>(0, 1, 0);
-
-    let inv = safe_inv(d);
-    let step = select(vec3<i32>(1), vec3<i32>(-1), d < vec3<f32>(0.0));
+    r_hit.hit = false;
+    r_hit.t = t_max;
+    r_hit.steps = 0u;
+    r_hit.material = 0u;
+    r_hit.voxel = vec3<i32>(0);
+    r_hit.normal = vec3<i32>(0, 1, 0);
+    r_o = o;
+    r_d = d;
+    r_inv = safe_inv(d);
+    r_stp = select(vec3<i32>(1), vec3<i32>(-1), d < vec3<f32>(0.0));
+    let inv = r_inv;
     let bdims = vec3<i32>(frame.brick_dims.xyz);
     let cdims = vec3<i32>(frame.chunk_dims.xyz);
     let vdims = vec3<f32>(bdims) * 8.0;
@@ -250,7 +289,7 @@ fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> Hit {
     let t_enter = max(max(tlo.x, tlo.y), max(tlo.z, 0.0));
     let t_exit = min(min(thi.x, thi.y), min(thi.z, t_max));
     if (t_enter >= t_exit) {
-        return h;
+        return r_hit;
     }
     // Axis of the face the ray enters the volume through (or the dominant axis when the ray
     // starts inside; only matters if the start voxel itself is solid).
@@ -259,19 +298,19 @@ fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> Hit {
         axis = argmax3(abs(d));
     }
 
-    var cc = clamp(vec3<i32>(floor((o + d * t_enter) * (1.0 / 32.0))), vec3<i32>(0), cdims - vec3<i32>(1));
+    let rdims = (cdims + vec3<i32>(3)) / 4;
+    var rc = clamp(vec3<i32>(floor((o + d * t_enter) * (1.0 / 128.0))), vec3<i32>(0), rdims - vec3<i32>(1));
     var t_cur = t_enter;
-    let fwd = step > vec3<i32>(0);
+    let fwd = r_stp > vec3<i32>(0);
     for (var i = 0u; i < MAX_STEPS_PER_LEVEL; i++) {
-        h.steps += 1u;
-        let cb = vec3<f32>(cc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 32.0;
-        let tn = (cb - o) * inv;
+        r_hit.steps += 1u;
+        let rb = vec3<f32>(rc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 128.0;
+        let tn = (rb - o) * inv;
         let t_out = min3(tn);
-        let ci = u32(cc.x + cdims.x * (cc.y + cdims.y * cc.z));
-        if (chunk_occ[ci] != 0u) {
-            h = trace_chunk(o, d, inv, step, cc, t_cur, min(t_out, t_exit), axis, h);
-            if (h.hit) {
-                return h;
+        let ri = u32(rc.x + rdims.x * (rc.y + rdims.y * rc.z));
+        if (region_occ[ri] != 0u) {
+            if (trace_region(rc, t_cur, min(t_out, t_exit), axis)) {
+                return r_hit;
             }
         }
         if (t_out >= t_exit) {
@@ -279,12 +318,12 @@ fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> Hit {
         }
         axis = argmin3(tn);
         t_cur = max(t_cur, t_out);
-        if (axis == 0u) { cc.x += step.x; } else if (axis == 1u) { cc.y += step.y; } else { cc.z += step.z; }
-        if (any(cc < vec3<i32>(0)) || any(cc >= cdims)) {
+        if (axis == 0u) { rc.x += r_stp.x; } else if (axis == 1u) { rc.y += r_stp.y; } else { rc.z += r_stp.z; }
+        if (any(rc < vec3<i32>(0)) || any(rc >= rdims)) {
             break;
         }
     }
-    return h;
+    return r_hit;
 }
 
 // World-space ray direction (unit) of an NDC position.

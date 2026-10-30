@@ -12,8 +12,8 @@
 
 use crate::error::RenderError;
 use crate::layout::{
-    BrickClass, GridEntry, OpaqueTable, SLOT_BYTES, SLOT_WORDS, SlotAllocator, VolumeLayout,
-    classify_brick, pack_slot,
+    BrickClass, GridEntry, MAX_POOL_SLOTS, OpaqueTable, SLOT_BYTES, SLOT_WORDS, SlotAllocator,
+    VolumeLayout, classify_brick, pack_slot,
 };
 use crate::uniforms::MaterialGpu;
 use cw_core::coords::{BrickPos, chunk_brick_coords};
@@ -63,9 +63,11 @@ pub struct WorldUploader {
     table: OpaqueTable,
     grid_cpu: Vec<u32>,
     chunk_counts: Vec<u32>,
+    region_counts: Vec<u32>,
     allocator: SlotAllocator,
     grid: wgpu::Buffer,
     chunks: wgpu::Buffer,
+    regions: wgpu::Buffer,
     pool: wgpu::Buffer,
     materials: wgpu::Buffer,
     report: UploadReport,
@@ -127,6 +129,7 @@ impl WorldUploader {
         // result is deterministic.
         let mut grid_cpu = vec![0u32; layout.brick_count()];
         let mut chunk_counts = vec![0u32; layout.chunk_count()];
+        let mut region_counts = vec![0u32; layout.region_count()];
         let mut pooled: Vec<(usize, &Brick)> = Vec::new();
         let mut solid_bricks = 0usize;
         for cp in world.chunk_positions_sorted() {
@@ -149,6 +152,7 @@ impl WorldUploader {
                     BrickClass::Data => pooled.push((gi, brick)),
                 }
                 chunk_counts[layout.chunk_index(rel)] += 1;
+                region_counts[layout.region_index(rel)] += 1;
             }
         }
 
@@ -167,16 +171,20 @@ impl WorldUploader {
                 });
             }
         }
-        let capacity_u32 = u32::try_from(capacity).map_err(|_| RenderError::BufferTooLarge {
-            what: "brick pool (slot index)",
-            needed_bytes: pool_bytes,
-            binding_limit_bytes: binding_limit,
-            buffer_limit_bytes: u64::from(u32::MAX),
-        })?;
+        let capacity_u32 = u32::try_from(capacity)
+            .ok()
+            .filter(|&c| c <= MAX_POOL_SLOTS)
+            .ok_or(RenderError::BufferTooLarge {
+                what: "brick pool (slot index)",
+                needed_bytes: pool_bytes,
+                binding_limit_bytes: binding_limit,
+                buffer_limit_bytes: u64::from(MAX_POOL_SLOTS) * SLOT_BYTES,
+            })?;
 
         let materials_cpu = build_material_table(registry);
         let grid = make_buffer(device, "brick grid", grid_bytes);
         let chunks = make_buffer(device, "chunk occupancy", chunk_counts.len() as u64 * 4);
+        let regions = make_buffer(device, "region occupancy", region_counts.len() as u64 * 4);
         let pool = make_buffer(device, "brick pool", pool_bytes);
         let materials = make_buffer(
             device,
@@ -185,37 +193,35 @@ impl WorldUploader {
         );
         let mut allocator = SlotAllocator::new(capacity_u32);
 
-        // Pass 2: pack the pooled bricks in parallel, batch by batch, straight into wgpu's
-        // staging memory when possible.
+        // Pass 2: pack the pooled bricks in parallel, batch by batch, and assign slots in list
+        // order (the allocator hands out 0, 1, 2, ... on a fresh pool).
         for (batch_index, batch) in pooled.chunks(UPLOAD_BATCH_SLOTS).enumerate() {
             let first_slot = batch_index * UPLOAD_BATCH_SLOTS;
             let offset = first_slot as u64 * SLOT_BYTES;
-            let pack = |words: &mut [u32]| {
-                words
-                    .par_chunks_mut(SLOT_WORDS)
-                    .zip(batch.par_iter())
-                    .for_each_init(
-                        || [Voxel::AIR; 512],
-                        |scratch: &mut BrickArray, (out, (_, brick))| {
-                            brick.write_to(scratch);
-                            pack_slot(scratch, &table, out);
-                        },
-                    );
-            };
             let mut staging = vec![0u32; batch.len() * SLOT_WORDS];
-            pack(&mut staging);
+            let _solid: Vec<u32> = staging
+                .par_chunks_mut(SLOT_WORDS)
+                .zip(batch.par_iter())
+                .map_init(
+                    || [Voxel::AIR; 512],
+                    |scratch: &mut BrickArray, (out, (_, brick))| {
+                        brick.write_to(scratch);
+                        pack_slot(scratch, &table, out)
+                    },
+                )
+                .collect();
             queue.write_buffer(&pool, offset, bytemuck::cast_slice(&staging));
             // Flush so staging memory is released as we go instead of piling up.
             queue.submit(std::iter::empty());
-        }
-        for (i, &(gi, _)) in pooled.iter().enumerate() {
-            let slot = allocator.alloc().ok_or(RenderError::PoolExhausted)?;
-            debug_assert_eq!(slot as usize, i);
-            grid_cpu[gi] = GridEntry::Pool(slot).encode();
+            for &(gi, _) in batch {
+                let slot = allocator.alloc().ok_or(RenderError::PoolExhausted)?;
+                grid_cpu[gi] = GridEntry::Pool(slot).encode();
+            }
         }
 
         queue.write_buffer(&grid, 0, bytemuck::cast_slice(&grid_cpu));
         queue.write_buffer(&chunks, 0, bytemuck::cast_slice(&chunk_counts));
+        queue.write_buffer(&regions, 0, bytemuck::cast_slice(&region_counts));
         queue.write_buffer(&materials, 0, bytemuck::cast_slice(&materials_cpu));
         queue.submit(std::iter::empty());
 
@@ -223,7 +229,9 @@ impl WorldUploader {
             pool_bricks: pooled.len(),
             solid_bricks,
             pool_slots: capacity,
-            gpu_bytes: pool_bytes + grid_bytes + chunk_counts.len() as u64 * 4,
+            gpu_bytes: pool_bytes
+                + grid_bytes
+                + (chunk_counts.len() + region_counts.len()) as u64 * 4,
             seconds: started.elapsed().as_secs_f64(),
         };
         tracing::info!(
@@ -239,9 +247,11 @@ impl WorldUploader {
             table,
             grid_cpu,
             chunk_counts,
+            region_counts,
             allocator,
             grid,
             chunks,
+            regions,
             pool,
             materials,
             report,
@@ -264,6 +274,7 @@ impl WorldUploader {
             stats.bricks_examined += 1;
             let gi = self.layout.grid_index(rel);
             let ci = self.layout.chunk_index(rel);
+            let ri = self.layout.region_index(rel);
             let old = GridEntry::decode(self.grid_cpu[gi]);
             let brick = world.brick(pos);
             let new = match classify_brick(brick, &self.table) {
@@ -271,7 +282,7 @@ impl WorldUploader {
                 BrickClass::Solid(m) => GridEntry::Solid(m),
                 BrickClass::Data => {
                     let slot = match old {
-                        GridEntry::Pool(s) => Some(s),
+                        GridEntry::Pool(slot) => Some(slot),
                         _ => self.allocator.alloc(),
                     };
                     match slot {
@@ -300,8 +311,8 @@ impl WorldUploader {
                     }
                 }
             };
-            if let (GridEntry::Pool(s), false) = (old, matches!(new, GridEntry::Pool(_))) {
-                self.allocator.release(s);
+            if let (GridEntry::Pool(slot), false) = (old, matches!(new, GridEntry::Pool(_))) {
+                self.allocator.release(slot);
             }
             if new != old {
                 let word = new.encode();
@@ -313,9 +324,16 @@ impl WorldUploader {
                 if was != is {
                     if is {
                         self.chunk_counts[ci] += 1;
+                        self.region_counts[ri] += 1;
                     } else {
                         self.chunk_counts[ci] -= 1;
+                        self.region_counts[ri] -= 1;
                     }
+                    queue.write_buffer(
+                        &self.regions,
+                        ri as u64 * 4,
+                        bytemuck::bytes_of(&self.region_counts[ri]),
+                    );
                     queue.write_buffer(
                         &self.chunks,
                         ci as u64 * 4,
@@ -340,6 +358,11 @@ impl WorldUploader {
     /// Chunk occupancy buffer (`u32` per chunk).
     pub fn chunk_buffer(&self) -> &wgpu::Buffer {
         &self.chunks
+    }
+
+    /// Region occupancy buffer (`u32` per 4x4x4 chunks).
+    pub fn region_buffer(&self) -> &wgpu::Buffer {
+        &self.regions
     }
 
     /// Brick pool buffer.

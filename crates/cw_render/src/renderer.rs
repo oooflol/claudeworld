@@ -11,7 +11,8 @@ use cw_core::glam::{DVec3, Mat4, Vec3, Vec4};
 use cw_data::MaterialRegistry;
 use cw_voxel::VoxelWorld;
 
-const WORKGROUP: u32 = 8;
+const WORKGROUP_X: u32 = 8;
+const WORKGROUP_Y: u32 = 8;
 const TARGET_FORMAT_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const TARGET_FORMAT_VOXEL: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Sint;
 const TARGET_FORMAT_STEPS: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
@@ -146,6 +147,7 @@ struct Targets {
     height: u32,
     depth: wgpu::Texture,
     voxel: wgpu::Texture,
+    steps: wgpu::Texture,
     primary_bind: wgpu::BindGroup,
     lighting_bind: wgpu::BindGroup,
     present_bind: wgpu::BindGroup,
@@ -273,6 +275,7 @@ impl Renderer {
                 storage_buffer_entry(2, true),
                 storage_buffer_entry(3, true),
                 storage_buffer_entry(4, true),
+                storage_buffer_entry(5, true),
             ],
         });
         let scene_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -298,6 +301,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: uploader.material_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: uploader.region_buffer().as_entire_binding(),
                 },
             ],
         });
@@ -342,10 +349,16 @@ impl Renderer {
         });
 
         let make_compute = |label: &str, source: String, group1: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
+            // The voxel shaders only index with values derived from the uploaded grid layout
+            // (cell coordinates are clamped to the volume, pool slots come from the allocator
+            // and stay below the pool capacity), so the runtime bounds checks are redundant.
+            let module = cw_gpu::create_unchecked_shader_module(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                },
+            );
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(&scene_bgl), Some(group1)],
@@ -494,6 +507,7 @@ impl Renderer {
             height,
             depth: depth_tex,
             voxel: voxel_tex,
+            steps: steps_tex,
             primary_bind,
             lighting_bind,
             present_bind,
@@ -630,8 +644,8 @@ impl Renderer {
         self.frame_index = self.frame_index.wrapping_add(1);
 
         let groups = (
-            self.targets.width.div_ceil(WORKGROUP),
-            self.targets.height.div_ceil(WORKGROUP),
+            self.targets.width.div_ceil(WORKGROUP_X),
+            self.targets.height.div_ceil(WORKGROUP_Y),
         );
         let ts = |begin: u32, end: u32| {
             self.timer
@@ -747,11 +761,13 @@ impl Renderer {
         };
         let depth_bytes = read(&self.targets.depth, 4);
         let voxel_bytes = read(&self.targets.voxel, 16);
+        let steps_bytes = read(&self.targets.steps, 4);
         GBufferReadback {
             width: w,
             height: h,
             depth_m: bytemuck::cast_slice(&depth_bytes).to_vec(),
             voxel: bytemuck::cast_slice(&voxel_bytes).to_vec(),
+            steps: bytemuck::cast_slice(&steps_bytes).to_vec(),
         }
     }
 }
@@ -766,4 +782,6 @@ pub struct GBufferReadback {
     pub depth_m: Vec<f32>,
     /// Per pixel: hit voxel xyz (volume-relative) and `material | normal_code << 16`.
     pub voxel: Vec<[i32; 4]>,
+    /// Traversal steps per pixel.
+    pub steps: Vec<u32>,
 }

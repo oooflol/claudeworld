@@ -23,6 +23,8 @@ pub const SLOT_BYTES: u64 = (SLOT_WORDS * 4) as u64;
 pub const GRID_SOLID_FLAG: u32 = 0x8000_0000;
 /// Mask of the material id in a solid grid entry.
 pub const GRID_MATERIAL_MASK: u32 = (MAX_MATERIALS as u32) - 1;
+/// Largest number of pool slots a grid entry can address.
+pub const MAX_POOL_SLOTS: u32 = GRID_SOLID_FLAG - 2;
 
 /// Decoded brick grid entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +45,7 @@ impl GridEntry {
             GridEntry::Empty => 0,
             GridEntry::Solid(m) => GRID_SOLID_FLAG | (u32::from(m.0) & GRID_MATERIAL_MASK),
             GridEntry::Pool(slot) => {
-                debug_assert!(slot < GRID_SOLID_FLAG - 1);
+                debug_assert!(slot < MAX_POOL_SLOTS);
                 slot + 1
             }
         }
@@ -213,7 +215,12 @@ pub struct VolumeLayout {
     pub brick_dims: UVec3,
     /// Coarse occupancy grid size in chunks of `CHUNK_BRICKS`^3 bricks (rounded up).
     pub chunk_dims: UVec3,
+    /// Coarsest occupancy grid size in regions of `REGION_CHUNKS_GPU`^3 chunks (rounded up).
+    pub region_dims: UVec3,
 }
+
+/// Chunks per region edge in the GPU's coarsest skip level (not the persistence region).
+pub const REGION_CHUNKS_GPU: u32 = 4;
 
 impl VolumeLayout {
     /// Layout covering `bounds`. The bounds are expanded to whole bricks.
@@ -224,10 +231,13 @@ impl VolumeLayout {
         let brick_dims = (hi - lo).max(IVec3::ONE).as_uvec3();
         let chunk_dims = (brick_dims + UVec3::splat(CHUNK_BRICKS as u32 - 1))
             / UVec3::splat(CHUNK_BRICKS as u32);
+        let region_dims =
+            (chunk_dims + UVec3::splat(REGION_CHUNKS_GPU - 1)) / UVec3::splat(REGION_CHUNKS_GPU);
         Self {
             origin_brick: lo,
             brick_dims,
             chunk_dims,
+            region_dims,
         }
     }
 
@@ -261,6 +271,19 @@ impl VolumeLayout {
         c.x as usize
             + self.chunk_dims.x as usize
                 * (c.y as usize + self.chunk_dims.y as usize * c.z as usize)
+    }
+
+    /// Number of GPU regions.
+    pub fn region_count(&self) -> usize {
+        self.region_dims.x as usize * self.region_dims.y as usize * self.region_dims.z as usize
+    }
+
+    /// Linear x-fastest index of the region containing a relative brick coordinate.
+    pub fn region_index(&self, rel: UVec3) -> usize {
+        let c = rel / UVec3::splat(CHUNK_BRICKS as u32 * REGION_CHUNKS_GPU);
+        c.x as usize
+            + self.region_dims.x as usize
+                * (c.y as usize + self.region_dims.y as usize * c.z as usize)
     }
 
     /// Size of the volume in metres' worth of voxels (per axis).
@@ -389,6 +412,9 @@ mod tests {
         let l = VolumeLayout::from_bounds(b);
         assert_eq!(l.brick_dims, UVec3::new(320, 128, 320));
         assert_eq!(l.chunk_dims, UVec3::new(80, 32, 80));
+        assert_eq!(l.region_dims, UVec3::new(20, 8, 20));
+        assert_eq!(l.region_index(UVec3::new(16, 0, 0)), 1);
+        assert_eq!(l.region_index(UVec3::new(15, 15, 15)), 0);
         assert_eq!(l.brick_count(), 13_107_200);
         assert_eq!(
             l.relative(BrickPos::new(319, 127, 319)),

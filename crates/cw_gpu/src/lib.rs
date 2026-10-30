@@ -207,3 +207,21 @@ impl GpuContext {
         }
     }
 }
+
+/// Creates a shader module with all runtime checks (bounds checks, zero-initialisation) off.
+///
+/// The voxel ray marcher uses this: its innermost loops index large storage buffers millions of
+/// times per frame and the checks cost about 15 % of the frame there.
+///
+/// The caller promises that the shader never indexes out of bounds and never reads an
+/// uninitialised variable. A module that breaks this has undefined behaviour on the GPU.
+#[allow(unsafe_code)]
+pub fn create_unchecked_shader_module(
+    device: &wgpu::Device,
+    desc: wgpu::ShaderModuleDescriptor<'_>,
+) -> wgpu::ShaderModule {
+    // SAFETY: forwarded to the caller via the documented contract above; the only caller
+    // (cw_render) verifies its index ranges against the uploaded layout and its test compares
+    // every ray against the CPU reference.
+    unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+}
