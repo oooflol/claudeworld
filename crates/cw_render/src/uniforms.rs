@@ -32,8 +32,19 @@ pub struct FrameUniform {
     pub prev_view_proj: [[f32; 4]; 4],
     /// xyz: previous camera position in voxels relative to the volume origin.
     pub prev_camera_pos: [f32; 4],
-    /// xy: output (history) size in pixels.
+    /// xy: output (history) size in pixels. z: shadow downscale shift.
     pub out_screen: [u32; 4],
+    /// xyz: window origin chunk modulo the window size (toroidal slot offset). w: bit 0 = a far
+    /// terrain is present.
+    pub win_wrap: [u32; 4],
+    /// x, y: far terrain nodes (width, height). z: mip level count. w: water material.
+    pub far_a: [u32; 4],
+    /// x: plan cell size in metres. y, z: world size in metres. w: highest terrain or water point.
+    pub far_b: [f32; 4],
+    /// xyz: window origin in world metres.
+    pub far_origin: [f32; 4],
+    /// Offsets of the far max-height mip levels (levels 0..3, then 4..7).
+    pub far_levels: [[u32; 4]; 2],
 }
 
 /// One entry of the material table (`struct MaterialGpu` in `common.wgsl`).
@@ -52,7 +63,7 @@ mod tests {
     fn sizes_and_offsets() {
         assert_eq!(
             std::mem::size_of::<FrameUniform>(),
-            176 + 16 + 16 + 64 + 16 + 16
+            176 + 16 + 16 + 64 + 16 + 16 + 16 * 4 + 32
         );
         assert_eq!(std::mem::size_of::<MaterialGpu>(), 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, camera_pos), 64);

@@ -33,6 +33,25 @@ impl Chunk {
         }
     }
 
+    /// A clean chunk made of the given bricks: version 0, no dirty bits (the state of a chunk
+    /// that was just generated or loaded from disk, as opposed to one edited at runtime).
+    pub fn from_bricks(bricks: [Brick; CHUNK_BRICK_VOLUME]) -> Chunk {
+        Chunk {
+            bricks,
+            version: 0,
+            dirty: 0,
+        }
+    }
+
+    /// The single value if every voxel of the chunk is equal (by content, not representation).
+    pub fn uniform_value(&self) -> Option<Voxel> {
+        let first = self.bricks[0].is_uniform()?;
+        self.bricks[1..]
+            .iter()
+            .all(|b| b.is_uniform() == Some(first))
+            .then_some(first)
+    }
+
     /// Voxel at a local offset (each axis `0..32`).
     #[inline]
     pub fn get(&self, local: UVec3) -> Voxel {
@@ -167,6 +186,23 @@ mod tests {
         c.set(p, Voxel::AIR);
         assert!(!c.is_all_air() || c.brick_at(bi).is_all_air());
         assert!(c.is_all_air(), "content-based, even before compaction");
+    }
+
+    #[test]
+    fn from_bricks_is_clean_and_uniform_value_is_by_content() {
+        let c = Chunk::from_bricks(std::array::from_fn(|_| Brick::Uniform(vox(3))));
+        assert_eq!(c.version(), 0);
+        assert_eq!(c.dirty(), 0);
+        assert_eq!(c.uniform_value(), Some(vox(3)));
+        let mut c = c;
+        c.set(UVec3::new(31, 0, 5), vox(4));
+        assert_eq!(c.uniform_value(), None);
+        c.set(UVec3::new(31, 0, 5), vox(3));
+        assert_eq!(
+            c.uniform_value(),
+            Some(vox(3)),
+            "content, not representation"
+        );
     }
 
     #[test]

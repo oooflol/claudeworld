@@ -1,9 +1,11 @@
 //! Integration tests for `VoxelWorld`: get/set, bulk edits, dirty tracking, hashing.
 
-use cw_core::coords::{BrickPos, VoxelPos};
+use cw_core::coords::{BrickPos, ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Vec3};
 use cw_core::ids::MaterialId;
-use cw_voxel::{Brick, Voxel, VoxelBounds, VoxelWorld};
+use cw_voxel::{
+    Brick, Chunk, ChunkSlot, UnloadedPolicy, Voxel, VoxelBounds, VoxelWorld, raycast_with,
+};
 use proptest::prelude::*;
 use std::collections::HashMap;
 
@@ -169,7 +171,7 @@ fn set_brick_fast_path() {
     assert_eq!(w.get(VoxelPos::new(15, 23, 31)), vox(5));
     assert_eq!(w.get(VoxelPos::new(16, 23, 31)), Voxel::AIR);
     assert_eq!(w.take_dirty_bricks(), vec![BrickPos::new(1, 2, 3)]);
-    assert!(matches!(w.brick(BrickPos::new(1, 2, 3)), Brick::Uniform(v) if *v == vox(5)));
+    assert!(matches!(&*w.brick(BrickPos::new(1, 2, 3)), Brick::Uniform(v) if *v == vox(5)));
     // Outside bounds / partially outside is rejected.
     assert!(!w.set_brick(BrickPos::new(100, 0, 0), Brick::Uniform(vox(1))));
     // Setting an air brick removes the now-empty chunk.
@@ -300,4 +302,183 @@ proptest! {
             prop_assert_eq!(w.get(VoxelPos::new(x, y, z)), want);
         }}}
     }
+}
+
+fn uniform_chunk(m: u16) -> Chunk {
+    Chunk::from_bricks(std::array::from_fn(|_| Brick::Uniform(vox(m))))
+}
+
+#[test]
+fn uniform_chunk_round_trip_promote_and_demote() {
+    let mut w = world();
+    let cp = ChunkPos::new(1, 0, 0);
+    assert!(!w.is_loaded(cp));
+    assert!(w.insert_chunk(cp, uniform_chunk(7)));
+    assert!(w.is_loaded(cp));
+    assert!(matches!(w.slot(cp), Some(ChunkSlot::Uniform(v)) if *v == vox(7)));
+    assert!(w.chunk(cp).is_none(), "a single-value chunk has no Chunk");
+    assert_eq!(w.get(VoxelPos::new(40, 5, 31)), vox(7));
+    assert_eq!(w.chunk_count(), 1);
+    let s = w.stats();
+    assert_eq!((s.chunks, s.uniform_chunks, s.air_chunks), (1, 1, 0));
+    assert_eq!(s.bricks_by_kind, [0, 0, 0]);
+    assert!(
+        s.memory_bytes < 1024,
+        "a uniform chunk costs about 16 bytes"
+    );
+
+    // Writing the same value is not an edit; a different value promotes the chunk.
+    assert!(w.set(VoxelPos::new(40, 5, 31), vox(7)));
+    assert!(matches!(w.slot(cp), Some(ChunkSlot::Uniform(_))));
+    assert!(!w.is_modified(cp));
+    assert!(w.set(VoxelPos::new(40, 5, 31), vox(2)));
+    assert!(matches!(w.slot(cp), Some(ChunkSlot::Mixed(_))));
+    assert!(w.is_modified(cp));
+    assert_eq!(w.get(VoxelPos::new(40, 5, 31)), vox(2));
+    assert_eq!(w.get(VoxelPos::new(41, 5, 31)), vox(7));
+
+    // Undoing the edit and compacting demotes it again, content unchanged.
+    let before = w.content_hash();
+    w.set(VoxelPos::new(40, 5, 31), vox(7));
+    w.compact();
+    assert!(matches!(w.slot(cp), Some(ChunkSlot::Uniform(v)) if *v == vox(7)));
+    let mut reference = world();
+    reference.fill_box(VoxelPos::new(32, 0, 0), VoxelPos::new(64, 32, 32), vox(7));
+    assert_eq!(w.content_hash(), reference.content_hash());
+    assert_ne!(w.content_hash(), before);
+
+    // The chunk comes back out unchanged.
+    let out = w.remove_chunk(cp).expect("loaded");
+    assert_eq!(out.uniform_value(), Some(vox(7)));
+    assert!(!w.is_loaded(cp));
+    assert!(w.remove_chunk(cp).is_none());
+}
+
+#[test]
+fn insert_chunk_is_dirty_but_not_modified() {
+    let mut w = world();
+    let cp = ChunkPos::new(0, 0, 0);
+    let mut chunk = Chunk::new();
+    chunk.set(cw_core::glam::UVec3::new(3, 4, 5), vox(2));
+    chunk.set(cw_core::glam::UVec3::new(31, 31, 31), vox(3));
+    assert_ne!(chunk.dirty(), 0);
+    w.insert_chunk(cp, chunk);
+    assert!(!w.is_modified(cp));
+    assert!(w.take_modified().is_empty());
+    let deltas = w.take_dirty_chunks(usize::MAX);
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].pos, cp);
+    assert_eq!(
+        deltas[0].bricks, !0u64,
+        "all 64 bricks are dirty for the renderer"
+    );
+    assert!(deltas[0].structural);
+    assert!(w.take_dirty_chunks(usize::MAX).is_empty());
+
+    // An edit is both dirty and modified.
+    w.set(VoxelPos::new(1, 1, 1), vox(4));
+    assert!(w.is_modified(cp));
+    let deltas = w.take_dirty_chunks(usize::MAX);
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].bricks, 1);
+    assert!(!deltas[0].structural);
+    assert_eq!(w.take_modified(), vec![cp]);
+    assert!(!w.is_modified(cp));
+    w.mark_modified(cp);
+    assert_eq!(w.modified_count(), 1);
+    w.clear_modified(cp);
+    assert_eq!(w.modified_count(), 0);
+
+    // Removing tells the renderer, and is not an edit.
+    w.remove_chunk(cp);
+    let deltas = w.take_dirty_chunks(usize::MAX);
+    assert_eq!(deltas.len(), 1);
+    assert!(deltas[0].structural);
+    assert!(w.take_modified().is_empty());
+
+    // Chunks outside the bounds are rejected.
+    assert!(!w.insert_chunk(ChunkPos::new(100, 0, 0), uniform_chunk(1)));
+    assert!(!w.is_loaded(ChunkPos::new(100, 0, 0)));
+}
+
+#[test]
+fn every_edit_api_marks_modified_and_air_chunks_stay_loaded() {
+    let mut w = world();
+    w.set(VoxelPos::new(1, 1, 1), vox(1));
+    w.fill_box(VoxelPos::new(32, 0, 0), VoxelPos::new(40, 8, 8), vox(2));
+    w.edit_sphere(Vec3::new(-3.0, 0.5, 0.5), 0.4, |_, _| vox(3));
+    w.set_brick(BrickPos::new(0, 8, 0), Brick::Uniform(vox(4)));
+    let m = w.take_modified();
+    assert_eq!(
+        m,
+        vec![
+            ChunkPos::new(-2, 0, 0),
+            ChunkPos::new(-1, 0, 0),
+            ChunkPos::new(0, 0, 0),
+            ChunkPos::new(0, 2, 0),
+            ChunkPos::new(1, 0, 0)
+        ]
+    );
+    // A no-op edit does not mark anything.
+    w.fill_box(VoxelPos::new(32, 0, 0), VoxelPos::new(40, 8, 8), vox(2));
+    assert!(w.take_modified().is_empty());
+    // Digging a chunk empty leaves a loaded air chunk that is still modified (it must be saved).
+    w.fill_box(VoxelPos::new(32, 0, 0), VoxelPos::new(40, 8, 8), Voxel::AIR);
+    let cp = ChunkPos::new(1, 0, 0);
+    assert!(w.is_loaded(cp) && w.is_modified(cp));
+    assert!(matches!(w.slot(cp), Some(ChunkSlot::Uniform(v)) if *v == Voxel::AIR));
+    assert_eq!(w.chunk_count() + 1, w.loaded_chunk_count());
+    assert_eq!(w.stats().air_chunks, 1);
+}
+
+#[test]
+fn unloaded_is_not_air_for_raycast_and_edits() {
+    let mut w = world();
+    let is_hit = |v: Voxel| v != Voxel::AIR;
+    let origin = Vec3::new(0.55, 0.55, 0.55);
+    let dir = Vec3::X;
+    // Nothing is loaded: the default policy sees air, the strict one stops immediately.
+    assert!(raycast_with(&w, origin, dir, 8.0, is_hit, UnloadedPolicy::Air).is_none());
+    let hit = raycast_with(&w, origin, dir, 8.0, is_hit, UnloadedPolicy::Hit).expect("hit");
+    assert_eq!(hit.voxel.chunk(), ChunkPos::new(0, 0, 0));
+    assert_eq!(hit.distance_m, 0.0);
+    // Loaded air chunks are passable; the ray stops at the first unloaded one.
+    w.mark_loaded_air(ChunkPos::new(0, 0, 0));
+    assert!(!w.mark_loaded_air(ChunkPos::new(0, 0, 0)));
+    let hit = raycast_with(&w, origin, dir, 8.0, is_hit, UnloadedPolicy::Hit).expect("hit");
+    assert_eq!(hit.voxel, VoxelPos::new(32, 5, 5));
+    assert_eq!(hit.normal, IVec3::new(-1, 0, 0));
+    assert!((hit.distance_m - 2.65).abs() < 1e-4);
+    assert_eq!(hit.previous, VoxelPos::new(31, 5, 5));
+    // Real solids in a loaded chunk still win when they come first.
+    w.set(VoxelPos::new(10, 5, 5), vox(1));
+    let hit = raycast_with(&w, origin, dir, 8.0, is_hit, UnloadedPolicy::Hit).expect("hit");
+    assert_eq!(hit.voxel, VoxelPos::new(10, 5, 5));
+    // Edits into unloaded chunks are refused when the world is strict.
+    w.set_edits_need_loaded(true);
+    assert!(!w.set(VoxelPos::new(40, 0, 0), vox(1)));
+    w.fill_box(VoxelPos::new(32, 0, 0), VoxelPos::new(64, 8, 8), vox(1));
+    assert_eq!(
+        w.edit_sphere(Vec3::new(4.5, 0.5, 0.5), 0.5, |_, _| vox(2)),
+        0
+    );
+    assert!(!w.is_loaded(ChunkPos::new(1, 0, 0)));
+    assert!(
+        w.set(VoxelPos::new(11, 5, 5), vox(1)),
+        "loaded chunks still edit"
+    );
+}
+
+#[test]
+fn dirty_chunk_limit_keeps_the_rest_pending() {
+    let mut w = world();
+    for x in 0..5 {
+        w.insert_chunk(ChunkPos::new(x - 2, 0, 0), uniform_chunk(1));
+    }
+    let first = w.take_dirty_chunks(2);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].pos, ChunkPos::new(-2, 0, 0));
+    let rest = w.take_dirty_chunks(usize::MAX);
+    assert_eq!(rest.len(), 3);
+    assert_eq!(rest[0].pos, ChunkPos::new(0, 0, 0));
 }

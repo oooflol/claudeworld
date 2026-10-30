@@ -24,6 +24,7 @@ const SKY_IRRADIANCE_UP: vec3<f32> = vec3<f32>(0.45, 0.60, 0.85);
 // Mean albedo of the terrain seen as a bounce light source below the horizon.
 const GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.22, 0.19, 0.15);
 const SHADOW_BIAS_VOXELS: f32 = 0.02;
+const FAR_SHADOW_BIAS_VOXELS: f32 = 4.0;
 const SHADOW_MAX_VOXELS: f32 = 3000.0;
 const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
 const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
@@ -116,7 +117,7 @@ fn heat(t: f32) -> vec3<f32> {
 // Sun visibility (0 / 1) of the pixel's surface point, read from the shadow texture. With a
 // half-resolution shadow texture the four nearest texels are blended with weights that require
 // the same face and a similar depth; if none qualifies a shadow ray is traced here.
-fn sun_visibility(px: vec2<i32>, depth_m: f32, ncode: u32, p: vec3<f32>, nf: vec3<f32>) -> f32 {
+fn sun_visibility(px: vec2<i32>, depth_m: f32, ncode: u32, shadow_origin: vec3<f32>) -> f32 {
     let shift = frame.out_screen.z;
     if (shift == 0u) {
         return textureLoad(shadow_tex, px, 0).x;
@@ -143,7 +144,7 @@ fn sun_visibility(px: vec2<i32>, depth_m: f32, ncode: u32, p: vec3<f32>, nf: vec
     if (wsum > 0.05) {
         return acc / wsum;
     }
-    let sh = trace(p + nf * SHADOW_BIAS_VOXELS, frame.sun_dir.xyz, SHADOW_MAX_VOXELS,
+    let sh = trace(shadow_origin, frame.sun_dir.xyz, SHADOW_MAX_VOXELS,
         vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
     return select(1.0, 0.0, sh.hit);
 }
@@ -175,27 +176,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let g = textureLoad(gb_voxel, px, 0);
-    let v = g.xyz;
+    let is_far = gb_is_far(g.w);
+    let t_vox = depth_m / VOXEL_M;
+    var v = g.xyz;
     let mat = u32(g.w) & MATERIAL_MASK;
     // Coarse (LOD) hit: `v` is the brick's minimum corner and the face spans 8 voxels.
     let is_lod = (u32(g.w) & LOD_HIT_FLAG) != 0u;
     let extent = select(1.0, 8.0, is_lod);
     let ncode = u32(g.w) >> 16u;
-    let n = decode_normal(ncode);
-    let nf = vec3<f32>(n);
+    var n = decode_normal(ncode);
+    var nf = vec3<f32>(n);
+    var p = frame.camera_pos.xyz + d * t_vox;
+    var shadow_bias = SHADOW_BIAS_VOXELS;
+    if (is_far) {
+        // Plan height field hit: smooth normal, the hit voxel is just the cell the point is in.
+        nf = gb_far_normal(g);
+        n = vec3<i32>(0, 1, 0);
+        v = vec3<i32>(floor(p));
+        shadow_bias = FAR_SHADOW_BIAS_VOXELS;
+    } else {
+        p = surface_point(v, n, d, t_vox, extent);
+    }
 
     if (view == VIEW_NORMALS) {
         textureStore(out_color, px, vec4<f32>(nf * 0.5 + 0.5,depth_m));
         return;
     }
 
-    let t_vox = depth_m / VOXEL_M;
-    let p = surface_point(v, n, d, t_vox, extent);
-
     // Beyond AO_MAX_VOXELS a voxel is under two pixels wide and its AO is just noise; use the
     // mean value of a flat surface there (saves eight brick lookups per pixel).
     var ao_f = 0.85;
-    if (!is_lod && t_vox < AO_MAX_VOXELS) {
+    if (!is_lod && !is_far && t_vox < AO_MAX_VOXELS) {
         ao_f = face_ao(v, n, p);
     }
     if (view == VIEW_AO) {
@@ -218,7 +229,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndl = dot(nf, sun);
     var sun_light = 0.0;
     if (ndl > 0.0) {
-        sun_light = ndl * frame.sun_dir.w * sun_visibility(px, depth_m, ncode, p, nf);
+        sun_light = ndl * frame.sun_dir.w * sun_visibility(px, depth_m, ncode, p + nf * shadow_bias);
     }
     let ao = mix(1.0 - frame.params.z, 1.0, ao_f);
     // Hemisphere ambient: sky from above, a bounce off the (sunlit) ground from below.

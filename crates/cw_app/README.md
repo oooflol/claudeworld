@@ -17,3 +17,11 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 - Logging: `tracing` with `RUST_LOG` (default `info,wgpu_core=warn,wgpu_hal=warn,naga=warn,egui_wgpu=error`). Cargo feature `tracy` (off by default) adds the Tracy layer.
 
 **Depends on:** `cw_core`, `cw_data`, `cw_gpu`, `cw_render`, `cw_voxel`, `cw_worldgen`, `winit`, `egui`, `egui-wgpu`, `egui-winit`, `anyhow`, `tracing`.
+
+## M2 task D: persistent streamed world
+
+- Default mode is a persistent world: `--world DIR` (default `saves/default`) opens the save or creates it (`--seed N` for new worlds only); the world config lives in `meta.ron`, the plan is cached at `DIR/plan.bin` (regenerated when missing or the config hash differs). `--test-scene` runs the M1 scene.
+- Spawn: above the highest land within 200 m of the world centre, 20 m up. `cw_stream` loads/unloads chunks around the camera, `cw_render` scrolls its window with the camera, edits go through `VoxelWorld` and are saved on unload, autosave and exit. Picking treats unloaded chunks as solid.
+- Debug UI: streaming stats, save status, plan info (biome, rock, height, water, climate) under the camera. Camera speed up to 300 m/s.
+- `--bench-render` with a world: preloads the surroundings, then a scripted 2 km flight at 50 m/s, 40 m above the terrain (fixed 1/60 s steps), then 60 hover frames; prints GPU/CPU avg/p95, max frame hitch, chunk throughput, peak RSS and GPU memory. `--screenshot-after-frames N` is then a flight frame. In a world, `--screenshot` waits until streaming and upload have settled; `--debug-dig` waits for the terrain under the crosshair.
+- Smoke, bench and screenshot runs render offscreen when the surface is occluded, so they work with the display asleep.

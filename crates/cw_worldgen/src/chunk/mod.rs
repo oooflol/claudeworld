@@ -264,6 +264,46 @@ impl PlanChunkSource {
         self.ores.tonnage(&self.ores_data)
     }
 
+    /// The material of the ground surface at the centre of every plan cell (x-fastest, same
+    /// layout as the plan maps), for drawing distant terrain: the top soil, snow or bed layer
+    /// the chunk generator would put there, or the rock of the local province where the soil
+    /// is stripped. Water is not included (see [`PlanChunkSource::water_material`]).
+    pub fn surface_material_grid(&self) -> Vec<u16> {
+        let (w, h) = self.plan.cells();
+        let cell = self.plan.config().plan_cell_m;
+        (0..w * h)
+            .into_par_iter()
+            .map(|c| {
+                let (xm, zm) = (((c % w) as f32 + 0.5) * cell, ((c / w) as f32 + 0.5) * cell);
+                let (vx, vz) = (
+                    (xm / VOXEL_SIZE_M).floor() as i32,
+                    (zm / VOXEL_SIZE_M).floor() as i32,
+                );
+                let pos = ChunkPos::new(vx.div_euclid(CHUNK_SIZE), 0, vz.div_euclid(CHUNK_SIZE));
+                let col = self.column(
+                    pos,
+                    vx.rem_euclid(CHUNK_SIZE) as usize,
+                    vz.rem_euclid(CHUNK_SIZE) as usize,
+                );
+                // Just below the surface.
+                let depth = 0.05;
+                let n = usize::from(col.layer_count);
+                let voxel = match col.layers[..n].iter().find(|l| depth < l.0) {
+                    Some(l) => l.1,
+                    None => self
+                        .strata
+                        .rock(usize::from(col.province), col.h_m - depth - col.fold_m),
+                };
+                voxel.material().0
+            })
+            .collect()
+    }
+
+    /// The material water columns are filled with.
+    pub fn water_material(&self) -> cw_core::ids::MaterialId {
+        self.water.material()
+    }
+
     /// World extent in chunks `(x, y, z)`.
     pub fn size_chunks(&self) -> (i32, i32, i32) {
         (self.chunks_xz.0, self.chunks_y, self.chunks_xz.1)
@@ -567,7 +607,7 @@ impl ChunkSource for PlanChunkSource {
             self.carve_caves(pos, &columns, &mut buf, max_ceiling.min(top_of_chunk_j));
         }
 
-        let mut chunk = Chunk::new();
+        let mut bricks: Vec<Brick> = Vec::with_capacity(cw_core::consts::CHUNK_BRICK_VOLUME);
         let mut arr: BrickArray = [Voxel::AIR; cw_core::consts::BRICK_VOLUME];
         let bs = BRICK_SIZE as usize;
         let nb = CHUNK_BRICKS as usize;
@@ -584,11 +624,12 @@ impl ChunkSource for PlanChunkSource {
                             }
                         }
                     }
-                    let index = (bz * nb + by) * nb + bx;
-                    chunk.set_brick(index, Brick::from_array(&arr));
+                    bricks.push(Brick::from_array(&arr));
                 }
             }
         }
+        let bricks: [Brick; cw_core::consts::CHUNK_BRICK_VOLUME] = bricks.try_into().ok()?;
+        let chunk = Chunk::from_bricks(bricks);
         if chunk.is_all_air() {
             None
         } else {

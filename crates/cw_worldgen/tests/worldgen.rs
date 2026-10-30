@@ -213,6 +213,9 @@ fn chunks_above_terrain_are_none_and_below_are_solid() {
         .generate_chunk(ChunkPos::new(200, 1, 200))
         .expect("deep rock exists");
     assert!(!deep.get(UVec3::new(5, 5, 5)).is_air());
+    // Generated chunks are clean: not yet edited, nothing dirty.
+    assert_eq!(deep.version(), 0);
+    assert_eq!(deep.dirty(), 0);
 }
 
 #[test]

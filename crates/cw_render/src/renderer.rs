@@ -2,14 +2,17 @@
 //! uploader, and records the compute passes plus the final upscaling pass.
 
 use crate::error::RenderError;
+use crate::far::FarTerrainData;
 use crate::shaders;
 use crate::timing::{GpuTimer, GpuTimings};
 use crate::uniforms::FrameUniform;
-use crate::uploader::{SyncStats, WorldUploader};
-use cw_core::consts::{BRICK_SIZE, VOXEL_SIZE_M};
+use crate::uploader::{SyncStats, WindowConfig, WorldUploader};
+use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
+use cw_core::coords::ChunkPos;
 use cw_core::glam::{DVec3, Mat4, Vec3, Vec4};
 use cw_data::MaterialRegistry;
 use cw_voxel::VoxelWorld;
+use std::time::Duration;
 
 const WORKGROUP_X: u32 = 8;
 const WORKGROUP_Y: u32 = 8;
@@ -175,6 +178,7 @@ pub struct CameraView {
 
 struct Layouts {
     primary: wgpu::BindGroupLayout,
+    far: wgpu::BindGroupLayout,
     shadow: wgpu::BindGroupLayout,
     lighting: wgpu::BindGroupLayout,
     taa: wgpu::BindGroupLayout,
@@ -195,6 +199,7 @@ struct Targets {
     history: [wgpu::Texture; 2],
     history_views: [wgpu::TextureView; 2],
     primary_bind: wgpu::BindGroup,
+    far_bind: wgpu::BindGroup,
     shadow_bind: wgpu::BindGroup,
     lighting_bind: wgpu::BindGroup,
     /// `taa_bind[i]` reads `history[i]`; the pass renders into `history[1 - i]`.
@@ -208,16 +213,19 @@ struct PrevFrame {
     forward: Vec3,
     /// Camera-relative position in voxels to clip space (see `FrameUniform::prev_view_proj`).
     view_proj: Mat4,
-    camera_vox: [f32; 3],
 }
 
 /// Brick-map ray marcher.
 pub struct Renderer {
     uploader: WorldUploader,
     frame_buffer: wgpu::Buffer,
+    scene_bgl: wgpu::BindGroupLayout,
     scene_bind: wgpu::BindGroup,
+    /// Stand-in for the far terrain bindings until a far terrain is set.
+    placeholder_buffer: wgpu::Buffer,
     layouts: Layouts,
     primary_pipeline: wgpu::ComputePipeline,
+    far_pipeline: wgpu::ComputePipeline,
     shadow_pipeline: wgpu::ComputePipeline,
     lighting_pipeline: wgpu::ComputePipeline,
     taa_pipeline: wgpu::RenderPipeline,
@@ -240,6 +248,22 @@ fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutE
             ty: wgpu::BufferBindingType::Storage { read_only },
             has_dynamic_offset: false,
             min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_texture_rw_entry(
+    binding: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::ReadWrite,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
         },
         count: None,
     }
@@ -331,7 +355,50 @@ impl Renderer {
         registry: &MaterialRegistry,
         internal_size: (u32, u32),
     ) -> Result<Self, RenderError> {
-        let uploader = WorldUploader::new(device, queue, world, registry)?;
+        Self::build(
+            device,
+            queue,
+            surface_format,
+            world,
+            registry,
+            internal_size,
+            None,
+        )
+    }
+
+    /// Like [`Renderer::new`], but mirrors only a window of the world that scrolls with
+    /// [`Renderer::set_window_centre`] (the streaming world). Chunks of the window that are not
+    /// loaded render from the far terrain given to [`Renderer::set_far_terrain`].
+    pub fn new_windowed(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        world: &mut VoxelWorld,
+        registry: &MaterialRegistry,
+        internal_size: (u32, u32),
+        window: WindowConfig,
+    ) -> Result<Self, RenderError> {
+        Self::build(
+            device,
+            queue,
+            surface_format,
+            world,
+            registry,
+            internal_size,
+            Some(window),
+        )
+    }
+
+    fn build(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        world: &mut VoxelWorld,
+        registry: &MaterialRegistry,
+        internal_size: (u32, u32),
+        window: Option<WindowConfig>,
+    ) -> Result<Self, RenderError> {
+        let uploader = WorldUploader::new(device, queue, world, registry, window)?;
 
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame uniform"),
@@ -359,42 +426,23 @@ impl Renderer {
                 storage_buffer_entry(4, true),
                 storage_buffer_entry(5, true),
                 storage_buffer_entry(6, true),
+                storage_buffer_entry(7, true),
+                storage_buffer_entry(8, true),
             ],
         });
-        let scene_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene bind group"),
-            layout: &scene_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: uploader.grid_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uploader.chunk_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: uploader.pool_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: uploader.material_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: uploader.region_buffer().as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: uploader.dense_pool_buffer().as_entire_binding(),
-                },
-            ],
+        let placeholder_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("far terrain placeholder"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
+        let scene_bind = Self::make_scene_bind(
+            device,
+            &scene_bgl,
+            &frame_buffer,
+            &uploader,
+            &placeholder_buffer,
+        );
 
         let compute = wgpu::ShaderStages::COMPUTE;
         let fragment = wgpu::ShaderStages::FRAGMENT;
@@ -406,6 +454,13 @@ impl Renderer {
                     storage_texture_entry(0, TARGET_FORMAT_DEPTH),
                     storage_texture_entry(1, TARGET_FORMAT_VOXEL),
                     storage_texture_entry(2, TARGET_FORMAT_STEPS),
+                ],
+            }),
+            far: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("far terrain bgl"),
+                entries: &[
+                    storage_texture_rw_entry(0, TARGET_FORMAT_DEPTH),
+                    storage_texture_entry(1, TARGET_FORMAT_VOXEL),
                 ],
             }),
             shadow: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -479,6 +534,7 @@ impl Renderer {
             })
         };
         let primary_pipeline = make_compute("primary rays", shaders::primary(), &layouts.primary);
+        let far_pipeline = make_compute("far terrain", shaders::far(), &layouts.far);
         let shadow_pipeline = make_compute("sun shadows", shaders::shadow(), &layouts.shadow);
         let lighting_pipeline = make_compute("lighting", shaders::lighting(), &layouts.lighting);
 
@@ -543,9 +599,12 @@ impl Renderer {
         Ok(Self {
             uploader,
             frame_buffer,
+            scene_bgl,
             scene_bind,
+            placeholder_buffer,
             layouts,
             primary_pipeline,
+            far_pipeline,
             shadow_pipeline,
             lighting_pipeline,
             taa_pipeline,
@@ -616,6 +675,11 @@ impl Renderer {
             layout: &layouts.primary,
             entries: &[entry(0, &depth), entry(1, &voxel), entry(2, &steps)],
         });
+        let far_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("far terrain targets"),
+            layout: &layouts.far,
+            entries: &[entry(0, &depth), entry(1, &voxel)],
+        });
         let shadow_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow targets"),
             layout: &layouts.shadow,
@@ -652,6 +716,7 @@ impl Renderer {
             history: history_tex,
             history_views: history,
             primary_bind,
+            far_bind,
             shadow_bind,
             lighting_bind,
             taa_bind,
@@ -710,9 +775,78 @@ impl Renderer {
         (self.targets.out_width, self.targets.out_height)
     }
 
-    /// Uploads bricks the world changed since the last call.
+    fn make_scene_bind(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        frame_buffer: &wgpu::Buffer,
+        uploader: &WorldUploader,
+        placeholder: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            }
+        }
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene bind group"),
+            layout: bgl,
+            entries: &[
+                entry(0, frame_buffer),
+                entry(1, uploader.block_buffer()),
+                entry(2, uploader.chunk_buffer()),
+                entry(3, uploader.pool_buffer()),
+                entry(4, uploader.material_buffer()),
+                entry(5, uploader.region_buffer()),
+                entry(6, uploader.dense_pool_buffer()),
+                entry(7, uploader.far_cells_buffer().unwrap_or(placeholder)),
+                entry(8, uploader.far_max_buffer().unwrap_or(placeholder)),
+            ],
+        })
+    }
+
+    /// Uploads what the world changed since the last call (and scrolls the window if
+    /// [`Renderer::set_window_centre`] asked for a new position).
     pub fn sync_world(&mut self, queue: &wgpu::Queue, world: &mut VoxelWorld) -> SyncStats {
-        self.uploader.sync(queue, world)
+        self.uploader.sync(queue, world, None)
+    }
+
+    /// Like [`Renderer::sync_world`], but stops after about `budget`; the remaining changes stay
+    /// pending in the world and are uploaded by the next call.
+    pub fn sync_world_budgeted(
+        &mut self,
+        queue: &wgpu::Queue,
+        world: &mut VoxelWorld,
+        budget: Duration,
+    ) -> SyncStats {
+        self.uploader.sync(queue, world, Some(budget))
+    }
+
+    /// Centres the voxel window on a chunk (x and z; the window always spans the full height).
+    /// The window moves in steps of whole regions (4 chunks) and the change is applied by the
+    /// next sync.
+    pub fn set_window_centre(&mut self, centre: ChunkPos) {
+        self.uploader.set_window_centre(centre);
+    }
+
+    /// Sets the plan height field used for chunks that are not loaded and for everything beyond
+    /// the window. The window is rebuilt by the next sync. Call it before the first frame of a
+    /// streaming world.
+    pub fn set_far_terrain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &FarTerrainData,
+    ) -> Result<(), RenderError> {
+        self.uploader.set_far_terrain(device, queue, data)?;
+        self.scene_bind = Self::make_scene_bind(
+            device,
+            &self.scene_bgl,
+            &self.frame_buffer,
+            &self.uploader,
+            &self.placeholder_buffer,
+        );
+        Ok(())
     }
 
     /// The world uploader (pool statistics, layout).
@@ -761,11 +895,15 @@ impl Renderer {
         (forward, right, up, tan_y, aspect)
     }
 
-    /// Camera position in voxels relative to the volume origin, computed in f64.
+    /// Position in voxels relative to the window origin, computed in f64.
+    fn voxels_in_window(&self, position_m: DVec3) -> DVec3 {
+        let origin_vox = self.uploader.origin_chunk().as_dvec3() * f64::from(CHUNK_SIZE);
+        position_m / f64::from(VOXEL_SIZE_M) - origin_vox
+    }
+
+    /// Camera position in voxels relative to the window origin, computed in f64.
     fn camera_voxels(&self, camera: &CameraView) -> DVec3 {
-        let layout = self.uploader.layout();
-        let origin_vox = layout.origin_brick.as_dvec3() * f64::from(BRICK_SIZE);
-        camera.position_m / f64::from(VOXEL_SIZE_M) - origin_vox
+        self.voxels_in_window(camera.position_m)
     }
 
     /// Whether the temporal history can be reused for `camera` (false after a camera cut).
@@ -782,6 +920,7 @@ impl Renderer {
     /// Builds the per-frame uniform block.
     pub fn frame_uniform(&self, camera: &CameraView, settings: &RenderSettings) -> FrameUniform {
         let layout = self.uploader.layout();
+        let origin_chunk = self.uploader.origin_chunk();
         let (w, h) = (self.targets.width, self.targets.height);
         // Inverse of a translation-free view-projection, written out directly: NDC (x, y, 1)
         // maps to forward + right * x * tan(fov/2) * aspect + up * y * tan(fov/2).
@@ -794,7 +933,7 @@ impl Renderer {
         );
         let cam_vox = self.camera_voxels(camera);
         let sun = settings.sun_direction();
-        let o = layout.origin_brick;
+        let o = origin_chunk * 4;
         let (jitter, history_weight) = if settings.taa {
             (
                 taa_jitter(self.frame_index),
@@ -807,30 +946,32 @@ impl Renderer {
         } else {
             ([0.0; 2], 0.0)
         };
+        // The previous camera relative to the CURRENT window origin (the window may have moved).
         let (prev_view_proj, prev_cam) = match self.prev {
-            Some(p) => (p.view_proj, p.camera_vox),
+            Some(p) => {
+                let v = self.voxels_in_window(p.position_m);
+                (p.view_proj, [v.x as f32, v.y as f32, v.z as f32])
+            }
             None => (
                 Mat4::IDENTITY,
                 [cam_vox.x as f32, cam_vox.y as f32, cam_vox.z as f32],
             ),
         };
+        let wrap = layout.wrap_offset(origin_chunk);
+        let far = self.uploader.far_params();
+        let origin_m = origin_chunk.as_vec3() * (CHUNK_SIZE as f32 * VOXEL_SIZE_M);
         FrameUniform {
             inv_view_proj: inv.to_cols_array_2d(),
             camera_pos: [cam_vox.x as f32, cam_vox.y as f32, cam_vox.z as f32, 0.0],
             sun_dir: [sun.x, sun.y, sun.z, settings.sun_intensity],
             origin_brick: [o.x, o.y, o.z, 0],
             brick_dims: [
-                layout.brick_dims.x,
-                layout.brick_dims.y,
-                layout.brick_dims.z,
+                layout.dims.x * 4,
+                layout.dims.y * 4,
+                layout.dims.z * 4,
                 self.uploader.pool_capacity(),
             ],
-            chunk_dims: [
-                layout.chunk_dims.x,
-                layout.chunk_dims.y,
-                layout.chunk_dims.z,
-                0,
-            ],
+            chunk_dims: [layout.dims.x, layout.dims.y, layout.dims.z, 0],
             screen: [w, h, settings.view_mode.shader_value(), self.frame_index],
             params: [
                 settings.exposure,
@@ -853,6 +994,18 @@ impl Renderer {
                 u32::from(settings.shadow_half_res),
                 0,
             ],
+            win_wrap: [wrap.x, wrap.y, wrap.z, u32::from(far.is_some())],
+            far_a: far.map_or([0; 4], |f| {
+                [f.nodes.0, f.nodes.1, f.level_count, f.water_material]
+            }),
+            far_b: far.map_or([0.0; 4], |f| {
+                [f.cell_m, f.size_m.0, f.size_m.1, f.max_top_m]
+            }),
+            far_origin: [origin_m.x, origin_m.y, origin_m.z, 0.0],
+            far_levels: far.map_or([[0; 4]; 2], |f| {
+                let o = f.level_offsets;
+                [[o[0], o[1], o[2], o[3]], [o[4], o[5], o[6], o[7]]]
+            }),
         }
     }
 
@@ -896,6 +1049,12 @@ impl Renderer {
             pass.set_bind_group(0, &self.scene_bind, &[]);
             pass.set_bind_group(1, &self.targets.primary_bind, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
+            if self.uploader.far_params().is_some() {
+                // Rays that left the window continue over the plan height field.
+                pass.set_pipeline(&self.far_pipeline);
+                pass.set_bind_group(1, &self.targets.far_bind, &[]);
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
+            }
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -974,12 +1133,10 @@ impl Renderer {
             Vec4::new(rows[0].z, rows[1].z, rows[2].z, rows[3].z),
             Vec4::W,
         );
-        let cam_vox = self.camera_voxels(camera);
         self.prev = Some(PrevFrame {
             position_m: camera.position_m,
             forward: camera.forward,
             view_proj,
-            camera_vox: [cam_vox.x as f32, cam_vox.y as f32, cam_vox.z as f32],
         });
         self.history_valid = settings.taa;
         self.frame_index = self.frame_index.wrapping_add(1);

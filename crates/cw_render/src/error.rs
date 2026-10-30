@@ -21,6 +21,9 @@ pub enum RenderError {
         /// `max_buffer_size` of the device.
         buffer_limit_bytes: u64,
     },
+    /// The far terrain maps are unusable.
+    #[error("invalid far terrain: {0}")]
+    InvalidFarTerrain(String),
     /// The pool allocator ran out of slots during the initial upload (internal sizing bug).
     #[error("brick pool exhausted during the initial upload")]
     PoolExhausted,

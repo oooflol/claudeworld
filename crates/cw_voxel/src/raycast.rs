@@ -2,7 +2,7 @@
 
 use crate::brick::Brick;
 use crate::voxel::Voxel;
-use crate::world::VoxelWorld;
+use crate::world::{UnloadedPolicy, VoxelWorld};
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::{BrickPos, VoxelPos};
 use cw_core::glam::{DVec3, IVec3, Vec3};
@@ -35,6 +35,21 @@ pub fn raycast(
     dir: Vec3,
     max_dist_m: f32,
     is_hit: impl Fn(Voxel) -> bool,
+) -> Option<RayHit> {
+    raycast_with(world, origin, dir, max_dist_m, is_hit, UnloadedPolicy::Air)
+}
+
+/// [`raycast`] with an explicit policy for chunks that are not loaded: with
+/// [`UnloadedPolicy::Hit`] the ray stops at the first in-bounds voxel of an unloaded chunk
+/// (the returned [`RayHit::voxel`] is that voxel), so nothing can be dug or placed through
+/// terrain that has not been streamed in yet.
+pub fn raycast_with(
+    world: &VoxelWorld,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist_m: f32,
+    is_hit: impl Fn(Voxel) -> bool,
+    unloaded: UnloadedPolicy,
 ) -> Option<RayHit> {
     let dir = dir.as_dvec3();
     let len = dir.length();
@@ -80,7 +95,8 @@ pub fn raycast(
     let mut normal = IVec3::ZERO;
     let mut t_entry = 0.0f64;
     let mut cur_brick = BrickPos::new(i32::MIN, 0, 0);
-    let mut brick_ref: &Brick = &Brick::Uniform(Voxel::AIR);
+    let air = Brick::Uniform(Voxel::AIR);
+    let mut brick_ref = std::borrow::Cow::Borrowed(&air);
     let mut skip = false;
 
     loop {
@@ -104,8 +120,16 @@ pub fn raycast(
         let bp = vp.brick();
         if bp != cur_brick {
             cur_brick = bp;
-            brick_ref = world.brick(bp);
-            skip = match brick_ref {
+            brick_ref = match world.brick_loaded(bp) {
+                Some(b) => b,
+                None => {
+                    if unloaded == UnloadedPolicy::Hit && bounds.contains(vp) {
+                        return Some(hit(pos, normal, t_entry));
+                    }
+                    std::borrow::Cow::Borrowed(&air)
+                }
+            };
+            skip = match &*brick_ref {
                 Brick::Uniform(v) => {
                     if is_hit(*v) {
                         return Some(hit(pos, normal, t_entry));

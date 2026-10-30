@@ -12,7 +12,9 @@ pub mod world;
 
 pub use brick::{Brick, BrickArray, PALETTE_CAPACITY, PaletteBrick};
 pub use chunk::Chunk;
-pub use raycast::{RayHit, raycast};
+pub use raycast::{RayHit, raycast, raycast_with};
 pub use source::ChunkSource;
 pub use voxel::Voxel;
-pub use world::{BrickRef, VoxelBounds, VoxelWorld, WorldStats};
+pub use world::{
+    BrickRef, ChunkDelta, ChunkSlot, UnloadedPolicy, VoxelBounds, VoxelWorld, WorldStats,
+};

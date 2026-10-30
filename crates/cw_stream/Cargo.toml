@@ -1,0 +1,27 @@
+[package]
+name = "cw_stream"
+description = "Chunk streaming: desired set around the camera, background load/generate, budgeted insertion, unloading and autosave"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_persist.workspace = true
+cw_voxel.workspace = true
+cw_worldgen.workspace = true
+crossbeam-channel.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cw_data.workspace = true
+ron.workspace = true
+
+[lints]
+workspace = true
