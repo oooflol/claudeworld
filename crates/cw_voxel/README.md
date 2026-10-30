@@ -1,0 +1,30 @@
+# cw_voxel
+
+Sparse voxel storage: the hottest data structure in the project. Depends only on `cw_core` (+ `rustc-hash`). No GPU code and no knowledge of material properties.
+
+**Public API**
+- `Voxel`: `#[repr(transparent)]` packed `u32` (material 12 bits, state 4, aux 8, temperature delta 8). `AIR`, `from_material`, accessors, `with_*` builders.
+- `Brick` (8^3 voxels): `Uniform(Voxel)` | `Palette(Box<PaletteBrick>)` (<= 16 values, 4-bit indices) | `Dense(Box<[Voxel; 512]>)`. `get/set` (by `UVec3` or linear index; `set` promotes and reports whether the value changed), `fill`, `fill_region`, `compact`, `is_uniform`, `iter`, `write_to`, `from_array`, `memory_bytes`. A `Brick` is 16 bytes.
+- `Chunk` (4^3 bricks): `get/set`, `brick`, `version`, per-brick dirty mask (`take_dirty`).
+- `VoxelWorld`: chunks in an `FxHashMap` (a missing chunk is all air) inside inclusive-exclusive `VoxelBounds`. `get/set`, `fill_box`, `edit_sphere`, `brick`, `set_brick` (generator fast path), `compact`, `take_dirty_bricks` (sorted), `chunk_positions_sorted`, `stats` (`WorldStats`), `content_hash`.
+- `raycast`: Amanatides-Woo DDA in metres with uniform-brick skipping, returns `RayHit { voxel, normal, distance_m, previous }`.
+
+**Behaviour worth knowing**
+- Writes outside the bounds are ignored (`set`/`set_brick` return `false`); reads outside return air.
+- Single-voxel `set` never compacts or removes chunks. `fill_box`, `edit_sphere` and `set_brick` compact the bricks they touch and remove chunks that became all air; `compact()` does it for the whole world. Dirty flags of removed chunks are preserved.
+- `content_hash` depends on voxel contents only (not on brick representation, insertion order or hash-map layout) and is used by determinism tests.
+- `unsafe` is not used.
+
+**Benchmarks** (`cargo bench -p cw_voxel`, M1 Pro, release, 102 m x 102 m x 25.6 m rolling terrain world, 5130 chunks, ~23.8 MB)
+
+| bench | time |
+|---|---|
+| `random_get` x4096 | 17.6 us (4.3 ns/get) |
+| `random_set` x4096 | 80.7 us (19.7 ns/set) |
+| `fill_box` 64^3, brick aligned | 2.7 us |
+| `fill_box` 64^3, unaligned | 329 us |
+| `edit_sphere` r = 1 m | 32.7 us |
+| `raycast` 100 m x64 rays, mostly hitting terrain | 442 us (6.9 us/ray) |
+| `raycast` 100 m x64 rays, leaving the world upwards | 143 us (2.2 us/ray) |
+
+**Depends on:** `cw_core`, `rustc-hash`.

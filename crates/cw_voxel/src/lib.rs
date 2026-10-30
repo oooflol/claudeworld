@@ -1,0 +1,16 @@
+//! Sparse voxel storage for Claudeworld: packed [`Voxel`]s, adaptive [`Brick`]s (8^3), [`Chunk`]s
+//! (4^3 bricks), the [`VoxelWorld`] with edits and per-brick dirty tracking, and [`raycast`].
+//!
+//! Depends only on `cw_core`. No GPU code and no knowledge of material properties.
+
+pub mod brick;
+pub mod chunk;
+pub mod raycast;
+pub mod voxel;
+pub mod world;
+
+pub use brick::{Brick, BrickArray, PALETTE_CAPACITY, PaletteBrick};
+pub use chunk::Chunk;
+pub use raycast::{RayHit, raycast};
+pub use voxel::Voxel;
+pub use world::{BrickRef, VoxelBounds, VoxelWorld, WorldStats};
