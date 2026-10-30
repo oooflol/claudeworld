@@ -1,0 +1,35 @@
+// Water and ice at 1 atm. Sources: CRC Handbook / engineering tables.
+#![enable(implicit_some)]
+[
+    (
+        name: "water",
+        display_name: "Water",
+        phase: Liquid,
+        density_kg_m3: 998.0, // 293 K
+        color_srgb: (40, 90, 180),
+        thermal: (
+            specific_heat_j_kgk: 4182.0,
+            conductivity_w_mk: 0.598,
+            melting_point_k: 273.15,
+            boiling_point_k: 373.15,
+        ),
+        composition: [("H2O", 1.0)],
+        tags: ["liquid", "water"],
+    ),
+    (
+        name: "ice",
+        display_name: "Ice",
+        phase: Solid,
+        density_kg_m3: 917.0, // ice Ih at 273 K
+        color_srgb: (200, 230, 245),
+        hardness_mohs: 1.5,
+        thermal: (
+            specific_heat_j_kgk: 2090.0,
+            conductivity_w_mk: 2.22,
+            melting_point_k: 273.15,
+            // Sublimates rather than boils at 1 atm.
+        ),
+        composition: [("H2O", 1.0)],
+        tags: ["ice", "water"],
+    ),
+]

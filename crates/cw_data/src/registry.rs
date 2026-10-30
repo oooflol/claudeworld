@@ -1,0 +1,127 @@
+//! The material registry.
+
+use crate::error::{DataError, ValidationKind};
+use crate::material::Material;
+use cw_core::ids::MaterialId;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Name of the mandatory empty material.
+const AIR_NAME: &str = "air";
+
+/// All loaded materials, addressable by [`MaterialId`] or name.
+///
+/// Id assignment: `air` is always [`MaterialId::AIR`] (0); every other material gets the next
+/// ids in **sorted name order**. Ids are therefore stable for a given set of material names but
+/// shift when materials are added. Save files must persist a name-to-id table and remap on load.
+#[derive(Debug)]
+pub struct MaterialRegistry {
+    materials: Vec<Material>,
+    by_name: HashMap<String, MaterialId>,
+}
+
+impl MaterialRegistry {
+    /// Loads every `*.ron` file in `dir` (non-recursive, in sorted file-name order).
+    ///
+    /// Each file contains a RON list of [`Material`] definitions, for one material or a family.
+    pub fn load_dir(dir: &Path) -> Result<Self, DataError> {
+        let io = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| DataError::Io { path, source }
+        };
+
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(io(dir))? {
+            let path = entry.map_err(io(dir))?.path();
+            if path.extension().is_some_and(|e| e == "ron") {
+                files.push(path);
+            }
+        }
+        files.sort();
+
+        let mut defined: Vec<(PathBuf, Material)> = Vec::new();
+        let mut first_file: HashMap<String, String> = HashMap::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).map_err(io(&path))?;
+            let list: Vec<Material> = ron::from_str(&text).map_err(|source| DataError::Parse {
+                path: path.clone(),
+                source: Box::new(source),
+            })?;
+            let file_name = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            for material in list {
+                let invalid = |kind| DataError::Invalid {
+                    file: path.clone(),
+                    material: material.name.clone(),
+                    kind,
+                };
+                material.validate().map_err(invalid)?;
+                if let Some(first) = first_file.get(&material.name) {
+                    return Err(invalid(ValidationKind::DuplicateName {
+                        first_file: first.clone(),
+                    }));
+                }
+                first_file.insert(material.name.clone(), file_name.clone());
+                defined.push((path.clone(), material));
+            }
+        }
+
+        let air_at = defined
+            .iter()
+            .position(|(_, m)| m.name == AIR_NAME)
+            .ok_or_else(|| DataError::MissingAir {
+                dir: dir.to_path_buf(),
+            })?;
+        let (_, air) = defined.remove(air_at);
+        defined.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+
+        let mut materials = Vec::with_capacity(defined.len() + 1);
+        materials.push(air);
+        materials.extend(defined.into_iter().map(|(_, m)| m));
+        if MaterialId::from_index(materials.len() - 1).is_none() {
+            return Err(DataError::TooManyMaterials(materials.len()));
+        }
+        let by_name = materials
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| MaterialId::from_index(i).map(|id| (m.name.clone(), id)))
+            .collect();
+
+        tracing::info!(count = materials.len(), dir = %dir.display(), "loaded materials");
+        Ok(Self { materials, by_name })
+    }
+
+    /// Loads the bundled materials from the workspace `assets/` directory.
+    pub fn load_bundled() -> Result<Self, DataError> {
+        Self::load_dir(&crate::materials_dir())
+    }
+
+    /// Looks up a material by id.
+    pub fn get(&self, id: MaterialId) -> Option<&Material> {
+        self.materials.get(id.index())
+    }
+
+    /// Looks up a material id by its stable name.
+    pub fn id_of(&self, name: &str) -> Option<MaterialId> {
+        self.by_name.get(name).copied()
+    }
+
+    /// Number of materials, including air.
+    pub fn len(&self) -> usize {
+        self.materials.len()
+    }
+
+    /// Whether the registry is empty (never true for a loaded registry).
+    pub fn is_empty(&self) -> bool {
+        self.materials.is_empty()
+    }
+
+    /// Iterates `(id, material)` in id order.
+    pub fn iter(&self) -> impl Iterator<Item = (MaterialId, &Material)> {
+        self.materials
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| MaterialId::from_index(i).map(|id| (id, m)))
+    }
+}

@@ -1,0 +1,66 @@
+// Consolidated rocks. Densities and conductivities are mid-range values for intact rock
+// (Engineering ToolBox, Clauser & Huenges 1995). Melting points are approximate dry solidus
+// temperatures. Hardness is the Mohs value of the dominant mineral cementation.
+#![enable(implicit_some)]
+[
+    (
+        name: "granite",
+        display_name: "Granite",
+        phase: Solid,
+        density_kg_m3: 2700.0,
+        color_srgb: (140, 134, 130),
+        hardness_mohs: 6.5, // feldspar 6, quartz 7
+        thermal: (
+            specific_heat_j_kgk: 790.0,
+            conductivity_w_mk: 2.9,
+            melting_point_k: 1500.0, // dry solidus ~1500 K
+        ),
+        composition: [("SiO2", 0.72), ("Al2O3", 0.14), ("K2O", 0.045), ("Na2O", 0.035), ("CaO", 0.02), ("FeO", 0.025), ("MgO", 0.01), ("TiO2", 0.005)],
+        tags: ["rock", "igneous", "stone"],
+    ),
+    (
+        name: "basalt",
+        display_name: "Basalt",
+        phase: Solid,
+        density_kg_m3: 2900.0,
+        color_srgb: (70, 70, 74),
+        hardness_mohs: 6.0,
+        thermal: (
+            specific_heat_j_kgk: 840.0,
+            conductivity_w_mk: 1.7,
+            melting_point_k: 1473.0, // ~1200 C
+        ),
+        composition: [("SiO2", 0.50), ("Al2O3", 0.14), ("FeO", 0.12), ("CaO", 0.10), ("MgO", 0.08), ("Na2O", 0.03), ("TiO2", 0.02), ("K2O", 0.01)],
+        tags: ["rock", "igneous", "stone"],
+    ),
+    (
+        name: "limestone",
+        display_name: "Limestone",
+        phase: Solid,
+        density_kg_m3: 2600.0,
+        color_srgb: (205, 198, 175),
+        hardness_mohs: 3.0, // calcite
+        thermal: (
+            specific_heat_j_kgk: 810.0,
+            conductivity_w_mk: 1.3,
+            // No melting point: CaCO3 calcines to CaO + CO2 near 1100 K at 1 atm.
+        ),
+        composition: [("CaCO3", 0.95), ("SiO2", 0.03), ("MgCO3", 0.02)],
+        tags: ["rock", "sedimentary", "stone", "carbonate"],
+    ),
+    (
+        name: "sandstone",
+        display_name: "Sandstone",
+        phase: Solid,
+        density_kg_m3: 2300.0,
+        color_srgb: (196, 160, 110),
+        hardness_mohs: 6.5, // quartz-cemented
+        thermal: (
+            specific_heat_j_kgk: 740.0,
+            conductivity_w_mk: 2.4,
+            melting_point_k: 1983.0, // quartz-dominated
+        ),
+        composition: [("SiO2", 0.90), ("Al2O3", 0.04), ("Fe2O3", 0.02), ("CaCO3", 0.04)],
+        tags: ["rock", "sedimentary", "stone"],
+    ),
+]

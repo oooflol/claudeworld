@@ -1,0 +1,93 @@
+//! Error types for data loading.
+
+use std::path::PathBuf;
+use thiserror::Error;
+
+/// Why a material definition was rejected.
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum ValidationKind {
+    /// The name is empty or not lowercase snake_case.
+    #[error("name must be non-empty snake_case")]
+    BadName,
+    /// Another material with the same name was already defined.
+    #[error("duplicate material name (first defined in {first_file})")]
+    DuplicateName {
+        /// File containing the first definition.
+        first_file: String,
+    },
+    /// Density is zero, negative or not finite.
+    #[error("density must be positive, got {0} kg/m3")]
+    NonPositiveDensity(f32),
+    /// A thermal property is out of its physical range.
+    #[error("invalid thermal property: {0}")]
+    BadThermal(String),
+    /// Solid and granular materials need a hardness.
+    #[error("hardness_mohs is required for solid and granular materials")]
+    MissingHardness,
+    /// Hardness is outside the Mohs scale.
+    #[error("hardness_mohs must be within 0..=10, got {0}")]
+    BadHardness(f32),
+    /// A granular material has no `granular` group.
+    #[error("granular group is required for granular materials")]
+    MissingGranular,
+    /// A non-granular material has a `granular` group.
+    #[error("granular group is only allowed for granular materials")]
+    UnexpectedGranular,
+    /// A granular parameter is out of range.
+    #[error("invalid granular property: {0}")]
+    BadGranular(String),
+    /// Angle of repose is not strictly between 0 and 90 degrees.
+    #[error("angle_of_repose_deg must be within (0, 90), got {0}")]
+    BadAngleOfRepose(f32),
+    /// Melting point is not below boiling point.
+    #[error("melting point {melting_k} K must be below boiling point {boiling_k} K")]
+    MeltingNotBelowBoiling {
+        /// Melting point in kelvin.
+        melting_k: f32,
+        /// Boiling point in kelvin.
+        boiling_k: f32,
+    },
+    /// Composition mass fractions are invalid or do not sum to 1 within tolerance.
+    #[error("composition must have fractions in (0, 1] summing to 1 +- 0.01, got sum {0}")]
+    BadComposition(f32),
+}
+
+/// Errors from loading data definitions.
+#[derive(Debug, Error)]
+pub enum DataError {
+    /// A file or directory could not be read.
+    #[error("cannot read {}: {source}", path.display())]
+    Io {
+        /// The path that failed.
+        path: PathBuf,
+        /// Underlying error.
+        source: std::io::Error,
+    },
+    /// A file is not valid RON for the schema.
+    #[error("cannot parse {}: {source}", path.display())]
+    Parse {
+        /// The offending file.
+        path: PathBuf,
+        /// Underlying RON error with position.
+        source: Box<ron::error::SpannedError>,
+    },
+    /// A material definition failed validation.
+    #[error("{} (material `{material}`): {kind}", file.display())]
+    Invalid {
+        /// File containing the definition.
+        file: PathBuf,
+        /// Name of the material.
+        material: String,
+        /// What is wrong.
+        kind: ValidationKind,
+    },
+    /// The required `air` material is not defined.
+    #[error("material `air` is required but was not found in {}", dir.display())]
+    MissingAir {
+        /// Directory that was loaded.
+        dir: PathBuf,
+    },
+    /// More materials than `MaterialId` can address.
+    #[error("too many materials ({0}); the id space is 16 bits")]
+    TooManyMaterials(usize),
+}

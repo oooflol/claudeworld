@@ -1,0 +1,111 @@
+// Granular materials and soils. Densities are dry bulk densities. Angles of repose and
+// cohesions are typical geotechnical values (Terzaghi/Peck; Engineering ToolBox):
+// dry sand ~34 deg, angular gravel ~38 deg; apparent cohesion of damp sand ~1-3 kPa,
+// loam ~3-10 kPa, clay tens of kPa. hardness_mohs of soils is the effective hardness of
+// the aggregate (used to gate digging tools), not of the constituent minerals.
+#![enable(implicit_some)]
+[
+    (
+        name: "clay",
+        display_name: "Clay",
+        phase: Granular,
+        density_kg_m3: 1800.0,
+        color_srgb: (160, 110, 90),
+        hardness_mohs: 2.0,
+        thermal: (
+            specific_heat_j_kgk: 880.0,
+            conductivity_w_mk: 0.9,
+            // No sharp melting point: dehydroxylates ~700 K, vitrifies above ~1500 K.
+        ),
+        granular: (
+            angle_of_repose_deg: 35.0,
+            cohesion_dry_pa: 40000.0, // air-dried clay is stiff; damp clay is softer
+            cohesion_wet_pa: 25000.0,
+            erodibility: 0.2,
+        ),
+        composition: [("kaolinite", 0.70), ("SiO2", 0.25), ("Fe2O3", 0.05)],
+        tags: ["soil", "clay"],
+    ),
+    (
+        name: "sand",
+        display_name: "Sand",
+        phase: Granular,
+        density_kg_m3: 1600.0,
+        color_srgb: (220, 200, 140),
+        hardness_mohs: 7.0, // quartz grains
+        thermal: (
+            specific_heat_j_kgk: 830.0,
+            conductivity_w_mk: 0.25, // dry loose sand
+            melting_point_k: 1983.0,
+        ),
+        granular: (
+            angle_of_repose_deg: 34.0,
+            cohesion_dry_pa: 0.0,
+            cohesion_wet_pa: 2000.0, // capillary (apparent) cohesion
+            erodibility: 0.8,
+        ),
+        composition: [("SiO2", 0.95), ("Al2O3", 0.02), ("Fe2O3", 0.01), ("KAlSi3O8", 0.02)],
+        tags: ["sand", "sediment"],
+    ),
+    (
+        name: "gravel",
+        display_name: "Gravel",
+        phase: Granular,
+        density_kg_m3: 1700.0,
+        color_srgb: (150, 145, 138),
+        hardness_mohs: 6.0,
+        thermal: (
+            specific_heat_j_kgk: 800.0,
+            conductivity_w_mk: 0.5,
+            // Polymineralic; melting range depends on source rock.
+        ),
+        granular: (
+            angle_of_repose_deg: 38.0, // angular gravel
+            cohesion_dry_pa: 0.0,
+            cohesion_wet_pa: 100.0,
+            erodibility: 0.3,
+        ),
+        composition: [("SiO2", 0.65), ("Al2O3", 0.15), ("CaCO3", 0.10), ("Fe2O3", 0.05), ("K2O", 0.05)],
+        tags: ["gravel", "sediment"],
+    ),
+    (
+        name: "loam",
+        display_name: "Loam",
+        phase: Granular,
+        density_kg_m3: 1400.0,
+        color_srgb: (110, 85, 60),
+        hardness_mohs: 2.0,
+        thermal: (
+            specific_heat_j_kgk: 800.0,
+            conductivity_w_mk: 0.5,
+        ),
+        granular: (
+            angle_of_repose_deg: 36.0,
+            cohesion_dry_pa: 3000.0,
+            cohesion_wet_pa: 10000.0,
+            erodibility: 0.7,
+        ),
+        composition: [("SiO2", 0.65), ("Al2O3", 0.15), ("Fe2O3", 0.05), ("CaO", 0.04), ("organic_matter", 0.04), ("K2O", 0.03), ("MgO", 0.02), ("H2O", 0.02)],
+        tags: ["soil"],
+    ),
+    (
+        name: "topsoil",
+        display_name: "Topsoil",
+        phase: Granular,
+        density_kg_m3: 1200.0,
+        color_srgb: (75, 55, 40),
+        hardness_mohs: 1.5,
+        thermal: (
+            specific_heat_j_kgk: 1000.0, // organic fraction raises heat capacity
+            conductivity_w_mk: 0.3,
+        ),
+        granular: (
+            angle_of_repose_deg: 33.0,
+            cohesion_dry_pa: 2000.0,
+            cohesion_wet_pa: 8000.0,
+            erodibility: 0.9,
+        ),
+        composition: [("SiO2", 0.58), ("Al2O3", 0.12), ("organic_matter", 0.15), ("Fe2O3", 0.04), ("H2O", 0.04), ("CaO", 0.03), ("K2O", 0.02), ("MgO", 0.02)],
+        tags: ["soil", "topsoil", "organic"],
+    ),
+]

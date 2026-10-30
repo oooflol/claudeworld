@@ -1,0 +1,30 @@
+//! Data-driven registries. Game content (materials today; gases, reactions and species later)
+//! lives in RON files under `assets/data/` and is loaded and validated here.
+
+pub mod error;
+pub mod material;
+pub mod registry;
+
+pub use error::{DataError, ValidationKind};
+pub use material::{Granular, Material, Phase, Thermal};
+pub use registry::MaterialRegistry;
+
+use std::path::PathBuf;
+
+/// Returns the workspace `assets/` directory.
+///
+/// Resolved at compile time from `CARGO_MANIFEST_DIR` of this crate (`<root>/crates/cw_data`),
+/// i.e. two levels up. That is correct for `cargo run` and `cargo test` during development;
+/// a packaged build will need an explicit asset path (not needed before M9).
+pub fn assets_dir() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .ancestors()
+        .nth(2)
+        .map_or_else(|| manifest.join("assets"), |root| root.join("assets"))
+}
+
+/// Returns the directory holding material definition files.
+pub fn materials_dir() -> PathBuf {
+    assets_dir().join("data").join("materials")
+}
