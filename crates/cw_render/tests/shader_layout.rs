@@ -1,0 +1,81 @@
+//! Checks (without a GPU) that every shader parses and validates, and that the uniform structs
+//! the shaders declare have exactly the size and member offsets of their Rust mirrors.
+
+use cw_render::shaders;
+use cw_render::uniforms::{FrameUniform, MaterialGpu};
+use naga::{Module, TypeInner};
+use std::mem::{offset_of, size_of};
+
+fn parse(name: &str, source: &str) -> Module {
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{name} failed validation: {}", e.emit_to_string(source)));
+    module
+}
+
+/// Returns `(span, [(member name, offset)])` of the struct called `name`.
+fn struct_layout(module: &Module, name: &str) -> (u32, Vec<(String, u32)>) {
+    for (_, ty) in module.types.iter() {
+        if ty.name.as_deref() == Some(name)
+            && let TypeInner::Struct { members, span } = &ty.inner
+        {
+            let members = members
+                .iter()
+                .map(|m| (m.name.clone().unwrap_or_default(), m.offset))
+                .collect();
+            return (*span, members);
+        }
+    }
+    panic!("struct {name} not found in shader");
+}
+
+#[test]
+fn shaders_validate() {
+    parse("primary", &shaders::primary());
+    parse("lighting", &shaders::lighting());
+    parse("present", shaders::PRESENT);
+}
+
+#[test]
+fn frame_uniform_matches_shader() {
+    let module = parse("primary", &shaders::primary());
+    let (span, members) = struct_layout(&module, "Frame");
+    assert_eq!(span as usize, size_of::<FrameUniform>());
+    let expected = [
+        ("inv_view_proj", offset_of!(FrameUniform, inv_view_proj)),
+        ("camera_pos", offset_of!(FrameUniform, camera_pos)),
+        ("sun_dir", offset_of!(FrameUniform, sun_dir)),
+        ("origin_brick", offset_of!(FrameUniform, origin_brick)),
+        ("brick_dims", offset_of!(FrameUniform, brick_dims)),
+        ("chunk_dims", offset_of!(FrameUniform, chunk_dims)),
+        ("screen", offset_of!(FrameUniform, screen)),
+        ("params", offset_of!(FrameUniform, params)),
+    ];
+    assert_eq!(members.len(), expected.len());
+    for ((name, offset), (want_name, want_offset)) in members.iter().zip(expected) {
+        assert_eq!(name, want_name);
+        assert_eq!(*offset as usize, want_offset, "offset of {name}");
+    }
+}
+
+#[test]
+fn material_struct_matches_shader() {
+    let module = parse("primary", &shaders::primary());
+    let (span, members) = struct_layout(&module, "MaterialGpu");
+    assert_eq!(span as usize, size_of::<MaterialGpu>());
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].1 as usize, offset_of!(MaterialGpu, albedo_flags));
+}
+
+#[test]
+fn slot_constants_are_generated_from_rust() {
+    let header = shaders::header();
+    assert!(header.contains("const SLOT_WORDS: u32 = 272u;"));
+    assert!(header.contains("const SOLID_FLAG: u32 = 0x80000000u;"));
+    assert!(header.contains("const MATERIAL_MASK: u32 = 0xfffu;"));
+}

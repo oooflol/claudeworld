@@ -13,6 +13,7 @@ macOS on Apple Silicon (other platforms are not tested). Rust is pinned by `rust
 ```sh
 cargo run -p cw_app --release              # opens the window
 cargo run -p cw_app --release -- --smoke-test   # 120 frames, logs avg frame time, exits 0
+cargo run -p cw_app --release -- --bench-render # scripted flight, prints CPU/GPU frame times
 ```
 
 Escape or closing the window quits. Set `RUST_LOG` to change log verbosity.
@@ -31,4 +32,5 @@ scripts/check.sh           # rustfmt, clippy -D warnings, tests
 - `crates/cw_voxel`: sparse brick/chunk voxel storage, edits, dirty tracking, raycast.
 - `crates/cw_worldgen`: world generation (M1: throwaway test scene).
 - `crates/cw_gpu`: wgpu context.
+- `crates/cw_render`: GPU brick pool upload and compute ray marcher (shaders in `assets/shaders/`).
 - `crates/cw_app`: the `claudeworld` binary.

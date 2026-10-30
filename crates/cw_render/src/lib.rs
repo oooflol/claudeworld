@@ -1,0 +1,15 @@
+//! GPU ray-marched rendering of a [`cw_voxel::VoxelWorld`]: brick-pool upload, hierarchical DDA
+//! primary rays, sun shadows, smooth per-face ambient occlusion, debug views and GPU timing.
+
+pub mod error;
+pub mod layout;
+pub mod renderer;
+pub mod shaders;
+pub mod timing;
+pub mod uniforms;
+pub mod uploader;
+
+pub use error::RenderError;
+pub use renderer::{CameraView, GBufferReadback, RenderSettings, Renderer, ViewMode};
+pub use timing::GpuTimings;
+pub use uploader::{SyncStats, UploadReport, WorldUploader};

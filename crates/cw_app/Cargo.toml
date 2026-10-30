@@ -17,7 +17,11 @@ tracy = ["dep:tracing-tracy"]
 
 [dependencies]
 cw_core.workspace = true
+cw_data.workspace = true
 cw_gpu.workspace = true
+cw_render.workspace = true
+cw_voxel.workspace = true
+cw_worldgen.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 egui.workspace = true

@@ -567,7 +567,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cw_core",
+ "cw_data",
  "cw_gpu",
+ "cw_render",
+ "cw_voxel",
+ "cw_worldgen",
  "egui",
  "egui-wgpu",
  "egui-winit",
@@ -604,6 +608,24 @@ dependencies = [
 name = "cw_gpu"
 version = "0.1.0"
 dependencies = [
+ "thiserror 2.0.21",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "cw_render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "cw_core",
+ "cw_data",
+ "cw_gpu",
+ "cw_voxel",
+ "cw_worldgen",
+ "naga",
+ "pollster",
+ "rayon",
  "thiserror 2.0.21",
  "tracing",
  "wgpu",

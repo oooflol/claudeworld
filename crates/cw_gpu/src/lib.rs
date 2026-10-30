@@ -29,11 +29,21 @@ pub enum GpuError {
 pub struct GpuConfig {
     /// Present with vsync (`AutoVsync`) when true, otherwise `AutoNoVsync`.
     pub vsync: bool,
+    /// Features that are enabled when the adapter supports them and silently skipped otherwise.
+    /// Check [`wgpu::Device::features`] to see what was granted.
+    pub optional_features: wgpu::Features,
+    /// Request the adapter's maximum `max_storage_buffer_binding_size` and `max_buffer_size`
+    /// instead of the conservative defaults (needed for the multi-GB voxel brick pool).
+    pub max_buffer_limits: bool,
 }
 
 impl Default for GpuConfig {
     fn default() -> Self {
-        Self { vsync: true }
+        Self {
+            vsync: true,
+            optional_features: wgpu::Features::empty(),
+            max_buffer_limits: false,
+        }
     }
 }
 
@@ -93,16 +103,30 @@ impl GpuContext {
             driver = %info.driver,
             "selected GPU adapter"
         );
-        tracing::info!(limits = ?adapter.limits(), "adapter limits");
+        let supported = adapter.limits();
+        tracing::info!(limits = ?supported, "adapter limits");
 
+        let mut required_limits = wgpu::Limits::default();
+        if options.max_buffer_limits {
+            required_limits.max_storage_buffer_binding_size =
+                supported.max_storage_buffer_binding_size;
+            required_limits.max_buffer_size = supported.max_buffer_size;
+        }
+        let required_features = options.optional_features & adapter.features();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("claudeworld device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_features,
+                required_limits,
                 ..Default::default()
             })
             .await?;
+        tracing::info!(
+            features = ?device.features(),
+            max_storage_buffer_binding_size = device.limits().max_storage_buffer_binding_size,
+            max_buffer_size = device.limits().max_buffer_size,
+            "device created"
+        );
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -182,4 +206,22 @@ impl GpuContext {
             T::Validation => Err(GpuError::SurfaceValidation),
         }
     }
+}
+
+/// Creates a shader module with all runtime checks (bounds checks, zero-initialisation) off.
+///
+/// The voxel ray marcher uses this: its innermost loops index large storage buffers millions of
+/// times per frame and the checks cost about 15 % of the frame there.
+///
+/// # Safety
+///
+/// The caller must guarantee that the shader never indexes out of bounds and never reads an
+/// uninitialised variable. A module that breaks this has undefined behaviour on the GPU.
+#[allow(unsafe_code)]
+pub unsafe fn create_unchecked_shader_module(
+    device: &wgpu::Device,
+    desc: wgpu::ShaderModuleDescriptor<'_>,
+) -> wgpu::ShaderModule {
+    // SAFETY: the caller upholds the contract documented above.
+    unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
 }
