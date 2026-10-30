@@ -49,6 +49,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("content hash: {:#018x}", plan.content_hash());
     println!("{}", plan.summary());
 
+    let source =
+        cw_worldgen::PlanChunkSource::new(std::sync::Arc::new(plan.clone()), &registry, &data)?;
+    println!("ore bodies: {}", source.ore_bodies().len());
+    let mut by_material: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
+    for o in source.ore_tonnage() {
+        println!(
+            "  {:<14} {:>4} bodies, {:>12.0} t of {}",
+            o.name, o.bodies, o.tonnes, o.material
+        );
+        *by_material.entry(o.material).or_default() += o.tonnes;
+    }
+    for (m, t) in &by_material {
+        println!("total {m}: {t:.0} t");
+    }
+
     let (w, h) = plan.cells();
     let sea = config.sea_level_m;
     let height = plan.height_grid();
