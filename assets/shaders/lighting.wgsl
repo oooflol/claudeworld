@@ -198,6 +198,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         shadow_bias = FAR_SHADOW_BIAS_VOXELS;
     } else {
         p = surface_point(v, n, d, t_vox, extent);
+        nf = lod_shading_normal(nf, extent);
     }
 
     if (view == VIEW_NORMALS) {

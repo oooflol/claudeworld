@@ -46,8 +46,9 @@ pub const DESC_DENSE_FLAG: u32 = 0x8000_0000;
 pub const DESC_LIQUID_FLAG: u32 = 0x4000_0000;
 /// Bits of the descriptor holding the number of solid voxels (0..=512).
 pub const DESC_SOLID_MASK: u32 = 0x3FF;
-/// Bit offset of the dominant solid material (12 bits) in the descriptor.
-pub const DESC_DOMINANT_SHIFT: u32 = 12;
+/// Bit offset of the surface material (12 bits) in the descriptor: the material most columns of
+/// the brick show from above, which is what a coarse LOD cube should be coloured with.
+pub const DESC_SURFACE_SHIFT: u32 = 12;
 /// Brick grid entry flag: the brick is uniform solid and the low 12 bits hold its material.
 pub const GRID_SOLID_FLAG: u32 = 0x8000_0000;
 /// Mask of the material id in a solid grid entry.
@@ -187,8 +188,10 @@ pub fn classify_brick(brick: &Brick, table: &OpaqueTable) -> BrickClass {
 pub struct PackedBrick {
     /// Number of solid voxels.
     pub solid: u32,
-    /// Dominant solid material (ties go to the lowest id).
+    /// Dominant solid material by voxel count (ties go to the lowest id).
     pub dominant: MaterialId,
+    /// Material most often found at the top of a column of the brick (ties go to the lowest id).
+    pub surface: MaterialId,
     /// Whether the brick needs a dense record (more than 16 distinct solid materials). The
     /// caller must fill the dense record via the `dense_out` argument of [`pack_brick`] and
     /// put its index into word [`SLOT_PALETTE_OFFSET`] of the slot.
@@ -202,11 +205,11 @@ pub struct PackedBrick {
 ///   sorted by descending voxel count so entry 0 is the dominant material;
 /// - words 24..88: one 4-bit palette index per voxel (voxel `i` in word `24 + i / 8`, nibble
 ///   `i % 8`; non-solid voxels use index 0);
-/// - word 88: descriptor, `solid_count | dominant << 12 | DESC_LIQUID_FLAG | DESC_DENSE_FLAG`;
+/// - word 88: descriptor, `solid_count | surface << 12 | DESC_LIQUID_FLAG | DESC_DENSE_FLAG`;
 /// - words 89..91: mid-LOD occupancy, 4x4x4 cells of 2x2x2 voxels (bit `x + 4y + 16z`), a cell is
 ///   solid when at least 4 of its 8 voxels are;
 /// - words 91..99: one 4-bit palette index per mid cell (the most common solid material of the
-///   cell, ties to the lower index; all zero for dense bricks, whose cells use the dominant).
+///   cell, ties to the lower index; all zero for dense bricks, whose cells use the surface material).
 ///
 /// If more than 16 distinct solid materials occur, the palette and index words stay zero, the
 /// dense flag is set and `dense_out` receives one `u16` material id per voxel (two per word).
@@ -234,7 +237,8 @@ pub fn pack_brick(
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let dominant = MaterialId(counts.first().map_or(0, |c| c.0));
-    let mut desc = solid | (u32::from(dominant.0) << DESC_DOMINANT_SHIFT);
+    let surface = surface_material(voxels, table).unwrap_or(dominant);
+    let mut desc = solid | (u32::from(surface.0) << DESC_SURFACE_SHIFT);
     let dense = counts.len() > SLOT_PALETTE_ENTRIES;
     if dense {
         desc |= DESC_DENSE_FLAG;
@@ -265,8 +269,30 @@ pub fn pack_brick(
     PackedBrick {
         solid,
         dominant,
+        surface,
         dense,
     }
+}
+
+/// The solid material found most often as the topmost solid voxel of the 64 columns of a brick.
+fn surface_material(voxels: &BrickArray, table: &OpaqueTable) -> Option<MaterialId> {
+    let mut counts: Vec<(u16, u32)> = Vec::with_capacity(4);
+    for z in 0..8usize {
+        for x in 0..8usize {
+            let top = (0..8usize)
+                .rev()
+                .map(|y| voxels[x + 8 * y + 64 * z].material())
+                .find(|m| table.is_opaque(*m));
+            if let Some(m) = top {
+                match counts.iter_mut().find(|(id, _)| *id == m.0) {
+                    Some((_, c)) => *c += 1,
+                    None => counts.push((m.0, 1)),
+                }
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    counts.first().map(|c| MaterialId(c.0))
 }
 
 /// Fills the mid-LOD words of a slot (see [`pack_brick`]). `palette` is the slot's palette order.
@@ -606,7 +632,7 @@ mod tests {
         }
         let desc = out[SLOT_DESC_OFFSET];
         assert_eq!(desc & DESC_SOLID_MASK, 5);
-        assert_eq!((desc >> DESC_DOMINANT_SHIFT) & 0xFFF, 4000);
+        assert_eq!((desc >> DESC_SURFACE_SHIFT) & 0xFFF, 4000);
         assert_eq!(desc & DESC_DENSE_FLAG, 0);
     }
 

@@ -59,11 +59,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     } else {
         let n = decode_normal(ncode);
-        let nf = vec3<f32>(n);
+        let extent = gb_extent(g.w);
+        let nf = lod_shading_normal(vec3<f32>(n), extent);
         if (dot(nf, sun) > 0.0) {
-            let extent = gb_extent(g.w);
             let p = surface_point(g.xyz, n, d, depth_m / VOXEL_M, extent);
-            let po = p + nf * SHADOW_BIAS_VOXELS;
+            let po = p + vec3<f32>(n) * SHADOW_BIAS_VOXELS;
             let sh = trace(po, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
             vis = select(1.0, 0.0, sh.hit || far_shadow_hit(po, sun));
         }

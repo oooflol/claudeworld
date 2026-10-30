@@ -282,11 +282,11 @@ fn trace_brick(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u3
     return false;
 }
 
-// Material of a mid-LOD cell: its palette entry, or the brick's dominant material for dense bricks.
+// Material of a mid-LOD cell: its palette entry, or the brick's surface material for dense bricks.
 fn mid_material(slot_base: u32, cell: u32) -> u32 {
     let desc = pool[slot_base + DESC_OFFSET];
     if ((desc & DESC_DENSE_FLAG) != 0u) {
-        return (desc >> DESC_DOMINANT_SHIFT) & MATERIAL_MASK;
+        return (desc >> DESC_SURFACE_SHIFT) & MATERIAL_MASK;
     }
     let k = (pool[slot_base + MID_INDEX_OFFSET + (cell >> 3u)] >> ((cell & 7u) * 4u)) & 15u;
     return (pool[slot_base + PALETTE_OFFSET + (k >> 1u)] >> ((k & 1u) * 16u)) & 0xFFFFu;
@@ -398,8 +398,8 @@ fn trace_chunk(cc: vec3<i32>, block: u32, t_in: f32, t_end: f32, axis_in: u32) -
             }
             if (level == 2u) {
                 if (f32(desc & DESC_SOLID_MASK) >= r_lod.w) {
-                    let dominant = (desc >> DESC_DOMINANT_SHIFT) & MATERIAL_MASK;
-                    set_hit(t_cur, bc * 8, axis, dominant | LOD_HIT_FLAG);
+                    let surface = (desc >> DESC_SURFACE_SHIFT) & MATERIAL_MASK;
+                    set_hit(t_cur, bc * 8, axis, surface | LOD_HIT_FLAG);
                     r_hit.steps += n;
                     return true;
                 }
@@ -675,6 +675,17 @@ fn gb_extent(w: i32) -> f32 {
         return 8.0;
     }
     return select(1.0, 2.0, (f & MID_HIT_FLAG) != 0u);
+}
+
+// Shading normal of a coarse hit. Side faces of coarse cubes read as dark risers on a gentle
+// distant slope (a 0.8 m staircase), which is darker on average than the surface they stand for
+// and than the smooth far terrain behind them; lean them towards the sky. Bottom faces and
+// voxel-sized hits are untouched.
+fn lod_shading_normal(n: vec3<f32>, extent: f32) -> vec3<f32> {
+    if (n.y < 0.0 || extent < 1.5) {
+        return n;
+    }
+    return normalize(n + vec3<f32>(0.0, select(0.35, 1.2, extent > 4.0), 0.0));
 }
 
 fn gb_is_far(w: i32) -> bool {
