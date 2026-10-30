@@ -1,0 +1,4 @@
+#![enable(implicit_some)]
+[(name: "air", display_name: "Air", phase: Gas, density_kg_m3: 1.2, color_srgb: (1, 2, 3),
+  thermal: (specific_heat_j_kgk: 1000.0, conductivity_w_mk: 0.02),
+  composition: [("N2", 1.0)])]

@@ -1,0 +1,197 @@
+//! Integration tests for material loading and validation.
+
+use cw_core::ids::MaterialId;
+use cw_data::{DataError, MaterialRegistry, Phase, ValidationKind};
+use std::path::PathBuf;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn invalid(case: &str) -> (String, ValidationKind) {
+    match MaterialRegistry::load_dir(&fixture(case)) {
+        Err(DataError::Invalid {
+            file,
+            material,
+            kind,
+        }) => {
+            let msg = DataError::Invalid {
+                file: file.clone(),
+                material: material.clone(),
+                kind: kind.clone(),
+            }
+            .to_string();
+            assert!(msg.contains(&material), "message names the material: {msg}");
+            assert!(
+                msg.contains(&file.display().to_string()),
+                "message names the file: {msg}"
+            );
+            (
+                file.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                kind,
+            )
+        }
+        other => panic!("expected validation error for {case}, got {other:?}"),
+    }
+}
+
+#[test]
+fn bundled_assets_load_and_validate() {
+    let reg = MaterialRegistry::load_bundled().expect("bundled materials load");
+    assert_eq!(reg.id_of("air"), Some(MaterialId::AIR));
+    assert_eq!(reg.get(MaterialId::AIR).map(|m| m.phase), Some(Phase::Gas));
+    for name in [
+        "air",
+        "water",
+        "ice",
+        "granite",
+        "basalt",
+        "limestone",
+        "sandstone",
+        "clay",
+        "sand",
+        "gravel",
+        "loam",
+        "topsoil",
+        "hematite",
+        "coal",
+        "oak_wood",
+    ] {
+        assert!(reg.id_of(name).is_some(), "missing bundled material {name}");
+    }
+    assert_eq!(reg.len(), 15);
+}
+
+#[test]
+fn ids_follow_sorted_name_order_after_air() {
+    let reg = MaterialRegistry::load_bundled().expect("load");
+    let names: Vec<&str> = reg.iter().map(|(_, m)| m.name.as_str()).collect();
+    assert_eq!(names[0], "air");
+    let mut rest = names[1..].to_vec();
+    rest.sort_unstable();
+    assert_eq!(&names[1..], rest.as_slice());
+    for (id, m) in reg.iter() {
+        assert_eq!(reg.id_of(&m.name), Some(id));
+        assert_eq!(reg.get(id).map(|x| &x.name), Some(&m.name));
+    }
+    assert!(reg.get(MaterialId(999)).is_none());
+}
+
+#[test]
+fn granular_materials_have_sane_physics() {
+    let reg = MaterialRegistry::load_bundled().expect("load");
+    for (_, m) in reg.iter().filter(|(_, m)| m.phase == Phase::Granular) {
+        let g = m.granular.as_ref().expect("granular group");
+        assert!((20.0..50.0).contains(&g.angle_of_repose_deg), "{}", m.name);
+    }
+}
+
+#[test]
+fn duplicate_name() {
+    let (file, kind) = invalid("duplicate_name");
+    assert_eq!(file, "b_second.ron");
+    assert!(
+        matches!(kind, ValidationKind::DuplicateName { first_file } if first_file == "a_first.ron")
+    );
+}
+
+#[test]
+fn non_positive_density() {
+    assert!(matches!(
+        invalid("non_positive_density").1,
+        ValidationKind::NonPositiveDensity(_)
+    ));
+}
+
+#[test]
+fn missing_hardness() {
+    assert_eq!(
+        invalid("missing_hardness").1,
+        ValidationKind::MissingHardness
+    );
+}
+
+#[test]
+fn missing_granular() {
+    assert_eq!(
+        invalid("missing_granular").1,
+        ValidationKind::MissingGranular
+    );
+}
+
+#[test]
+fn unexpected_granular() {
+    assert_eq!(
+        invalid("unexpected_granular").1,
+        ValidationKind::UnexpectedGranular
+    );
+}
+
+#[test]
+fn melting_not_below_boiling() {
+    assert!(matches!(
+        invalid("melting_ge_boiling").1,
+        ValidationKind::MeltingNotBelowBoiling { .. }
+    ));
+}
+
+#[test]
+fn composition_must_sum_to_one() {
+    assert!(matches!(
+        invalid("composition_sum").1,
+        ValidationKind::BadComposition(_)
+    ));
+}
+
+#[test]
+fn angle_of_repose_open_interval() {
+    assert!(matches!(
+        invalid("angle_zero").1,
+        ValidationKind::BadAngleOfRepose(_)
+    ));
+    assert!(matches!(
+        invalid("angle_ninety").1,
+        ValidationKind::BadAngleOfRepose(_)
+    ));
+}
+
+#[test]
+fn name_must_be_snake_case() {
+    assert_eq!(invalid("bad_name").1, ValidationKind::BadName);
+}
+
+#[test]
+fn unknown_fields_are_rejected() {
+    assert!(matches!(
+        MaterialRegistry::load_dir(&fixture("unknown_field")),
+        Err(DataError::Parse { .. })
+    ));
+}
+
+#[test]
+fn parse_errors_name_the_file() {
+    let err = MaterialRegistry::load_dir(&fixture("parse_error")).expect_err("must fail");
+    assert!(matches!(err, DataError::Parse { .. }));
+    assert!(err.to_string().contains("bad.ron"));
+}
+
+#[test]
+fn air_is_required() {
+    assert!(matches!(
+        MaterialRegistry::load_dir(&fixture("missing_air")),
+        Err(DataError::MissingAir { .. })
+    ));
+}
+
+#[test]
+fn missing_directory_is_io_error() {
+    assert!(matches!(
+        MaterialRegistry::load_dir(&fixture("nope")),
+        Err(DataError::Io { .. })
+    ));
+}

@@ -1,0 +1,185 @@
+//! GPU context: wgpu instance, surface, adapter, device and queue.
+//!
+//! Shared by the renderer and, later, GPU simulations.
+
+use thiserror::Error;
+
+/// Errors from GPU setup and frame acquisition.
+#[derive(Debug, Error)]
+pub enum GpuError {
+    /// The window surface could not be created.
+    #[error("cannot create surface: {0}")]
+    CreateSurface(#[from] wgpu::CreateSurfaceError),
+    /// No adapter compatible with the surface was found.
+    #[error("no suitable GPU adapter found: {0}")]
+    RequestAdapter(#[from] wgpu::RequestAdapterError),
+    /// The logical device could not be created.
+    #[error("cannot create GPU device: {0}")]
+    RequestDevice(#[from] wgpu::RequestDeviceError),
+    /// The surface reports no supported formats or modes for this adapter.
+    #[error("surface is not compatible with the adapter")]
+    IncompatibleSurface,
+    /// A validation error occurred while acquiring the next frame.
+    #[error("surface validation error while acquiring a frame")]
+    SurfaceValidation,
+}
+
+/// Options for [`GpuContext::new`].
+#[derive(Clone, Copy, Debug)]
+pub struct GpuConfig {
+    /// Present with vsync (`AutoVsync`) when true, otherwise `AutoNoVsync`.
+    pub vsync: bool,
+}
+
+impl Default for GpuConfig {
+    fn default() -> Self {
+        Self { vsync: true }
+    }
+}
+
+/// Result of trying to acquire the next frame.
+#[derive(Debug)]
+pub enum Frame {
+    /// A texture ready to be rendered to and presented.
+    Ready(wgpu::SurfaceTexture),
+    /// No frame this time (surface was reconfigured, or the window is occluded). Skip rendering.
+    Skip,
+}
+
+/// Owns the wgpu objects needed to render to one window.
+pub struct GpuContext {
+    /// The wgpu instance.
+    pub instance: wgpu::Instance,
+    /// The window surface.
+    pub surface: wgpu::Surface<'static>,
+    /// The selected physical adapter.
+    pub adapter: wgpu::Adapter,
+    /// The logical device.
+    pub device: wgpu::Device,
+    /// The command queue.
+    pub queue: wgpu::Queue,
+    /// Current surface configuration.
+    pub config: wgpu::SurfaceConfiguration,
+}
+
+impl GpuContext {
+    /// Creates the context for a window.
+    ///
+    /// `target` is typically an `Arc<winit::window::Window>`. `width`/`height` are the physical
+    /// pixel size of the window. Uses the high-performance adapter; Metal is selected on macOS
+    /// but other backends are not excluded.
+    pub async fn new(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        options: GpuConfig,
+    ) -> Result<Self, GpuError> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let surface = instance.create_surface(target)?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: Some(&surface),
+            })
+            .await?;
+
+        let info = adapter.get_info();
+        tracing::info!(
+            adapter = %info.name,
+            backend = ?info.backend,
+            device_type = ?info.device_type,
+            driver = %info.driver,
+            "selected GPU adapter"
+        );
+        tracing::info!(limits = ?adapter.limits(), "adapter limits");
+
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("claudeworld device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                ..Default::default()
+            })
+            .await?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .or_else(|| caps.formats.first().copied())
+            .ok_or(GpuError::IncompatibleSurface)?;
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .ok_or(GpuError::IncompatibleSurface)?;
+        let present_mode = if options.vsync {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+        };
+        surface.configure(&device, &config);
+        tracing::info!(
+            ?format,
+            ?present_mode,
+            width = config.width,
+            height = config.height,
+            "surface configured"
+        );
+
+        Ok(Self {
+            instance,
+            surface,
+            adapter,
+            device,
+            queue,
+            config,
+        })
+    }
+
+    /// Reconfigures the surface for a new physical size. Zero sizes (minimised) are clamped to 1.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.config.width = width.max(1);
+        self.config.height = height.max(1);
+        self.surface.configure(&self.device, &self.config);
+    }
+
+    /// Information about the selected adapter.
+    pub fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.adapter.get_info()
+    }
+
+    /// Acquires the next frame, reconfiguring the surface when it is outdated or lost.
+    pub fn acquire_frame(&mut self) -> Result<Frame, GpuError> {
+        use wgpu::CurrentSurfaceTexture as T;
+        match self.surface.get_current_texture() {
+            T::Success(texture) => Ok(Frame::Ready(texture)),
+            T::Suboptimal(texture) => {
+                // Still presentable; reconfigure after this frame is dropped by the caller.
+                self.surface.configure(&self.device, &self.config);
+                Ok(Frame::Ready(texture))
+            }
+            T::Outdated | T::Lost => {
+                tracing::warn!("surface outdated or lost; reconfiguring");
+                self.surface.configure(&self.device, &self.config);
+                Ok(Frame::Skip)
+            }
+            T::Timeout | T::Occluded => Ok(Frame::Skip),
+            T::Validation => Err(GpuError::SurfaceValidation),
+        }
+    }
+}

@@ -1,0 +1,18 @@
+// Dry air at 288 K, 1 atm (ISA sea level).
+#![enable(implicit_some)]
+[
+    (
+        name: "air",
+        display_name: "Air",
+        phase: Gas,
+        density_kg_m3: 1.225,
+        color_srgb: (170, 200, 235),
+        thermal: (
+            specific_heat_j_kgk: 1005.0,
+            conductivity_w_mk: 0.026,
+            // Mixture has no single melting/boiling point; gas species are handled in M5.
+        ),
+        composition: [("N2", 0.7553), ("O2", 0.2314), ("Ar", 0.0128), ("CO2", 0.0005)],
+        tags: ["gas"],
+    ),
+]

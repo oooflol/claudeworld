@@ -1,0 +1,49 @@
+// Ores, fuels and biomass. Sources: mindat / USGS / Wood Handbook (FPL) typical values.
+#![enable(implicit_some)]
+[
+    (
+        name: "hematite",
+        display_name: "Hematite (iron ore)",
+        phase: Solid,
+        density_kg_m3: 5000.0, // massive ore; pure Fe2O3 is 5260
+        color_srgb: (120, 50, 40),
+        hardness_mohs: 6.0,
+        thermal: (
+            specific_heat_j_kgk: 620.0,
+            conductivity_w_mk: 11.0,
+            melting_point_k: 1838.0, // Fe2O3 (decomposes to magnetite above ~1730 K)
+        ),
+        composition: [("Fe2O3", 0.90), ("SiO2", 0.06), ("Al2O3", 0.02), ("CaO", 0.02)],
+        tags: ["ore", "iron"],
+    ),
+    (
+        name: "coal",
+        display_name: "Coal",
+        phase: Solid,
+        density_kg_m3: 1300.0, // bituminous
+        color_srgb: (30, 30, 32),
+        hardness_mohs: 2.5,
+        thermal: (
+            specific_heat_j_kgk: 1260.0,
+            conductivity_w_mk: 0.26,
+            // Burns / pyrolyses rather than melting.
+        ),
+        composition: [("C", 0.78), ("H", 0.05), ("O", 0.08), ("N", 0.015), ("S", 0.015), ("ash", 0.06)],
+        tags: ["fuel", "combustible", "ore"],
+    ),
+    (
+        name: "oak_wood",
+        display_name: "Oak wood",
+        phase: Solid,
+        density_kg_m3: 750.0, // seasoned oak
+        color_srgb: (140, 105, 65),
+        hardness_mohs: 2.0, // nominal: Mohs is not defined for wood; chosen to gate tools
+        thermal: (
+            specific_heat_j_kgk: 1700.0,
+            conductivity_w_mk: 0.17,
+            // Pyrolyses above ~550 K; no melting point.
+        ),
+        composition: [("cellulose", 0.45), ("hemicellulose", 0.25), ("lignin", 0.25), ("extractives", 0.03), ("H2O", 0.02)],
+        tags: ["wood", "combustible", "organic"],
+    ),
+]
