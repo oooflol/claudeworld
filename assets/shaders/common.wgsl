@@ -20,6 +20,15 @@ struct Frame {
     chunk_dims: vec4<u32>,
     screen: vec4<u32>,
     params: vec4<f32>,
+    // x: primary LOD start (voxels), y: primary LOD fade width, z: shadow LOD start, w: shadow fade.
+    lod: vec4<f32>,
+    // xy: sub-pixel jitter of the primary rays in internal pixels, z: TAA history weight, w: unused.
+    jitter: vec4<f32>,
+    // Maps a camera-relative position (voxels) of the PREVIOUS frame to clip space.
+    prev_view_proj: mat4x4<f32>,
+    prev_camera_pos: vec4<f32>,
+    // xy: output (TAA / history) size in pixels, zw: unused.
+    out_screen: vec4<u32>,
 }
 
 struct MaterialGpu {
@@ -32,6 +41,10 @@ struct MaterialGpu {
 @group(0) @binding(3) var<storage, read> pool: array<u32>;
 @group(0) @binding(4) var<storage, read> materials: array<MaterialGpu>;
 @group(0) @binding(5) var<storage, read> region_occ: array<u32>;
+@group(0) @binding(6) var<storage, read> dense_pool: array<u32>;
+
+// Set on the material of a primary hit that came from a coarse (LOD) brick.
+const LOD_HIT_FLAG: u32 = 0x8000u;
 
 const VOXEL_M: f32 = 0.1;
 const MAX_STEPS_PER_LEVEL: u32 = 512u;
@@ -68,9 +81,25 @@ fn voxel_bit(slot_base: u32, local: vec3<i32>) -> bool {
     return ((pool[slot_base + (idx >> 5u)] >> (idx & 31u)) & 1u) != 0u;
 }
 
+// Material of a voxel of a pool slot: through the 16-entry palette, or from the dense record
+// for the rare bricks with more materials than that.
 fn voxel_material_at(slot_base: u32, local: vec3<i32>) -> u32 {
     let idx = u32(local.x + 8 * local.y + 64 * local.z);
-    return (pool[slot_base + 16u + (idx >> 1u)] >> ((idx & 1u) * 16u)) & 0xFFFFu;
+    let desc = pool[slot_base + DESC_OFFSET];
+    if ((desc & DESC_DENSE_FLAG) != 0u) {
+        let di = pool[slot_base + PALETTE_OFFSET];
+        return (dense_pool[di * DENSE_WORDS + (idx >> 1u)] >> ((idx & 1u) * 16u)) & 0xFFFFu;
+    }
+    let k = (pool[slot_base + INDEX_OFFSET + (idx >> 3u)] >> ((idx & 7u) * 4u)) & 15u;
+    return (pool[slot_base + PALETTE_OFFSET + (k >> 1u)] >> ((k & 1u) * 16u)) & 0xFFFFu;
+}
+
+fn hash3(p: vec3<i32>) -> f32 {
+    var x = bitcast<u32>(p.x) * 0x8da6b343u ^ bitcast<u32>(p.y) * 0xd8163841u ^ bitcast<u32>(p.z) * 0xcb1ab31fu;
+    x = (x ^ (x >> 16u)) * 0x7feb352du;
+    x = (x ^ (x >> 15u)) * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return f32(x) * (1.0 / 4294967295.0);
 }
 
 // Is the volume-relative voxel solid? (False outside the volume.)
@@ -140,6 +169,8 @@ var<private> r_d: vec3<f32>;
 var<private> r_inv: vec3<f32>;
 var<private> r_stp: vec3<i32>;
 var<private> r_hit: Hit;
+// Distance LOD of the current ray: x = start (voxels from the camera), y = fade width.
+var<private> r_lod: vec2<f32>;
 
 fn set_hit(t: f32, voxel: vec3<i32>, axis: u32, material: u32) {
     r_hit.hit = true;
@@ -210,7 +241,25 @@ fn trace_chunk(cc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
                 return true;
             }
             let slot_base = (e - 1u) * SLOT_WORDS;
-            if (trace_brick(bc, slot_base, t_cur, min(t_out, t_end), axis)) {
+            var detailed = true;
+            // Distance LOD: far from the camera a mixed brick is one 0.8 m voxel (solid if at
+            // least half of it is). The per-brick hash dithers the switch over the fade band.
+            let dv = vec3<f32>(bc) * 8.0 + vec3<f32>(4.0) - frame.camera_pos.xyz;
+            let dist = sqrt(dot(dv, dv));
+            if (dist > r_lod.x) {
+                let f = clamp((dist - r_lod.x) / max(r_lod.y, 1.0), 0.0, 1.0);
+                if (f >= 1.0 || hash3(bc + frame.origin_brick.xyz) < f) {
+                    detailed = false;
+                    let desc = pool[slot_base + DESC_OFFSET];
+                    if ((desc & DESC_SOLID_MASK) >= 256u) {
+                        let dominant = (desc >> DESC_DOMINANT_SHIFT) & MATERIAL_MASK;
+                        set_hit(t_cur, bc * 8, axis, dominant | LOD_HIT_FLAG);
+                        r_hit.steps += n;
+                        return true;
+                    }
+                }
+            }
+            if (detailed && trace_brick(bc, slot_base, t_cur, min(t_out, t_end), axis)) {
                 r_hit.steps += n;
                 return true;
             }
@@ -265,7 +314,8 @@ fn trace_region(rc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
 }
 
 // Closest hit along the unit ray o + d*t, 0 <= t <= t_max (voxels).
-fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> Hit {
+fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32, lod: vec2<f32>) -> Hit {
+    r_lod = lod;
     r_hit.hit = false;
     r_hit.t = t_max;
     r_hit.steps = 0u;

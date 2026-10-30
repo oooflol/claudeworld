@@ -49,14 +49,6 @@ fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-fn hash3(p: vec3<i32>) -> f32 {
-    var x = bitcast<u32>(p.x) * 0x8da6b343u ^ bitcast<u32>(p.y) * 0xd8163841u ^ bitcast<u32>(p.z) * 0xcb1ab31fu;
-    x = (x ^ (x >> 16u)) * 0x7feb352du;
-    x = (x ^ (x >> 15u)) * 0x846ca68bu;
-    x = x ^ (x >> 16u);
-    return f32(x) * (1.0 / 4294967295.0);
-}
-
 fn corner_ao(s1: bool, s2: bool, c: bool) -> f32 {
     if (s1 && s2) {
         return 0.0;
@@ -140,7 +132,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let g = textureLoad(gb_voxel, px, 0);
     let v = g.xyz;
-    let mat = u32(g.w) & 0xFFFFu;
+    let mat = u32(g.w) & MATERIAL_MASK;
+    // Coarse (LOD) hit: `v` is the brick's minimum corner and the face spans 8 voxels.
+    let is_lod = (u32(g.w) & LOD_HIT_FLAG) != 0u;
+    let extent = select(1.0, 8.0, is_lod);
     let ncode = u32(g.w) >> 16u;
     var n = vec3<i32>(0);
     if (ncode == 0u) { n.x = 1; } else if (ncode == 1u) { n.x = -1; }
@@ -157,12 +152,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // (large-coordinate) float error of camera + d * t cannot leave the voxel.
     let t_vox = depth_m / VOXEL_M;
     let lo = vec3<f32>(v);
-    var p = clamp(frame.camera_pos.xyz + d * t_vox, lo + vec3<f32>(0.001), lo + vec3<f32>(0.999));
-    if (n.x != 0) { p.x = f32(v.x + max(n.x, 0)); }
-    else if (n.y != 0) { p.y = f32(v.y + max(n.y, 0)); }
-    else { p.z = f32(v.z + max(n.z, 0)); }
+    var p = clamp(frame.camera_pos.xyz + d * t_vox, lo + vec3<f32>(0.001), lo + vec3<f32>(extent - 0.001));
+    if (n.x != 0) { p.x = f32(v.x) + extent * f32(max(n.x, 0)); }
+    else if (n.y != 0) { p.y = f32(v.y) + extent * f32(max(n.y, 0)); }
+    else { p.z = f32(v.z) + extent * f32(max(n.z, 0)); }
 
-    let ao_f = face_ao(v, n, p);
+    var ao_f = 0.85;
+    if (!is_lod) {
+        ao_f = face_ao(v, n, p);
+    }
     if (view == VIEW_AO) {
         textureStore(out_color, px, vec4<f32>(vec3<f32>(ao_f), 1.0));
         return;
@@ -182,7 +180,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndl = dot(nf, sun);
     var sun_light = 0.0;
     if (ndl > 0.0) {
-        let sh = trace(p + nf * SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS);
+        let sh = trace(p + nf * SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, frame.lod.zw);
         if (!sh.hit) {
             sun_light = ndl * frame.sun_dir.w;
         }

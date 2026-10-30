@@ -12,8 +12,9 @@
 
 use crate::error::RenderError;
 use crate::layout::{
-    BrickClass, GridEntry, MAX_POOL_SLOTS, OpaqueTable, SLOT_BYTES, SLOT_WORDS, SlotAllocator,
-    VolumeLayout, classify_brick, pack_slot,
+    BrickClass, DENSE_BYTES, DENSE_WORDS, DESC_DENSE_FLAG, GridEntry, MAX_POOL_SLOTS, OpaqueTable,
+    SLOT_BYTES, SLOT_DESC_OFFSET, SLOT_PALETTE_OFFSET, SLOT_WORDS, SlotAllocator, VolumeLayout,
+    classify_brick, pack_brick,
 };
 use crate::uniforms::MaterialGpu;
 use cw_core::coords::{BrickPos, chunk_brick_coords};
@@ -28,6 +29,10 @@ const UPLOAD_BATCH_SLOTS: usize = 32_768;
 const MIN_HEADROOM_SLOTS: usize = 65_536;
 /// ... or this fraction of the initial slot count, whichever is larger.
 const HEADROOM_FRACTION: usize = 8;
+/// Minimum capacity of the dense-fallback pool (bricks with more than 16 materials).
+const MIN_DENSE_SLOTS: usize = 4_096;
+/// Marks "no dense record" in the per-slot dense index table.
+const NO_DENSE: u32 = u32::MAX;
 
 /// What a [`WorldUploader::sync`] call did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,7 +56,9 @@ pub struct UploadReport {
     pub solid_bricks: usize,
     /// Pool slot capacity.
     pub pool_slots: usize,
-    /// Total GPU bytes of the four buffers.
+    /// Bricks using the dense (more than 16 materials) fallback record.
+    pub dense_bricks: usize,
+    /// Total GPU bytes of the buffers.
     pub gpu_bytes: u64,
     /// Wall time of classification plus packing plus buffer writes.
     pub seconds: f64,
@@ -65,10 +72,14 @@ pub struct WorldUploader {
     chunk_counts: Vec<u32>,
     region_counts: Vec<u32>,
     allocator: SlotAllocator,
+    dense_allocator: SlotAllocator,
+    /// Dense record index per pool slot, `NO_DENSE` if the slot uses its palette.
+    dense_of_slot: Vec<u32>,
     grid: wgpu::Buffer,
     chunks: wgpu::Buffer,
     regions: wgpu::Buffer,
     pool: wgpu::Buffer,
+    dense_pool: wgpu::Buffer,
     materials: wgpu::Buffer,
     report: UploadReport,
     warned_full: bool,
@@ -192,6 +203,8 @@ impl WorldUploader {
             (materials_cpu.len() * std::mem::size_of::<MaterialGpu>()) as u64,
         );
         let mut allocator = SlotAllocator::new(capacity_u32);
+        let mut dense_records: Vec<u32> = Vec::new();
+        let mut dense_of_slot = vec![NO_DENSE; capacity];
 
         // Pass 2: pack the pooled bricks in parallel, batch by batch, and assign slots in list
         // order (the allocator hands out 0, 1, 2, ... on a fresh pool).
@@ -199,17 +212,30 @@ impl WorldUploader {
             let first_slot = batch_index * UPLOAD_BATCH_SLOTS;
             let offset = first_slot as u64 * SLOT_BYTES;
             let mut staging = vec![0u32; batch.len() * SLOT_WORDS];
-            let _solid: Vec<u32> = staging
+            let dense_flags: Vec<Option<Box<[u32; DENSE_WORDS]>>> = staging
                 .par_chunks_mut(SLOT_WORDS)
                 .zip(batch.par_iter())
                 .map_init(
                     || [Voxel::AIR; 512],
                     |scratch: &mut BrickArray, (out, (_, brick))| {
                         brick.write_to(scratch);
-                        pack_slot(scratch, &table, out)
+                        let mut dense = Box::new([0u32; DENSE_WORDS]);
+                        pack_brick(scratch, &table, out, &mut dense[..])
+                            .dense
+                            .then_some(dense)
                     },
                 )
                 .collect();
+            // Dense records get their indices sequentially (deterministic) and are patched
+            // into the slot's first palette word.
+            for (k, dense) in dense_flags.into_iter().enumerate() {
+                if let Some(record) = dense {
+                    let index = (dense_records.len() / DENSE_WORDS) as u32;
+                    dense_records.extend_from_slice(&record[..]);
+                    staging[k * SLOT_WORDS + SLOT_PALETTE_OFFSET] = index;
+                    dense_of_slot[first_slot + k] = index;
+                }
+            }
             queue.write_buffer(&pool, offset, bytemuck::cast_slice(&staging));
             // Flush so staging memory is released as we go instead of piling up.
             queue.submit(std::iter::empty());
@@ -218,6 +244,20 @@ impl WorldUploader {
                 grid_cpu[gi] = GridEntry::Pool(slot).encode();
             }
         }
+
+        let dense_count = dense_records.len() / DENSE_WORDS;
+        let dense_capacity = (dense_count * 2).max(MIN_DENSE_SLOTS);
+        let dense_pool = make_buffer(
+            device,
+            "dense brick pool",
+            dense_capacity as u64 * DENSE_BYTES,
+        );
+        queue.write_buffer(&dense_pool, 0, bytemuck::cast_slice(&dense_records));
+        let mut dense_allocator = SlotAllocator::new(dense_capacity as u32);
+        for _ in 0..dense_count {
+            dense_allocator.alloc().ok_or(RenderError::PoolExhausted)?;
+        }
+        drop(dense_records);
 
         queue.write_buffer(&grid, 0, bytemuck::cast_slice(&grid_cpu));
         queue.write_buffer(&chunks, 0, bytemuck::cast_slice(&chunk_counts));
@@ -229,7 +269,9 @@ impl WorldUploader {
             pool_bricks: pooled.len(),
             solid_bricks,
             pool_slots: capacity,
+            dense_bricks: dense_count,
             gpu_bytes: pool_bytes
+                + dense_pool.size()
                 + grid_bytes
                 + (chunk_counts.len() + region_counts.len()) as u64 * 4,
             seconds: started.elapsed().as_secs_f64(),
@@ -237,6 +279,7 @@ impl WorldUploader {
         tracing::info!(
             pool_bricks = report.pool_bricks,
             solid_bricks = report.solid_bricks,
+            dense_bricks = report.dense_bricks,
             pool_slots = report.pool_slots,
             gpu_mib = report.gpu_bytes / (1024 * 1024),
             seconds = format!("{:.3}", report.seconds),
@@ -249,10 +292,13 @@ impl WorldUploader {
             chunk_counts,
             region_counts,
             allocator,
+            dense_allocator,
+            dense_of_slot,
             grid,
             chunks,
             regions,
             pool,
+            dense_pool,
             materials,
             report,
             warned_full: false,
@@ -267,6 +313,7 @@ impl WorldUploader {
         let mut stats = SyncStats::default();
         let mut scratch = [Voxel::AIR; 512];
         let mut words = vec![0u32; SLOT_WORDS];
+        let mut dense_words = vec![0u32; DENSE_WORDS];
         for pos in dirty {
             let Some(rel) = self.layout.relative(pos) else {
                 continue;
@@ -288,7 +335,31 @@ impl WorldUploader {
                     match slot {
                         Some(slot) => {
                             brick.write_to(&mut scratch);
-                            pack_slot(&scratch, &self.table, &mut words);
+                            let packed =
+                                pack_brick(&scratch, &self.table, &mut words, &mut dense_words);
+                            let mut dense_index = self.dense_of_slot[slot as usize];
+                            if packed.dense {
+                                if dense_index == NO_DENSE {
+                                    dense_index = self.dense_allocator.alloc().unwrap_or(NO_DENSE);
+                                }
+                                if dense_index == NO_DENSE {
+                                    // Out of dense records: render the brick with palette 0.
+                                    words[SLOT_PALETTE_OFFSET] = 0;
+                                    words[SLOT_DESC_OFFSET] &= !DESC_DENSE_FLAG;
+                                    tracing::error!("dense brick pool is full");
+                                } else {
+                                    words[SLOT_PALETTE_OFFSET] = dense_index;
+                                    queue.write_buffer(
+                                        &self.dense_pool,
+                                        u64::from(dense_index) * DENSE_BYTES,
+                                        bytemuck::cast_slice(&dense_words),
+                                    );
+                                }
+                            } else if dense_index != NO_DENSE {
+                                self.dense_allocator.release(dense_index);
+                                dense_index = NO_DENSE;
+                            }
+                            self.dense_of_slot[slot as usize] = dense_index;
                             queue.write_buffer(
                                 &self.pool,
                                 u64::from(slot) * SLOT_BYTES,
@@ -312,6 +383,11 @@ impl WorldUploader {
                 }
             };
             if let (GridEntry::Pool(slot), false) = (old, matches!(new, GridEntry::Pool(_))) {
+                let dense_index =
+                    std::mem::replace(&mut self.dense_of_slot[slot as usize], NO_DENSE);
+                if dense_index != NO_DENSE {
+                    self.dense_allocator.release(dense_index);
+                }
                 self.allocator.release(slot);
             }
             if new != old {
@@ -368,6 +444,11 @@ impl WorldUploader {
     /// Brick pool buffer.
     pub fn pool_buffer(&self) -> &wgpu::Buffer {
         &self.pool
+    }
+
+    /// Dense-fallback material records (bricks with more than 16 materials).
+    pub fn dense_pool_buffer(&self) -> &wgpu::Buffer {
+        &self.dense_pool
     }
 
     /// Material table buffer.

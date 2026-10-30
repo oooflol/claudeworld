@@ -103,6 +103,14 @@ pub struct RenderSettings {
     pub ao_strength: f32,
     /// Sky ambient light multiplier.
     pub ambient: f32,
+    /// Distance beyond which mixed bricks render as one 0.8 m voxel (metres).
+    pub lod_distance_m: f32,
+    /// Width of the dithered LOD transition band (metres).
+    pub lod_fade_m: f32,
+    /// Distance beyond which shadow rays use coarse bricks (metres).
+    pub shadow_lod_distance_m: f32,
+    /// Temporal anti-aliasing / upscaling (sub-pixel jitter plus history resolve).
+    pub taa: bool,
 }
 
 impl Default for RenderSettings {
@@ -118,6 +126,10 @@ impl Default for RenderSettings {
             fog_density_per_m: 1.0 / 700.0,
             ao_strength: 0.85,
             ambient: 0.9,
+            lod_distance_m: 96.0,
+            lod_fade_m: 24.0,
+            shadow_lod_distance_m: 48.0,
+            taa: true,
         }
     }
 }
@@ -277,6 +289,7 @@ impl Renderer {
                 storage_buffer_entry(3, true),
                 storage_buffer_entry(4, true),
                 storage_buffer_entry(5, true),
+                storage_buffer_entry(6, true),
             ],
         });
         let scene_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -306,6 +319,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: uploader.region_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: uploader.dense_pool_buffer().as_entire_binding(),
                 },
             ],
         });
@@ -632,6 +649,16 @@ impl Renderer {
                 settings.ao_strength,
                 settings.ambient,
             ],
+            lod: [
+                settings.lod_distance_m / VOXEL_SIZE_M,
+                settings.lod_fade_m / VOXEL_SIZE_M,
+                settings.shadow_lod_distance_m / VOXEL_SIZE_M,
+                settings.lod_fade_m / VOXEL_SIZE_M,
+            ],
+            jitter: [0.0; 4],
+            prev_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            prev_camera_pos: [cam_vox.x as f32, cam_vox.y as f32, cam_vox.z as f32, 0.0],
+            out_screen: [w, h, 0, 0],
         }
     }
 
