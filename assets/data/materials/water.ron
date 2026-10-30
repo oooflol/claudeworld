@@ -32,4 +32,25 @@
         composition: [("H2O", 1.0)],
         tags: ["ice", "water"],
     ),
+    (
+        name: "snow",
+        display_name: "Snow",
+        phase: Granular,
+        density_kg_m3: 300.0, // settled seasonal snowpack (fresh 50 to 100, firn 400+)
+        color_srgb: (240, 244, 250),
+        hardness_mohs: 0.5,
+        thermal: (
+            specific_heat_j_kgk: 2090.0,
+            conductivity_w_mk: 0.2,
+            melting_point_k: 273.15,
+        ),
+        granular: (
+            angle_of_repose_deg: 38.0,
+            cohesion_dry_pa: 500.0,
+            cohesion_wet_pa: 1500.0,
+            erodibility: 0.6,
+        ),
+        composition: [("H2O", 1.0)],
+        tags: ["snow", "water", "ice"],
+    ),
 ]

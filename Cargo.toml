@@ -38,6 +38,8 @@ rayon = "1.12.0"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 fastnoise-lite = "1.1.1"
 zstd = "0.13.3"
+lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+png = "0.18.1"
 
 # Errors / logging
 thiserror = "2.0.21"

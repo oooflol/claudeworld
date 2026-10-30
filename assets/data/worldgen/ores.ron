@@ -1,0 +1,48 @@
+// Ore bodies. Each kind is scattered as a Poisson-like process over the plan cells
+// (frequency_per_km2 bodies per square kilometre); every body is a pure function of the world
+// seed and its plan cell, so neighbouring chunks agree.
+//
+// shape:
+//   Lens : flattened ellipsoid lying along the bedding.
+//   Seam : like a lens but wide and thin, following the folded strata.
+//   Vein : thin steeply dipping plate with a random strike.
+// placement:
+//   Contact                       : at the sediment / basement contact of the local province.
+//   DepthBelowSurface(min, max)   : centre this many metres below the plan surface.
+// size_m is the horizontal semi-axis range (the longer axis for a vein); thickness_m is the full
+// thickness of the body at its centre. A body is only created if the rock at its centre carries
+// one of host_tags, and it only replaces host rock voxels.
+(
+    ores: [
+        (
+            name: "hematite_lens",
+            material: "hematite",
+            shape: Lens,
+            host_tags: ["sedimentary", "igneous"],
+            placement: Contact,
+            size_m: (10.0, 28.0),
+            thickness_m: (2.0, 7.0),
+            frequency_per_km2: 6.0,
+        ),
+        (
+            name: "hematite_vein",
+            material: "hematite",
+            shape: Vein,
+            host_tags: ["igneous"],
+            placement: DepthBelowSurface(30.0, 170.0),
+            size_m: (18.0, 48.0),
+            thickness_m: (0.6, 2.2),
+            frequency_per_km2: 5.0,
+        ),
+        (
+            name: "coal_seam",
+            material: "coal",
+            shape: Seam,
+            host_tags: ["sedimentary"],
+            placement: DepthBelowSurface(8.0, 90.0),
+            size_m: (60.0, 180.0),
+            thickness_m: (0.6, 2.4),
+            frequency_per_km2: 7.0,
+        ),
+    ],
+)

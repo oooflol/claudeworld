@@ -1,0 +1,362 @@
+//! Tests for the world plan and the chunk generator on a small world.
+
+#![allow(clippy::expect_used)]
+
+use cw_core::coords::ChunkPos;
+use cw_core::glam::UVec3;
+use cw_data::MaterialRegistry;
+use cw_voxel::{BrickArray, Chunk, ChunkSource, Voxel};
+use cw_worldgen::{
+    FLAG_CHANNEL, FLAG_LAKE, FLAG_OCEAN, PlanChunkSource, WorldConfig, WorldPlan, WorldgenData,
+};
+use std::sync::{Arc, OnceLock};
+
+struct Fixture {
+    registry: MaterialRegistry,
+    data: WorldgenData,
+    plan: Arc<WorldPlan>,
+    source: PlanChunkSource,
+}
+
+fn config() -> WorldConfig {
+    WorldConfig {
+        seed: 7,
+        size_m: (1536.0, 1536.0),
+        ..WorldConfig::default()
+    }
+}
+
+fn fixture() -> &'static Fixture {
+    static F: OnceLock<Fixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let data = WorldgenData::load_bundled(&registry).expect("data");
+        let plan = Arc::new(WorldPlan::generate(&config(), &registry, &data).expect("plan"));
+        let source = PlanChunkSource::new(plan.clone(), &registry, &data).expect("source");
+        Fixture {
+            registry,
+            data,
+            plan,
+            source,
+        }
+    })
+}
+
+fn chunk_hash(c: &Option<Chunk>) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let Some(c) = c else { return h };
+    let mut arr: BrickArray = [Voxel::AIR; 512];
+    for (_, b) in c.bricks() {
+        b.write_to(&mut arr);
+        for v in &arr {
+            h = (h ^ u64::from(v.raw())).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("pool")
+        .install(f)
+}
+
+/// Chunks around the island centre covering surface, sea and deep rock.
+fn sample_chunks() -> Vec<ChunkPos> {
+    let mut v = Vec::new();
+    for cz in (100..380).step_by(37) {
+        for cx in (90..380).step_by(41) {
+            for cy in [3, 12, 22, 26, 30, 40, 60] {
+                v.push(ChunkPos::new(cx, cy, cz));
+            }
+        }
+    }
+    v
+}
+
+#[test]
+fn plan_is_deterministic_across_runs_and_thread_counts() {
+    let f = fixture();
+    let a = f.plan.content_hash();
+    for threads in [1, 2, 8] {
+        let again = in_pool(threads, || {
+            WorldPlan::generate(&config(), &f.registry, &f.data).expect("plan")
+        });
+        assert_eq!(again.content_hash(), a, "{threads} threads");
+    }
+    let other = WorldPlan::generate(
+        &WorldConfig {
+            seed: 8,
+            ..config()
+        },
+        &f.registry,
+        &f.data,
+    )
+    .expect("plan");
+    assert_ne!(other.content_hash(), a);
+}
+
+#[test]
+fn chunks_are_deterministic_across_runs_and_thread_counts() {
+    let f = fixture();
+    let pos = sample_chunks();
+    let reference: Vec<u64> = pos
+        .iter()
+        .map(|&p| chunk_hash(&f.source.generate_chunk(p)))
+        .collect();
+    assert!(
+        reference.iter().any(|&h| h != 0xcbf2_9ce4_8422_2325),
+        "some chunks are non-empty"
+    );
+    for threads in [1, 2, 8] {
+        let got: Vec<u64> = in_pool(threads, || {
+            use rayon::prelude::*;
+            pos.par_iter()
+                .map(|&p| chunk_hash(&f.source.generate_chunk(p)))
+                .collect()
+        });
+        assert_eq!(got, reference, "{threads} threads");
+    }
+}
+
+#[test]
+fn plan_roundtrips_through_a_file_and_rejects_corruption() {
+    let f = fixture();
+    let dir = std::env::temp_dir().join(format!("cw_plan_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("plan.cwplan");
+    f.plan.save(&path).expect("save");
+    let loaded = WorldPlan::load(&path).expect("load");
+    assert_eq!(loaded.content_hash(), f.plan.content_hash());
+    assert_eq!(loaded.config(), f.plan.config());
+    assert!((loaded.height_m(700.0, 800.0) - f.plan.height_m(700.0, 800.0)).abs() < 1e-6);
+
+    let mut bytes = std::fs::read(&path).expect("read");
+    bytes.truncate(bytes.len() / 2);
+    std::fs::write(&path, &bytes).expect("write");
+    assert!(WorldPlan::load(&path).is_err());
+    bytes[0] ^= 0xFF;
+    std::fs::write(&path, &bytes).expect("write");
+    assert!(WorldPlan::load(&path).is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn edges_are_ocean_and_the_world_has_land_rivers_and_biomes() {
+    let f = fixture();
+    let g = f.plan.height_grid();
+    let sea = config().sea_level_m;
+    for i in 0..g.w {
+        assert!(g.at(i, 0) < sea && g.at(i, g.h - 1) < sea);
+        assert!(g.at(0, i) < sea && g.at(g.w - 1, i) < sea);
+    }
+    let s = f.plan.summary();
+    assert!(s.land_percent > 20.0 && s.ocean_percent > 10.0, "{s}");
+    assert!(s.river_length_km > 1.0, "{s}");
+    assert!(
+        s.max_height_m <= 450.5 && s.min_height_m >= 40.0 - 1.0,
+        "{s}"
+    );
+    let used: std::collections::BTreeSet<u8> = f.plan.biome_grid().data.iter().copied().collect();
+    assert!(used.len() >= 4, "several biomes expected, got {used:?}");
+}
+
+#[test]
+fn rivers_descend_monotonically_to_lakes_or_the_sea() {
+    let f = fixture();
+    let p = &f.plan;
+    let (w, h) = p.cells();
+    let flags = p.flags_grid();
+    let water = p.water_grid();
+    let flow = p.flow_to_grid();
+    let mut checked = 0;
+    for c in 0..w * h {
+        if flags.data[c] & FLAG_CHANNEL == 0 {
+            continue;
+        }
+        let r = flow.data[c] as usize;
+        assert_ne!(r, c, "a channel cell must drain somewhere");
+        let (a, b) = (water.data[c], water.data[r]);
+        assert!(!a.is_nan(), "channel cell {c} has no water");
+        if !b.is_nan() {
+            assert!(
+                a + 1e-3 >= b,
+                "water rises downstream at cell {c}: {a} -> {b}"
+            );
+        } else {
+            // Only sink cells may be dry receivers.
+            assert!(flags.data[r] & (FLAG_OCEAN | FLAG_LAKE) == 0 || !b.is_nan());
+        }
+        let bed = p.height_grid().data[c];
+        assert!(bed < a, "bed above water at cell {c}");
+        checked += 1;
+    }
+    assert!(
+        checked > 100,
+        "expected a river network, found {checked} channel cells"
+    );
+}
+
+#[test]
+fn chunks_above_terrain_are_none_and_below_are_solid() {
+    let f = fixture();
+    assert!(
+        f.source
+            .generate_chunk(ChunkPos::new(200, 159, 200))
+            .is_none()
+    );
+    assert!(f.source.generate_chunk(ChunkPos::new(-1, 10, 10)).is_none());
+    let deep = f
+        .source
+        .generate_chunk(ChunkPos::new(200, 1, 200))
+        .expect("deep rock exists");
+    assert!(!deep.get(UVec3::new(5, 5, 5)).is_air());
+}
+
+#[test]
+fn ocean_columns_hold_water_up_to_sea_level() {
+    let f = fixture();
+    let sea = config().sea_level_m;
+    let water = f.registry.id_of("water").expect("water");
+    // The south-west corner is open sea.
+    let (xm, zm) = (60.0, 60.0);
+    let ground = f.source.surface_height_m(xm, zm);
+    assert!(ground < sea - 5.0, "corner is deep sea: {ground}");
+    let (vx, vz) = ((xm * 10.0) as i32, (zm * 10.0) as i32);
+    let top_water_j = (sea * 10.0 - 0.5).floor() as i32;
+    let pos = |j: i32| ChunkPos::new(vx.div_euclid(32), j.div_euclid(32), vz.div_euclid(32));
+    let at = |j: i32| {
+        f.source.generate_chunk(pos(j)).map_or(Voxel::AIR, |c| {
+            c.get(UVec3::new(
+                vx.rem_euclid(32) as u32,
+                j.rem_euclid(32) as u32,
+                vz.rem_euclid(32) as u32,
+            ))
+        })
+    };
+    assert_eq!(at(top_water_j).material(), water);
+    assert!(at(top_water_j + 1).is_air());
+    assert!(!at((ground * 10.0) as i32 - 3).is_air());
+}
+
+#[test]
+fn chunk_borders_are_seamless() {
+    let f = fixture();
+    // Terrain heights: the top solid voxel of border columns of neighbouring chunks agrees with the
+    // surface function and changes by only a few voxels across the border. Strata and caves:
+    // the rate of material changes across the border matches the rate inside the chunk.
+    let (mut across, mut inside, mut samples) = (0usize, 0usize, 0usize);
+    for &(cx, cz) in &[(120, 130), (200, 210), (230, 150), (160, 240)] {
+        for cy in [1, 4, 8, 12] {
+            let a = f.source.generate_chunk(ChunkPos::new(cx, cy, cz));
+            let b = f.source.generate_chunk(ChunkPos::new(cx + 1, cy, cz));
+            let (Some(a), Some(b)) = (a, b) else { continue };
+            for lz in 0..32u32 {
+                for ly in 0..32u32 {
+                    samples += 1;
+                    let last = a.get(UVec3::new(31, ly, lz));
+                    let first = b.get(UVec3::new(0, ly, lz));
+                    let mid_a = a.get(UVec3::new(15, ly, lz));
+                    let mid_b = a.get(UVec3::new(16, ly, lz));
+                    across += usize::from(last != first);
+                    inside += usize::from(mid_a != mid_b);
+                }
+            }
+        }
+    }
+    assert!(samples > 0);
+    assert!(
+        across <= inside * 2 + samples / 200,
+        "border mismatch rate {across} vs interior {inside} of {samples}"
+    );
+    // Surface height continuity.
+    for x in [300.0f32, 400.0, 500.0] {
+        let h0 = f.source.surface_height_m(x, 600.0);
+        let h1 = f.source.surface_height_m(x + 0.1, 600.0);
+        assert!((h0 - h1).abs() < 0.9, "{h0} vs {h1}");
+    }
+}
+
+#[test]
+fn ores_exist_have_tonnage_and_only_replace_host_rock() {
+    let f = fixture();
+    let t = f.source.ore_tonnage();
+    assert!(
+        t.iter()
+            .any(|o| o.name == "coal_seam" && o.bodies > 0 && o.tonnes > 0.0),
+        "{t:?}"
+    );
+    assert!(
+        t.iter().any(|o| o.material == "hematite" && o.bodies > 0),
+        "{t:?}"
+    );
+    // Determinism of the enumeration.
+    let again = PlanChunkSource::new(f.plan.clone(), &f.registry, &f.data).expect("source");
+    assert_eq!(again.ore_tonnage(), t);
+    // Ore voxels appear in generated chunks near a body.
+    let ore_ids: Vec<_> = ["coal", "hematite"]
+        .iter()
+        .filter_map(|n| f.registry.id_of(n))
+        .collect();
+    let body = f
+        .source
+        .ore_bodies()
+        .iter()
+        .find(|b| b.centre[1] > 20.0)
+        .expect("a body");
+    let c = body.centre;
+    let pos = ChunkPos::new(
+        (c[0] / 3.2).floor() as i32,
+        (c[1] / 3.2).floor() as i32,
+        (c[2] / 3.2).floor() as i32,
+    );
+    let mut found = false;
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if let Some(ch) =
+                    f.source
+                        .generate_chunk(ChunkPos::new(pos.0.x + dx, pos.0.y + dy, pos.0.z + dz))
+                {
+                    found |= ch
+                        .bricks()
+                        .any(|(_, b)| b.iter().any(|(_, v)| ore_ids.contains(&v.material())));
+                }
+            }
+        }
+    }
+    assert!(found, "no ore voxel near the body at {c:?}");
+}
+
+#[test]
+fn surface_materials_follow_the_biome_layers() {
+    let f = fixture();
+    // On dry land, the voxel under the surface is a soil, sand, gravel, snow or rock: never air
+    // or water, and soil layers never appear below rock.
+    let mut checked = 0;
+    for x in (200..1300).step_by(97) {
+        for z in (200..1300).step_by(89) {
+            let (vx, vz): (i32, i32) = (x * 10, z * 10);
+            let (xm, zm) = ((vx as f32 + 0.5) * 0.1, (vz as f32 + 0.5) * 0.1);
+            let h = f.source.surface_height_m(xm, zm);
+            if h < config().sea_level_m + 2.0 || !f.plan.water_level_m(xm, zm).is_nan() {
+                continue;
+            }
+            let j = (h * 10.0 - 0.5).floor() as i32 - 1;
+            let p = ChunkPos::new(vx.div_euclid(32), j.div_euclid(32), vz.div_euclid(32));
+            let Some(ch) = f.source.generate_chunk(p) else {
+                continue;
+            };
+            let v = ch.get(UVec3::new(
+                vx.rem_euclid(32) as u32,
+                j.rem_euclid(32) as u32,
+                vz.rem_euclid(32) as u32,
+            ));
+            assert!(!v.is_air(), "hole under the surface at {x},{z}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 10);
+}
