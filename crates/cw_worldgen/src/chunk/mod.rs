@@ -16,7 +16,7 @@ mod strata;
 
 pub use ores::{OreBody, OreTonnage};
 
-use crate::data::{BiomeData, WorldgenData};
+use crate::data::{BiomeData, PatchConditions, WorldgenData};
 use crate::error::WorldgenError;
 use crate::noise::{Fractal, simplex, smoothstep, stream};
 use crate::plan::{FLAG_LAKE, FLAG_OCEAN, WorldPlan};
@@ -28,7 +28,7 @@ use fastnoise_lite::FastNoiseLite;
 use ores::{OreContext, OreIndex};
 use rayon::prelude::*;
 use std::sync::Arc;
-use strata::Strata;
+use strata::{ColumnVariation, Strata};
 
 const CS: usize = CHUNK_SIZE as usize;
 /// Lattice spacing in voxels for interpolated 3D fields.
@@ -49,6 +49,15 @@ struct BiomeRt {
     max_soil_slope: f32,
     snow_below_temp_k: Option<f32>,
     snow_depth_m: f32,
+    /// Whether soil patches may replace this biome's surface.
+    patchable: bool,
+}
+
+/// A soil patch with its layers resolved to voxels.
+struct PatchRt {
+    conditions: PatchConditions,
+    layers: Vec<(f32, Voxel)>,
+    max_soil_slope: f32,
 }
 
 /// Bed layers under water, resolved.
@@ -71,7 +80,11 @@ struct Column {
     water_j: i32,
     /// Highest voxel index in which caves may be carved.
     ceiling_j: i32,
-    /// Fold displacement of the beds (metres, including the province scale).
+    /// Highest voxel index of the water table (caves up to it are flooded).
+    groundwater_j: i32,
+    /// Thickness noise of the strata at this column.
+    variation: ColumnVariation,
+    /// Fold displacement of the beds (metres, including the province scale and dip).
     fold_m: f32,
     /// Unscaled fold displacement (for conformable ore bodies).
     fold_raw_m: f32,
@@ -79,6 +92,13 @@ struct Column {
     layer_count: u8,
     /// `(cumulative depth below the surface in metres, voxel)`, top-down.
     layers: [(f32, Voxel); MAX_LAYERS],
+}
+
+/// The columns of one chunk column plus their strata boundaries (`stride` values each).
+struct ColumnSet {
+    columns: Vec<Column>,
+    bounds: Vec<f32>,
+    stride: usize,
 }
 
 /// Deterministic generator of chunks from a [`WorldPlan`].
@@ -91,6 +111,10 @@ pub struct PlanChunkSource {
     water: Voxel,
     snow: Voxel,
     biomes: Vec<BiomeRt>,
+    patches: Vec<PatchRt>,
+    patch_noise: FastNoiseLite,
+    /// Water table per plan cell (metres, `f32::MIN` = none).
+    groundwater_m: Vec<f32>,
     beds: BedsRt,
     alluvium: Vec<(f32, Voxel)>,
     alluvium_min_depth_m: f32,
@@ -146,7 +170,12 @@ impl PlanChunkSource {
     ) -> Result<Self, WorldgenError> {
         let cfg = plan.config().clone();
         let seed = cfg.seed;
-        let strata = Strata::new(seed, &data.geology, registry)?;
+        let strata = Strata::new(
+            seed,
+            &data.geology,
+            registry,
+            (cfg.size_m.0 * 0.5, cfg.size_m.1 * 0.5),
+        )?;
         let ctx = OreContext {
             plan: &plan,
             strata: &strata,
@@ -177,6 +206,21 @@ impl PlanChunkSource {
                     max_soil_slope: b.max_soil_slope,
                     snow_below_temp_k: b.snow_below_temp_k,
                     snow_depth_m: b.snow_depth_m,
+                    patchable: !b.surface.is_empty()
+                        && !data.biomes.soil_patches.except_biomes.contains(&b.name),
+                })
+            })
+            .collect::<Result<Vec<_>, WorldgenError>>()?;
+        let patches = data
+            .biomes
+            .soil_patches
+            .patches
+            .iter()
+            .map(|p| {
+                Ok(PatchRt {
+                    conditions: p.conditions.clone(),
+                    layers: cumulative(registry, "biomes.ron", &p.surface)?,
+                    max_soil_slope: p.max_soil_slope,
                 })
             })
             .collect::<Result<Vec<_>, WorldgenError>>()?;
@@ -204,6 +248,7 @@ impl PlanChunkSource {
         }
         let cave_max_factor = cave_factor.iter().fold(0.0f32, |a, &b| a.max(b));
         let cave_ceiling_m = cave_ceiling(&plan, caves.roof_m, caves.water_roof_m);
+        let groundwater_m = groundwater_table(&plan, caves.groundwater.gradient);
 
         let (w, h) = plan.cells();
         let _ = (w, h);
@@ -215,6 +260,15 @@ impl PlanChunkSource {
             water: voxel_of(registry, "hydrology.ron", &data.hydrology.water_material)?,
             snow: voxel_of(registry, "biomes.ron", &data.biomes.snow_material)?,
             biomes,
+            patches,
+            patch_noise: simplex(
+                seed,
+                stream::SOIL_PATCH,
+                data.biomes.soil_patches.frequency_per_m,
+                Fractal::Fbm,
+                2,
+            ),
+            groundwater_m,
             beds,
             alluvium,
             alluvium_min_depth_m: data.biomes.alluvium.min_depth_m,
@@ -273,7 +327,7 @@ impl PlanChunkSource {
         let cell = self.plan.config().plan_cell_m;
         (0..w * h)
             .into_par_iter()
-            .map(|c| {
+            .map_init(Vec::new, |bounds, c| {
                 let (xm, zm) = (((c % w) as f32 + 0.5) * cell, ((c / w) as f32 + 0.5) * cell);
                 let (vx, vz) = (
                     (xm / VOXEL_SIZE_M).floor() as i32,
@@ -290,9 +344,12 @@ impl PlanChunkSource {
                 let n = usize::from(col.layer_count);
                 let voxel = match col.layers[..n].iter().find(|l| depth < l.0) {
                     Some(l) => l.1,
-                    None => self
-                        .strata
-                        .rock(usize::from(col.province), col.h_m - depth - col.fold_m),
+                    None => {
+                        let province = usize::from(col.province);
+                        self.strata.bounds_into(province, col.variation, bounds);
+                        self.strata
+                            .rock_in(province, bounds, col.h_m - depth - col.fold_m)
+                    }
                 };
                 voxel.material().0
             })
@@ -374,7 +431,9 @@ impl PlanChunkSource {
         let zs = zm + EDGE_WARP_M * self.edge_warp_z.get_noise_2d(xm, zm);
         let province = self.plan.rock_id(xs, zs).min(self.strata.len() as u8 - 1);
         let fold_raw_m = self.strata.fold_raw_m(xm, zm);
-        let fold_m = fold_raw_m * self.strata.fold_scale(usize::from(province));
+        let fold_m = fold_raw_m * self.strata.fold_scale(usize::from(province))
+            + self.strata.dip_m(usize::from(province), xm, zm);
+        let variation = self.strata.column_variation(xm, zm);
 
         let mut layers = [(0.0f32, Voxel::AIR); MAX_LAYERS];
         let mut n = 0usize;
@@ -404,6 +463,18 @@ impl PlanChunkSource {
             let slope = self.plan.slope(xm, zm);
             let biome =
                 &self.biomes[usize::from(self.plan.biome_id(xs, zs)).min(self.biomes.len() - 1)];
+            // A soil patch (wet hollow, gravelly slope, bare ground) replaces the biome's soil.
+            let (soil, max_soil_slope) = match biome.patchable.then(|| {
+                let moisture =
+                    self.plan.discharge_m3_s(xm, zm).max(1e-6).ln() - slope.max(0.01).ln();
+                let noise = self.patch_noise.get_noise_2d(xm, zm);
+                self.patches
+                    .iter()
+                    .find(|p| p.conditions.matches(slope, moisture, noise))
+            }) {
+                Some(Some(p)) => (&p.layers, p.max_soil_slope),
+                _ => (&biome.layers, biome.max_soil_slope),
+            };
             let mut depth = 0.0f32;
             if let Some(limit) = biome.snow_below_temp_k {
                 let t = self.plan.temperature_k(xm, zm);
@@ -417,9 +488,9 @@ impl PlanChunkSource {
                     }
                 }
             }
-            let thin = (1.0 - slope / biome.max_soil_slope).clamp(0.0, 1.0);
+            let thin = (1.0 - slope / max_soil_slope).clamp(0.0, 1.0);
             let mut prev = 0.0f32;
-            for &(end, v) in &biome.layers {
+            for &(end, v) in soil {
                 let d = (end - prev) * thin;
                 prev = end;
                 if d > 0.02 {
@@ -446,6 +517,8 @@ impl PlanChunkSource {
             top_j,
             water_j,
             ceiling_j: (self.cave_ceiling_m[cj * w + ci] * 10.0).floor() as i32,
+            groundwater_j: (self.groundwater_m[cj * w + ci] * 10.0 - 0.5).floor() as i32,
+            variation,
             fold_m,
             fold_raw_m,
             province,
@@ -520,6 +593,52 @@ fn cave_ceiling(plan: &WorldPlan, roof_m: f32, water_roof_m: f32) -> Vec<f32> {
     out
 }
 
+/// Water table per plan cell: the highest water surface reaching the cell, falling by
+/// `gradient` per metre of distance (two chamfer sweeps; `f32::MIN` where none reaches). With a
+/// zero gradient only the cells holding open water have a table.
+fn groundwater_table(plan: &WorldPlan, gradient: f32) -> Vec<f32> {
+    let (w, h) = plan.cells();
+    let wg = plan.water_grid();
+    let mut g: Vec<f32> = (0..w * h)
+        .map(|c| {
+            let v = wg.at(c % w, c / w);
+            if v.is_nan() { f32::MIN } else { v }
+        })
+        .collect();
+    if gradient <= 0.0 {
+        return g;
+    }
+    let cell = plan.config().plan_cell_m;
+    let (straight, diagonal) = (gradient * cell, gradient * cell * std::f32::consts::SQRT_2);
+    let relax = |g: &mut Vec<f32>, c: usize, i: i64, j: i64, drop: f32| {
+        if i >= 0 && j >= 0 && (i as usize) < w && (j as usize) < h {
+            let n = g[j as usize * w + i as usize];
+            if n > f32::MIN / 2.0 {
+                g[c] = g[c].max(n - drop);
+            }
+        }
+    };
+    for j in 0..h as i64 {
+        for i in 0..w as i64 {
+            let c = j as usize * w + i as usize;
+            relax(&mut g, c, i - 1, j, straight);
+            relax(&mut g, c, i - 1, j - 1, diagonal);
+            relax(&mut g, c, i, j - 1, straight);
+            relax(&mut g, c, i + 1, j - 1, diagonal);
+        }
+    }
+    for j in (0..h as i64).rev() {
+        for i in (0..w as i64).rev() {
+            let c = j as usize * w + i as usize;
+            relax(&mut g, c, i + 1, j, straight);
+            relax(&mut g, c, i + 1, j + 1, diagonal);
+            relax(&mut g, c, i, j + 1, straight);
+            relax(&mut g, c, i - 1, j + 1, diagonal);
+        }
+    }
+    g
+}
+
 impl PlanChunkSource {
     fn in_world(&self, pos: ChunkPos) -> bool {
         let p = pos.0;
@@ -531,16 +650,31 @@ impl PlanChunkSource {
             && p.y < self.chunks_y
     }
 
-    /// The 32 x 32 column descriptions shared by every chunk of chunk column `(cx, cz)`.
-    fn chunk_columns(&self, cx: i32, cz: i32) -> Vec<Column> {
+    /// The 32 x 32 column descriptions shared by every chunk of chunk column `(cx, cz)`, with
+    /// the strata boundaries of each column.
+    fn chunk_columns(&self, cx: i32, cz: i32) -> ColumnSet {
         let pos = ChunkPos::new(cx, 0, cz);
-        (0..CS * CS)
+        let columns: Vec<Column> = (0..CS * CS)
             .map(|c| self.column(pos, c % CS, c / CS))
-            .collect()
+            .collect();
+        let stride = self.strata.max_bounds();
+        let mut bounds = vec![0.0f32; CS * CS * stride];
+        let mut scratch = Vec::with_capacity(stride);
+        for (c, col) in columns.iter().enumerate() {
+            self.strata
+                .bounds_into(usize::from(col.province), col.variation, &mut scratch);
+            bounds[c * stride..c * stride + scratch.len()].copy_from_slice(&scratch);
+        }
+        ColumnSet {
+            columns,
+            bounds,
+            stride,
+        }
     }
 
-    /// Generates one chunk from the precomputed `columns` of its chunk column.
-    fn generate_with_columns(&self, pos: ChunkPos, columns: &[Column]) -> Option<Chunk> {
+    /// Generates one chunk from the precomputed `set` of its chunk column.
+    fn generate_with_columns(&self, pos: ChunkPos, set: &ColumnSet) -> Option<Chunk> {
+        let columns = &set.columns[..];
         let base_j = pos.0.y * CHUNK_SIZE;
         let top_of_chunk_j = base_j + CHUNK_SIZE - 1;
 
@@ -584,7 +718,9 @@ impl PlanChunkSource {
                     weights: (w3[lx], w3[lz]),
                     w3y: &w3,
                 };
-                self.fill_column(col, base_j, out, &warp);
+                let at = (lz * CS + lx) * set.stride;
+                let n = self.strata.bounds_len(usize::from(col.province));
+                self.fill_column(col, base_j, out, &warp, &set.bounds[at..at + n]);
             }
         }
 
@@ -627,7 +763,14 @@ impl PlanChunkSource {
     /// terrain, the soil layers, then rock. Gives exactly what evaluating every voxel with the
     /// layer search and the strata lookup would; the rock part is filled as a run when the
     /// bedding warp cannot move any voxel across a layer boundary.
-    fn fill_column(&self, col: &Column, base_j: i32, out: &mut [Voxel], warp: &ColumnWarp) {
+    fn fill_column(
+        &self,
+        col: &Column,
+        base_j: i32,
+        out: &mut [Voxel],
+        warp: &ColumnWarp,
+        bounds: &[f32],
+    ) {
         // Above the terrain.
         let solid_top = (col.top_j - base_j).min(CS as i32 - 1);
         let above_from = (solid_top + 1).max(0) as usize;
@@ -664,8 +807,9 @@ impl PlanChunkSource {
         } else {
             (0.0, 0.0)
         };
-        if let Some(v) = self.strata.rock_uniform(
+        if let Some(v) = self.strata.rock_uniform_in(
             province,
+            bounds,
             (y_lo - col.fold_m) - w_max,
             (y_hi - col.fold_m) - w_min,
         ) {
@@ -678,7 +822,7 @@ impl PlanChunkSource {
                 Some(lat) => trilinear(lat, warp.weights.0, warp.w3y[ly], warp.weights.1),
                 None => 0.0,
             };
-            *slot = self.strata.rock(province, y_m - col.fold_m - w);
+            *slot = self.strata.rock_in(province, bounds, y_m - col.fold_m - w);
         }
     }
 }
@@ -688,8 +832,8 @@ impl ChunkSource for PlanChunkSource {
         if !self.in_world(pos) || self.certainly_air(pos) {
             return None;
         }
-        let columns = self.chunk_columns(pos.0.x, pos.0.z);
-        self.generate_with_columns(pos, &columns)
+        let set = self.chunk_columns(pos.0.x, pos.0.z);
+        self.generate_with_columns(pos, &set)
     }
 
     fn generate_column_chunks(
@@ -699,7 +843,7 @@ impl ChunkSource for PlanChunkSource {
         ys: &[i32],
         sink: &mut dyn FnMut(ChunkPos, Option<Chunk>),
     ) {
-        let mut columns: Option<Vec<Column>> = None;
+        let mut columns: Option<ColumnSet> = None;
         for &y in ys {
             let pos = ChunkPos::new(cx, y, cz);
             if !self.in_world(pos) || self.certainly_air(pos) {
@@ -848,7 +992,12 @@ impl PlanChunkSource {
                                 }
                                 let b = trilinear(&lb, w3[lx], w3[ly], w3[lz]);
                                 if b.abs() < thr {
-                                    *slot = Voxel::AIR;
+                                    // Below the water table a cave is flooded.
+                                    *slot = if j <= col.groundwater_j {
+                                        self.water
+                                    } else {
+                                        Voxel::AIR
+                                    };
                                 }
                             }
                         }
