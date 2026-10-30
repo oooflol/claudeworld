@@ -30,11 +30,16 @@ const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
 const JITTER: f32 = 0.06;
 const AO_MAX_VOXELS: f32 = 600.0;
 
+// The sky dome is displayed at this fraction of its radiance. The default exposure is raised so
+// that dim terrain albedo and ambient-only faces clear the toe of the tone curve; this keeps the
+// visible sky from washing out. (Ambient light uses SKY_IRRADIANCE_UP, unscaled.)
+const SKY_DISPLAY_SCALE: f32 = 0.62;
+
 fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
     var col = mix(SKY_HORIZON, SKY_ZENITH, pow(up, 0.5));
     col = mix(col, SKY_HORIZON * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
-    return col;
+    return col * SKY_DISPLAY_SCALE;
 }
 
 fn sky(dir: vec3<f32>) -> vec3<f32> {

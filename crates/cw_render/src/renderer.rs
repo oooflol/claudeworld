@@ -139,7 +139,7 @@ impl Default for RenderSettings {
             sun_elevation_deg: 38.0,
             sun_intensity: 3.2,
             fov_y_deg: 70.0,
-            exposure: 1.0,
+            exposure: 1.6,
             fog_density_per_m: 1.0 / 700.0,
             ao_strength: 0.85,
             ambient: 0.9,

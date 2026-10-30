@@ -126,7 +126,9 @@ impl GpuTimer {
                     primary_ms: ms(0, 1),
                     shadow_ms: ms(2, 3),
                     lighting_ms: ms(4, 5),
-                    taa_ms: ms(6, 7),
+                    // Render-pass timestamps are not reliable on Metal (the begin stamp can precede
+                    // earlier compute passes), so the resolve + present pass is the remainder.
+                    taa_ms: (ms(0, 7) - ms(0, 1) - ms(2, 3) - ms(4, 5)).max(0.0),
                 };
                 self.latest = Some(timings);
                 self.fresh.push(timings);
