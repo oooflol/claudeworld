@@ -363,3 +363,41 @@ fn surface_materials_follow_the_biome_layers() {
     }
     assert!(checked > 10);
 }
+
+/// Surface-shell chunks (the chunks around the terrain) of a grid of columns, including water,
+/// beds, soil layers, ores and caves near the surface.
+fn surface_chunks() -> Vec<ChunkPos> {
+    let f = fixture();
+    let mut v = Vec::new();
+    for cz in (60..460).step_by(29) {
+        for cx in (60..460).step_by(31) {
+            let top = f
+                .source
+                .surface_height_m((cx as f32 + 0.5) * 3.2, (cz as f32 + 0.5) * 3.2)
+                .max(config().sea_level_m);
+            let cy = (top / 3.2) as i32;
+            for y in cy - 3..=cy + 1 {
+                v.push(ChunkPos::new(cx, y, cz));
+            }
+        }
+    }
+    v
+}
+
+fn fold_hash(chunks: &[ChunkPos]) -> u64 {
+    let f = fixture();
+    chunks.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &p| {
+        (h ^ chunk_hash(&f.source.generate_chunk(p))).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Recorded before the P2 generator optimisations (M2.5): the generator output must stay
+/// bit-identical. Update only for an intentional content change, with a note in the commit.
+#[test]
+fn chunk_content_hashes_match_the_recorded_values() {
+    let sample = sample_chunks();
+    let surface = surface_chunks();
+    let got = [fold_hash(&sample), fold_hash(&surface)];
+    let expected: [u64; 2] = [0x3acd_a5c1_cfee_8837, 0x0338_46f4_e3a3_ee80];
+    assert_eq!(got, expected);
+}
