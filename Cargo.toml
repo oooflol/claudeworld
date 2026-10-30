@@ -15,6 +15,7 @@ version = "0.1.0"
 cw_core = { path = "crates/cw_core" }
 cw_data = { path = "crates/cw_data" }
 cw_gpu = { path = "crates/cw_gpu" }
+cw_persist = { path = "crates/cw_persist" }
 cw_render = { path = "crates/cw_render" }
 cw_voxel = { path = "crates/cw_voxel" }
 cw_worldgen = { path = "crates/cw_worldgen" }
@@ -36,6 +37,7 @@ rustc-hash = "2.1.3"
 rayon = "1.12.0"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 fastnoise-lite = "1.1.1"
+zstd = "0.13.3"
 
 # Errors / logging
 thiserror = "2.0.21"
