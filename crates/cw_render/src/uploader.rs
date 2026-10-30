@@ -14,7 +14,7 @@ use crate::error::RenderError;
 use crate::layout::{
     BrickClass, DENSE_BYTES, DENSE_WORDS, DESC_DENSE_FLAG, GridEntry, MAX_POOL_SLOTS, OpaqueTable,
     SLOT_BYTES, SLOT_DESC_OFFSET, SLOT_PALETTE_OFFSET, SLOT_WORDS, SlotAllocator, VolumeLayout,
-    classify_brick, pack_brick,
+    brick_bit_in_chunk, classify_brick, pack_brick,
 };
 use crate::uniforms::MaterialGpu;
 use cw_core::coords::{BrickPos, chunk_brick_coords};
@@ -69,7 +69,9 @@ pub struct WorldUploader {
     layout: VolumeLayout,
     table: OpaqueTable,
     grid_cpu: Vec<u32>,
-    chunk_counts: Vec<u32>,
+    /// One bit per brick of each chunk (bit = `brick_bit_in_chunk`), set when the brick is
+    /// non-empty on the GPU.
+    chunk_masks: Vec<u64>,
     region_counts: Vec<u32>,
     allocator: SlotAllocator,
     dense_allocator: SlotAllocator,
@@ -139,7 +141,7 @@ impl WorldUploader {
         // and list the bricks that need a pool slot. Slots are assigned in list order, so the
         // result is deterministic.
         let mut grid_cpu = vec![0u32; layout.brick_count()];
-        let mut chunk_counts = vec![0u32; layout.chunk_count()];
+        let mut chunk_masks = vec![0u64; layout.chunk_count()];
         let mut region_counts = vec![0u32; layout.region_count()];
         let mut pooled: Vec<(usize, &Brick)> = Vec::new();
         let mut solid_bricks = 0usize;
@@ -162,7 +164,7 @@ impl WorldUploader {
                     }
                     BrickClass::Data => pooled.push((gi, brick)),
                 }
-                chunk_counts[layout.chunk_index(rel)] += 1;
+                chunk_masks[layout.chunk_index(rel)] |= 1u64 << brick_bit_in_chunk(rel);
                 region_counts[layout.region_index(rel)] += 1;
             }
         }
@@ -194,7 +196,7 @@ impl WorldUploader {
 
         let materials_cpu = build_material_table(registry);
         let grid = make_buffer(device, "brick grid", grid_bytes);
-        let chunks = make_buffer(device, "chunk occupancy", chunk_counts.len() as u64 * 4);
+        let chunks = make_buffer(device, "chunk occupancy", chunk_masks.len() as u64 * 8);
         let regions = make_buffer(device, "region occupancy", region_counts.len() as u64 * 4);
         let pool = make_buffer(device, "brick pool", pool_bytes);
         let materials = make_buffer(
@@ -260,7 +262,7 @@ impl WorldUploader {
         drop(dense_records);
 
         queue.write_buffer(&grid, 0, bytemuck::cast_slice(&grid_cpu));
-        queue.write_buffer(&chunks, 0, bytemuck::cast_slice(&chunk_counts));
+        queue.write_buffer(&chunks, 0, bytemuck::cast_slice(&chunk_masks));
         queue.write_buffer(&regions, 0, bytemuck::cast_slice(&region_counts));
         queue.write_buffer(&materials, 0, bytemuck::cast_slice(&materials_cpu));
         queue.submit(std::iter::empty());
@@ -273,7 +275,7 @@ impl WorldUploader {
             gpu_bytes: pool_bytes
                 + dense_pool.size()
                 + grid_bytes
-                + (chunk_counts.len() + region_counts.len()) as u64 * 4,
+                + (chunk_masks.len() * 2 + region_counts.len()) as u64 * 4,
             seconds: started.elapsed().as_secs_f64(),
         };
         tracing::info!(
@@ -289,7 +291,7 @@ impl WorldUploader {
             layout,
             table,
             grid_cpu,
-            chunk_counts,
+            chunk_masks,
             region_counts,
             allocator,
             dense_allocator,
@@ -399,10 +401,10 @@ impl WorldUploader {
                 let is = new != GridEntry::Empty;
                 if was != is {
                     if is {
-                        self.chunk_counts[ci] += 1;
+                        self.chunk_masks[ci] |= 1u64 << brick_bit_in_chunk(rel);
                         self.region_counts[ri] += 1;
                     } else {
-                        self.chunk_counts[ci] -= 1;
+                        self.chunk_masks[ci] &= !(1u64 << brick_bit_in_chunk(rel));
                         self.region_counts[ri] -= 1;
                     }
                     queue.write_buffer(
@@ -412,8 +414,8 @@ impl WorldUploader {
                     );
                     queue.write_buffer(
                         &self.chunks,
-                        ci as u64 * 4,
-                        bytemuck::bytes_of(&self.chunk_counts[ci]),
+                        ci as u64 * 8,
+                        bytemuck::bytes_of(&self.chunk_masks[ci]),
                     );
                 }
             }

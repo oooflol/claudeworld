@@ -9,9 +9,9 @@ use crate::layout::{
 
 const COMMON: &str = include_str!("../../../assets/shaders/common.wgsl");
 const PRIMARY: &str = include_str!("../../../assets/shaders/primary.wgsl");
+const SHADOW: &str = include_str!("../../../assets/shaders/shadow.wgsl");
 const LIGHTING: &str = include_str!("../../../assets/shaders/lighting.wgsl");
-/// Source of the present pass (standalone, no shared header).
-pub const PRESENT: &str = include_str!("../../../assets/shaders/present.wgsl");
+const TAA: &str = include_str!("../../../assets/shaders/taa.wgsl");
 
 /// Constants every voxel shader needs, generated from the Rust layout definitions.
 pub fn header() -> String {
@@ -37,4 +37,14 @@ pub fn primary() -> String {
 /// Full source of the lighting pass.
 pub fn lighting() -> String {
     format!("{}{COMMON}\n{LIGHTING}", header())
+}
+
+/// Full source of the sun-shadow pass.
+pub fn shadow() -> String {
+    format!("{}{COMMON}\n{SHADOW}", header())
+}
+
+/// Full source of the temporal resolve + present pass (vertex and fragment entry points).
+pub fn taa() -> String {
+    format!("{}{COMMON}\n{TAA}", header())
 }

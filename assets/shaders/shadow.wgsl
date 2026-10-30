@@ -1,0 +1,55 @@
+// Sun visibility pass. One thread per shadow texel; the shadow texture is either as large as the
+// internal image or (frame.out_screen.z = 1) half its size in each dimension, in which case each
+// texel traces for ONE of its four pixels, rotating every frame (TAA integrates the rest).
+//
+//   out_shadow: x = 1 lit / 0 shadowed, y = depth of the traced pixel (m, -1 sky),
+//               z = its normal code. The lighting pass upsamples with depth/normal weights.
+
+@group(1) @binding(0) var gb_depth: texture_2d<f32>;
+@group(1) @binding(1) var gb_voxel: texture_2d<i32>;
+@group(1) @binding(2) var out_shadow: texture_storage_2d<rgba16float, write>;
+
+const SHADOW_BIAS_VOXELS: f32 = 0.02;
+const SHADOW_MAX_VOXELS: f32 = 3000.0;
+// Shadow rays stay at full detail for their first 3.2 m.
+const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
+// A coarse brick blocks shadow rays only if it is at least 7/8 solid: a half-full brick turned
+// into a full cube would cast false shadows over the surface next to it.
+const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let shift = frame.out_screen.z;
+    let ssize = (frame.screen.xy + vec2<u32>((1u << shift) - 1u)) >> vec2<u32>(shift);
+    if (gid.x >= ssize.x || gid.y >= ssize.y) {
+        return;
+    }
+    var px = vec2<i32>(gid.xy) << vec2<u32>(shift);
+    if (shift > 0u) {
+        let k = frame.screen.w & 3u;
+        px += vec2<i32>(i32(k & 1u), i32(k >> 1u));
+    }
+    px = min(px, vec2<i32>(frame.screen.xy) - vec2<i32>(1));
+    let out_px = vec2<i32>(gid.xy);
+
+    let depth_m = textureLoad(gb_depth, px, 0).x;
+    if (depth_m < 0.0) {
+        textureStore(out_shadow, out_px, vec4<f32>(1.0, -1.0, 0.0, 0.0));
+        return;
+    }
+    let g = textureLoad(gb_voxel, px, 0);
+    let ncode = u32(g.w) >> 16u;
+    let n = decode_normal(ncode);
+    let nf = vec3<f32>(n);
+    let sun = frame.sun_dir.xyz;
+    var vis = 0.0;
+    if (dot(nf, sun) > 0.0) {
+        let is_lod = (u32(g.w) & LOD_HIT_FLAG) != 0u;
+        let extent = select(1.0, 8.0, is_lod);
+        let d = pixel_ray(px);
+        let p = surface_point(g.xyz, n, d, depth_m / VOXEL_M, extent);
+        let sh = trace(p + nf * SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
+        vis = select(1.0, 0.0, sh.hit);
+    }
+    textureStore(out_shadow, out_px, vec4<f32>(vis, depth_m, f32(ncode), 0.0));
+}

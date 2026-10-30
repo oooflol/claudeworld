@@ -38,7 +38,8 @@ fn struct_layout(module: &Module, name: &str) -> (u32, Vec<(String, u32)>) {
 fn shaders_validate() {
     parse("primary", &shaders::primary());
     parse("lighting", &shaders::lighting());
-    parse("present", shaders::PRESENT);
+    parse("taa", &shaders::taa());
+    parse("shadow", &shaders::shadow());
 }
 
 #[test]

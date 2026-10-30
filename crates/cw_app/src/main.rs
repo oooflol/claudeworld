@@ -25,6 +25,10 @@ claudeworld [options]
   --view MODE                lit | albedo | normals | ao | steps
   --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5)
   --sun az,el                sun azimuth and elevation in degrees
+  --set key=value            render setting override (lod, lod_fade, shadow_lod, taa, taa_history,
+                             shadow_half, ao, ambient, exposure, sun_intensity, fog); repeatable
+  --screenshot-after-frames N  frames to render before --screenshot saves (default 30; with
+                             --bench-render this is a frame of the scripted flight)
   --debug-dig                dig a 2.5 m sphere at the crosshair on the first frame
   --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
@@ -82,6 +86,21 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--render-scale" => {
                 let [scale] = parse_floats::<1>("--render-scale", &value("--render-scale")?)?;
                 opts.render_scale = Some((scale as f32).clamp(0.25, 1.0));
+            }
+            "--set" => {
+                let text = value("--set")?;
+                let (key, num) = text
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("--set: expected key=value, got `{text}`"))?;
+                let [num] = parse_floats::<1>("--set", num)?;
+                opts.overrides.push((key.to_owned(), num as f32));
+            }
+            "--screenshot-after-frames" => {
+                let [n] = parse_floats::<1>(
+                    "--screenshot-after-frames",
+                    &value("--screenshot-after-frames")?,
+                )?;
+                opts.screenshot_after_frames = Some(n.max(1.0) as u32);
             }
             "--sun" => {
                 let [az, el] = parse_floats::<2>("--sun", &value("--sun")?)?;

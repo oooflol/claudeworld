@@ -28,7 +28,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         1.0 - (f32(gid.y) + 0.5 + frame.jitter.y) / f32(size.y) * 2.0,
     );
     let d = ray_dir(ndc);
-    let h = trace(frame.camera_pos.xyz, d, 1.0e5, frame.lod.xy);
+    let h = trace(frame.camera_pos.xyz, d, 1.0e5, vec4<f32>(frame.lod.xy, 0.0, 256.0));
     let px = vec2<i32>(gid.xy);
     var depth_m = -1.0;
     var packed = vec4<i32>(0);

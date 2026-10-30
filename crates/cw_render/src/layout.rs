@@ -306,6 +306,13 @@ pub struct VolumeLayout {
     pub region_dims: UVec3,
 }
 
+/// Bit index of a brick (relative coordinate) inside its chunk's 64-bit occupancy mask:
+/// `x + 4 y + 16 z` of the brick's position within the chunk.
+pub fn brick_bit_in_chunk(rel: UVec3) -> u32 {
+    let l = rel % UVec3::splat(CHUNK_BRICKS as u32);
+    l.x + 4 * l.y + 16 * l.z
+}
+
 /// Chunks per region edge in the GPU's coarsest skip level (not the persistence region).
 pub const REGION_CHUNKS_GPU: u32 = 4;
 
@@ -569,6 +576,16 @@ mod tests {
         assert_eq!(l.grid_index(UVec3::new(0, 0, 1)), 320 * 128);
         assert_eq!(l.chunk_index(UVec3::new(4, 0, 0)), 1);
         assert_eq!(l.chunk_index(UVec3::new(3, 3, 3)), 0);
+    }
+
+    #[test]
+    fn brick_bits_within_chunk() {
+        assert_eq!(brick_bit_in_chunk(UVec3::new(0, 0, 0)), 0);
+        assert_eq!(brick_bit_in_chunk(UVec3::new(3, 0, 0)), 3);
+        assert_eq!(brick_bit_in_chunk(UVec3::new(0, 1, 0)), 4);
+        assert_eq!(brick_bit_in_chunk(UVec3::new(0, 0, 1)), 16);
+        assert_eq!(brick_bit_in_chunk(UVec3::new(7, 5, 6)), 3 + 4 + 32);
+        assert_eq!(brick_bit_in_chunk(UVec3::new(3, 3, 3)), 63);
     }
 
     #[test]
