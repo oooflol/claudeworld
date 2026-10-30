@@ -350,16 +350,20 @@ impl Renderer {
         });
 
         let make_compute = |label: &str, source: String, group1: &wgpu::BindGroupLayout| {
-            // The voxel shaders only index with values derived from the uploaded grid layout
-            // (cell coordinates are clamped to the volume, pool slots come from the allocator
-            // and stay below the pool capacity), so the runtime bounds checks are redundant.
-            let module = cw_gpu::create_unchecked_shader_module(
-                device,
-                wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                },
-            );
+            // SAFETY: the voxel shaders only index with values derived from the uploaded grid
+            // layout (cell coordinates are clamped to the volume, pool slots come from the
+            // allocator and stay below the pool capacity), and the `gpu_march` test compares
+            // their rays against the CPU reference.
+            #[allow(unsafe_code)]
+            let module = unsafe {
+                cw_gpu::create_unchecked_shader_module(
+                    device,
+                    wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(source.into()),
+                    },
+                )
+            };
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(&scene_bgl), Some(group1)],
