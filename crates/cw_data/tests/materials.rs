@@ -195,3 +195,34 @@ fn missing_directory_is_io_error() {
         Err(DataError::Io { .. })
     ));
 }
+
+#[allow(clippy::expect_used)] // test helper, not a `#[test]` fn
+/// Writes a directory with `air` plus `others` generated materials and loads it.
+fn load_generated(case: &str, others: usize) -> Result<MaterialRegistry, DataError> {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(case);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let mut text = String::from("#![enable(implicit_some)]\n[\n");
+    let entry = |name: &str, phase: &str| {
+        format!(
+            "(name: \"{name}\", display_name: \"{name}\", phase: {phase}, density_kg_m3: 1000.0, \
+             color_srgb: (1, 2, 3), hardness_mohs: 3.0, \
+             thermal: (specific_heat_j_kgk: 800.0, conductivity_w_mk: 1.0), \
+             composition: [(\"SiO2\", 1.0)]),\n"
+        )
+    };
+    text.push_str(&entry("air", "Gas").replace("hardness_mohs: 3.0, ", ""));
+    for i in 0..others {
+        text.push_str(&entry(&format!("mat_{i}"), "Solid"));
+    }
+    text.push_str("]\n");
+    std::fs::write(dir.join("m.ron"), text).expect("write materials");
+    MaterialRegistry::load_dir(&dir)
+}
+
+#[test]
+fn material_count_limit_is_4096() {
+    let at_limit = load_generated("limit_ok", cw_core::consts::MAX_MATERIALS - 1).expect("loads");
+    assert_eq!(at_limit.len(), cw_core::consts::MAX_MATERIALS);
+    let err = load_generated("limit_over", cw_core::consts::MAX_MATERIALS).expect_err("must fail");
+    assert!(matches!(err, DataError::TooManyMaterials(4097)), "{err:?}");
+}

@@ -87,7 +87,7 @@ pub enum DataError {
         /// Directory that was loaded.
         dir: PathBuf,
     },
-    /// More materials than `MaterialId` can address.
-    #[error("too many materials ({0}); the id space is 16 bits")]
+    /// More materials than a packed voxel can address.
+    #[error("too many materials ({0}); at most {max} are supported (12-bit ids)", max = cw_core::consts::MAX_MATERIALS)]
     TooManyMaterials(usize),
 }
