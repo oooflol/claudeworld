@@ -121,6 +121,47 @@ struct Loaded {
     result: Result<(Option<Chunk>, bool), String>,
 }
 
+/// Worker job: loads the chunks `(cx, y, cz)` for `ys` from the save, generates the rest as one
+/// batch and sends every result as soon as it is ready.
+fn load_column(
+    source: &dyn ChunkSource,
+    save: &WorldSave,
+    tx: &Sender<Loaded>,
+    cx: i32,
+    cz: i32,
+    ys: &[i32],
+) {
+    let sent = std::cell::RefCell::new(FxHashSet::default());
+    let send = |pos: ChunkPos, result: Result<(Option<Chunk>, bool), String>| {
+        sent.borrow_mut().insert(pos);
+        let _ = tx.send(Loaded { pos, result });
+    };
+    let work = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut generate = Vec::with_capacity(ys.len());
+        for &y in ys {
+            let pos = ChunkPos::new(cx, y, cz);
+            match save.load_chunk(pos) {
+                Ok(Some(chunk)) => send(pos, Ok((Some(chunk), true))),
+                Ok(None) => generate.push(y),
+                Err(e) => send(pos, Err(e.to_string())),
+            }
+        }
+        if !generate.is_empty() {
+            source.generate_column_chunks(cx, cz, &generate, &mut |pos, chunk| {
+                send(pos, Ok((chunk, false)));
+            });
+        }
+    }));
+    if work.is_err() {
+        for &y in ys {
+            let pos = ChunkPos::new(cx, y, cz);
+            if !sent.borrow().contains(&pos) {
+                send(pos, Err("worker panicked".to_owned()));
+            }
+        }
+    }
+}
+
 /// A chunk waiting for a worker; ordered so the heap pops the nearest first.
 #[derive(PartialEq, Eq)]
 struct Queued {
@@ -710,17 +751,32 @@ impl Streamer {
                 continue;
             }
             self.in_flight.insert(pos);
+            // The other queued chunks of the column go with it: the generator shares the
+            // per-column work between them (their heap entries are dropped when popped).
+            let mut ys = vec![pos.0.y];
+            if let Some(range) = self.columns.entry(pos.0.x, pos.0.z) {
+                let lo = i32::from(range.near_lo)
+                    .min(cur.y - self.radii.box_load)
+                    .max(0);
+                let hi = i32::from(range.hi)
+                    .max(cur.y + self.radii.box_load)
+                    .min(self.columns.size.1 - 1);
+                for y in (lo..=hi).rev() {
+                    let other = ChunkPos::new(pos.0.x, y, pos.0.z);
+                    if y != pos.0.y && self.queued.remove(&other) {
+                        if world.is_loaded(other) || !self.desired_at(other, cur) {
+                            continue;
+                        }
+                        self.in_flight.insert(other);
+                        ys.push(y);
+                    }
+                }
+            }
+            // Top first: the surface chunks reach the main thread before the deep ones.
+            ys.sort_unstable_by(|a, b| b.cmp(a));
             let (source, save, tx) = (self.source.clone(), self.save.clone(), self.tx.clone());
-            self.pool.spawn(move || {
-                let work =
-                    std::panic::catch_unwind(AssertUnwindSafe(|| match save.load_chunk(pos) {
-                        Ok(Some(chunk)) => Ok((Some(chunk), true)),
-                        Ok(None) => Ok((source.generate_chunk(pos), false)),
-                        Err(e) => Err(e.to_string()),
-                    }));
-                let result = work.unwrap_or_else(|_| Err("worker panicked".to_owned()));
-                let _ = tx.send(Loaded { pos, result });
-            });
+            self.pool
+                .spawn(move || load_column(&*source, &save, &tx, pos.0.x, pos.0.z, &ys));
         }
     }
 

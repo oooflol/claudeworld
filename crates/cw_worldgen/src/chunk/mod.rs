@@ -520,27 +520,30 @@ fn cave_ceiling(plan: &WorldPlan, roof_m: f32, water_roof_m: f32) -> Vec<f32> {
     out
 }
 
-impl ChunkSource for PlanChunkSource {
-    fn generate_chunk(&self, pos: ChunkPos) -> Option<Chunk> {
+impl PlanChunkSource {
+    fn in_world(&self, pos: ChunkPos) -> bool {
         let p = pos.0;
-        if p.x < 0
-            || p.y < 0
-            || p.z < 0
-            || p.x >= self.chunks_xz.0
-            || p.z >= self.chunks_xz.1
-            || p.y >= self.chunks_y
-        {
-            return None;
-        }
-        if self.certainly_air(pos) {
-            return None;
-        }
-        let base_j = p.y * CHUNK_SIZE;
+        p.x >= 0
+            && p.y >= 0
+            && p.z >= 0
+            && p.x < self.chunks_xz.0
+            && p.z < self.chunks_xz.1
+            && p.y < self.chunks_y
+    }
+
+    /// The 32 x 32 column descriptions shared by every chunk of chunk column `(cx, cz)`.
+    fn chunk_columns(&self, cx: i32, cz: i32) -> Vec<Column> {
+        let pos = ChunkPos::new(cx, 0, cz);
+        (0..CS * CS)
+            .map(|c| self.column(pos, c % CS, c / CS))
+            .collect()
+    }
+
+    /// Generates one chunk from the precomputed `columns` of its chunk column.
+    fn generate_with_columns(&self, pos: ChunkPos, columns: &[Column]) -> Option<Chunk> {
+        let base_j = pos.0.y * CHUNK_SIZE;
         let top_of_chunk_j = base_j + CHUNK_SIZE - 1;
 
-        let columns: Vec<Column> = (0..CS * CS)
-            .map(|c| self.column(pos, c % CS, c / CS))
-            .collect();
         let highest = columns
             .iter()
             .map(|c| c.top_j.max(c.water_j))
@@ -558,6 +561,7 @@ impl ChunkSource for PlanChunkSource {
         let w3 = axis_weights();
         let mut bed_lat = [0.0f32; LATTICE_LEN];
         let use_bedding = self.strata.bedding_amplitude_m > 0.0 && base_j <= highest;
+        let mut warp_range = [(0.0f32, 0.0f32); CELLS * CELLS];
         if use_bedding {
             fill_lattice(
                 &self.strata.bedding,
@@ -565,6 +569,7 @@ impl ChunkSource for PlanChunkSource {
                 self.strata.bedding_amplitude_m,
                 &mut bed_lat,
             );
+            warp_range = lattice_column_ranges(&bed_lat);
         }
 
         // Dense buffer laid out [z][x][y] so each column is contiguous.
@@ -573,38 +578,19 @@ impl ChunkSource for PlanChunkSource {
             for lx in 0..CS {
                 let col = &columns[lz * CS + lx];
                 let out = &mut buf[(lz * CS + lx) * CS..(lz * CS + lx + 1) * CS];
-                for (ly, slot) in out.iter_mut().enumerate() {
-                    let j = base_j + ly as i32;
-                    *slot = if j > col.top_j {
-                        if j <= col.water_j {
-                            self.water
-                        } else {
-                            Voxel::AIR
-                        }
-                    } else {
-                        let y_m = (j as f32 + 0.5) * VOXEL_SIZE_M;
-                        let depth = col.h_m - y_m;
-                        let n = usize::from(col.layer_count);
-                        match col.layers[..n].iter().find(|l| depth < l.0) {
-                            Some(l) => l.1,
-                            None => {
-                                let warp = if use_bedding {
-                                    trilinear(&bed_lat, w3[lx], w3[ly], w3[lz])
-                                } else {
-                                    0.0
-                                };
-                                self.strata
-                                    .rock(usize::from(col.province), y_m - col.fold_m - warp)
-                            }
-                        }
-                    };
-                }
+                let warp = ColumnWarp {
+                    lat: use_bedding.then_some(&bed_lat),
+                    range: warp_range[(lz / LATTICE_STEP) * CELLS + lx / LATTICE_STEP],
+                    weights: (w3[lx], w3[lz]),
+                    w3y: &w3,
+                };
+                self.fill_column(col, base_j, out, &warp);
             }
         }
 
-        self.stamp_ores(pos, &columns, &mut buf);
+        self.stamp_ores(pos, columns, &mut buf);
         if base_j <= max_ceiling {
-            self.carve_caves(pos, &columns, &mut buf, max_ceiling.min(top_of_chunk_j));
+            self.carve_caves(pos, columns, &mut buf, max_ceiling.min(top_of_chunk_j));
         }
 
         let mut bricks: Vec<Brick> = Vec::with_capacity(cw_core::consts::CHUNK_BRICK_VOLUME);
@@ -636,6 +622,134 @@ impl ChunkSource for PlanChunkSource {
             Some(chunk)
         }
     }
+
+    /// Fills the voxels of one column of the chunk at `base_j`: water or air above the
+    /// terrain, the soil layers, then rock. Gives exactly what evaluating every voxel with the
+    /// layer search and the strata lookup would; the rock part is filled as a run when the
+    /// bedding warp cannot move any voxel across a layer boundary.
+    fn fill_column(&self, col: &Column, base_j: i32, out: &mut [Voxel], warp: &ColumnWarp) {
+        // Above the terrain.
+        let solid_top = (col.top_j - base_j).min(CS as i32 - 1);
+        let above_from = (solid_top + 1).max(0) as usize;
+        if col.water_j >= base_j + above_from as i32 {
+            let water_top = ((col.water_j - base_j) as usize).min(CS - 1);
+            out[above_from..=water_top].fill(self.water);
+        }
+        if solid_top < 0 {
+            return;
+        }
+        let n = usize::from(col.layer_count);
+        let layers = &col.layers[..n];
+        // Soil layers from the surface down until the depth passes the last layer.
+        let mut rock_top = None;
+        for ly in (0..=solid_top as usize).rev() {
+            let y_m = ((base_j + ly as i32) as f32 + 0.5) * VOXEL_SIZE_M;
+            let depth = col.h_m - y_m;
+            match layers.iter().find(|l| depth < l.0) {
+                Some(l) => out[ly] = l.1,
+                None => {
+                    rock_top = Some(ly);
+                    break;
+                }
+            }
+        }
+        let Some(rock_top) = rock_top else { return };
+        let y_lo = (base_j as f32 + 0.5) * VOXEL_SIZE_M;
+        let y_hi = ((base_j + rock_top as i32) as f32 + 0.5) * VOXEL_SIZE_M;
+        let province = usize::from(col.province);
+        // Bounds of the warp over everything that can influence this column (padded for the
+        // rounding of the interpolation).
+        let (w_min, w_max) = if warp.lat.is_some() {
+            (warp.range.0 - WARP_PAD_M, warp.range.1 + WARP_PAD_M)
+        } else {
+            (0.0, 0.0)
+        };
+        if let Some(v) = self.strata.rock_uniform(
+            province,
+            (y_lo - col.fold_m) - w_max,
+            (y_hi - col.fold_m) - w_min,
+        ) {
+            out[..=rock_top].fill(v);
+            return;
+        }
+        for (ly, slot) in out.iter_mut().enumerate().take(rock_top + 1) {
+            let y_m = ((base_j + ly as i32) as f32 + 0.5) * VOXEL_SIZE_M;
+            let w = match warp.lat {
+                Some(lat) => trilinear(lat, warp.weights.0, warp.w3y[ly], warp.weights.1),
+                None => 0.0,
+            };
+            *slot = self.strata.rock(province, y_m - col.fold_m - w);
+        }
+    }
+}
+
+impl ChunkSource for PlanChunkSource {
+    fn generate_chunk(&self, pos: ChunkPos) -> Option<Chunk> {
+        if !self.in_world(pos) || self.certainly_air(pos) {
+            return None;
+        }
+        let columns = self.chunk_columns(pos.0.x, pos.0.z);
+        self.generate_with_columns(pos, &columns)
+    }
+
+    fn generate_column_chunks(
+        &self,
+        cx: i32,
+        cz: i32,
+        ys: &[i32],
+        sink: &mut dyn FnMut(ChunkPos, Option<Chunk>),
+    ) {
+        let mut columns: Option<Vec<Column>> = None;
+        for &y in ys {
+            let pos = ChunkPos::new(cx, y, cz);
+            if !self.in_world(pos) || self.certainly_air(pos) {
+                sink(pos, None);
+                continue;
+            }
+            let columns = columns.get_or_insert_with(|| self.chunk_columns(cx, cz));
+            sink(pos, self.generate_with_columns(pos, columns));
+        }
+    }
+}
+
+/// Lattice cells per chunk axis.
+const CELLS: usize = CS / LATTICE_STEP;
+
+/// Bedding warp of one voxel column: the lattice, its extremes around the column and the
+/// interpolation weights.
+struct ColumnWarp<'a> {
+    lat: Option<&'a [f32; LATTICE_LEN]>,
+    /// Smallest and largest lattice value that can influence any voxel of the column.
+    range: (f32, f32),
+    /// Interpolation `(cell, weight)` of the column along x and z.
+    weights: ((usize, f32), (usize, f32)),
+    /// Interpolation along y for each voxel.
+    w3y: &'a [(usize, f32); CS],
+}
+
+/// Padding in metres of the warp bounds (covers float rounding of the trilinear blend).
+const WARP_PAD_M: f32 = 1e-4;
+
+/// Smallest and largest value of the lattice nodes around each lattice column (`x`, `z` cell,
+/// all `y` levels), indexed `[cell_z * CELLS + cell_x]`.
+fn lattice_column_ranges(lat: &[f32; LATTICE_LEN]) -> [(f32, f32); CELLS * CELLS] {
+    let mut out = [(0.0f32, 0.0f32); CELLS * CELLS];
+    for cz in 0..CELLS {
+        for cx in 0..CELLS {
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for c in cz..=cz + 1 {
+                for b in 0..LATTICE_N {
+                    for a in cx..=cx + 1 {
+                        let v = lat[(c * LATTICE_N + b) * LATTICE_N + a];
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+            }
+            out[cz * CELLS + cx] = (lo, hi);
+        }
+    }
+    out
 }
 
 impl PlanChunkSource {
