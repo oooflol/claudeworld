@@ -1,0 +1,48 @@
+//! Plain-old-data structs shared with the shaders. Every member is a `vec4`/`mat4` so there is
+//! no implicit WGSL padding; sizes are checked against the shader in `tests/shader_layout.rs`.
+
+use bytemuck::{Pod, Zeroable};
+
+/// Per-frame uniform block (`struct Frame` in `common.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct FrameUniform {
+    /// Inverse of the (translation-free) view-projection matrix: maps NDC with z = 1 to a ray
+    /// direction in volume space.
+    pub inv_view_proj: [[f32; 4]; 4],
+    /// xyz: camera position in voxels relative to the volume origin. w: unused.
+    pub camera_pos: [f32; 4],
+    /// xyz: unit vector towards the sun. w: sun intensity.
+    pub sun_dir: [f32; 4],
+    /// xyz: brick coordinates of the volume origin (shader `origin_brick`). w: unused.
+    pub origin_brick: [i32; 4],
+    /// xyz: brick grid size. w: total pool slots.
+    pub brick_dims: [u32; 4],
+    /// xyz: chunk occupancy grid size. w: unused.
+    pub chunk_dims: [u32; 4],
+    /// x, y: internal render size in pixels. z: debug view mode. w: frame index.
+    pub screen: [u32; 4],
+    /// x: exposure. y: fog density per voxel. z: AO strength. w: sky ambient strength.
+    pub params: [f32; 4],
+}
+
+/// One entry of the material table (`struct MaterialGpu` in `common.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct MaterialGpu {
+    /// rgb: linear albedo. w: flags (1.0 = liquid).
+    pub albedo_flags: [f32; 4],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_offsets() {
+        assert_eq!(std::mem::size_of::<FrameUniform>(), 176);
+        assert_eq!(std::mem::size_of::<MaterialGpu>(), 16);
+        assert_eq!(std::mem::offset_of!(FrameUniform, camera_pos), 64);
+        assert_eq!(std::mem::offset_of!(FrameUniform, params), 160);
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "cw_render"
+description = "GPU brick-pool upload and compute ray marcher for voxel worlds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_gpu.workspace = true
+cw_voxel.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+naga.workspace = true
+cw_worldgen.workspace = true
+pollster.workspace = true
+
+[lints]
+workspace = true
