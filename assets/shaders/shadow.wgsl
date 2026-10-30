@@ -10,6 +10,7 @@
 @group(1) @binding(2) var out_shadow: texture_storage_2d<rgba16float, write>;
 
 const SHADOW_BIAS_VOXELS: f32 = 0.02;
+const FAR_SHADOW_BIAS_VOXELS: f32 = 4.0;
 const SHADOW_MAX_VOXELS: f32 = 3000.0;
 // Shadow rays stay at full detail for their first 3.2 m.
 const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
@@ -39,17 +40,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let g = textureLoad(gb_voxel, px, 0);
     let ncode = u32(g.w) >> 16u;
-    let n = decode_normal(ncode);
-    let nf = vec3<f32>(n);
     let sun = frame.sun_dir.xyz;
     var vis = 0.0;
-    if (dot(nf, sun) > 0.0) {
-        let is_lod = (u32(g.w) & LOD_HIT_FLAG) != 0u;
-        let extent = select(1.0, 8.0, is_lod);
-        let d = pixel_ray(px);
-        let p = surface_point(g.xyz, n, d, depth_m / VOXEL_M, extent);
-        let sh = trace(p + nf * SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
-        vis = select(1.0, 0.0, sh.hit);
+    let d = pixel_ray(px);
+    if (gb_is_far(g.w)) {
+        // Height field hit: smooth normal, no voxel to snap to; start the ray clear of the
+        // surface so it does not hit the same height field.
+        let nf = gb_far_normal(g);
+        if (dot(nf, sun) > 0.0) {
+            let p = frame.camera_pos.xyz + d * (depth_m / VOXEL_M);
+            let sh = trace(p + nf * FAR_SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
+            vis = select(1.0, 0.0, sh.hit);
+        }
+    } else {
+        let n = decode_normal(ncode);
+        let nf = vec3<f32>(n);
+        if (dot(nf, sun) > 0.0) {
+            let is_lod = (u32(g.w) & LOD_HIT_FLAG) != 0u;
+            let extent = select(1.0, 8.0, is_lod);
+            let p = surface_point(g.xyz, n, d, depth_m / VOXEL_M, extent);
+            let sh = trace(p + nf * SHADOW_BIAS_VOXELS, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
+            vis = select(1.0, 0.0, sh.hit);
+        }
     }
     textureStore(out_shadow, out_px, vec4<f32>(vis, depth_m, f32(ncode), 0.0));
 }

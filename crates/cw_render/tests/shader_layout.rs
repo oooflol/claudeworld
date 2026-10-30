@@ -40,6 +40,7 @@ fn shaders_validate() {
     parse("lighting", &shaders::lighting());
     parse("taa", &shaders::taa());
     parse("shadow", &shaders::shadow());
+    parse("far", &shaders::far());
 }
 
 #[test]
@@ -61,6 +62,11 @@ fn frame_uniform_matches_shader() {
         ("prev_view_proj", offset_of!(FrameUniform, prev_view_proj)),
         ("prev_camera_pos", offset_of!(FrameUniform, prev_camera_pos)),
         ("out_screen", offset_of!(FrameUniform, out_screen)),
+        ("win_wrap", offset_of!(FrameUniform, win_wrap)),
+        ("far_a", offset_of!(FrameUniform, far_a)),
+        ("far_b", offset_of!(FrameUniform, far_b)),
+        ("far_origin", offset_of!(FrameUniform, far_origin)),
+        ("far_levels", offset_of!(FrameUniform, far_levels)),
     ];
     assert_eq!(members.len(), expected.len());
     for ((name, offset), (want_name, want_offset)) in members.iter().zip(expected) {

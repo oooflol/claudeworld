@@ -4,8 +4,11 @@
 // brick grid), so they stay small and f32-exact for worlds up to a few thousand voxels. The
 // generated header (see cw_render::shaders) defines SLOT_WORDS, SOLID_FLAG, MATERIAL_MASK etc.
 //
-// Hierarchy: region (128 voxels) -> chunk (32 voxels, occupancy count) -> brick (8 voxels, grid pointer) -> voxel
-// (512-bit mask in a pool slot). Every level uses the same recipe: take the entry point of the
+// Hierarchy: region (128 voxels) -> chunk (32 voxels, grid entry) -> brick (8 voxels, pointer in the
+// chunk's block) -> voxel (512-bit mask in a pool slot). The chunk and region grids are TOROIDAL:
+// the slot of a window-relative chunk is (rel + origin mod dims) mod dims, so the window scrolls
+// without moving data. Chunks that are not loaded (CHUNK_UNLOADED_FLAG) are drawn from the plan's
+// height field; rays that leave the window continue in the far terrain pass (far.wgsl). Every level uses the same recipe: take the entry point of the
 // parent cell, clamp the child cell index into the parent's range, compute the next-boundary
 // times ANALYTICALLY from the ray origin (never accumulated), and step along the axis with the
 // smallest time. Clamping makes float noise at cell borders harmless, and the shared analytic
@@ -27,8 +30,18 @@ struct Frame {
     // Maps a camera-relative position (voxels) of the PREVIOUS frame to clip space.
     prev_view_proj: mat4x4<f32>,
     prev_camera_pos: vec4<f32>,
-    // xy: output (TAA / history) size in pixels, zw: unused.
+    // xy: output (TAA / history) size in pixels, z: shadow downscale shift, w: unused.
     out_screen: vec4<u32>,
+    // xyz: window origin chunk modulo window dims (toroidal slot offset), w: bit 0 = far terrain present.
+    win_wrap: vec4<u32>,
+    // x, y: far terrain nodes (width, height), z: mip level count, w: water material.
+    far_a: vec4<u32>,
+    // x: plan cell size (m), y, z: world size (m), w: highest terrain/water point (m).
+    far_b: vec4<f32>,
+    // xyz: window origin in world metres.
+    far_origin: vec4<f32>,
+    // Offsets of the far max-height mip levels (levels 0..3 in [0], 4..7 in [1]).
+    far_levels: array<vec4<u32>, 2>,
 }
 
 struct MaterialGpu {
@@ -36,15 +49,25 @@ struct MaterialGpu {
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
-@group(0) @binding(1) var<storage, read> brick_grid: array<u32>;
-@group(0) @binding(2) var<storage, read> chunk_occ: array<u32>;
+// Brick blocks: per mixed chunk BLOCK_WORDS words: 64-bit brick occupancy mask, then 64 brick entries.
+@group(0) @binding(1) var<storage, read> block_pool: array<u32>;
+// Chunk grid, one entry per chunk (toroidal): 0 air, CHUNK_UNLOADED_FLAG, CHUNK_UNIFORM_FLAG | material,
+// or block index + 1.
+@group(0) @binding(2) var<storage, read> chunk_grid: array<u32>;
 @group(0) @binding(3) var<storage, read> pool: array<u32>;
 @group(0) @binding(4) var<storage, read> materials: array<MaterialGpu>;
 @group(0) @binding(5) var<storage, read> region_occ: array<u32>;
 @group(0) @binding(6) var<storage, read> dense_pool: array<u32>;
+// Far terrain: per plan cell (height, water surface, surface material), and the max-height mip chain.
+@group(0) @binding(7) var<storage, read> far_cells: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> far_max: array<f32>;
 
 // Set on the material of a primary hit that came from a coarse (LOD) brick.
 const LOD_HIT_FLAG: u32 = 0x8000u;
+// Set on the material of a hit on the plan height field (far terrain or an unloaded chunk). The
+// G-buffer then holds the smooth normal (bit cast floats) instead of the hit voxel.
+const FAR_FLAG: u32 = 0x4000u;
+const FAR_NORMAL_CODE: u32 = 6u;
 
 const VOXEL_M: f32 = 0.1;
 const MAX_STEPS_PER_LEVEL: u32 = 512u;
@@ -62,22 +85,47 @@ struct Hit {
     steps: u32,
 }
 
-// Index of a volume-relative brick in the brick grid, stored chunk by chunk (the 64 bricks of a
-// chunk are contiguous, x-fastest): see `VolumeLayout::grid_index`.
-fn grid_index(b: vec3<i32>) -> u32 {
-    let c = b >> vec3<u32>(2u);
-    let cd = vec3<i32>(frame.chunk_dims.xyz);
-    let l = b & vec3<i32>(3);
-    return u32(c.x + cd.x * (c.y + cd.y * c.z)) * 64u + u32(l.x + 4 * l.y + 16 * l.z);
+// Toroidal slot: window-relative coordinate + origin offset, wrapped once (rel < dims, off < dims).
+fn wrap3(rel: vec3<i32>, off: vec3<u32>, dims: vec3<u32>) -> vec3<u32> {
+    let p = vec3<u32>(rel) + off;
+    return select(p, p - dims, p >= dims);
 }
 
-// Grid entry of a volume-relative brick coordinate; 0 outside the volume.
-fn grid_entry(b: vec3<i32>) -> u32 {
-    let d = vec3<i32>(frame.brick_dims.xyz);
-    if (any(b < vec3<i32>(0)) || any(b >= d)) {
+// Chunk grid slot of a window-relative chunk (x, then z, then y fastest: see WindowLayout).
+fn chunk_slot(cc: vec3<i32>) -> u32 {
+    let d = frame.chunk_dims.xyz;
+    let p = wrap3(cc, frame.win_wrap.xyz, d);
+    return (p.x * d.z + p.z) * d.y + p.y;
+}
+
+// Region slot of a window-relative region (4x4x4 chunks).
+fn region_slot(rc: vec3<i32>) -> u32 {
+    let d = frame.chunk_dims.xyz >> vec3<u32>(2u);
+    let p = wrap3(rc, frame.win_wrap.xyz >> vec3<u32>(2u), d);
+    return (p.x * d.z + p.z) * d.y + p.y;
+}
+
+// Chunk grid entry of a window-relative chunk; 0 outside the window.
+fn chunk_entry_at(cc: vec3<i32>) -> u32 {
+    let d = vec3<i32>(frame.chunk_dims.xyz);
+    if (any(cc < vec3<i32>(0)) || any(cc >= d)) {
         return 0u;
     }
-    return brick_grid[grid_index(b)];
+    return chunk_grid[chunk_slot(cc)];
+}
+
+// Brick entry of a window-relative brick: 0 empty (also for air and unloaded chunks),
+// SOLID_FLAG | material for a uniform solid brick (or chunk), else pool slot + 1.
+fn grid_entry(b: vec3<i32>) -> u32 {
+    let ce = chunk_entry_at(b >> vec3<u32>(2u));
+    if (ce == 0u || (ce & CHUNK_UNLOADED_FLAG) != 0u) {
+        return 0u;
+    }
+    if ((ce & CHUNK_UNIFORM_FLAG) != 0u) {
+        return SOLID_FLAG | (ce & MATERIAL_MASK);
+    }
+    let l = b & vec3<i32>(3);
+    return block_pool[(ce - 1u) * BLOCK_WORDS + 2u + u32(l.x + 4 * l.y + 16 * l.z)];
 }
 
 fn voxel_bit(slot_base: u32, local: vec3<i32>) -> bool {
@@ -178,6 +226,8 @@ var<private> r_hit: Hit;
 // receiver, where a coarse neighbour brick would cause false self-shadowing),
 // w = solid voxel count (of 512) from which a coarse brick counts as solid.
 var<private> r_lod: vec4<f32>;
+// Smooth normal of the last height field hit (placeholder chunks).
+var<private> r_far_n: vec3<f32>;
 
 fn set_hit(t: f32, voxel: vec3<i32>, axis: u32, material: u32) {
     r_hit.hit = true;
@@ -224,7 +274,7 @@ fn trace_brick(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u3
 }
 
 // Walks the bricks of one occupied chunk between t_in and t_end.
-fn trace_chunk(cc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
+fn trace_chunk(cc: vec3<i32>, block: u32, t_in: f32, t_end: f32, axis_in: u32) -> bool {
     let bdims = vec3<i32>(frame.brick_dims.xyz);
     let bmin = cc * 4;
     let bmax = min(bmin + vec3<i32>(3), bdims - vec3<i32>(1));
@@ -233,12 +283,11 @@ fn trace_chunk(cc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
     var axis = axis_in;
     var n = 0u;
     let fwd = r_stp > vec3<i32>(0);
-    // 64-bit mask of the non-empty bricks of this chunk: air bricks are skipped with register
-    // arithmetic only, the brick grid (a large, cache-unfriendly buffer) is read for occupied
+    // 64-bit mask of the non-empty bricks of this chunk (first two words of its block): air
+    // bricks are skipped with register arithmetic only, the brick entries are read for occupied
     // bricks only.
-    let ci = u32(cc.x + i32(frame.chunk_dims.x) * (cc.y + i32(frame.chunk_dims.y) * cc.z));
-    let mask_lo = chunk_occ[ci * 2u];
-    let mask_hi = chunk_occ[ci * 2u + 1u];
+    let mask_lo = block_pool[block];
+    let mask_hi = block_pool[block + 1u];
     for (var i = 0u; i < 16u; i++) {
         n += 1u;
         let bb = vec3<f32>(bc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 8.0;
@@ -249,7 +298,7 @@ fn trace_chunk(cc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
         let word = select(mask_hi, mask_lo, bit < 32u);
         var e = 0u;
         if (((word >> (bit & 31u)) & 1u) != 0u) {
-            e = brick_grid[grid_index(bc)];
+            e = block_pool[block + 2u + bit];
         }
         if (e != 0u) {
             if ((e & SOLID_FLAG) != 0u) {
@@ -312,10 +361,22 @@ fn trace_region(rc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
         let cb = vec3<f32>(cc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 32.0;
         let tn = (cb - r_o) * r_inv;
         let t_out = min3(tn);
-        let ci = u32(cc.x + cdims.x * (cc.y + cdims.y * cc.z));
-        if ((chunk_occ[ci * 2u] | chunk_occ[ci * 2u + 1u]) != 0u) {
-            if (trace_chunk(cc, t_cur, min(t_out, t_end), axis)) {
-                { r_hit.steps += n; return true; }
+        let ce = chunk_grid[chunk_slot(cc)];
+        if (ce != 0u) {
+            if ((ce & CHUNK_UNLOADED_FLAG) != 0u) {
+                if (trace_placeholder(t_cur, min(t_out, t_end))) {
+                    r_hit.steps += n;
+                    return true;
+                }
+            } else if ((ce & CHUNK_UNIFORM_FLAG) != 0u) {
+                let lo = cc * 32;
+                let v = clamp(vec3<i32>(floor(r_o + r_d * t_cur)), lo, lo + vec3<i32>(31));
+                set_hit(t_cur, v, axis, ce & MATERIAL_MASK);
+                r_hit.steps += n;
+                return true;
+            } else if (trace_chunk(cc, (ce - 1u) * BLOCK_WORDS, t_cur, min(t_out, t_end), axis)) {
+                r_hit.steps += n;
+                return true;
             }
         }
         if (t_out >= t_end) {
@@ -341,14 +402,14 @@ fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32, lod: vec4<f32>) -> Hit {
     r_hit.material = 0u;
     r_hit.voxel = vec3<i32>(0);
     r_hit.normal = vec3<i32>(0, 1, 0);
+    r_far_n = vec3<f32>(0.0, 1.0, 0.0);
     r_o = o;
     r_d = d;
     r_inv = safe_inv(d);
     r_stp = select(vec3<i32>(1), vec3<i32>(-1), d < vec3<f32>(0.0));
     let inv = r_inv;
-    let bdims = vec3<i32>(frame.brick_dims.xyz);
     let cdims = vec3<i32>(frame.chunk_dims.xyz);
-    let vdims = vec3<f32>(bdims) * 8.0;
+    let vdims = vec3<f32>(cdims) * 32.0;
 
     // Clip against the volume box.
     let ta = (vec3<f32>(0.0) - o) * inv;
@@ -376,8 +437,7 @@ fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32, lod: vec4<f32>) -> Hit {
         let rb = vec3<f32>(rc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 128.0;
         let tn = (rb - o) * inv;
         let t_out = min3(tn);
-        let ri = u32(rc.x + rdims.x * (rc.y + rdims.y * rc.z));
-        if (region_occ[ri] != 0u) {
+        if (region_occ[region_slot(rc)] != 0u) {
             if (trace_region(rc, t_cur, min(t_out, t_exit), axis)) {
                 return r_hit;
             }
@@ -432,4 +492,106 @@ fn surface_point(v: vec3<i32>, n: vec3<i32>, d: vec3<f32>, t_vox: f32, extent: f
     else if (n.y != 0) { p.y = f32(v.y) + extent * f32(max(n.y, 0)); }
     else { p.z = f32(v.z) + extent * f32(max(n.z, 0)); }
     return p;
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Plan height field (unloaded chunks and the far terrain). World metres, x east, z south.
+
+fn far_node(i: i32, j: i32) -> vec4<f32> {
+    let w = i32(frame.far_a.x);
+    let h = i32(frame.far_a.y);
+    return far_cells[u32(clamp(j, 0, h - 1) * w + clamp(i, 0, w - 1))];
+}
+
+// Terrain height (x) and water surface (y) at (x, z) metres, bilinear between plan cell centres.
+fn far_hw(x: f32, z: f32) -> vec2<f32> {
+    let cs = frame.far_b.x;
+    let u = x / cs - 0.5;
+    let v = z / cs - 0.5;
+    let fu = floor(u);
+    let fv = floor(v);
+    let i = i32(fu);
+    let j = i32(fv);
+    let f = vec2<f32>(u - fu, v - fv);
+    let a = far_node(i, j).xy;
+    let b = far_node(i + 1, j).xy;
+    let c = far_node(i, j + 1).xy;
+    let d = far_node(i + 1, j + 1).xy;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+fn far_top(x: f32, z: f32) -> f32 {
+    let hw = far_hw(x, z);
+    return max(hw.x, hw.y);
+}
+
+// First t in [ta, tb] where the ray o + d t (world metres, unit d) is below the height field,
+// or -1. Samples the segment, then bisects the first sign change.
+fn hf_segment(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32) -> f32 {
+    var p = o + d * ta;
+    if (p.y - far_top(p.x, p.z) < 0.0) {
+        return ta;
+    }
+    var prev_t = ta;
+    for (var k = 1; k <= 6; k++) {
+        let t = ta + (tb - ta) * (f32(k) / 6.0);
+        p = o + d * t;
+        if (p.y - far_top(p.x, p.z) < 0.0) {
+            var lo = prev_t;
+            var hi = t;
+            for (var b = 0; b < 4; b++) {
+                let mid = 0.5 * (lo + hi);
+                let q = o + d * mid;
+                if (q.y - far_top(q.x, q.z) < 0.0) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return hi;
+        }
+        prev_t = t;
+    }
+    return -1.0;
+}
+
+// Material of the height field at a hit point; sets r_far_n to the smooth normal (water is flat).
+fn far_surface(p: vec3<f32>) -> u32 {
+    let hw = far_hw(p.x, p.z);
+    if (hw.y > hw.x) {
+        r_far_n = vec3<f32>(0.0, 1.0, 0.0);
+        return frame.far_a.w;
+    }
+    let e = frame.far_b.x * 0.5;
+    let dx = far_top(p.x + e, p.z) - far_top(p.x - e, p.z);
+    let dz = far_top(p.x, p.z + e) - far_top(p.x, p.z - e);
+    r_far_n = normalize(vec3<f32>(-dx, 2.0 * e, -dz));
+    let cs = frame.far_b.x;
+    let node = far_node(i32(floor(p.x / cs)), i32(floor(p.z / cs)));
+    return u32(node.z);
+}
+
+// An unloaded chunk: solid below the plan height field. t_in, t_out in voxels (window space).
+fn trace_placeholder(t_in: f32, t_out: f32) -> bool {
+    let o_w = r_o * VOXEL_M + frame.far_origin.xyz;
+    let t = hf_segment(o_w, r_d, t_in * VOXEL_M, t_out * VOXEL_M);
+    if (t < 0.0) {
+        return false;
+    }
+    let mat = far_surface(o_w + r_d * t);
+    r_hit.hit = true;
+    r_hit.t = t / VOXEL_M;
+    r_hit.voxel = vec3<i32>(floor(r_o + r_d * r_hit.t));
+    r_hit.normal = vec3<i32>(0, 1, 0);
+    r_hit.material = mat | FAR_FLAG;
+    return true;
+}
+
+fn gb_is_far(w: i32) -> bool {
+    return (u32(w) & FAR_FLAG) != 0u;
+}
+
+fn gb_far_normal(g: vec4<i32>) -> vec3<f32> {
+    return vec3<f32>(bitcast<f32>(g.x), bitcast<f32>(g.y), bitcast<f32>(g.z));
 }

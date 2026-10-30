@@ -4,8 +4,8 @@
 //! The shader constants in `assets/shaders/common.wgsl` are generated from the constants here
 //! (see [`crate::shaders`]), so the two cannot drift apart.
 
-use cw_core::consts::{BRICK_SIZE, BRICK_VOLUME, CHUNK_BRICKS, MAX_MATERIALS};
-use cw_core::coords::BrickPos;
+use cw_core::consts::{BRICK_VOLUME, CHUNK_BRICKS, MAX_MATERIALS};
+use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, UVec3};
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
@@ -293,17 +293,59 @@ impl SlotAllocator {
     }
 }
 
-/// The region of the world mirrored on the GPU, in brick units.
+/// Chunk grid entry flag: the chunk is not loaded (rendered from the world plan, if any).
+pub const CHUNK_UNLOADED_FLAG: u32 = 0x8000_0000;
+/// Chunk grid entry flag: the whole chunk is one solid material (low 12 bits).
+pub const CHUNK_UNIFORM_FLAG: u32 = 0x4000_0000;
+/// Largest number of brick blocks a chunk grid entry can address.
+pub const MAX_BLOCKS: u32 = CHUNK_UNIFORM_FLAG - 2;
+/// `u32` words of one brick block: a 64-bit occupancy mask of the chunk's bricks (2 words)
+/// followed by the 64 brick grid entries (x-fastest inside the chunk).
+pub const BLOCK_WORDS: usize = 2 + BRICKS_PER_CHUNK;
+/// Size of one brick block in bytes.
+pub const BLOCK_BYTES: u64 = (BLOCK_WORDS * 4) as u64;
+/// Word offset of the first brick entry inside a block.
+pub const BLOCK_ENTRY_OFFSET: usize = 2;
+
+/// Decoded chunk grid entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VolumeLayout {
-    /// Brick coordinates of the volume's minimum corner (becomes the shader's `origin_brick`).
-    pub origin_brick: IVec3,
-    /// Grid size in bricks.
-    pub brick_dims: UVec3,
-    /// Coarse occupancy grid size in chunks of `CHUNK_BRICKS`^3 bricks (rounded up).
-    pub chunk_dims: UVec3,
-    /// Coarsest occupancy grid size in regions of `REGION_CHUNKS_GPU`^3 chunks (rounded up).
-    pub region_dims: UVec3,
+pub enum ChunkEntry {
+    /// Loaded and empty (air, or only gas).
+    Air,
+    /// Not loaded.
+    Unloaded,
+    /// Loaded, entirely one solid material.
+    Uniform(MaterialId),
+    /// Loaded and mixed: index of its brick block.
+    Block(u32),
+}
+
+impl ChunkEntry {
+    /// Encodes to the `u32` stored in the chunk grid.
+    pub fn encode(self) -> u32 {
+        match self {
+            ChunkEntry::Air => 0,
+            ChunkEntry::Unloaded => CHUNK_UNLOADED_FLAG,
+            ChunkEntry::Uniform(m) => CHUNK_UNIFORM_FLAG | (u32::from(m.0) & GRID_MATERIAL_MASK),
+            ChunkEntry::Block(b) => {
+                debug_assert!(b < MAX_BLOCKS);
+                b + 1
+            }
+        }
+    }
+
+    /// Inverse of [`ChunkEntry::encode`].
+    pub fn decode(word: u32) -> Self {
+        if word == 0 {
+            ChunkEntry::Air
+        } else if word & CHUNK_UNLOADED_FLAG != 0 {
+            ChunkEntry::Unloaded
+        } else if word & CHUNK_UNIFORM_FLAG != 0 {
+            ChunkEntry::Uniform(MaterialId((word & GRID_MATERIAL_MASK) as u16))
+        } else {
+            ChunkEntry::Block(word - 1)
+        }
+    }
 }
 
 /// Bit index of a brick (relative coordinate) inside its chunk's 64-bit occupancy mask:
@@ -319,79 +361,94 @@ pub const BRICKS_PER_CHUNK: usize = (CHUNK_BRICKS * CHUNK_BRICKS * CHUNK_BRICKS)
 /// Chunks per region edge in the GPU's coarsest skip level (not the persistence region).
 pub const REGION_CHUNKS_GPU: u32 = 4;
 
-impl VolumeLayout {
-    /// Layout covering `bounds`. The bounds are expanded to whole bricks.
-    pub fn from_bounds(bounds: VoxelBounds) -> Self {
-        let lo = bounds.min.brick().0;
-        let hi_vox = bounds.max.0 - IVec3::ONE;
-        let hi = hi_vox.div_euclid(IVec3::splat(BRICK_SIZE)) + IVec3::ONE;
-        let brick_dims = (hi - lo).max(IVec3::ONE).as_uvec3();
-        let chunk_dims = (brick_dims + UVec3::splat(CHUNK_BRICKS as u32 - 1))
-            / UVec3::splat(CHUNK_BRICKS as u32);
-        let region_dims =
-            (chunk_dims + UVec3::splat(REGION_CHUNKS_GPU - 1)) / UVec3::splat(REGION_CHUNKS_GPU);
+/// The window of chunks mirrored on the GPU.
+///
+/// The window is `dims` chunks large (each axis a multiple of [`REGION_CHUNKS_GPU`]) and its
+/// minimum corner is `origin`, a multiple of [`REGION_CHUNKS_GPU`] chunks. The grids are
+/// *toroidal*: the slot of an absolute chunk position is its coordinate modulo `dims`, so moving
+/// the window by whole regions never moves any data; only the slabs that enter the window are
+/// rewritten. Slot order is x, then z, then y (y fastest): a vertical column is contiguous and
+/// an entering x slab or z slab is a handful of contiguous runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowLayout {
+    /// Window size in chunks.
+    pub dims: UVec3,
+}
+
+impl WindowLayout {
+    /// A layout with the given size; each axis is rounded up to a multiple of 4 chunks.
+    pub fn new(dims: UVec3) -> Self {
+        let r = REGION_CHUNKS_GPU;
+        let up = |v: u32| v.max(1).div_ceil(r) * r;
         Self {
-            origin_brick: lo,
-            brick_dims,
-            chunk_dims,
-            region_dims,
+            dims: UVec3::new(up(dims.x), up(dims.y), up(dims.z)),
         }
     }
 
-    /// Number of bricks in the grid.
-    pub fn brick_count(&self) -> usize {
-        self.brick_dims.x as usize * self.brick_dims.y as usize * self.brick_dims.z as usize
+    /// Smallest layout covering `bounds` (fixed, non-scrolling worlds); also returns the origin.
+    pub fn covering(bounds: VoxelBounds) -> (Self, IVec3) {
+        let r = REGION_CHUNKS_GPU as i32;
+        let lo = bounds.min.chunk().0.div_euclid(IVec3::splat(r)) * r;
+        let hi_vox = (bounds.max.0 - IVec3::ONE).max(bounds.min.0);
+        let hi = VoxelPos(hi_vox).chunk().0 + IVec3::ONE;
+        let dims = (hi - lo).max(IVec3::ONE).as_uvec3();
+        (Self::new(dims), lo)
     }
 
-    /// Number of coarse chunks.
+    /// Number of chunk grid slots.
     pub fn chunk_count(&self) -> usize {
-        self.chunk_dims.x as usize * self.chunk_dims.y as usize * self.chunk_dims.z as usize
+        self.dims.x as usize * self.dims.y as usize * self.dims.z as usize
     }
 
-    /// Brick coordinates relative to the volume origin, or `None` outside the volume.
-    pub fn relative(&self, pos: BrickPos) -> Option<UVec3> {
-        let rel = pos.0 - self.origin_brick;
-        (rel.cmpge(IVec3::ZERO).all() && rel.cmplt(self.brick_dims.as_ivec3()).all())
-            .then(|| rel.as_uvec3())
+    /// Window size in regions.
+    pub fn region_dims(&self) -> UVec3 {
+        self.dims / REGION_CHUNKS_GPU
     }
 
-    /// Index of a relative brick coordinate in the brick grid. The grid is stored chunk by
-    /// chunk: the 64 bricks of a chunk (x-fastest within the chunk) are contiguous, so a ray
-    /// walking through a chunk touches one or two cache lines instead of up to four.
-    pub fn grid_index(&self, rel: UVec3) -> usize {
-        self.chunk_index(rel) * BRICKS_PER_CHUNK + brick_bit_in_chunk(rel) as usize
-    }
-
-    /// Number of `u32` entries of the brick grid (whole chunks, so partially covered chunks at
-    /// the volume edge are padded).
-    pub fn grid_len(&self) -> usize {
-        self.chunk_count() * BRICKS_PER_CHUNK
-    }
-
-    /// Linear x-fastest index of the chunk containing a relative brick coordinate.
-    pub fn chunk_index(&self, rel: UVec3) -> usize {
-        let c = rel / UVec3::splat(CHUNK_BRICKS as u32);
-        c.x as usize
-            + self.chunk_dims.x as usize
-                * (c.y as usize + self.chunk_dims.y as usize * c.z as usize)
-    }
-
-    /// Number of GPU regions.
+    /// Number of region slots.
     pub fn region_count(&self) -> usize {
-        self.region_dims.x as usize * self.region_dims.y as usize * self.region_dims.z as usize
+        let r = self.region_dims();
+        r.x as usize * r.y as usize * r.z as usize
     }
 
-    /// Linear x-fastest index of the region containing a relative brick coordinate.
-    pub fn region_index(&self, rel: UVec3) -> usize {
-        let c = rel / UVec3::splat(CHUNK_BRICKS as u32 * REGION_CHUNKS_GPU);
-        c.x as usize
-            + self.region_dims.x as usize
-                * (c.y as usize + self.region_dims.y as usize * c.z as usize)
+    /// Chunk grid slot of an absolute chunk position (toroidal).
+    #[inline]
+    pub fn chunk_slot(&self, pos: ChunkPos) -> usize {
+        let p = pos.0.rem_euclid(self.dims.as_ivec3()).as_uvec3();
+        (p.x as usize * self.dims.z as usize + p.z as usize) * self.dims.y as usize + p.y as usize
     }
 
-    /// Size of the volume in metres' worth of voxels (per axis).
-    pub fn size_voxels(&self) -> UVec3 {
-        self.brick_dims * UVec3::splat(BRICK_SIZE as u32)
+    /// Region slot of the region containing an absolute chunk position (toroidal).
+    #[inline]
+    pub fn region_slot(&self, pos: ChunkPos) -> usize {
+        let r = self.region_dims();
+        let p = pos
+            .0
+            .div_euclid(IVec3::splat(REGION_CHUNKS_GPU as i32))
+            .rem_euclid(r.as_ivec3())
+            .as_uvec3();
+        (p.x as usize * r.z as usize + p.z as usize) * r.y as usize + p.y as usize
+    }
+
+    /// Whether `pos` lies in the window whose minimum corner is `origin`.
+    pub fn contains(&self, origin: IVec3, pos: ChunkPos) -> bool {
+        let rel = pos.0 - origin;
+        rel.cmpge(IVec3::ZERO).all() && rel.cmplt(self.dims.as_ivec3()).all()
+    }
+
+    /// `origin mod dims`: the physical offset the shader adds to window-relative chunk
+    /// coordinates (before wrapping) to find a slot.
+    pub fn wrap_offset(&self, origin: IVec3) -> UVec3 {
+        origin.rem_euclid(self.dims.as_ivec3()).as_uvec3()
+    }
+
+    /// The origin for a window centred on `centre` (x and z only; `origin_y` is kept), aligned to
+    /// whole regions.
+    pub fn origin_for_centre(&self, centre: ChunkPos, origin_y: i32) -> IVec3 {
+        let r = REGION_CHUNKS_GPU as i32;
+        let half = self.dims.as_ivec3() / 2;
+        let lo = (centre.0 - half).div_euclid(IVec3::splat(r)) * r;
+        IVec3::new(lo.x, origin_y, lo.z)
     }
 }
 
@@ -565,32 +622,107 @@ mod tests {
     }
 
     #[test]
-    fn volume_layout_for_test_scene_bounds() {
+    fn window_covering_test_scene_bounds() {
         let b = VoxelBounds::new(VoxelPos::new(0, 0, 0), VoxelPos::new(2560, 1024, 2560));
-        let l = VolumeLayout::from_bounds(b);
-        assert_eq!(l.brick_dims, UVec3::new(320, 128, 320));
-        assert_eq!(l.chunk_dims, UVec3::new(80, 32, 80));
-        assert_eq!(l.region_dims, UVec3::new(20, 8, 20));
-        assert_eq!(l.region_index(UVec3::new(16, 0, 0)), 1);
-        assert_eq!(l.region_index(UVec3::new(15, 15, 15)), 0);
-        assert_eq!(l.brick_count(), 13_107_200);
+        let (l, origin) = WindowLayout::covering(b);
+        assert_eq!(origin, IVec3::ZERO);
+        assert_eq!(l.dims, UVec3::new(80, 32, 80));
+        assert_eq!(l.region_dims(), UVec3::new(20, 8, 20));
+        assert_eq!(l.chunk_count(), 80 * 32 * 80);
+        assert_eq!(l.region_count(), 20 * 8 * 20);
+        // y is the fastest axis, then z, then x.
+        assert_eq!(l.chunk_slot(ChunkPos::new(0, 1, 0)), 1);
+        assert_eq!(l.chunk_slot(ChunkPos::new(0, 0, 1)), 32);
+        assert_eq!(l.chunk_slot(ChunkPos::new(1, 0, 0)), 32 * 80);
+        assert!(l.contains(origin, ChunkPos::new(79, 31, 79)));
+        assert!(!l.contains(origin, ChunkPos::new(80, 0, 0)));
+        assert!(!l.contains(origin, ChunkPos::new(-1, 0, 0)));
+    }
+
+    #[test]
+    fn window_slots_are_toroidal_and_match_the_shader_rule() {
+        let l = WindowLayout::new(UVec3::new(8, 4, 12));
+        // A position and its images one window away share a slot.
+        let a = ChunkPos::new(3, 2, 5);
+        for (dx, dz) in [(8, 0), (-8, 0), (0, 12), (16, -24)] {
+            let b = ChunkPos::new(3 + dx, 2, 5 + dz);
+            assert_eq!(l.chunk_slot(a), l.chunk_slot(b));
+            assert_eq!(l.region_slot(a), l.region_slot(b));
+        }
+        // Inside a window all slots are distinct and in range.
+        let origin = IVec3::new(-20, 0, 36);
+        let mut seen = std::collections::HashSet::new();
+        for x in 0..8 {
+            for y in 0..4 {
+                for z in 0..12 {
+                    let p = ChunkPos(origin + IVec3::new(x, y, z));
+                    assert!(l.contains(origin, p));
+                    assert!(seen.insert(l.chunk_slot(p)));
+                    assert!(l.chunk_slot(p) < l.chunk_count());
+                    assert!(l.region_slot(p) < l.region_count());
+                }
+            }
+        }
+        assert_eq!(seen.len(), l.chunk_count());
+        // The shader's rule: slot of a relative position = wrap(rel + origin mod dims).
+        let wrap = |p: UVec3, d: UVec3| {
+            UVec3::new(
+                if p.x >= d.x { p.x - d.x } else { p.x },
+                if p.y >= d.y { p.y - d.y } else { p.y },
+                if p.z >= d.z { p.z - d.z } else { p.z },
+            )
+        };
+        let off = l.wrap_offset(origin);
+        let rd = l.region_dims();
+        for rel in [
+            UVec3::new(0, 0, 0),
+            UVec3::new(7, 3, 11),
+            UVec3::new(5, 1, 9),
+        ] {
+            let w = wrap(rel + off, l.dims);
+            let slot = (w.x as usize * 12 + w.z as usize) * 4 + w.y as usize;
+            let pos = ChunkPos(origin + rel.as_ivec3());
+            assert_eq!(slot, l.chunk_slot(pos));
+            let rw = wrap(rel / 4 + off / 4, rd);
+            let rslot =
+                (rw.x as usize * rd.z as usize + rw.z as usize) * rd.y as usize + rw.y as usize;
+            assert_eq!(rslot, l.region_slot(pos));
+        }
+    }
+
+    #[test]
+    fn window_origin_is_region_aligned() {
+        let l = WindowLayout::new(UVec3::new(152, 160, 152));
+        assert_eq!(l.dims, UVec3::new(152, 160, 152));
+        let o = l.origin_for_centre(ChunkPos::new(641, 70, 639), 0);
+        assert_eq!(o.y, 0);
+        assert_eq!(o.x % 4, 0);
+        assert_eq!(o.z % 4, 0);
+        assert!((641 - (o.x + 76)).abs() <= 4);
+        assert!((639 - (o.z + 76)).abs() <= 4);
         assert_eq!(
-            l.relative(BrickPos::new(319, 127, 319)),
-            Some(UVec3::new(319, 127, 319))
+            WindowLayout::new(UVec3::new(5, 1, 9)).dims,
+            UVec3::new(8, 4, 12)
         );
-        assert_eq!(l.relative(BrickPos::new(320, 0, 0)), None);
-        assert_eq!(l.relative(BrickPos::new(-1, 0, 0)), None);
-        // Chunk-blocked layout: bricks of one chunk are contiguous.
-        assert_eq!(l.grid_index(UVec3::new(1, 0, 0)), 1);
-        assert_eq!(l.grid_index(UVec3::new(0, 1, 0)), 4);
-        assert_eq!(l.grid_index(UVec3::new(0, 0, 1)), 16);
-        assert_eq!(l.grid_index(UVec3::new(3, 3, 3)), 63);
-        assert_eq!(l.grid_index(UVec3::new(4, 0, 0)), 64);
-        assert_eq!(l.grid_index(UVec3::new(0, 4, 0)), 80 * 64);
-        assert_eq!(l.grid_index(UVec3::new(0, 0, 4)), 80 * 32 * 64);
-        assert_eq!(l.grid_len(), 80 * 32 * 80 * 64);
-        assert_eq!(l.chunk_index(UVec3::new(4, 0, 0)), 1);
-        assert_eq!(l.chunk_index(UVec3::new(3, 3, 3)), 0);
+    }
+
+    #[test]
+    fn chunk_entry_round_trip() {
+        for e in [
+            ChunkEntry::Air,
+            ChunkEntry::Unloaded,
+            ChunkEntry::Uniform(mat(1)),
+            ChunkEntry::Uniform(mat(4095)),
+            ChunkEntry::Block(0),
+            ChunkEntry::Block(500_000),
+        ] {
+            assert_eq!(ChunkEntry::decode(e.encode()), e);
+        }
+        assert_eq!(ChunkEntry::Air.encode(), 0);
+        assert_eq!(BLOCK_WORDS, 66);
+        let flags = CHUNK_UNLOADED_FLAG | CHUNK_UNIFORM_FLAG;
+        assert_eq!(ChunkEntry::Block(7).encode() & flags, 0);
+        assert_ne!(ChunkEntry::Block(0).encode(), 0);
     }
 
     #[test]
@@ -604,11 +736,10 @@ mod tests {
     }
 
     #[test]
-    fn volume_layout_rounds_up_unaligned_bounds() {
+    fn window_covering_rounds_up_unaligned_bounds() {
         let b = VoxelBounds::new(VoxelPos::new(-3, 0, 0), VoxelPos::new(13, 8, 8));
-        let l = VolumeLayout::from_bounds(b);
-        assert_eq!(l.origin_brick, IVec3::new(-1, 0, 0));
-        assert_eq!(l.brick_dims, UVec3::new(3, 1, 1));
-        assert_eq!(l.chunk_dims, UVec3::new(1, 1, 1));
+        let (l, origin) = WindowLayout::covering(b);
+        assert_eq!(origin, IVec3::new(-4, 0, 0));
+        assert_eq!(l.dims, UVec3::new(8, 4, 4));
     }
 }

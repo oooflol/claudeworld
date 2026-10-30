@@ -3,8 +3,9 @@
 //! views of the pool layout cannot disagree.
 
 use crate::layout::{
-    DENSE_WORDS, DESC_DENSE_FLAG, DESC_DOMINANT_SHIFT, DESC_SOLID_MASK, GRID_MATERIAL_MASK,
-    GRID_SOLID_FLAG, SLOT_DESC_OFFSET, SLOT_INDEX_OFFSET, SLOT_PALETTE_OFFSET, SLOT_WORDS,
+    BLOCK_WORDS, CHUNK_UNIFORM_FLAG, CHUNK_UNLOADED_FLAG, DENSE_WORDS, DESC_DENSE_FLAG,
+    DESC_DOMINANT_SHIFT, DESC_SOLID_MASK, GRID_MATERIAL_MASK, GRID_SOLID_FLAG, SLOT_DESC_OFFSET,
+    SLOT_INDEX_OFFSET, SLOT_PALETTE_OFFSET, SLOT_WORDS,
 };
 
 const COMMON: &str = include_str!("../../../assets/shaders/common.wgsl");
@@ -12,6 +13,7 @@ const PRIMARY: &str = include_str!("../../../assets/shaders/primary.wgsl");
 const SHADOW: &str = include_str!("../../../assets/shaders/shadow.wgsl");
 const LIGHTING: &str = include_str!("../../../assets/shaders/lighting.wgsl");
 const TAA: &str = include_str!("../../../assets/shaders/taa.wgsl");
+const FAR: &str = include_str!("../../../assets/shaders/far.wgsl");
 
 /// Constants every voxel shader needs, generated from the Rust layout definitions.
 pub fn header() -> String {
@@ -25,7 +27,10 @@ pub fn header() -> String {
          const DESC_SOLID_MASK: u32 = {DESC_SOLID_MASK:#x}u;\n\
          const DESC_DOMINANT_SHIFT: u32 = {DESC_DOMINANT_SHIFT}u;\n\
          const SOLID_FLAG: u32 = {GRID_SOLID_FLAG:#x}u;\n\
-         const MATERIAL_MASK: u32 = {GRID_MATERIAL_MASK:#x}u;\n\n"
+         const MATERIAL_MASK: u32 = {GRID_MATERIAL_MASK:#x}u;\n\
+         const CHUNK_UNLOADED_FLAG: u32 = {CHUNK_UNLOADED_FLAG:#x}u;\n\
+         const CHUNK_UNIFORM_FLAG: u32 = {CHUNK_UNIFORM_FLAG:#x}u;\n\
+         const BLOCK_WORDS: u32 = {BLOCK_WORDS}u;\n\n"
     )
 }
 
@@ -37,6 +42,11 @@ pub fn primary() -> String {
 /// Full source of the lighting pass.
 pub fn lighting() -> String {
     format!("{}{COMMON}\n{LIGHTING}", header())
+}
+
+/// Full source of the far terrain pass (height field march for rays that left the window).
+pub fn far() -> String {
+    format!("{}{COMMON}\n{FAR}", header())
 }
 
 /// Full source of the sun-shadow pass.

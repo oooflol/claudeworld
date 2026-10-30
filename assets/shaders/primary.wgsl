@@ -1,7 +1,8 @@
 // Primary rays: one thread per internal-resolution pixel, writes the G-buffer.
 //
 //   gb_depth: hit distance in metres, or -1 for sky.
-//   gb_voxel: xyz = volume-relative hit voxel, w = material | (normal_code << 16).
+//   gb_voxel: xyz = volume-relative hit voxel, w = material | flags | (normal_code << 16). Hits on
+//             the plan height field (FAR_FLAG) store the smooth normal as bit cast floats in xyz.
 //   gb_steps: number of traversal steps (debug heat map).
 //
 // normal_code: 0 +x, 1 -x, 2 +y, 3 -y, 4 +z, 5 -z.
@@ -34,7 +35,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var packed = vec4<i32>(0);
     if (h.hit) {
         depth_m = h.t * VOXEL_M;
-        packed = vec4<i32>(h.voxel, i32(h.material | (normal_code(h.normal) << 16u)));
+        if ((h.material & FAR_FLAG) != 0u) {
+            packed = vec4<i32>(
+                bitcast<i32>(r_far_n.x), bitcast<i32>(r_far_n.y), bitcast<i32>(r_far_n.z),
+                i32(h.material | (FAR_NORMAL_CODE << 16u)));
+        } else {
+            packed = vec4<i32>(h.voxel, i32(h.material | (normal_code(h.normal) << 16u)));
+        }
     }
     textureStore(gb_depth, px, vec4<f32>(depth_m, 0.0, 0.0, 0.0));
     textureStore(gb_voxel, px, packed);

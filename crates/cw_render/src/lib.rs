@@ -2,6 +2,7 @@
 //! primary rays, sun shadows, smooth per-face ambient occlusion, debug views and GPU timing.
 
 pub mod error;
+pub mod far;
 pub mod layout;
 pub mod renderer;
 pub mod shaders;
@@ -10,6 +11,7 @@ pub mod uniforms;
 pub mod uploader;
 
 pub use error::RenderError;
+pub use far::FarTerrainData;
 pub use renderer::{CameraView, GBufferReadback, RenderSettings, Renderer, ViewMode, taa_jitter};
 pub use timing::GpuTimings;
-pub use uploader::{SyncStats, UploadReport, WorldUploader};
+pub use uploader::{SyncStats, UploadReport, WindowConfig, WorldUploader};
