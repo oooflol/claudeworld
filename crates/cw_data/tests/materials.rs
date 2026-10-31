@@ -96,6 +96,87 @@ fn granular_materials_have_sane_physics() {
 }
 
 #[test]
+fn hydraulic_data_is_complete_and_in_range() {
+    let reg = MaterialRegistry::load_bundled().expect("load");
+    for (_, m) in reg.iter() {
+        match m.phase {
+            Phase::Solid | Phase::Granular => {
+                let k = m.hydraulic_conductivity_m_s().expect("conductivity");
+                let n = m.porosity().expect("porosity");
+                assert!(k >= 0.0 && (0.0..1.0).contains(&n), "{}", m.name);
+                if m.phase == Phase::Solid {
+                    // Intact rock is nearly impermeable (Freeze & Cherry 1979).
+                    assert!(k <= 1.0e-9, "{} K = {k}", m.name);
+                }
+            }
+            _ => {
+                assert!(m.hydraulic_conductivity_m_s().is_none(), "{}", m.name);
+                assert!(m.porosity().is_none(), "{}", m.name);
+            }
+        }
+        if let Some(g) = &m.granular {
+            assert!(g.cohesion_saturated_pa <= g.cohesion_wet_pa, "{}", m.name);
+            assert!(
+                g.grain_diameter_m > 1.0e-7 && g.grain_diameter_m < 0.1,
+                "{}",
+                m.name
+            );
+        }
+    }
+    // Ordering of the conductivities: gravel > sand > loam > silt > clay.
+    let k = |n: &str| {
+        reg.get(reg.id_of(n).expect("id"))
+            .and_then(|m| m.hydraulic_conductivity_m_s())
+            .expect("k")
+    };
+    assert!(k("gravel") > k("sand") && k("sand") > k("loam"));
+    assert!(k("loam") > k("silt") && k("silt") > k("clay"));
+    assert!((1.0e-5..1.0e-3).contains(&k("sand")), "sand ~1e-4 m/s");
+    assert!(k("clay") <= 1.0e-8, "clay ~1e-9 m/s");
+}
+
+#[test]
+fn bad_hydraulic_values_are_rejected() {
+    use ValidationKind as V;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bad_hydraulic");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let air = "(name: \"air\", display_name: \"Air\", phase: Gas, density_kg_m3: 1.2, color_srgb: (1, 2, 3), \
+               thermal: (specific_heat_j_kgk: 1000.0, conductivity_w_mk: 0.02), composition: [(\"N2\", 1.0)])";
+    let solid = |hyd: &str| {
+        format!(
+            "(name: \"rock\", display_name: \"R\", phase: Solid, density_kg_m3: 2000.0, color_srgb: (9, 9, 9), \
+             hardness_mohs: 3.0, strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e7), {hyd} \
+             thermal: (specific_heat_j_kgk: 800.0, conductivity_w_mk: 1.0), composition: [(\"SiO2\", 1.0)])"
+        )
+    };
+    let load = |hyd: &str| {
+        std::fs::write(
+            dir.join("m.ron"),
+            format!("#![enable(implicit_some)]\n[{air}, {}]", solid(hyd)),
+        )
+        .expect("write");
+        match MaterialRegistry::load_dir(&dir) {
+            Err(DataError::Invalid { kind, .. }) => Some(kind),
+            Err(e) => panic!("unexpected error {e}"),
+            Ok(_) => None,
+        }
+    };
+    assert_eq!(load(""), Some(V::MissingHydraulic));
+    assert!(matches!(
+        load("hydraulic: (hydraulic_conductivity_m_s: -1.0, porosity: 0.1),"),
+        Some(V::BadHydraulic(_))
+    ));
+    assert!(matches!(
+        load("hydraulic: (hydraulic_conductivity_m_s: 1.0e-10, porosity: 1.0),"),
+        Some(V::BadHydraulic(_))
+    ));
+    assert_eq!(
+        load("hydraulic: (hydraulic_conductivity_m_s: 1.0e-10, porosity: 0.1),"),
+        None
+    );
+}
+
+#[test]
 fn duplicate_name() {
     let (file, kind) = invalid("duplicate_name");
     assert_eq!(file, "b_second.ron");
@@ -211,6 +292,7 @@ fn load_generated(case: &str, others: usize) -> Result<MaterialRegistry, DataErr
             "(name: \"{name}\", display_name: \"{name}\", phase: {phase}, density_kg_m3: 1000.0, \
              color_srgb: (1, 2, 3), hardness_mohs: 3.0, \
              strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e7), \
+             hydraulic: (hydraulic_conductivity_m_s: 1.0e-10, porosity: 0.05), \
              thermal: (specific_heat_j_kgk: 800.0, conductivity_w_mk: 1.0), \
              composition: [(\"SiO2\", 1.0)]),\n"
         )
@@ -218,7 +300,11 @@ fn load_generated(case: &str, others: usize) -> Result<MaterialRegistry, DataErr
     text.push_str(
         &entry("air", "Gas")
             .replace("hardness_mohs: 3.0, ", "")
-            .replace("strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e7), ", ""),
+            .replace("strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e7), ", "")
+            .replace(
+                "hydraulic: (hydraulic_conductivity_m_s: 1.0e-10, porosity: 0.05), ",
+                "",
+            ),
     );
     for i in 0..others {
         text.push_str(&entry(&format!("mat_{i}"), "Solid"));

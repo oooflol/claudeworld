@@ -6,7 +6,7 @@ pub mod material;
 pub mod registry;
 
 pub use error::{DataError, ValidationKind};
-pub use material::{Granular, Material, Phase, Strength, Thermal};
+pub use material::{Granular, Hydraulic, Material, Phase, Strength, Thermal};
 pub use registry::MaterialRegistry;
 
 use std::path::PathBuf;

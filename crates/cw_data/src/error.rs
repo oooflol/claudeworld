@@ -48,6 +48,15 @@ pub enum ValidationKind {
     /// A strength value is not a positive finite number.
     #[error("invalid strength: {0}")]
     BadStrength(String),
+    /// A solid has no `hydraulic` group.
+    #[error("hydraulic group is required for solid materials")]
+    MissingHydraulic,
+    /// A non-solid material has a `hydraulic` group.
+    #[error("hydraulic group is only allowed for solid materials")]
+    UnexpectedHydraulic,
+    /// A conductivity or porosity is out of range.
+    #[error("invalid hydraulic property: {0}")]
+    BadHydraulic(String),
     /// Melting point is not below boiling point.
     #[error("melting point {melting_k} K must be below boiling point {boiling_k} K")]
     MeltingNotBelowBoiling {

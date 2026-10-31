@@ -9,6 +9,8 @@
         color_srgb: (120, 50, 40),
         hardness_mohs: 6.0,
         // Strength: massive iron ore UCS 100-200 MPa, tensile ~7-12 MPa (mining rock mechanics tables).
+        // Hydraulics: massive iron ore, matrix K and porosity of dense crystalline rock (as granite).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-11, porosity: 0.05),
         strength: (compressive_pa: 150.0e6, tensile_pa: 10.0e6),
         thermal: (
             specific_heat_j_kgk: 620.0,
@@ -26,6 +28,8 @@
         color_srgb: (30, 30, 32),
         hardness_mohs: 2.5,
         // Strength: bituminous coal lab UCS 15-40 MPa, tensile 1-3 MPa (cleated, so weak).
+        // Hydraulics: intact coal matrix K 1e-12..1e-9 m/s (cleats excluded), porosity 0.01-0.10 (Clarkson & Bustin 1999).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-10, porosity: 0.05),
         strength: (compressive_pa: 25.0e6, tensile_pa: 2.0e6),
         thermal: (
             specific_heat_j_kgk: 1260.0,
@@ -43,6 +47,8 @@
         color_srgb: (140, 105, 65),
         hardness_mohs: 2.0, // nominal: Mohs is not defined for wood; chosen to gate tools
         // Strength: along grain, air-dry oak: crushing ~45 MPa, tension ~90 MPa (Wood Handbook, FPL-GTR-190).
+        // Hydraulics: transverse permeability of seasoned oak; porosity 1 - rho/1500 kg/m3 (cell wall density, Wood Handbook FPL-GTR-190).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-12, porosity: 0.5),
         strength: (compressive_pa: 45.0e6, tensile_pa: 90.0e6),
         thermal: (
             specific_heat_j_kgk: 1700.0,

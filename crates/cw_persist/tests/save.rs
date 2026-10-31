@@ -43,7 +43,8 @@ fn registry(tag: &str, names: &[&str]) -> (TempDir, MaterialRegistry) {
         let hardness = if *n == "air" {
             ""
         } else {
-            "hardness_mohs: 3.0, strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e7),"
+            "hardness_mohs: 3.0, strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e7), \
+             hydraulic: (hydraulic_conductivity_m_s: 1.0e-10, porosity: 0.05),"
         };
         text.push_str(&format!(
             "(name: \"{n}\", display_name: \"{n}\", phase: {phase}, density_kg_m3: 1000.0, \
