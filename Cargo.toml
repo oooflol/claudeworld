@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
-# `tools/*` is added once the first tool crate exists (an empty glob is rejected by cargo).
+members = ["crates/*", "tools/*"]
 
 [workspace.package]
 edition = "2024"
@@ -17,6 +16,7 @@ cw_data = { path = "crates/cw_data" }
 cw_gpu = { path = "crates/cw_gpu" }
 cw_persist = { path = "crates/cw_persist" }
 cw_render = { path = "crates/cw_render" }
+cw_sim = { path = "crates/cw_sim" }
 cw_stream = { path = "crates/cw_stream" }
 cw_voxel = { path = "crates/cw_voxel" }
 cw_worldgen = { path = "crates/cw_worldgen" }

@@ -2,7 +2,7 @@
 //! the shaders declare have exactly the size and member offsets of their Rust mirrors.
 
 use cw_render::shaders;
-use cw_render::uniforms::{FrameUniform, MaterialGpu};
+use cw_render::uniforms::{DynamicBoxGpu, FrameUniform, MaterialGpu};
 use naga::{Module, TypeInner};
 use std::mem::{offset_of, size_of};
 
@@ -41,6 +41,26 @@ fn shaders_validate() {
     parse("taa", &shaders::taa());
     parse("shadow", &shaders::shadow());
     parse("far", &shaders::far());
+    parse("dynamic", &shaders::dynamic());
+}
+
+#[test]
+fn dynamic_box_struct_matches_shader() {
+    let module = parse("dynamic", &shaders::dynamic());
+    let (span, members) = struct_layout(&module, "DynBox");
+    assert_eq!(span as usize, size_of::<DynamicBoxGpu>());
+    let expected = [
+        ("center_mat", offset_of!(DynamicBoxGpu, center_mat)),
+        ("half_id", offset_of!(DynamicBoxGpu, half_id)),
+        ("rot", offset_of!(DynamicBoxGpu, rot)),
+        ("motion", offset_of!(DynamicBoxGpu, motion)),
+        ("spin", offset_of!(DynamicBoxGpu, spin)),
+    ];
+    assert_eq!(members.len(), expected.len());
+    for ((name, offset), (want_name, want_offset)) in members.iter().zip(expected) {
+        assert_eq!(name, want_name);
+        assert_eq!(*offset as usize, want_offset, "offset of {name}");
+    }
 }
 
 #[test]

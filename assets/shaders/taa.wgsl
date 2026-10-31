@@ -17,6 +17,9 @@
 @group(1) @binding(0) var cur_color: texture_2d<f32>;
 @group(1) @binding(1) var history_in: texture_2d<f32>;
 @group(1) @binding(2) var history_sampler: sampler;
+// Dynamic box motion (xyz: displacement of the surface point since the previous frame, in
+// voxels); valid only when frame.lod_mid.z is 1, zero where no box was drawn.
+@group(1) @binding(3) var box_motion: texture_2d<f32>;
 
 const VARIANCE_GAMMA: f32 = 1.5;
 const SKY_DEPTH: f32 = 1.0e6;
@@ -97,7 +100,11 @@ fn fs_main(in: VsOut) -> FsOut {
         var rel = dir * 1.0e4;
         if (!is_sky) {
             let world = frame.camera_pos.xyz + dir * (best_depth / VOXEL_M);
-            rel = world - frame.prev_camera_pos.xyz;
+            var prev_world = world;
+            if (frame.lod_mid.z > 0.5) {
+                prev_world -= textureLoad(box_motion, best_px, 0).xyz;
+            }
+            rel = prev_world - frame.prev_camera_pos.xyz;
         }
         let clip = frame.prev_view_proj * vec4<f32>(rel, 1.0);
         let ndc = clip.xy / clip.w;

@@ -1,6 +1,7 @@
 //! GPU ray-marched rendering of a [`cw_voxel::VoxelWorld`]: brick-pool upload, hierarchical DDA
 //! primary rays, sun shadows, smooth per-face ambient occlusion, debug views and GPU timing.
 
+pub mod dynamic;
 pub mod error;
 pub mod far;
 pub mod layout;
@@ -10,6 +11,7 @@ pub mod timing;
 pub mod uniforms;
 pub mod uploader;
 
+pub use dynamic::{DynamicBox, MAX_DYNAMIC_BOXES};
 pub use error::RenderError;
 pub use far::FarTerrainData;
 pub use renderer::{CameraView, GBufferReadback, RenderSettings, Renderer, ViewMode, taa_jitter};

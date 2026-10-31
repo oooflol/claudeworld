@@ -4,7 +4,7 @@ Data-driven registries. Loads and validates RON definitions from `assets/data/`.
 
 **Public API**
 - `MaterialRegistry::load_dir` / `load_bundled`, `get(id)`, `id_of(name)`, `iter()`.
-- `Material`, `Phase`, `Thermal`, `Granular`: the RON schema (`deny_unknown_fields`).
+- `Material`, `Phase`, `Thermal`, `Granular`, `Strength`: the RON schema (`deny_unknown_fields`). `strength` (`compressive_pa`, `tensile_pa`) is required for solids and forbidden otherwise; values carry a source comment in the data files.
 - `DataError`, `ValidationKind`: errors naming file and material. At most `cw_core::consts::MAX_MATERIALS` (4096, 12-bit voxel ids) materials may be loaded.
 - `assets_dir()`, `materials_dir()`: dev-time asset location (relative to the workspace root).
 

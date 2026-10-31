@@ -6,7 +6,7 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 - Startup: loads `cw_data` materials, generates the M1 test scene (`cw_worldgen`, 256 m x 256 m), uploads it through `cw_render` and logs the timings.
 - Controls: click grabs the mouse (Tab releases, Escape quits). WASD move, Space/Shift up/down, Ctrl x4 boost, mouse wheel changes speed (1 to 200 m/s, log scale). Left click digs a sphere, right click places the selected material on the empty side of the hit face (nothing when starting inside solid); holding repeats. `[` `]` change the brush radius (0.1 to 3 m), `1`-`9` select from the first nine non-gas materials.
 - Debug overlay: FPS, CPU frame ms, GPU pass times (timestamp queries, "n/a" without), camera, looked-at voxel and material, brush and palette, render scale 0.25 to 1.0, view mode (lit, albedo, normals, ao, step count), sun angle, fov, `WorldStats`, GPU memory and brick slots, last upload sync. A crosshair marks the screen centre.
-- Simulation runs at `TICK_RATE_HZ` via a fixed-timestep accumulator (max 5 ticks per frame). `sim_tick` is empty for now. Camera and editing use the render frame dt.
+- Simulation runs at `TICK_RATE_HZ` via a fixed-timestep accumulator (max 5 ticks per frame). The simulation is hosted by `sim_host.rs` (see below). Camera and editing use the render frame dt.
 - Vsync on except for `--bench-render`.
 
 **Command line** (`--help` lists everything)
@@ -29,3 +29,8 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 ## M2.5 task P
 
 - `--bench-render` prints per-phase CPU timings (stream update, upload/sync, egui, present wait, encode, submit) and streamer phase times. `--stream key=value` overrides the streaming config (radius, near_radius, surface_below, near_below, above, box, hysteresis, in_flight, workers, insert_budget_ms). The brick pool and block capacities are sized from the stream config.
+
+## M3 task A: simulation host and dynamic box demo
+
+- `sim_host.rs` owns the `cw_sim::Sim` (seeded with the world seed) and the real-time controls: the fixed-timestep accumulator, **pause / step / 1x 4x 16x** (fast-forward runs more ticks per frame, bounded by 5 ticks per speed unit and a 40 ms wall budget per frame) and the "Sim" section of the debug window (tick time, framework overhead, active chunks, events, per-subsystem times). Subsystems are registered in `register_subsystems` there. Player edits (and `--debug-dig`) emit `SimEvent::VoxelsRemoved` / `VoxelsAdded` for the subsystems.
+- `--set dyn_demo=1` (or `dyn_demo=N` for N boxes) spawns 400 scripted tumbling boxes (`dyn_demo.rs`, analytic paths and velocities, no physics) 12 m ahead of the camera. Scripted runs (smoke, bench, screenshot) advance the demo in fixed 1/60 s steps. The simulation subsystems append their own `DynamicBox`es to the same per-frame list (`Game::dyn_boxes`).

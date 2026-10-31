@@ -8,7 +8,7 @@ use cw_core::coords::{
     BrickPos, ChunkPos, VoxelPos, brick_voxel_index, chunk_brick_coords, chunk_brick_index,
 };
 use cw_core::glam::{IVec3, UVec3, Vec3};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -154,6 +154,8 @@ pub struct VoxelWorld {
     /// Dirty state detached from chunks (removed, demoted or inserted chunks).
     pending: BTreeMap<ChunkPos, Pending>,
     modified: BTreeSet<ChunkPos>,
+    /// Chunks changed by the edit APIs since the last `take_edited_chunks` (simulation wake log).
+    edited: FxHashSet<ChunkPos>,
     edits_need_loaded: bool,
 }
 
@@ -174,6 +176,7 @@ impl VoxelWorld {
             dirty_chunks: Vec::new(),
             pending: BTreeMap::new(),
             modified: BTreeSet::new(),
+            edited: FxHashSet::default(),
             edits_need_loaded: false,
         }
     }
@@ -275,6 +278,16 @@ impl VoxelWorld {
     /// Clears the set.
     pub fn take_modified(&mut self) -> Vec<ChunkPos> {
         std::mem::take(&mut self.modified).into_iter().collect()
+    }
+
+    /// Chunks whose voxels were changed by an edit API (`set`, `fill_box`, `edit_sphere`,
+    /// `set_brick`) since the last call, sorted ascending. Clears the log. This is the wake
+    /// signal of the simulation (independent of the save and renderer trackers). Edits that
+    /// do not change a value are not logged.
+    pub fn take_edited_chunks(&mut self) -> Vec<ChunkPos> {
+        let mut v: Vec<ChunkPos> = self.edited.drain().collect();
+        v.sort_unstable();
+        v
     }
 
     /// Whether the chunk was changed by an edit and not yet saved.
@@ -388,6 +401,7 @@ impl VoxelWorld {
         Self::note_dirty(&mut self.dirty_chunks, cp, was_clean, now);
         if changed {
             self.modified.insert(cp);
+            self.edited.insert(cp);
         }
         true
     }
@@ -437,6 +451,7 @@ impl VoxelWorld {
         let (now, chunk_air) = (chunk.dirty(), all_air && chunk.is_all_air());
         Self::note_dirty(&mut self.dirty_chunks, cp, was_clean, now);
         self.modified.insert(cp);
+        self.edited.insert(cp);
         if chunk_air {
             self.demote_to_air(cp);
         }
@@ -509,6 +524,7 @@ impl VoxelWorld {
                     Self::note_dirty(&mut self.dirty_chunks, cp, was_clean, now);
                     if changed_any {
                         self.modified.insert(cp);
+                        self.edited.insert(cp);
                     }
                     if chunk_air {
                         self.demote_to_air(cp);
@@ -600,6 +616,7 @@ impl VoxelWorld {
                     let now = chunk.dirty();
                     Self::note_dirty(&mut self.dirty_chunks, cp, was_clean, now);
                     self.modified.insert(cp);
+                    self.edited.insert(cp);
                     touched.push(cp);
                 }
             }

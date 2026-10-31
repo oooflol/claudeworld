@@ -1,0 +1,20 @@
+# cw_sim
+
+Simulation framework (PLAN section 5, ADR 0002). Subsystem crates implement `Subsystem`; the app registers them on a `Sim` and calls `Sim::tick` at `TICK_RATE_HZ`.
+
+**Public API**
+- `Subsystem { name, tick(&mut SimContext), invariants(world) -> InvariantReport, state_hash() }`.
+- `Sim`: `new(world_seed)`, `add_subsystem(Box<dyn Subsystem>, rate_divisor) -> SubsystemId`, `tick(&mut VoxelWorld, &MaterialRegistry)`, `emit(SimEvent)`, `wake_around(ChunkPos)`, `active()`, `stats()` (`SimStats`: tick/overhead ms, active chunks, events, per-subsystem last/avg/max ms), `state_hash(world)`, `check_invariants(world)`, `tick_index()`.
+- `SimContext` (per subsystem call): `world: &mut VoxelWorld`, `registry`, `tick`, `dt_s` (tick length times rate divisor), `active_chunks()` (sorted snapshot of loaded awake chunks), `settle(chunk)`, `wake(chunk)`, `events()`, `emit(event)`, `rng(&[u64])`, `chunk_rng(chunk)` (`Pcg32` seeded from world seed, subsystem name, tick and key).
+- `ActiveSet`: awake chunks with one unsettled bit per subsystem. An edit to a chunk (seen through `VoxelWorld::take_edited_chunks`) wakes it and its 26 neighbours; a chunk sleeps when all subsystems settled it; unloaded chunks are dropped.
+- `SimEvent` (`VoxelsRemoved`, `VoxelsAdded`, `ClusterDetached`, with a `VoxelBox` region, min inclusive / max exclusive): emitted in tick `t` or by the app between ticks, delivered in order in tick `t + 1`. Tasks add variants as they need them.
+- `checkerboard_phases(chunks)` and `CHECKERBOARD_MAX_REACH_VOXELS` (15): the 8 parity phases for parallel passes where chunks write near their borders.
+
+**Rules for subsystems**
+- Edit only through the `VoxelWorld` edit APIs. In a streamed world an edit into an unloaded chunk returns `false` and does nothing (blocked, not lost): keep the voxel or particle and retry.
+- Parallel code computes from a read-only world and applies results in sorted chunk order; randomness only from `ctx.rng` / `ctx.chunk_rng`; no `HashMap` iteration order may leak into results.
+- A subsystem that never calls `settle` keeps its chunks awake forever.
+
+**Depends on:** `cw_core`, `cw_data`, `cw_voxel` (`rayon` in tests).
+
+**Tests:** same seed and scripted edits give the same state hash for 1, 3 and 8 rayon threads; wake/sleep rules; unloaded chunks; event order and delivery tick; rate divisors; RNG stream independence.

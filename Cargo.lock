@@ -595,6 +595,7 @@ dependencies = [
  "cw_gpu",
  "cw_persist",
  "cw_render",
+ "cw_sim",
  "cw_stream",
  "cw_voxel",
  "cw_worldgen",
@@ -642,6 +643,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cw_headless"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cw_core",
+ "cw_data",
+ "cw_sim",
+ "cw_voxel",
+ "cw_worldgen",
+ "rayon",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cw_persist"
 version = "0.1.0"
 dependencies = [
@@ -674,6 +690,16 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wgpu",
+]
+
+[[package]]
+name = "cw_sim"
+version = "0.1.0"
+dependencies = [
+ "cw_core",
+ "cw_data",
+ "cw_voxel",
+ "rayon",
 ]
 
 [[package]]

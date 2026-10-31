@@ -25,6 +25,11 @@ const SKY_IRRADIANCE_UP: vec3<f32> = vec3<f32>(0.45, 0.60, 0.85);
 const GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.22, 0.19, 0.15);
 const SHADOW_BIAS_VOXELS: f32 = 0.02;
 const FAR_SHADOW_BIAS_VOXELS: f32 = 4.0;
+// Dynamic boxes can sit in the air at arbitrary orientations; a slightly larger bias keeps the
+// shadow ray clear of terrain voxels the box touches.
+const DYN_SHADOW_BIAS_VOXELS: f32 = 0.05;
+// Ambient occlusion of a dynamic box (no voxel face to sample): the mean value of a flat face.
+const DYN_AO: f32 = 0.85;
 const SHADOW_MAX_VOXELS: f32 = 3000.0;
 const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
 const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
@@ -179,6 +184,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let g = textureLoad(gb_voxel, px, 0);
     let is_far = gb_is_far(g.w);
+    let is_dyn = gb_is_dyn(g.w);
     let t_vox = depth_m / VOXEL_M;
     var v = g.xyz;
     let mat = u32(g.w) & MATERIAL_MASK;
@@ -196,6 +202,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         n = vec3<i32>(0, 1, 0);
         v = vec3<i32>(floor(p));
         shadow_bias = FAR_SHADOW_BIAS_VOXELS;
+    } else if (is_dyn) {
+        // Dynamic box: continuous normal from the G-buffer, exact hit point from the ray.
+        nf = gb_dyn_normal(g);
+        v = vec3<i32>(0);
+        shadow_bias = DYN_SHADOW_BIAS_VOXELS;
     } else {
         p = surface_point(v, n, d, t_vox, extent);
         nf = lod_shading_normal(nf, extent);
@@ -208,8 +219,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Beyond AO_MAX_VOXELS a voxel is under two pixels wide and its AO is just noise; use the
     // mean value of a flat surface there (saves eight brick lookups per pixel).
-    var ao_f = 0.85;
-    if (!is_lod && !is_far && t_vox < AO_MAX_VOXELS) {
+    var ao_f = DYN_AO;
+    if (!is_lod && !is_far && !is_dyn && t_vox < AO_MAX_VOXELS) {
         ao_f = face_ao(v, n, p);
     }
     if (view == VIEW_AO) {
@@ -219,7 +230,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let m = materials[mat];
     let abs_voxel = v + frame.origin_brick.xyz * 8;
-    let jitter = 1.0 + (hash3(abs_voxel) - 0.5) * 2.0 * JITTER;
+    var jitter = 1.0 + (hash3(abs_voxel) - 0.5) * 2.0 * JITTER;
+    if (is_dyn) {
+        jitter = gb_dyn_jitter(g);
+    }
     var albedo = m.albedo_flags.rgb * jitter;
     if (is_far && mat != frame.far_a.w) {
         albedo = far_albedo(p * VOXEL_M + frame.far_origin.xyz);

@@ -3,17 +3,19 @@
 
 use crate::bench::{self, BENCH_FRAMES, BenchStats, FramePhases, WARMUP_FRAMES};
 use crate::camera::{FlyCamera, MoveInput};
+use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
+use crate::sim_host::SimHost;
 use crate::stats::FrameStats;
 use crate::world::{self, Flight, WorldSetup};
 use anyhow::{Context, Result, anyhow, bail};
 use cw_core::consts::{CHUNK_SIZE, TICK_RATE_HZ, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::DVec3;
-use cw_core::time::{SimTick, TICK_DT_S};
 use cw_data::MaterialRegistry;
 use cw_gpu::{Frame, GpuConfig, GpuContext};
-use cw_render::{RenderSettings, Renderer, SyncStats, ViewMode, WindowConfig};
+use cw_render::{DynamicBox, RenderSettings, Renderer, SyncStats, ViewMode, WindowConfig};
+use cw_sim::{SimEvent, VoxelBox};
 use cw_stream::{StreamConfig, Streamer};
 use cw_voxel::{UnloadedPolicy, VoxelBounds, VoxelWorld};
 use cw_worldgen::WorldConfig;
@@ -30,8 +32,6 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-/// Upper bound on simulation ticks per rendered frame (prevents a spiral of death).
-const MAX_TICKS_PER_FRAME: u32 = 5;
 /// Frames rendered in `--smoke-test` mode.
 const SMOKE_TEST_FRAMES: u32 = 120;
 /// Give up on the smoke test if it takes longer than this.
@@ -46,6 +46,8 @@ const SCENE_SEED: u64 = 1;
 const EDIT_REPEAT_S: f32 = 0.12;
 /// Brush radius of `--debug-dig`, in metres.
 const DEBUG_DIG_RADIUS_M: f32 = 2.5;
+/// Distance ahead of the camera at which the dynamic box demo is anchored, in metres.
+const DYN_DEMO_AHEAD_M: f64 = 12.0;
 /// Camera height above the terrain for the default start pose, in metres.
 const START_HEIGHT_ABOVE_GROUND_M: f64 = 18.0;
 /// Time per frame the renderer may spend uploading streamed chunks.
@@ -137,6 +139,15 @@ struct Game {
     upload_s: f64,
     /// The persistent streamed world (`None` for the test scene).
     session: Option<Session>,
+    /// The simulation scheduler and its real-time controls.
+    sim: SimHost,
+    /// `--set dyn_demo=N`: the scripted box swarm (created at the first frame, near the camera).
+    dyn_demo: Option<DynDemo>,
+    /// Box count of the demo (0 = off, `usize::MAX` = default count).
+    dyn_demo_count: usize,
+    /// Seconds of demo time (advances with the frame time).
+    dyn_demo_time_s: f64,
+    dyn_boxes: Vec<DynamicBox>,
 }
 
 /// A persistent world: its save, plan and streamer.
@@ -186,8 +197,6 @@ struct App {
     /// CPU phase timings of the last frame.
     phases: FramePhases,
     last_frame: Instant,
-    accumulator_s: f64,
-    tick: SimTick,
     frames_presented: u32,
     smoke_start: Option<Instant>,
     started: Instant,
@@ -245,6 +254,26 @@ fn apply_stream_setting(cfg: &mut StreamConfig, key: &str, value: f32) -> bool {
     true
 }
 
+/// `--set` key that turns on the dynamic box demo (value = box count, 1 = default count).
+const DYN_DEMO_KEY: &str = "dyn_demo";
+
+/// Box count requested by `--set dyn_demo=N` (0 = off, `usize::MAX` = the default count).
+fn dyn_demo_count(opts: &Options) -> usize {
+    opts.overrides
+        .iter()
+        .rev()
+        .find(|(k, _)| k == DYN_DEMO_KEY)
+        .map_or(0, |(_, v)| {
+            if *v < 0.5 {
+                0
+            } else if *v < 1.5 {
+                usize::MAX
+            } else {
+                *v as usize
+            }
+        })
+}
+
 /// Applies one `--set key=value` override to the render settings. Returns whether the key is
 /// known. Booleans are 0 or 1.
 fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
@@ -294,8 +323,6 @@ pub fn run(opts: Options) -> Result<()> {
         stats: FrameStats::default(),
         phases: FramePhases::default(),
         last_frame: Instant::now(),
-        accumulator_s: 0.0,
-        tick: SimTick(0),
         frames_presented: 0,
         smoke_start: None,
         started: Instant::now(),
@@ -357,6 +384,9 @@ fn make_settings(opts: &Options) -> RenderSettings {
         settings.view_mode = view;
     }
     for (key, value) in &opts.overrides {
+        if key == DYN_DEMO_KEY {
+            continue;
+        }
         if !apply_setting(&mut settings, key, *value) {
             tracing::warn!(key, "unknown --set key");
         }
@@ -486,6 +516,11 @@ impl Game {
             frames_since_dig: None,
             scene_gen_s: setup.plan_s + setup.source_s,
             upload_s,
+            sim: SimHost::new(setup.config.seed),
+            dyn_demo: None,
+            dyn_demo_count: dyn_demo_count(opts),
+            dyn_demo_time_s: 0.0,
+            dyn_boxes: Vec::new(),
             session: Some(Session {
                 streamer,
                 setup,
@@ -557,6 +592,11 @@ impl Game {
             frames_since_dig: None,
             scene_gen_s,
             upload_s,
+            sim: SimHost::new(SCENE_SEED),
+            dyn_demo: None,
+            dyn_demo_count: dyn_demo_count(opts),
+            dyn_demo_time_s: 0.0,
+            dyn_boxes: Vec::new(),
             session: None,
         })
     }
@@ -571,27 +611,37 @@ impl Game {
         }
     }
 
-    /// Dig (`left`) or place (`!left`) at the crosshair.
-    fn edit(&mut self, left: bool) {
+    /// Dig (`left`) or place (`!left`) at the crosshair. Returns the event describing the change
+    /// for the simulation subsystems.
+    fn edit(&mut self, left: bool) -> Option<SimEvent> {
         let eye = self.camera.position_m;
         let forward = self.camera.forward();
-        let Some(hit) = editing::pick(
+        let hit = editing::pick(
             &self.world,
             &self.registry,
             eye,
             forward,
             self.pick_policy(),
-        ) else {
-            return;
-        };
+        )?;
         if !self.world.is_loaded(hit.voxel.chunk()) {
-            return;
+            return None;
         }
         if left {
             editing::dig(&mut self.world, &hit, eye, forward, &self.brush);
         } else {
             editing::place(&mut self.world, &self.registry, &hit, &self.brush);
         }
+        let reach = (self.brush.radius_m / VOXEL_SIZE_M).ceil() as i32 + 2;
+        let r = cw_core::glam::IVec3::splat(reach);
+        let region = VoxelBox::new(
+            VoxelPos(hit.voxel.0 - r),
+            VoxelPos(hit.voxel.0 + r + cw_core::glam::IVec3::ONE),
+        );
+        Some(if left {
+            SimEvent::VoxelsRemoved { region }
+        } else {
+            SimEvent::VoxelsAdded { region }
+        })
     }
 }
 
@@ -669,23 +719,10 @@ impl App {
         self.input.right_held = false;
     }
 
-    /// Advances the simulation by one fixed step.
-    fn sim_tick(&mut self) {
-        self.tick = self.tick.next();
-    }
-
-    /// Runs as many fixed simulation steps as the elapsed time requires, capped per frame.
+    /// Runs the fixed simulation steps the elapsed time requires (see `SimHost::advance`).
     fn advance_simulation(&mut self, dt_s: f64) {
-        self.accumulator_s += dt_s;
-        let mut ticks = 0;
-        while self.accumulator_s >= TICK_DT_S && ticks < MAX_TICKS_PER_FRAME {
-            self.sim_tick();
-            self.accumulator_s -= TICK_DT_S;
-            ticks += 1;
-        }
-        if ticks == MAX_TICKS_PER_FRAME {
-            // Fell behind: drop the backlog rather than spiralling.
-            self.accumulator_s = self.accumulator_s.min(TICK_DT_S);
+        if let Some(game) = self.game.as_mut() {
+            game.sim.advance(dt_s, &mut game.world, &game.registry);
         }
     }
 
@@ -737,10 +774,17 @@ impl App {
     /// Updates the player, uploads edits and renders one frame. Returns whether a frame was
     /// presented.
     fn draw_frame(&mut self, dt_s: f64) -> Result<bool> {
-        let (fps, frame_ms, tick) = (self.stats.fps(), self.stats.frame_ms(), self.tick.0);
+        let (fps, frame_ms) = (self.stats.fps(), self.stats.frame_ms());
         let move_input = self.move_input();
         let grabbed = self.grabbed;
         let bench_info = self.bench.as_ref().map(|b| (b.frame, b.flight_frame));
+        // Scripted runs advance the demo in fixed 1/60 s steps so frames are reproducible.
+        let demo_dt_s =
+            if self.opts.smoke_test || self.opts.bench_render || self.opts.screenshot.is_some() {
+                1.0 / 60.0
+            } else {
+                dt_s
+            };
         let (Some(gfx), Some(game)) = (self.gfx.as_mut(), self.game.as_mut()) else {
             return Ok(false);
         };
@@ -781,11 +825,15 @@ impl App {
                 self.input.edit_cooldown_s -= dt_s as f32;
                 if self.input.edit_cooldown_s <= 0.0 {
                     self.input.edit_cooldown_s = EDIT_REPEAT_S;
-                    if self.input.left_held {
-                        game.edit(true);
+                    if self.input.left_held
+                        && let Some(event) = game.edit(true)
+                    {
+                        game.sim.emit(event);
                     }
-                    if self.input.right_held {
-                        game.edit(false);
+                    if self.input.right_held
+                        && let Some(event) = game.edit(false)
+                    {
+                        game.sim.emit(event);
                     }
                 }
             }
@@ -825,6 +873,14 @@ impl App {
                             ..game.brush.clone()
                         };
                         let changed = editing::dig(&mut game.world, &hit, eye, forward, &brush);
+                        let reach = (DEBUG_DIG_RADIUS_M / VOXEL_SIZE_M).ceil() as i32 + 2;
+                        let r = cw_core::glam::IVec3::splat(reach);
+                        game.sim.emit(SimEvent::VoxelsRemoved {
+                            region: VoxelBox::new(
+                                VoxelPos(hit.voxel.0 - r),
+                                VoxelPos(hit.voxel.0 + r + cw_core::glam::IVec3::ONE),
+                            ),
+                        });
                         tracing::info!(changed_voxels = changed, voxel = ?hit.voxel.0, "debug dig");
                         game.debug_dig_pending = false;
                         game.frames_since_dig = Some(0);
@@ -847,6 +903,38 @@ impl App {
         };
         let sync_ms = game.renderer.uploader().last_sync_time().as_secs_f64() * 1000.0;
         self.phases.sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
+        // Dynamic boxes: the scripted demo (the simulation subsystems append theirs here too).
+        game.dyn_boxes.clear();
+        if game.dyn_demo_count > 0 {
+            let ready = game.session.as_ref().is_none_or(|s| s.idle_frames >= 5);
+            if game.dyn_demo.is_none() && ready {
+                // Swarm anchored on the ground 12 m ahead of the camera.
+                let flat = cw_core::glam::DVec3::new(
+                    f64::from(game.camera.forward().x),
+                    0.0,
+                    f64::from(game.camera.forward().z),
+                )
+                .normalize_or(cw_core::glam::DVec3::Z);
+                let at = game.camera.position_m + flat * DYN_DEMO_AHEAD_M;
+                let ground = terrain_top_m(&game.world, at.x, at.z);
+                let count = if game.dyn_demo_count == usize::MAX {
+                    0
+                } else {
+                    game.dyn_demo_count
+                };
+                game.dyn_demo = Some(DynDemo::new(
+                    &game.registry,
+                    DVec3::new(at.x, ground, at.z),
+                    count,
+                ));
+            }
+            if let Some(demo) = game.dyn_demo.as_ref() {
+                game.dyn_demo_time_s += demo_dt_s;
+                demo.boxes(game.dyn_demo_time_s, &mut game.dyn_boxes);
+            }
+        }
+        game.renderer
+            .set_dynamic_boxes(&gfx.gpu.device, &game.dyn_boxes, demo_dt_s as f32);
         if stream_ms + sync_ms > 40.0 {
             tracing::warn!(stream_ms, sync_ms, sync = ?game.last_sync, "slow frame");
         }
@@ -989,10 +1077,8 @@ impl App {
                         )),
                         None => ui.label("GPU: n/a (no timestamp queries)"),
                     };
-                    ui.label(format!(
-                        "Sim tick: {tick}   {} ({:?})",
-                        adapter.name, adapter.backend
-                    ));
+                    ui.label(format!("{} ({:?})", adapter.name, adapter.backend));
+                    game.sim.ui(ui);
                     ui.separator();
                     let p = game.camera.position_m;
                     ui.label(format!("Camera: {:.1}, {:.1}, {:.1} m", p.x, p.y, p.z));
@@ -1291,7 +1377,7 @@ impl App {
             tracing::info!(
                 frames = self.frames_presented,
                 avg_frame_ms = format!("{avg_ms:.2}"),
-                sim_ticks = self.tick.0,
+                sim_ticks = self.game.as_ref().map_or(0, |g| g.sim.tick_index().0),
                 "smoke test finished"
             );
             event_loop.exit();
@@ -1613,8 +1699,10 @@ impl ApplicationHandler for App {
                 if pressed {
                     // The first edit happens immediately, repeats follow while held.
                     self.input.edit_cooldown_s = EDIT_REPEAT_S;
-                    if let Some(game) = self.game.as_mut() {
-                        game.edit(button == MouseButton::Left);
+                    if let Some(game) = self.game.as_mut()
+                        && let Some(event) = game.edit(button == MouseButton::Left)
+                    {
+                        game.sim.emit(event);
                     }
                 }
             }

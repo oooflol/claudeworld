@@ -1,5 +1,5 @@
 #![enable(implicit_some)]
-[(name: "rock", bogus_field: 1, display_name: "Test", phase: Solid, density_kg_m3: 2000.0, color_srgb: (9, 9, 9),
+[(name: "rock", bogus_field: 1, display_name: "Test", phase: Solid, strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e7), density_kg_m3: 2000.0, color_srgb: (9, 9, 9),
   hardness_mohs: 5.0,
   thermal: (specific_heat_j_kgk: 800.0, conductivity_w_mk: 1.0),
   

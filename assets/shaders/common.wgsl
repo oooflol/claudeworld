@@ -42,7 +42,8 @@ struct Frame {
     far_origin: vec4<f32>,
     // Offsets of the far max-height mip levels (levels 0..3 in [0], 4..7 in [1]).
     far_levels: array<vec4<u32>, 2>,
-    // x: mid LOD start (voxels from the camera), y: its fade width, zw: unused.
+    // x: mid LOD start (voxels from the camera), y: its fade width, z: 1 if the dynamic box pass
+    // ran this frame (box motion target valid), w: unused.
     lod_mid: vec4<f32>,
 }
 
@@ -72,6 +73,12 @@ const MID_HIT_FLAG: u32 = 0x2000u;
 // G-buffer then holds the smooth normal (bit cast floats) instead of the hit voxel.
 const FAR_FLAG: u32 = 0x4000u;
 const FAR_NORMAL_CODE: u32 = 6u;
+// Set on the material of a G-buffer pixel written by the dynamic box pass (dynamic.wgsl). The
+// G-buffer then holds: x = octahedral normal (pack2x16snorm), y = bit cast albedo jitter factor,
+// z = 0. The normal code is DYN_NORMAL_CODE_BASE + the hit face of the box (0..5), so the
+// shadow upsample only blends texels of the same face.
+const DYN_FLAG: u32 = 0x1000u;
+const DYN_NORMAL_CODE_BASE: u32 = 8u;
 
 const VOXEL_M: f32 = 0.1;
 const MAX_STEPS_PER_LEVEL: u32 = 512u;
@@ -696,6 +703,39 @@ fn gb_far_normal(g: vec4<i32>) -> vec3<f32> {
     return vec3<f32>(bitcast<f32>(g.x), bitcast<f32>(g.y), bitcast<f32>(g.z));
 }
 
+fn gb_is_dyn(w: i32) -> bool {
+    return (u32(w) & DYN_FLAG) != 0u;
+}
+
+// Octahedral encoding of a unit vector into [-1, 1]^2.
+fn oct_encode(n: vec3<f32>) -> vec2<f32> {
+    let a = n / (abs(n.x) + abs(n.y) + abs(n.z));
+    var e = a.xy;
+    if (a.z < 0.0) {
+        e = (vec2<f32>(1.0) - abs(a.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), a.xy >= vec2<f32>(0.0));
+    }
+    return e;
+}
+
+fn oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {
+        let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0));
+        n = vec3<f32>((vec2<f32>(1.0) - abs(n.yx)) * s, n.z);
+    }
+    return normalize(n);
+}
+
+// Surface normal of a dynamic box pixel.
+fn gb_dyn_normal(g: vec4<i32>) -> vec3<f32> {
+    return oct_decode(unpack2x16snorm(bitcast<u32>(g.x)));
+}
+
+// Albedo jitter factor of a dynamic box pixel (per voxel-sized cell of the box).
+fn gb_dyn_jitter(g: vec4<i32>) -> f32 {
+    return bitcast<f32>(g.y);
+}
+
 
 // First t in [ta, tb] where the ray is below max(terrain, water), EXACTLY, for a segment inside
 // ONE dual cell (between four plan cell centres). Along a ray the bilinear patch is a quadratic
@@ -874,4 +914,89 @@ fn far_albedo(p: vec3<f32>) -> vec3<f32> {
         var_acc += w * hash3(vec3<i32>(i + o.x, j + o.y, 17));
     }
     return acc * (1.0 + (var_acc - 0.5) * 2.0 * FAR_VARIATION);
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Dynamic boxes (shared by dynamic_bounds.wgsl and dynamic.wgsl).
+
+struct DynBox {
+    // xyz: centre in voxels (volume-relative), w: bit cast material id.
+    center_mat: vec4<f32>,
+    // xyz: half extents in voxels, w: bit cast stable box id.
+    half_id: vec4<f32>,
+    // Orientation quaternion (x, y, z, w), local to world.
+    rot: vec4<f32>,
+    // xyz: centre displacement since the previous frame in voxels, w: sin of the rotation angle
+    // since the previous frame.
+    motion: vec4<f32>,
+    // xyz: unit axis of that rotation (world space), w: its cosine.
+    spin: vec4<f32>,
+}
+
+fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn quat_rotate_inv(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    return quat_rotate(vec4<f32>(-q.xyz, q.w), v);
+}
+
+// Boxes closer than this along the view axis (voxels) count as crossing the near plane.
+const DYN_NEAR_VOXELS: f32 = 0.25;
+// Slack around the projected bounds, in pixels per side (covers float rounding only: the jitter
+// is applied exactly).
+const DYN_BOUNDS_SLACK_PX: f32 = 0.25;
+
+// Screen bounds of a box in NDC as (lo.x, lo.y, hi.x, hi.y) for the jittered primary rays, or an
+// empty rectangle (lo > hi) when the box cannot be seen. Projection written from the columns of
+// inv_view_proj (right * tan_x, up * tan_y, forward): z = distance along forward and
+// ndc = (dot(rel, col0) / |col0|^2, dot(rel, col1) / |col1|^2) / z.
+fn dyn_bounds(b: DynBox) -> vec4<f32> {
+    let c0 = frame.inv_view_proj[0].xyz;
+    let c1 = frame.inv_view_proj[1].xyz;
+    let fwd = frame.inv_view_proj[2].xyz;
+    let k0 = c0 / dot(c0, c0);
+    let k1 = c1 / dot(c1, c1);
+    let base = b.center_mat.xyz - frame.camera_pos.xyz;
+    // Box axes in world space (columns of the rotation), scaled by the half extents.
+    let ax = quat_rotate(b.rot, vec3<f32>(b.half_id.x, 0.0, 0.0));
+    let ay = quat_rotate(b.rot, vec3<f32>(0.0, b.half_id.y, 0.0));
+    let az = quat_rotate(b.rot, vec3<f32>(0.0, 0.0, b.half_id.z));
+    var lo = vec2<f32>(1.0e9);
+    var hi = vec2<f32>(-1.0e9);
+    var n_front = 0u;
+    for (var c = 0u; c < 8u; c++) {
+        let sx = f32(c & 1u) * 2.0 - 1.0;
+        let sy = f32((c >> 1u) & 1u) * 2.0 - 1.0;
+        let sz = f32((c >> 2u) & 1u) * 2.0 - 1.0;
+        let rel = base + ax * sx + ay * sy + az * sz;
+        let z = dot(rel, fwd);
+        if (z > DYN_NEAR_VOXELS) {
+            let ndc = vec2<f32>(dot(rel, k0), dot(rel, k1)) / z;
+            lo = min(lo, ndc);
+            hi = max(hi, ndc);
+            n_front++;
+        }
+    }
+    if (n_front == 0u) {
+        return vec4<f32>(1.0, 1.0, -1.0, -1.0);
+    }
+    let px = 2.0 / vec2<f32>(frame.screen.xy);
+    if (n_front < 8u) {
+        // Crossing the near plane: the projected corners are not a bound; cover the screen.
+        lo = vec2<f32>(-1.0);
+        hi = vec2<f32>(1.0);
+    } else {
+        // The primary rays are jittered by `frame.jitter` pixels; shift the geometry the opposite
+        // way so that the rasteriser's pixel centres see exactly the jittered rays.
+        let shift = vec2<f32>(-frame.jitter.x, frame.jitter.y) * px;
+        lo += shift - px * DYN_BOUNDS_SLACK_PX;
+        hi += shift + px * DYN_BOUNDS_SLACK_PX;
+    }
+    if (hi.x < -1.0 || lo.x > 1.0 || hi.y < -1.0 || lo.y > 1.0) {
+        return vec4<f32>(1.0, 1.0, -1.0, -1.0);
+    }
+    return vec4<f32>(clamp(lo, vec2<f32>(-1.0), vec2<f32>(1.0)), clamp(hi, vec2<f32>(-1.0), vec2<f32>(1.0)));
 }

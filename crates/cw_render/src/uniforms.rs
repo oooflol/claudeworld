@@ -45,7 +45,7 @@ pub struct FrameUniform {
     pub far_origin: [f32; 4],
     /// Offsets of the far max-height mip levels (levels 0..3, then 4..7).
     pub far_levels: [[u32; 4]; 2],
-    /// x: mid-LOD start in voxels. y: its fade width. zw: unused.
+    /// x: mid-LOD start in voxels. y: its fade width. z: 1 when the dynamic box pass ran. w: unused.
     pub lod_mid: [f32; 4],
 }
 
@@ -55,6 +55,22 @@ pub struct FrameUniform {
 pub struct MaterialGpu {
     /// rgb: linear albedo. w: flags (1.0 = liquid).
     pub albedo_flags: [f32; 4],
+}
+
+/// One instance of the dynamic box pass (`struct DynBox` in `dynamic.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct DynamicBoxGpu {
+    /// xyz: centre in voxels relative to the volume origin. w: material id (bit cast `u32`).
+    pub center_mat: [f32; 4],
+    /// xyz: half extents in voxels. w: stable box id (bit cast `u32`).
+    pub half_id: [f32; 4],
+    /// Orientation quaternion (x, y, z, w).
+    pub rot: [f32; 4],
+    /// xyz: centre displacement since the previous frame in voxels.
+    pub motion: [f32; 4],
+    /// xyz: rotation since the previous frame as an axis-angle vector in radians.
+    pub spin: [f32; 4],
 }
 
 #[cfg(test)]
@@ -68,6 +84,7 @@ mod tests {
             176 + 16 + 16 + 64 + 16 + 16 + 16 * 4 + 32 + 16
         );
         assert_eq!(std::mem::size_of::<MaterialGpu>(), 16);
+        assert_eq!(std::mem::size_of::<DynamicBoxGpu>(), 80);
         assert_eq!(std::mem::offset_of!(FrameUniform, camera_pos), 64);
         assert_eq!(std::mem::offset_of!(FrameUniform, params), 160);
     }

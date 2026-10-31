@@ -210,11 +210,16 @@ fn load_generated(case: &str, others: usize) -> Result<MaterialRegistry, DataErr
         format!(
             "(name: \"{name}\", display_name: \"{name}\", phase: {phase}, density_kg_m3: 1000.0, \
              color_srgb: (1, 2, 3), hardness_mohs: 3.0, \
+             strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e7), \
              thermal: (specific_heat_j_kgk: 800.0, conductivity_w_mk: 1.0), \
              composition: [(\"SiO2\", 1.0)]),\n"
         )
     };
-    text.push_str(&entry("air", "Gas").replace("hardness_mohs: 3.0, ", ""));
+    text.push_str(
+        &entry("air", "Gas")
+            .replace("hardness_mohs: 3.0, ", "")
+            .replace("strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e7), ", ""),
+    );
     for i in 0..others {
         text.push_str(&entry(&format!("mat_{i}"), "Solid"));
     }

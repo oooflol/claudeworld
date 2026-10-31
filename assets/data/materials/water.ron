@@ -23,6 +23,8 @@
         density_kg_m3: 917.0, // ice Ih at 273 K
         color_srgb: (200, 230, 245),
         hardness_mohs: 1.5,
+        // Strength: polycrystalline ice Ih at -10 C, quasi-static: UCS 5-25 MPa, tensile ~1 MPa (Schulson 2001).
+        strength: (compressive_pa: 8.0e6, tensile_pa: 1.0e6),
         thermal: (
             specific_heat_j_kgk: 2090.0,
             conductivity_w_mk: 2.22,

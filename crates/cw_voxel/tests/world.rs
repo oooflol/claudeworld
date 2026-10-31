@@ -482,3 +482,27 @@ fn dirty_chunk_limit_keeps_the_rest_pending() {
     assert_eq!(rest.len(), 3);
     assert_eq!(rest[0].pos, ChunkPos::new(0, 0, 0));
 }
+
+#[test]
+fn edited_chunk_log_is_sorted_deduplicated_and_cleared() {
+    let mut w = world();
+    assert!(w.take_edited_chunks().is_empty());
+    w.set(VoxelPos::new(40, 0, 0), vox(1));
+    w.set(VoxelPos::new(41, 0, 0), vox(1));
+    w.set(VoxelPos::new(0, 0, 0), vox(1));
+    w.set(VoxelPos::new(0, 0, 0), vox(1)); // unchanged: not logged again
+    w.edit_sphere(Vec3::new(-3.25, 1.65, 1.65), 0.25, |_, _| vox(2));
+    let log = w.take_edited_chunks();
+    assert_eq!(
+        log,
+        vec![
+            ChunkPos::new(-2, 0, 0),
+            ChunkPos::new(-1, 0, 0),
+            ChunkPos::new(0, 0, 0),
+            ChunkPos::new(1, 0, 0)
+        ]
+    );
+    assert!(w.take_edited_chunks().is_empty());
+    // Independent of the save tracker.
+    assert!(w.is_modified(ChunkPos::new(1, 0, 0)));
+}

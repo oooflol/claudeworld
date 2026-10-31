@@ -1,6 +1,7 @@
 //! The ray-marching renderer: owns the pipelines, the internal-resolution targets and the world
 //! uploader, and records the compute passes plus the final upscaling pass.
 
+use crate::dynamic::{DYN_DEPTH_FORMAT, DynamicBox, DynamicPass, TARGET_FORMAT_MOTION};
 use crate::error::RenderError;
 use crate::far::FarTerrainData;
 use crate::shaders;
@@ -31,8 +32,8 @@ const CAMERA_CUT_DISTANCE_M: f64 = 25.0;
 /// Cosine of the view-direction change per frame beyond which the history is discarded.
 const CAMERA_CUT_COS_ANGLE: f32 = 0.5;
 /// Bytes per internal pixel over all internal targets (depth 4, voxel 16, steps 4, shadow 8,
-/// colour 8).
-const TARGET_BYTES_PER_INTERNAL_PIXEL: u64 = 40;
+/// colour 8, depth copy 4, motion 8, box depth 4).
+const TARGET_BYTES_PER_INTERNAL_PIXEL: u64 = 56;
 /// Bytes per output pixel (two history textures of 8 bytes).
 const TARGET_BYTES_PER_OUTPUT_PIXEL: u64 = 16;
 
@@ -208,6 +209,15 @@ struct Targets {
     steps: wgpu::Texture,
     _shadow: wgpu::Texture,
     _color: wgpu::Texture,
+    /// Dynamic box pass: copy of `depth` taken before the pass (terrain depth test).
+    depth_copy: wgpu::Texture,
+    depth_copy_view: wgpu::TextureView,
+    /// Dynamic box pass: motion of boxes since the previous frame (read by the TAA resolve).
+    motion_view: wgpu::TextureView,
+    /// Dynamic box pass: depth attachment ordering boxes against each other.
+    box_depth_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    voxel_view: wgpu::TextureView,
     history: [wgpu::Texture; 2],
     history_views: [wgpu::TextureView; 2],
     primary_bind: wgpu::BindGroup,
@@ -250,6 +260,7 @@ pub struct Renderer {
     /// Whether the history holds a usable previous frame.
     history_valid: bool,
     prev: Option<PrevFrame>,
+    dynamic: DynamicPass,
 }
 
 fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -318,6 +329,25 @@ fn create_target(
     height: u32,
     format: wgpu::TextureFormat,
 ) -> wgpu::Texture {
+    create_target_with(
+        device,
+        label,
+        width,
+        height,
+        format,
+        wgpu::TextureUsages::empty(),
+    )
+}
+
+/// Like [`create_target`] with extra usages (the G-buffer targets the box pass draws into).
+fn create_target_with(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    extra: wgpu::TextureUsages,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -331,7 +361,8 @@ fn create_target(
         format,
         usage: wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
+            | wgpu::TextureUsages::COPY_SRC
+            | extra,
         view_formats: &[],
     })
 }
@@ -424,7 +455,9 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE | wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::COMPUTE
+                        | wgpu::ShaderStages::FRAGMENT
+                        | wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -512,6 +545,7 @@ impl Renderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    sampled_texture_entry(3, fragment, nonfilterable),
                 ],
             }),
         };
@@ -608,6 +642,13 @@ impl Renderer {
 
         let targets =
             Self::create_targets(device, &layouts, &sampler, internal_size, internal_size);
+        let dynamic = DynamicPass::new(
+            device,
+            &scene_bgl,
+            &frame_buffer,
+            TARGET_FORMAT_VOXEL,
+            TARGET_FORMAT_DEPTH,
+        );
         Ok(Self {
             uploader,
             frame_buffer,
@@ -627,6 +668,7 @@ impl Renderer {
             history_index: 0,
             history_valid: false,
             prev: None,
+            dynamic,
         })
     }
 
@@ -639,8 +681,53 @@ impl Renderer {
     ) -> Targets {
         let (width, height) = (width.max(1), height.max(1));
         let (out_width, out_height) = (out_width.max(1), out_height.max(1));
-        let depth_tex = create_target(device, "gb depth", width, height, TARGET_FORMAT_DEPTH);
-        let voxel_tex = create_target(device, "gb voxel", width, height, TARGET_FORMAT_VOXEL);
+        let draw_into = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST;
+        let depth_tex = create_target_with(
+            device,
+            "gb depth",
+            width,
+            height,
+            TARGET_FORMAT_DEPTH,
+            draw_into,
+        );
+        let voxel_tex = create_target_with(
+            device,
+            "gb voxel",
+            width,
+            height,
+            TARGET_FORMAT_VOXEL,
+            draw_into,
+        );
+        let depth_copy_tex = create_target_with(
+            device,
+            "gb depth copy",
+            width,
+            height,
+            TARGET_FORMAT_DEPTH,
+            wgpu::TextureUsages::COPY_DST,
+        );
+        let motion_tex = create_target_with(
+            device,
+            "box motion",
+            width,
+            height,
+            TARGET_FORMAT_MOTION,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let box_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("box depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DYN_DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
         let steps_tex = create_target(device, "gb steps", width, height, TARGET_FORMAT_STEPS);
         let shadow_tex = create_target(device, "sun shadow", width, height, TARGET_FORMAT_SHADOW);
         let color_tex = create_target(device, "lit color", width, height, TARGET_FORMAT_COLOR);
@@ -672,6 +759,9 @@ impl Renderer {
             view(&color_tex),
         );
         let history = [view(&history_tex[0]), view(&history_tex[1])];
+        let depth_copy_view = view(&depth_copy_tex);
+        let motion_view = view(&motion_tex);
+        let box_depth_view = view(&box_depth_tex);
         fn entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
                 binding,
@@ -712,7 +802,12 @@ impl Renderer {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("taa targets"),
                 layout: &layouts.taa,
-                entries: &[entry(0, &color), entry(1, &history[i]), sampler_entry(2)],
+                entries: &[
+                    entry(0, &color),
+                    entry(1, &history[i]),
+                    sampler_entry(2),
+                    entry(3, &motion_view),
+                ],
             })
         });
         Targets {
@@ -725,6 +820,12 @@ impl Renderer {
             steps: steps_tex,
             _shadow: shadow_tex,
             _color: color_tex,
+            depth_copy: depth_copy_tex,
+            depth_copy_view,
+            motion_view,
+            box_depth_view,
+            depth_view: depth,
+            voxel_view: voxel,
             history: history_tex,
             history_views: history,
             primary_bind,
@@ -769,6 +870,37 @@ impl Renderer {
         self.targets = Self::create_targets(device, &self.layouts, &self.sampler, internal, output);
         self.history_valid = false;
         self.history_index = 0;
+        self.dynamic.rebind(device, &self.targets.depth_copy_view);
+    }
+
+    /// Sets the dynamic boxes drawn this frame (replaces the previous set; an empty slice turns
+    /// the pass off, which then costs nothing). Boxes are rasterised into the G-buffer after the
+    /// ray march, depth-tested against the terrain, lit and shadowed like terrain (they do not
+    /// cast shadows) and handled by TAA through per-pixel motion derived from the velocities.
+    /// `frame_dt_s` is the time since the previous frame (used with the velocities only).
+    ///
+    /// Call it every frame after [`Renderer::sync_world`]: positions are converted relative to
+    /// the current voxel window (a scroll after the call is corrected for at render time).
+    /// At most [`crate::MAX_DYNAMIC_BOXES`] boxes are drawn.
+    pub fn set_dynamic_boxes(
+        &mut self,
+        device: &wgpu::Device,
+        boxes: &[DynamicBox],
+        frame_dt_s: f32,
+    ) {
+        let origin = self.uploader.origin_chunk();
+        self.dynamic.set_boxes(
+            device,
+            boxes,
+            frame_dt_s,
+            origin,
+            &self.targets.depth_copy_view,
+        );
+    }
+
+    /// Number of dynamic boxes that will be drawn.
+    pub fn dynamic_box_count(&self) -> u32 {
+        self.dynamic.count()
     }
 
     /// Discards the temporal history (call after a teleport; large camera jumps and
@@ -1026,7 +1158,8 @@ impl Renderer {
             lod_mid: [
                 settings.lod_mid_distance_m / VOXEL_SIZE_M,
                 settings.lod_mid_fade_m / VOXEL_SIZE_M,
-                0.0,
+                // 1 when the dynamic box pass ran this frame (its motion target is valid).
+                f32::from(u8::from(self.dynamic.count() > 0)),
                 0.0,
             ],
         }
@@ -1083,6 +1216,62 @@ impl Renderer {
                 pass.set_bind_group(1, &self.targets.far_bind, &[]);
                 pass.dispatch_workgroups(groups.0, groups.1, 1);
             }
+        }
+        self.dynamic.upload(queue, self.uploader.origin_chunk());
+        if let Some(bind) = self.dynamic.render_bind() {
+            self.dynamic.dispatch_bounds(encoder);
+            let extent = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            encoder.copy_texture_to_texture(
+                self.targets.depth.as_image_copy(),
+                self.targets.depth_copy.as_image_copy(),
+                extent,
+            );
+            let load = |view| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dynamic boxes"),
+                color_attachments: &[
+                    load(&self.targets.depth_view),
+                    load(&self.targets.voxel_view),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.motion_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.box_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(self.dynamic.pipeline());
+            pass.set_bind_group(0, &self.scene_bind, &[]);
+            pass.set_bind_group(1, bind, &[]);
+            pass.draw(0..6, 0..self.dynamic.count());
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

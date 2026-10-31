@@ -1,0 +1,190 @@
+//! `cw_headless`: runs the simulation without a window. Generates the M1 test scene, applies a
+//! scripted edit list, runs N ticks of the registered subsystems and prints per-tick timing and
+//! the final state hash. Used by the milestone tasks for tests and benchmarks.
+
+mod script;
+mod subsystems;
+
+use anyhow::{Context, Result, anyhow, bail};
+use cw_data::MaterialRegistry;
+use cw_sim::Sim;
+use std::time::Instant;
+use tracing_subscriber::EnvFilter;
+
+fn usage() -> String {
+    format!(
+        "\
+cw_headless [options]
+  --ticks N              number of ticks to run (default 100)
+  --script FILE          scripted edits, see tools/cw_headless/src/script.rs
+  --subsystems a,b       subsystems to register, in order (known: {})
+  --size X,Z             test scene size in metres (default 64,64)
+  --seed N               scene and RNG seed (default 1)
+  --threads N            rayon worker threads (default: all)
+  --print-every N        print a line every N ticks (default 10, 0 = only the summary)
+  --help                 this text",
+        if subsystems::NAMES.is_empty() {
+            "none yet".to_owned()
+        } else {
+            subsystems::NAMES.join(", ")
+        }
+    )
+}
+
+struct Options {
+    ticks: u64,
+    script: Option<String>,
+    subsystems: Vec<String>,
+    size_m: (f32, f32),
+    seed: u64,
+    threads: Option<usize>,
+    print_every: u64,
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
+    let mut o = Options {
+        ticks: 100,
+        script: None,
+        subsystems: Vec::new(),
+        size_m: (64.0, 64.0),
+        seed: 1,
+        threads: None,
+        print_every: 10,
+    };
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        let mut value = |flag: &str| args.next().ok_or_else(|| anyhow!("{flag} needs a value"));
+        match arg.as_str() {
+            "--ticks" => o.ticks = value("--ticks")?.parse().context("--ticks")?,
+            "--script" => o.script = Some(value("--script")?),
+            "--subsystems" => {
+                o.subsystems = value("--subsystems")?
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+            "--size" => {
+                let text = value("--size")?;
+                let (x, z) = text
+                    .split_once(',')
+                    .ok_or_else(|| anyhow!("--size expects X,Z"))?;
+                o.size_m = (
+                    x.parse().context("--size x")?,
+                    z.parse().context("--size z")?,
+                );
+            }
+            "--seed" => o.seed = value("--seed")?.parse().context("--seed")?,
+            "--threads" => o.threads = Some(value("--threads")?.parse().context("--threads")?),
+            "--print-every" => {
+                o.print_every = value("--print-every")?.parse().context("--print-every")?;
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other => bail!("unknown argument `{other}`\n{}", usage()),
+        }
+    }
+    Ok(o)
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let i = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[i.min(sorted.len() - 1)]
+}
+
+fn run(o: &Options) -> Result<()> {
+    let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
+    let gen_start = Instant::now();
+    let mut world = cw_worldgen::generate(&registry, o.seed, o.size_m)
+        .context("cannot generate the test scene")?;
+    println!(
+        "world: {:.0} x {:.0} m, {} chunks, generated in {:.2} s",
+        o.size_m.0,
+        o.size_m.1,
+        world.chunk_count(),
+        gen_start.elapsed().as_secs_f64()
+    );
+
+    let mut sim = Sim::new(o.seed);
+    for name in &o.subsystems {
+        let (subsystem, divisor) =
+            subsystems::build(name).ok_or_else(|| anyhow!("unknown subsystem `{name}`"))?;
+        sim.add_subsystem(subsystem, divisor);
+    }
+    let edits = match &o.script {
+        Some(path) => script::parse(
+            &std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?,
+            &registry,
+        )?,
+        None => Vec::new(),
+    };
+    let mut next_edit = 0;
+    let mut tick_ms = Vec::with_capacity(o.ticks as usize);
+    println!("hash before: {:016x}", sim.state_hash(&world));
+
+    for t in 0..o.ticks {
+        while let Some(e) = edits.get(next_edit).filter(|e| e.tick <= t) {
+            sim.emit(script::apply(&e.edit, &mut world));
+            next_edit += 1;
+        }
+        sim.tick(&mut world, &registry);
+        let s = sim.stats();
+        tick_ms.push(s.last_tick_ms);
+        if o.print_every != 0 && t % o.print_every == 0 {
+            let per: Vec<String> = s
+                .subsystems
+                .iter()
+                .map(|x| format!("{} {:.3}", x.name, x.last_ms))
+                .collect();
+            println!(
+                "tick {t:5}: {:7.3} ms (overhead {:.3}) active {:4} chunks, events {}/{} [{}]",
+                s.last_tick_ms,
+                s.last_overhead_ms,
+                s.active_chunks,
+                s.events_in,
+                s.events_out,
+                per.join(", ")
+            );
+        }
+    }
+
+    tick_ms.sort_by(f64::total_cmp);
+    let mean = tick_ms.iter().sum::<f64>() / tick_ms.len().max(1) as f64;
+    println!(
+        "ticks: {} | tick ms: mean {:.4}, p50 {:.4}, p95 {:.4}, max {:.4}",
+        o.ticks,
+        mean,
+        percentile(&tick_ms, 0.5),
+        percentile(&tick_ms, 0.95),
+        tick_ms.last().copied().unwrap_or(0.0)
+    );
+    for (name, report) in sim.check_invariants(&world) {
+        println!("INVARIANT VIOLATIONS in {name}:");
+        for v in &report.violations {
+            println!("  {v}");
+        }
+    }
+    println!("state hash: {:016x}", sim.state_hash(&world));
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .init();
+    let opts = parse_args(std::env::args().skip(1))?;
+    if let Some(n) = opts.threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build_global()
+            .context("cannot configure rayon")?;
+    }
+    run(&opts)
+}
