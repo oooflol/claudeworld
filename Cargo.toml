@@ -19,6 +19,7 @@ cw_physics = { path = "crates/cw_physics" }
 cw_render = { path = "crates/cw_render" }
 cw_sim = { path = "crates/cw_sim" }
 cw_sim_granular = { path = "crates/cw_sim_granular" }
+cw_sim_hydro = { path = "crates/cw_sim_hydro" }
 cw_sim_structural = { path = "crates/cw_sim_structural" }
 cw_stream = { path = "crates/cw_stream" }
 cw_voxel = { path = "crates/cw_voxel" }

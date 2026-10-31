@@ -1,0 +1,1001 @@
+//! The GPU side of the hydro window: buffers, pipelines and the per-tick command stream.
+//!
+//! All state is integer (see `assets/shaders/hydro.wgsl` and ADR 0003). The CPU talks to it in
+//! three ways, all in submission order so results never depend on timing:
+//! - [`HydroGpu::apply_updates`]: cell records (ground, soil, water) scattered into the grid, and
+//!   the depth / soil water they overwrite gathered for a later readback,
+//! - [`HydroGpu::step`] + [`HydroGpu::finish`]: one tick of sources, substeps and statistics; the
+//!   results are read back by `finish`, which the caller calls one tick later,
+//! - [`HydroGpu::snapshot`]: a blocking full copy of the state (tests, hashing, debugging).
+
+use crate::config::ConfigError;
+use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+const SHADER: &str = include_str!("../../../assets/shaders/hydro.wgsl");
+
+/// Threads per workgroup side of the 2D kernels.
+const GROUP_DIM: u32 = 16;
+/// Lanes per workgroup in the partial-sum buffers.
+const LANES: usize = 8;
+/// Words per cell update record.
+const UPDATE_WORDS: usize = 12;
+/// Minimap block size in cells.
+pub const MINIMAP_BLOCK: u32 = 4;
+
+/// Errors of the hydro GPU layer.
+#[derive(Debug, thiserror::Error)]
+pub enum HydroError {
+    /// Invalid configuration.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// A buffer readback failed.
+    #[error("GPU readback failed: {0}")]
+    Readback(String),
+}
+
+/// A record of the CPU -> GPU cell update list (12 words, layout shared with the shader).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CellUpdate {
+    /// Slot of the cell in the toroidal grid (`z * n + x`).
+    pub slot: u32,
+    /// `UPDATE_INIT` and / or `UPDATE_STATIC`.
+    pub mode: u32,
+    /// Ground height in um (with `UPDATE_STATIC`).
+    pub ground_um: i32,
+    /// Water depth in HU (with `UPDATE_INIT`).
+    pub depth_hu: i32,
+    /// Soil water in HU (with `UPDATE_INIT`).
+    pub soil_w_hu: u32,
+    /// Soil capacity in HU (with `UPDATE_STATIC`).
+    pub soil_cap_hu: u32,
+    /// Surface saturated conductivity in um/s as `f32` bits (with `UPDATE_STATIC`).
+    pub ks_bits: u32,
+    /// Conductivity below the soil store in um/s as `f32` bits (with `UPDATE_STATIC`).
+    pub kb_bits: u32,
+    /// Cell flags (with `UPDATE_STATIC`); bit 0 = blocked.
+    pub flags: u32,
+    /// Water added to the depth in HU, always applied (inflow, promotion of new water).
+    pub add_depth_hu: i32,
+    /// Padding.
+    pub pad: [u32; 2],
+}
+
+impl CellUpdate {
+    /// Set depth, soil water and clear the fluxes.
+    pub const INIT: u32 = 1;
+    /// Set ground, soil parameters and flags.
+    pub const STATIC: u32 = 2;
+    /// Flag bit: the cell is inactive (its chunks are not loaded).
+    pub const FLAG_BLOCKED: u32 = 1;
+}
+
+const _: () = assert!(std::mem::size_of::<CellUpdate>() == UPDATE_WORDS * 4);
+
+/// Uniform block shared by all kernels (80 bytes, layout shared with the shader).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct GpuParams {
+    n: u32,
+    origin_x: u32,
+    origin_z: u32,
+    tick: u32,
+    dt: f32,
+    tick_dt: f32,
+    manning_n: f32,
+    gravity: f32,
+    cell_len_m: f32,
+    q_to_w: f32,
+    hu_m3: f32,
+    h_min_um: i32,
+    rain_um: f32,
+    evap_um: f32,
+    seed: u32,
+    n_updates: u32,
+    gather_base: u32,
+    mode: u32,
+    minimap_dim: u32,
+    pad: u32,
+}
+
+/// Inputs of one tick.
+#[derive(Clone, Debug)]
+pub struct TickInput {
+    /// Tick number (seeds the dither hash).
+    pub tick: u32,
+    /// World seed bits (seeds the dither hash).
+    pub seed: u32,
+    /// Slot of local cell (0, 0).
+    pub origin: (u32, u32),
+    /// Substeps of the tick (>= 1).
+    pub substeps: u32,
+    /// Tick length in seconds.
+    pub tick_dt_s: f32,
+    /// Expected rain depth in um per tick.
+    pub rain_um: f32,
+    /// Expected evaporation in um per tick.
+    pub evap_um: f32,
+    /// Manning roughness in s/m^(1/3).
+    pub manning_n: f32,
+    /// Minimum flow depth in um.
+    pub min_flow_depth_um: i32,
+    /// Render the minimap this tick (0 depth, 1 speed, 2 moisture, 3 ground).
+    pub minimap_mode: Option<u32>,
+}
+
+/// Sums over the grid at the end of a tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridTotals {
+    /// Surface water in HU.
+    pub surface_hu: u64,
+    /// Soil water in HU.
+    pub soil_hu: u64,
+    /// Cells with water.
+    pub wet_cells: u64,
+    /// Deepest water in um.
+    pub max_depth_um: u32,
+    /// Cells with negative depth (must always be 0).
+    pub negative_cells: u64,
+}
+
+/// Water added and removed by the sources of one tick, in HU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceCounters {
+    /// Rain.
+    pub rain_hu: u64,
+    /// Evaporation.
+    pub evaporated_hu: u64,
+    /// Drainage from the soil store to the groundwater sink.
+    pub drained_hu: u64,
+    /// Infiltration from the surface into the soil (internal transfer).
+    pub infiltrated_hu: u64,
+    /// Free outflow through the window border (all substeps).
+    pub boundary_out_hu: u64,
+}
+
+/// What `finish` reads back for a tick.
+#[derive(Clone, Debug, Default)]
+pub struct TickOutput {
+    /// Totals at the end of the tick.
+    pub totals: GridTotals,
+    /// Flows of the tick.
+    pub counters: SourceCounters,
+    /// GPU time of the tick's compute passes in milliseconds (needs timestamp queries).
+    pub gpu_ms: Option<f32>,
+}
+
+/// A full copy of the grid state.
+#[derive(Clone, Debug, Default)]
+pub struct GridSnapshot {
+    /// Ground height per slot in um.
+    pub ground_um: Vec<i32>,
+    /// Water depth per slot in HU.
+    pub depth_hu: Vec<i32>,
+    /// `[qx bits, qz bits, vx, vz]` per slot.
+    pub flux: Vec<[i32; 4]>,
+    /// Soil water per slot in HU.
+    pub soil_w_hu: Vec<u32>,
+    /// Soil parameters per slot: capacity, K_s bits, K_b bits, flags.
+    pub soil_params: Vec<[u32; 4]>,
+}
+
+impl GridSnapshot {
+    /// FNV-style hash of the state that matters for the dynamics (ground, depth, fluxes, soil).
+    pub fn hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u32| {
+            h ^= u64::from(v);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for i in 0..self.depth_hu.len() {
+            mix(self.ground_um[i] as u32);
+            mix(self.depth_hu[i] as u32);
+            for q in self.flux[i] {
+                mix(q as u32);
+            }
+            mix(self.soil_w_hu[i]);
+        }
+        h
+    }
+}
+
+/// Handles to the grid buffers for renderers sharing the device (task B). The grid is toroidal:
+/// cell `(x, z)` of the window (local coordinates `0..cells`) lives at slot
+/// `((z + origin.1) % cells) * cells + (x + origin.0) % cells`.
+#[derive(Clone, Debug)]
+pub struct GridBuffers {
+    /// `array<vec2<i32>>` per slot: ground height in um, water depth in HU (um of depth).
+    pub ground_depth: wgpu::Buffer,
+    /// `array<vec4<i32>>` per slot: the discharges per unit width `qx, qz` (`f32` bits, m^2/s,
+    /// positive towards +x / +z) of the east and south faces of the cell, then the volumes (HU)
+    /// moved across them in the last substep.
+    pub flux: wgpu::Buffer,
+    /// `array<u32>` per slot: soil water in HU.
+    pub soil_water: wgpu::Buffer,
+    /// `array<vec4<u32>>` per slot: soil capacity (HU), K_s bits, K_b bits, flags.
+    pub soil_params: wgpu::Buffer,
+    /// Cells per side.
+    pub cells: u32,
+}
+
+struct Buffers {
+    gd: wgpu::Buffer,
+    flux: wgpu::Buffer,
+    soilw: wgpu::Buffer,
+    soilp: wgpu::Buffer,
+    bv: wgpu::Buffer,
+    edge_acc: wgpu::Buffer,
+    partials_stats: wgpu::Buffer,
+    partials_src: wgpu::Buffer,
+    updates: wgpu::Buffer,
+    gathered: wgpu::Buffer,
+    minimap: wgpu::Buffer,
+    outv: wgpu::Buffer,
+    prop: wgpu::Buffer,
+}
+
+struct Pipelines {
+    gather: wgpu::ComputePipeline,
+    scatter: wgpu::ComputePipeline,
+    sources: wgpu::ComputePipeline,
+    flux: wgpu::ComputePipeline,
+    limit: wgpu::ComputePipeline,
+    apply: wgpu::ComputePipeline,
+    stats: wgpu::ComputePipeline,
+    minimap: wgpu::ComputePipeline,
+}
+
+struct Binds {
+    gather: wgpu::BindGroup,
+    scatter: wgpu::BindGroup,
+    sources: wgpu::BindGroup,
+    flux: wgpu::BindGroup,
+    limit: wgpu::BindGroup,
+    apply: wgpu::BindGroup,
+    stats: wgpu::BindGroup,
+    minimap: wgpu::BindGroup,
+}
+
+struct Timer {
+    query_set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    period_ns: f32,
+}
+
+const MM_IDLE: u8 = 0;
+const MM_MAPPING: u8 = 1;
+const MM_READY: u8 = 2;
+
+/// A tick that was submitted and whose results are read by [`HydroGpu::finish`].
+#[derive(Debug)]
+pub struct PendingTick {
+    mapped: Arc<AtomicU8>,
+    has_timer: bool,
+}
+
+/// The hydro grid on the GPU.
+pub struct HydroGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    n: u32,
+    groups: u32,
+    buf: Buffers,
+    pipes: Pipelines,
+    binds: Binds,
+    params_tick: wgpu::Buffer,
+    params_upd: wgpu::Buffer,
+    timer: Option<Timer>,
+    readback: wgpu::Buffer,
+    gather_staging: wgpu::Buffer,
+    minimap_staging: wgpu::Buffer,
+    minimap_state: Arc<AtomicU8>,
+    minimap_dim: u32,
+    gathered_cursor: usize,
+    /// Maximum records of one update batch.
+    update_capacity: usize,
+}
+
+fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(16),
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn uniform(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: std::mem::size_of::<GpuParams>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn staging(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(16),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: None,
+        module,
+        entry_point: Some(entry),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    })
+}
+
+fn bind(
+    device: &wgpu::Device,
+    pipeline: &wgpu::ComputePipeline,
+    entries: &[(u32, &wgpu::Buffer)],
+) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry<'_>> = entries
+        .iter()
+        .map(|(binding, buffer)| wgpu::BindGroupEntry {
+            binding: *binding,
+            resource: buffer.as_entire_binding(),
+        })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("hydro bind group"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    })
+}
+
+impl HydroGpu {
+    /// Creates the grid for `cells` x `cells` cells (a multiple of 8) on a shared device.
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, cells: u32) -> Self {
+        let n = cells;
+        let n2 = u64::from(n) * u64::from(n);
+        let groups = n.div_ceil(GROUP_DIM);
+        let workgroups = u64::from(groups) * u64::from(groups);
+        let minimap_dim = n.div_ceil(MINIMAP_BLOCK);
+        let update_capacity = (n2 as usize).min(32_768);
+
+        let buf = Buffers {
+            gd: storage(&device, "hydro ground+depth", n2 * 8),
+            flux: storage(&device, "hydro flux", n2 * 16),
+            soilw: storage(&device, "hydro soil water", n2 * 4),
+            soilp: storage(&device, "hydro soil params", n2 * 16),
+            bv: storage(&device, "hydro boundary volumes", u64::from(n) * 16),
+            edge_acc: storage(&device, "hydro boundary outflow", u64::from(n) * 16),
+            partials_stats: storage(&device, "hydro stats partials", workgroups * 32),
+            partials_src: storage(&device, "hydro source partials", workgroups * 32),
+            updates: storage(
+                &device,
+                "hydro updates",
+                (update_capacity * UPDATE_WORDS * 4) as u64,
+            ),
+            gathered: storage(&device, "hydro gathered", n2 * 8),
+            minimap: storage(
+                &device,
+                "hydro minimap",
+                u64::from(minimap_dim) * u64::from(minimap_dim) * 4,
+            ),
+            outv: storage(&device, "hydro limited outflow", n2 * 16),
+            prop: storage(&device, "hydro proposed fluxes", n2 * 16),
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hydro"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let pipes = Pipelines {
+            gather: pipeline(&device, &module, "gather"),
+            scatter: pipeline(&device, &module, "scatter"),
+            sources: pipeline(&device, &module, "sources"),
+            flux: pipeline(&device, &module, "flux_pass"),
+            limit: pipeline(&device, &module, "limit_pass"),
+            apply: pipeline(&device, &module, "apply_pass"),
+            stats: pipeline(&device, &module, "stats"),
+            minimap: pipeline(&device, &module, "minimap_pass"),
+        };
+        let params_tick = uniform(&device, "hydro params (tick)");
+        let params_upd = uniform(&device, "hydro params (updates)");
+        let binds = Binds {
+            gather: bind(
+                &device,
+                &pipes.gather,
+                &[
+                    (0, &params_upd),
+                    (1, &buf.gd),
+                    (3, &buf.soilw),
+                    (8, &buf.updates),
+                    (9, &buf.gathered),
+                ],
+            ),
+            scatter: bind(
+                &device,
+                &pipes.scatter,
+                &[
+                    (0, &params_upd),
+                    (1, &buf.gd),
+                    (2, &buf.flux),
+                    (3, &buf.soilw),
+                    (4, &buf.soilp),
+                    (8, &buf.updates),
+                ],
+            ),
+            sources: bind(
+                &device,
+                &pipes.sources,
+                &[
+                    (0, &params_tick),
+                    (1, &buf.gd),
+                    (3, &buf.soilw),
+                    (4, &buf.soilp),
+                    (7, &buf.partials_src),
+                ],
+            ),
+            flux: bind(
+                &device,
+                &pipes.flux,
+                &[
+                    (0, &params_tick),
+                    (1, &buf.gd),
+                    (2, &buf.flux),
+                    (4, &buf.soilp),
+                    (5, &buf.bv),
+                    (12, &buf.prop),
+                ],
+            ),
+            limit: bind(
+                &device,
+                &pipes.limit,
+                &[
+                    (0, &params_tick),
+                    (1, &buf.gd),
+                    (5, &buf.bv),
+                    (11, &buf.outv),
+                    (12, &buf.prop),
+                ],
+            ),
+            apply: bind(
+                &device,
+                &pipes.apply,
+                &[
+                    (0, &params_tick),
+                    (1, &buf.gd),
+                    (2, &buf.flux),
+                    (6, &buf.edge_acc),
+                    (11, &buf.outv),
+                    (12, &buf.prop),
+                ],
+            ),
+            stats: bind(
+                &device,
+                &pipes.stats,
+                &[
+                    (0, &params_tick),
+                    (1, &buf.gd),
+                    (3, &buf.soilw),
+                    (7, &buf.partials_stats),
+                ],
+            ),
+            minimap: bind(
+                &device,
+                &pipes.minimap,
+                &[
+                    (0, &params_tick),
+                    (1, &buf.gd),
+                    (2, &buf.flux),
+                    (3, &buf.soilw),
+                    (4, &buf.soilp),
+                    (10, &buf.minimap),
+                ],
+            ),
+        };
+        let timer = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| Timer {
+                query_set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("hydro timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 2,
+                }),
+                resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("hydro timestamp resolve"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                period_ns: queue.get_timestamp_period(),
+            });
+        let readback_words = 2 * workgroups as usize * LANES + 4 * n as usize + 4;
+        let readback = staging(&device, "hydro readback", (readback_words * 4) as u64);
+        let gather_staging = staging(&device, "hydro gather staging", n2 * 8);
+        let minimap_staging = staging(
+            &device,
+            "hydro minimap staging",
+            u64::from(minimap_dim) * u64::from(minimap_dim) * 4,
+        );
+        tracing::info!(
+            cells = n,
+            timestamps = timer.is_some(),
+            "hydro grid created ({} MB)",
+            (n2 * (8 + 16 + 4 + 16 + 8 + 8 + 32)) / (1 << 20)
+        );
+        Self {
+            device,
+            queue,
+            n,
+            groups,
+            buf,
+            pipes,
+            binds,
+            params_tick,
+            params_upd,
+            timer,
+            readback,
+            gather_staging,
+            minimap_staging,
+            minimap_state: Arc::new(AtomicU8::new(MM_IDLE)),
+            minimap_dim,
+            gathered_cursor: 0,
+            update_capacity,
+        }
+    }
+
+    /// Cells per side.
+    pub fn cells(&self) -> u32 {
+        self.n
+    }
+
+    /// Minimap pixels per side.
+    pub fn minimap_dim(&self) -> u32 {
+        self.minimap_dim
+    }
+
+    /// Whether GPU timestamps are available.
+    pub fn has_timestamps(&self) -> bool {
+        self.timer.is_some()
+    }
+
+    /// The device this grid lives on.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Handles to the grid buffers for rendering and for other GPU simulations.
+    pub fn buffers(&self) -> GridBuffers {
+        GridBuffers {
+            ground_depth: self.buf.gd.clone(),
+            flux: self.buf.flux.clone(),
+            soil_water: self.buf.soilw.clone(),
+            soil_params: self.buf.soilp.clone(),
+            cells: self.n,
+        }
+    }
+
+    fn params(&self, t: &TickInput) -> GpuParams {
+        GpuParams {
+            n: self.n,
+            origin_x: t.origin.0,
+            origin_z: t.origin.1,
+            tick: t.tick,
+            dt: t.tick_dt_s / t.substeps.max(1) as f32,
+            tick_dt: t.tick_dt_s,
+            manning_n: t.manning_n,
+            gravity: crate::units::GRAVITY_M_S2 as f32,
+            cell_len_m: crate::units::CELL_SIZE_M as f32,
+            q_to_w: crate::units::FLUX_TO_UNIT_WIDTH as f32,
+            hu_m3: crate::units::HU_M3 as f32,
+            h_min_um: t.min_flow_depth_um,
+            rain_um: t.rain_um,
+            evap_um: t.evap_um,
+            seed: t.seed,
+            n_updates: 0,
+            gather_base: 0,
+            mode: t.minimap_mode.unwrap_or(0),
+            minimap_dim: self.minimap_dim,
+            pad: 0,
+        }
+    }
+
+    /// Scatters cell records into the grid. The depth and soil water that `INIT` records
+    /// overwrite are gathered first (in record order) for [`HydroGpu::read_gathered`]. Records
+    /// must have distinct slots. Submitted immediately, ahead of the tick's compute.
+    pub fn apply_updates(&mut self, updates: &[CellUpdate]) {
+        self.gathered_cursor = 0;
+        for batch in updates.chunks(self.update_capacity) {
+            let mut p = GpuParams {
+                n: self.n,
+                n_updates: batch.len() as u32,
+                gather_base: self.gathered_cursor as u32,
+                ..GpuParams::default()
+            };
+            p.minimap_dim = self.minimap_dim;
+            self.queue
+                .write_buffer(&self.params_upd, 0, bytemuck::bytes_of(&p));
+            self.queue
+                .write_buffer(&self.buf.updates, 0, bytemuck::cast_slice(batch));
+            let groups = (batch.len() as u32).div_ceil(64);
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("hydro updates"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hydro gather"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipes.gather);
+                pass.set_bind_group(0, &self.binds.gather, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            let bytes = (batch.len() * 8) as u64;
+            let offset = (self.gathered_cursor * 8) as u64;
+            enc.copy_buffer_to_buffer(
+                &self.buf.gathered,
+                offset,
+                &self.gather_staging,
+                offset,
+                bytes,
+            );
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hydro scatter"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipes.scatter);
+                pass.set_bind_group(0, &self.binds.scatter, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            self.queue.submit([enc.finish()]);
+            self.gathered_cursor += batch.len();
+        }
+    }
+
+    /// Reads the depth (HU) and soil water (HU) that the records of the last
+    /// [`HydroGpu::apply_updates`] overwrote, in record order. Blocks until the copy is done.
+    pub fn read_gathered(&mut self, count: usize) -> Result<Vec<(i32, u32)>, HydroError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = (count * 8) as u64;
+        let slice = self.gather_staging.slice(0..bytes);
+        let state = Arc::new(AtomicU8::new(MM_MAPPING));
+        let s2 = state.clone();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            s2.store(
+                if r.is_ok() { MM_READY } else { MM_IDLE },
+                Ordering::Release,
+            );
+        });
+        self.wait_for(&state)?;
+        let out = {
+            let data = slice.get_mapped_range();
+            let words: &[u32] = bytemuck::cast_slice(&data);
+            (0..count)
+                .map(|k| (words[2 * k] as i32, words[2 * k + 1]))
+                .collect()
+        };
+        self.gather_staging.unmap();
+        Ok(out)
+    }
+
+    fn wait_for(&self, state: &AtomicU8) -> Result<(), HydroError> {
+        while state.load(Ordering::Acquire) == MM_MAPPING {
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| HydroError::Readback(format!("{e:?}")))?;
+        }
+        if state.load(Ordering::Acquire) == MM_READY {
+            Ok(())
+        } else {
+            Err(HydroError::Readback("buffer mapping failed".into()))
+        }
+    }
+
+    /// Records and submits one tick: sources, `substeps` times (flux, apply), statistics, and
+    /// the copy of the results into the readback buffer. Read them with [`HydroGpu::finish`].
+    pub fn step(&mut self, t: &TickInput) -> PendingTick {
+        let substeps = t.substeps.max(1);
+        let params = self.params(t);
+        self.queue
+            .write_buffer(&self.params_tick, 0, bytemuck::bytes_of(&params));
+        let zeros = vec![0u8; self.n as usize * 16];
+        self.queue.write_buffer(&self.buf.edge_acc, 0, &zeros);
+
+        let timer = self.timer.as_ref();
+        let ts = |begin: bool, end: bool| {
+            timer.map(|tm| wgpu::ComputePassTimestampWrites {
+                query_set: &tm.query_set,
+                beginning_of_pass_write_index: begin.then_some(0),
+                end_of_pass_write_index: end.then_some(1),
+            })
+        };
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hydro tick"),
+            });
+        let g = self.groups;
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro sources"),
+                timestamp_writes: ts(true, false),
+            });
+            pass.set_pipeline(&self.pipes.sources);
+            pass.set_bind_group(0, &self.binds.sources, &[]);
+            pass.dispatch_workgroups(g, g, 1);
+        }
+        for _ in 0..substeps {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro flux"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.flux);
+            pass.set_bind_group(0, &self.binds.flux, &[]);
+            pass.dispatch_workgroups(g, g, 1);
+            drop(pass);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro limit"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.limit);
+            pass.set_bind_group(0, &self.binds.limit, &[]);
+            pass.dispatch_workgroups(g, g, 1);
+            drop(pass);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro apply"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.apply);
+            pass.set_bind_group(0, &self.binds.apply, &[]);
+            pass.dispatch_workgroups(g, g, 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro stats"),
+                timestamp_writes: ts(false, true),
+            });
+            pass.set_pipeline(&self.pipes.stats);
+            pass.set_bind_group(0, &self.binds.stats, &[]);
+            pass.dispatch_workgroups(g, g, 1);
+        }
+        let want_minimap = t.minimap_mode.is_some()
+            && self
+                .minimap_state
+                .compare_exchange(MM_IDLE, MM_MAPPING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        if want_minimap {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro minimap"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.minimap);
+            pass.set_bind_group(0, &self.binds.minimap, &[]);
+            let m = self.minimap_dim.div_ceil(8);
+            pass.dispatch_workgroups(m, m, 1);
+            drop(pass);
+            enc.copy_buffer_to_buffer(
+                &self.buf.minimap,
+                0,
+                &self.minimap_staging,
+                0,
+                u64::from(self.minimap_dim) * u64::from(self.minimap_dim) * 4,
+            );
+        }
+        // Results of the tick into the readback buffer.
+        let wg_bytes = u64::from(g) * u64::from(g) * (LANES as u64) * 4;
+        enc.copy_buffer_to_buffer(&self.buf.partials_stats, 0, &self.readback, 0, wg_bytes);
+        enc.copy_buffer_to_buffer(
+            &self.buf.partials_src,
+            0,
+            &self.readback,
+            wg_bytes,
+            wg_bytes,
+        );
+        enc.copy_buffer_to_buffer(
+            &self.buf.edge_acc,
+            0,
+            &self.readback,
+            2 * wg_bytes,
+            u64::from(self.n) * 16,
+        );
+        if let Some(tm) = timer {
+            enc.resolve_query_set(&tm.query_set, 0..2, &tm.resolve, 0);
+            enc.copy_buffer_to_buffer(
+                &tm.resolve,
+                0,
+                &self.readback,
+                2 * wg_bytes + u64::from(self.n) * 16,
+                16,
+            );
+        }
+        self.queue.submit([enc.finish()]);
+
+        let mapped = Arc::new(AtomicU8::new(MM_MAPPING));
+        let m2 = mapped.clone();
+        self.readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                m2.store(
+                    if r.is_ok() { MM_READY } else { MM_IDLE },
+                    Ordering::Release,
+                );
+            });
+        if want_minimap {
+            let state = self.minimap_state.clone();
+            self.minimap_staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |r| {
+                    state.store(
+                        if r.is_ok() { MM_READY } else { MM_IDLE },
+                        Ordering::Release,
+                    );
+                });
+        }
+        PendingTick {
+            mapped,
+            has_timer: timer.is_some(),
+        }
+    }
+
+    /// Waits for a tick's results and decodes them. Call this one tick after [`HydroGpu::step`].
+    pub fn finish(&mut self, pending: PendingTick) -> Result<TickOutput, HydroError> {
+        self.wait_for(&pending.mapped)?;
+        let wgs = (self.groups * self.groups) as usize;
+        let out = {
+            let data = self.readback.slice(..).get_mapped_range();
+            let words: &[u32] = bytemuck::cast_slice(&data);
+            let sum_lanes = |base: usize, lo: usize, hi: usize| -> u64 {
+                (0..wgs)
+                    .map(|w| {
+                        u64::from(words[base + w * LANES + lo])
+                            + (u64::from(words[base + w * LANES + hi]) << 16)
+                    })
+                    .sum()
+            };
+            let stats = 0;
+            let src = wgs * LANES;
+            let totals = GridTotals {
+                surface_hu: sum_lanes(stats, 0, 1),
+                soil_hu: sum_lanes(stats, 2, 3),
+                wet_cells: (0..wgs)
+                    .map(|w| u64::from(words[stats + w * LANES + 4]))
+                    .sum(),
+                max_depth_um: (0..wgs)
+                    .map(|w| words[stats + w * LANES + 5])
+                    .max()
+                    .unwrap_or(0),
+                negative_cells: (0..wgs)
+                    .map(|w| u64::from(words[stats + w * LANES + 6]))
+                    .sum(),
+            };
+            let edge = 2 * wgs * LANES;
+            let boundary_out_hu = words[edge..edge + 4 * self.n as usize]
+                .iter()
+                .map(|&v| u64::from(v))
+                .sum();
+            let counters = SourceCounters {
+                rain_hu: sum_lanes(src, 0, 1),
+                evaporated_hu: sum_lanes(src, 2, 3),
+                drained_hu: sum_lanes(src, 4, 5),
+                infiltrated_hu: sum_lanes(src, 6, 7),
+                boundary_out_hu,
+            };
+            let gpu_ms = match (&self.timer, pending.has_timer) {
+                (Some(tm), true) => {
+                    let ts = edge + 4 * self.n as usize;
+                    let t0 = u64::from(words[ts]) | (u64::from(words[ts + 1]) << 32);
+                    let t1 = u64::from(words[ts + 2]) | (u64::from(words[ts + 3]) << 32);
+                    Some(t1.saturating_sub(t0) as f32 * tm.period_ns * 1.0e-6)
+                }
+                _ => None,
+            };
+            TickOutput {
+                totals,
+                counters,
+                gpu_ms,
+            }
+        };
+        self.readback.unmap();
+        Ok(out)
+    }
+
+    /// The minimap of a recent tick as packed `0xAABBGGRR` pixels (`minimap_dim` squared), if one
+    /// finished since the last call.
+    pub fn take_minimap(&mut self) -> Option<Vec<u32>> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        if self.minimap_state.load(Ordering::Acquire) != MM_READY {
+            return None;
+        }
+        let pixels = {
+            let data = self.minimap_staging.slice(..).get_mapped_range();
+            let words: &[u32] = bytemuck::cast_slice(&data);
+            words[..(self.minimap_dim * self.minimap_dim) as usize].to_vec()
+        };
+        self.minimap_staging.unmap();
+        self.minimap_state.store(MM_IDLE, Ordering::Release);
+        Some(pixels)
+    }
+
+    /// A blocking copy of the whole grid state.
+    pub fn snapshot(&self) -> Result<GridSnapshot, HydroError> {
+        let n2 = (self.n as usize) * (self.n as usize);
+        let sources = [
+            (&self.buf.gd, n2 * 8),
+            (&self.buf.flux, n2 * 16),
+            (&self.buf.soilw, n2 * 4),
+            (&self.buf.soilp, n2 * 16),
+        ];
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hydro snapshot"),
+            });
+        let stagings: Vec<wgpu::Buffer> = sources
+            .iter()
+            .map(|(buffer, size)| {
+                let s = staging(&self.device, "hydro snapshot staging", *size as u64);
+                enc.copy_buffer_to_buffer(buffer, 0, &s, 0, *size as u64);
+                s
+            })
+            .collect();
+        self.queue.submit([enc.finish()]);
+        let mut raw: Vec<Vec<u32>> = Vec::new();
+        for (s, (_, size)) in stagings.iter().zip(&sources) {
+            let slice = s.slice(0..*size as u64);
+            let state = Arc::new(AtomicU8::new(MM_MAPPING));
+            let s2 = state.clone();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                s2.store(
+                    if r.is_ok() { MM_READY } else { MM_IDLE },
+                    Ordering::Release,
+                );
+            });
+            self.wait_for(&state)?;
+            raw.push(bytemuck::cast_slice(&slice.get_mapped_range()).to_vec());
+            s.unmap();
+        }
+        let gd = &raw[0];
+        let flux = &raw[1];
+        let soilp = &raw[3];
+        Ok(GridSnapshot {
+            ground_um: (0..n2).map(|i| gd[2 * i] as i32).collect(),
+            depth_hu: (0..n2).map(|i| gd[2 * i + 1] as i32).collect(),
+            flux: (0..n2)
+                .map(|i| {
+                    [
+                        flux[4 * i] as i32,
+                        flux[4 * i + 1] as i32,
+                        flux[4 * i + 2] as i32,
+                        flux[4 * i + 3] as i32,
+                    ]
+                })
+                .collect(),
+            soil_w_hu: raw[2].clone(),
+            soil_params: (0..n2)
+                .map(|i| {
+                    [
+                        soilp[4 * i],
+                        soilp[4 * i + 1],
+                        soilp[4 * i + 2],
+                        soilp[4 * i + 3],
+                    ]
+                })
+                .collect(),
+        })
+    }
+}
