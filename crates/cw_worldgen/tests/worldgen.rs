@@ -393,11 +393,77 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 
 /// Recorded before the P2 generator optimisations (M2.5): the generator output must stay
 /// bit-identical. Update only for an intentional content change, with a note in the commit.
+/// Re-recorded for M2.5 task V4 (strata variation and dip, soil patches, flooded caves).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x3acd_a5c1_cfee_8837, 0x0338_46f4_e3a3_ee80];
+    let expected: [u64; 2] = [0xdb66_4dd1_96ed_73ed, 0x6955_e409_3e20_7427];
     assert_eq!(got, expected);
+}
+
+/// No cave below open water keeps an air pocket: every voxel under a lake, river or sea surface
+/// (with a margin for the voxel at the surface) is solid or water.
+#[test]
+fn caves_below_open_water_are_flooded() {
+    let f = fixture();
+    let (mut under_water, mut water_voxels_in_rock) = (0usize, 0usize);
+    for p in sample_chunks().into_iter().chain(surface_chunks()) {
+        let Some(chunk) = f.source.generate_chunk(p) else {
+            continue;
+        };
+        for lz in (0..32).step_by(2) {
+            for lx in (0..32).step_by(2) {
+                let xm = ((p.0.x * 32 + lx) as f32 + 0.5) * 0.1;
+                let zm = ((p.0.z * 32 + lz) as f32 + 0.5) * 0.1;
+                let wl = f.plan.water_level_m(xm, zm);
+                if wl.is_nan() {
+                    continue;
+                }
+                let h = f.source.surface_height_m(xm, zm);
+                for ly in 0..32 {
+                    let ym = ((p.0.y * 32 + ly) as f32 + 0.5) * 0.1;
+                    if ym >= wl - 0.3 {
+                        continue;
+                    }
+                    let v = chunk.get(UVec3::new(lx as u32, ly as u32, lz as u32));
+                    assert!(
+                        !v.is_air(),
+                        "air pocket below water at {xm},{ym},{zm} (surface {h})"
+                    );
+                    under_water += 1;
+                    water_voxels_in_rock +=
+                        usize::from(ym < h - 3.0 && v.material() == f.source.water_material());
+                }
+            }
+        }
+    }
+    assert!(
+        under_water > 10_000,
+        "the sample must cover submerged ground"
+    );
+    assert!(
+        water_voxels_in_rock > 0,
+        "expected flooded caves under the water"
+    );
+}
+
+/// Soil patches and the strata variation are visible in the data: some biome shows at least
+/// three different surface materials across its plan cells.
+#[test]
+fn soil_patches_give_biomes_several_surface_materials() {
+    use std::collections::BTreeSet;
+    let f = fixture();
+    let surface = f.source.surface_material_grid();
+    let biomes = f.plan.biome_grid();
+    let (w, h) = f.plan.cells();
+    let mut per_biome: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); f.plan.biome_names().len()];
+    for c in 0..w * h {
+        if f.plan.water_grid().at(c % w, c / w).is_nan() {
+            per_biome[usize::from(biomes.at(c % w, c / w))].insert(surface[c]);
+        }
+    }
+    let rich = per_biome.iter().filter(|s| s.len() >= 3).count();
+    assert!(rich >= 2, "biome surface materials: {per_biome:?}");
 }

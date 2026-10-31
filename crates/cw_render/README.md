@@ -42,3 +42,9 @@ M2 measurements (render scale 0.5, 3200x1800 window, bench flight; primary ~6.2 
 
 - The uploader keeps its own backlog of changed chunks (merged per chunk, nearest the window centre first); `WorldUploader::backlog_len()`. Chunks of columns entering on a scroll join it instead of being prepared inline.
 - Tried and rejected: a per-tile start-distance prepass for primary rays (no gain: the cost is rays that hit nearby voxel terrain), early-out of the placeholder march above the plan maximum, parallel chunk preparation in the uploader (starves behind generator threads).
+
+## M2.5 task V
+
+- Slots are 99 words: the 89 above plus a 64-bit **mid-LOD mask** (4x4x4 cells of 2x2x2 voxels, solid when >= 4 of 8 voxels are) and 8 words of 4-bit cell materials. The descriptor holds the brick's *surface* material (most common column top) and a liquid flag; bricks with liquid never use the coarse brick LOD. `RenderSettings::lod_mid_distance_m` / `lod_mid_fade_m` (defaults 24 / 12 m), brick LOD default 72 m. All LOD switches of primary rays are dithered per pixel (stable interleaved gradient noise); shadow rays have no mid LOD.
+- Far terrain: `hf_cell` intersects the bilinear height patch exactly (quadratic), `far_albedo` blends plan cell colours, sun rays continue into the height field past the window (`far_shadow_hit`).
+- Coarse hits are shaded with a sky-leaning normal (`lod_shading_normal`).

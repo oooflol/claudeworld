@@ -54,6 +54,12 @@ pub mod stream {
     pub const ORES: u64 = 18;
     /// Cave radius variation.
     pub const CAVE_WIDTH: u64 = 19;
+    /// Regional thickness variation of the strata.
+    pub const STRATA_THICKNESS: u64 = 20;
+    /// Finer thickness variation of the strata.
+    pub const STRATA_DETAIL: u64 = 21;
+    /// Soil patch noise.
+    pub const SOIL_PATCH: u64 = 22;
 }
 
 /// Builds an OpenSimplex2 noise source.

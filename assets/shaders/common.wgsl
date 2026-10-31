@@ -42,6 +42,8 @@ struct Frame {
     far_origin: vec4<f32>,
     // Offsets of the far max-height mip levels (levels 0..3 in [0], 4..7 in [1]).
     far_levels: array<vec4<u32>, 2>,
+    // x: mid LOD start (voxels from the camera), y: its fade width, zw: unused.
+    lod_mid: vec4<f32>,
 }
 
 struct MaterialGpu {
@@ -64,6 +66,8 @@ struct MaterialGpu {
 
 // Set on the material of a primary hit that came from a coarse (LOD) brick.
 const LOD_HIT_FLAG: u32 = 0x8000u;
+// Set on the material of a primary hit on a mid-LOD cell (2x2x2 voxels).
+const MID_HIT_FLAG: u32 = 0x2000u;
 // Set on the material of a hit on the plan height field (far terrain or an unloaded chunk). The
 // G-buffer then holds the smooth normal (bit cast floats) instead of the hit voxel.
 const FAR_FLAG: u32 = 0x4000u;
@@ -226,6 +230,11 @@ var<private> r_hit: Hit;
 // receiver, where a coarse neighbour brick would cause false self-shadowing),
 // w = solid voxel count (of 512) from which a coarse brick counts as solid.
 var<private> r_lod: vec4<f32>;
+// Mid LOD of the current ray: x = start (voxels from the camera, huge = off), y = fade width.
+var<private> r_mid: vec2<f32>;
+// Stable per-pixel dither threshold in [0, 1) of the current primary ray; negative = dither per
+// brick (shadow rays).
+var<private> r_thr: f32;
 // Smooth normal of the last height field hit (placeholder chunks).
 var<private> r_far_n: vec3<f32>;
 
@@ -273,6 +282,55 @@ fn trace_brick(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u3
     return false;
 }
 
+// Material of a mid-LOD cell: its palette entry, or the brick's surface material for dense bricks.
+fn mid_material(slot_base: u32, cell: u32) -> u32 {
+    let desc = pool[slot_base + DESC_OFFSET];
+    if ((desc & DESC_DENSE_FLAG) != 0u) {
+        return (desc >> DESC_SURFACE_SHIFT) & MATERIAL_MASK;
+    }
+    let k = (pool[slot_base + MID_INDEX_OFFSET + (cell >> 3u)] >> ((cell & 7u) * 4u)) & 15u;
+    return (pool[slot_base + PALETTE_OFFSET + (k >> 1u)] >> ((k & 1u) * 16u)) & 0xFFFFu;
+}
+
+// Walks the 4x4x4 mid-LOD cells (2x2x2 voxels each, solid when at least half of the voxels are)
+// of one data brick. Same contract as trace_brick; the hit voxel is the cell's minimum corner.
+fn trace_brick_mid(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u32) -> bool {
+    let cmin = bc * 4;
+    let cmax = cmin + vec3<i32>(3);
+    var cc = clamp(vec3<i32>(floor((r_o + r_d * t_in) * 0.5)), cmin, cmax);
+    var t_cur = t_in;
+    var axis = axis_in;
+    var n = 0u;
+    let fwd = r_stp > vec3<i32>(0);
+    let m_lo = pool[slot_base + MID_MASK_OFFSET];
+    let m_hi = pool[slot_base + MID_MASK_OFFSET + 1u];
+    for (var i = 0u; i < 16u; i++) {
+        n += 1u;
+        let lc = cc - cmin;
+        let bit = u32(lc.x + 4 * lc.y + 16 * lc.z);
+        let word = select(m_hi, m_lo, bit < 32u);
+        if (((word >> (bit & 31u)) & 1u) != 0u) {
+            set_hit(t_cur, cc * 2, axis, mid_material(slot_base, bit) | MID_HIT_FLAG);
+            r_hit.steps += n;
+            return true;
+        }
+        let tn = (vec3<f32>(cc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 2.0 - r_o) * r_inv;
+        let ax = argmin3(tn);
+        let t_next = min3(tn);
+        if (t_next >= t_out) {
+            break;
+        }
+        axis = ax;
+        t_cur = max(t_cur, t_next);
+        if (ax == 0u) { cc.x += r_stp.x; } else if (ax == 1u) { cc.y += r_stp.y; } else { cc.z += r_stp.z; }
+        if (any(cc < cmin) || any(cc > cmax)) {
+            break;
+        }
+    }
+    r_hit.steps += n;
+    return false;
+}
+
 // Walks the bricks of one occupied chunk between t_in and t_end.
 fn trace_chunk(cc: vec3<i32>, block: u32, t_in: f32, t_end: f32, axis_in: u32) -> bool {
     let bdims = vec3<i32>(frame.brick_dims.xyz);
@@ -309,25 +367,49 @@ fn trace_chunk(cc: vec3<i32>, block: u32, t_in: f32, t_end: f32, axis_in: u32) -
                 return true;
             }
             let slot_base = (e - 1u) * SLOT_WORDS;
-            var detailed = true;
-            // Distance LOD: far from the camera a mixed brick is one 0.8 m voxel (solid if at
-            // least half of it is). The per-brick hash dithers the switch over the fade band.
+            // Distance LOD: far from the camera a data brick is traced as 2x2x2-voxel cells
+            // (mid) and further out as one 0.8 m voxel (solid if at least half of it is). Each
+            // switch is dithered over its fade band with the pixel's stable threshold. Bricks
+            // holding liquid never go below mid, so the water level stays accurate.
+            var level = 0u;
             let dv = vec3<f32>(bc) * 8.0 + vec3<f32>(4.0) - frame.camera_pos.xyz;
             let dist = sqrt(dot(dv, dv));
-            if (dist > r_lod.x && t_cur > r_lod.z) {
-                let f = clamp((dist - r_lod.x) / max(r_lod.y, 1.0), 0.0, 1.0);
-                if (f >= 1.0 || hash3(bc + frame.origin_brick.xyz) < f) {
-                    detailed = false;
-                    let desc = pool[slot_base + DESC_OFFSET];
-                    if (f32(desc & DESC_SOLID_MASK) >= r_lod.w) {
-                        let dominant = (desc >> DESC_DOMINANT_SHIFT) & MATERIAL_MASK;
-                        set_hit(t_cur, bc * 8, axis, dominant | LOD_HIT_FLAG);
-                        r_hit.steps += n;
-                        return true;
+            if (dist > min(r_mid.x, r_lod.x)) {
+                var thr = r_thr;
+                if (thr < 0.0) {
+                    thr = hash3(bc + frame.origin_brick.xyz);
+                }
+                if (dist > r_lod.x && t_cur > r_lod.z) {
+                    let f = clamp((dist - r_lod.x) / max(r_lod.y, 1.0), 0.0, 1.0);
+                    if (f >= 1.0 || thr < f) {
+                        level = 2u;
+                    }
+                }
+                if (level == 0u && dist > r_mid.x) {
+                    let f = clamp((dist - r_mid.x) / max(r_mid.y, 1.0), 0.0, 1.0);
+                    if (f >= 1.0 || thr < f) {
+                        level = 1u;
                     }
                 }
             }
-            if (detailed && trace_brick(bc, slot_base, t_cur, min(t_out, t_end), axis)) {
+            let desc = pool[slot_base + DESC_OFFSET];
+            if (level == 2u && r_mid.x < 1.0e20 && (desc & DESC_LIQUID_FLAG) != 0u) {
+                level = 1u;
+            }
+            if (level == 2u) {
+                if (f32(desc & DESC_SOLID_MASK) >= r_lod.w) {
+                    let surface = (desc >> DESC_SURFACE_SHIFT) & MATERIAL_MASK;
+                    set_hit(t_cur, bc * 8, axis, surface | LOD_HIT_FLAG);
+                    r_hit.steps += n;
+                    return true;
+                }
+            } else if (level == 1u) {
+                if (trace_brick_mid(bc, slot_base, t_cur, min(t_out, t_end), axis)) {
+                    r_hit.steps += n;
+                    return true;
+                }
+            }
+            if (level == 0u && trace_brick(bc, slot_base, t_cur, min(t_out, t_end), axis)) {
                 r_hit.steps += n;
                 return true;
             }
@@ -394,8 +476,9 @@ fn trace_region(rc: vec3<i32>, t_in: f32, t_end: f32, axis_in: u32) -> bool {
 }
 
 // Closest hit along the unit ray o + d*t, 0 <= t <= t_max (voxels).
-fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32, lod: vec4<f32>) -> Hit {
+fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32, lod: vec4<f32>, mid: vec2<f32>) -> Hit {
     r_lod = lod;
+    r_mid = mid;
     r_hit.hit = false;
     r_hit.t = t_max;
     r_hit.steps = 0u;
@@ -526,32 +609,29 @@ fn far_top(x: f32, z: f32) -> f32 {
     return max(hw.x, hw.y);
 }
 
-// First t in [ta, tb] where the ray o + d t (world metres, unit d) is below the height field,
-// or -1. Samples the segment, then bisects the first sign change.
+// First t in [ta, tb] where the ray o + d t (world metres, unit d) is below max(terrain, water),
+// or -1: the exact quadratic solve (hf_cell) in each dual cell the segment crosses (a chunk-sized
+// segment crosses at most three).
 fn hf_segment(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32) -> f32 {
-    var p = o + d * ta;
-    if (p.y - far_top(p.x, p.z) < 0.0) {
-        return ta;
-    }
-    var prev_t = ta;
-    for (var k = 1; k <= 6; k++) {
-        let t = ta + (tb - ta) * (f32(k) / 6.0);
-        p = o + d * t;
-        if (p.y - far_top(p.x, p.z) < 0.0) {
-            var lo = prev_t;
-            var hi = t;
-            for (var b = 0; b < 4; b++) {
-                let mid = 0.5 * (lo + hi);
-                let q = o + d * mid;
-                if (q.y - far_top(q.x, q.z) < 0.0) {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            return hi;
+    let cs = frame.far_b.x;
+    let inv = safe_inv(d);
+    let fwd = vec2<f32>(select(0.0, 1.0, d.x > 0.0), select(0.0, 1.0, d.z > 0.0));
+    var t = ta;
+    for (var k = 0; k < 8; k++) {
+        // The cell just past `t` (the nudge keeps a start exactly on a border in the next cell).
+        let p = o + d * (t + 0.002);
+        let cell = floor(vec2<f32>(p.x, p.z) / cs + vec2<f32>(0.5));
+        let xb = (cell + fwd - vec2<f32>(0.5)) * cs;
+        let tn = (xb - vec2<f32>(o.x, o.z)) * vec2<f32>(inv.x, inv.z);
+        let t_end = min(max(min(tn.x, tn.y), t + 0.001), tb);
+        let th = hf_cell(o, d, t, t_end);
+        if (th >= 0.0) {
+            return th;
         }
-        prev_t = t;
+        if (t_end >= tb) {
+            break;
+        }
+        t = t_end;
     }
     return -1.0;
 }
@@ -563,7 +643,7 @@ fn far_surface(p: vec3<f32>) -> u32 {
         r_far_n = vec3<f32>(0.0, 1.0, 0.0);
         return frame.far_a.w;
     }
-    let e = frame.far_b.x * 0.5;
+    let e = frame.far_b.x;
     let dx = far_top(p.x + e, p.z) - far_top(p.x - e, p.z);
     let dz = far_top(p.x, p.z + e) - far_top(p.x, p.z - e);
     r_far_n = normalize(vec3<f32>(-dx, 2.0 * e, -dz));
@@ -588,10 +668,210 @@ fn trace_placeholder(t_in: f32, t_out: f32) -> bool {
     return true;
 }
 
+// Edge length in voxels of the cell a G-buffer hit refers to: 8 (coarse brick), 2 (mid cell), 1.
+fn gb_extent(w: i32) -> f32 {
+    let f = u32(w);
+    if ((f & LOD_HIT_FLAG) != 0u) {
+        return 8.0;
+    }
+    return select(1.0, 2.0, (f & MID_HIT_FLAG) != 0u);
+}
+
+// Shading normal of a coarse hit. Side faces of coarse cubes read as dark risers on a gentle
+// distant slope (a 0.8 m staircase), which is darker on average than the surface they stand for
+// and than the smooth far terrain behind them; lean them towards the sky. Bottom faces and
+// voxel-sized hits are untouched.
+fn lod_shading_normal(n: vec3<f32>, extent: f32) -> vec3<f32> {
+    if (n.y < 0.0 || extent < 1.5) {
+        return n;
+    }
+    return normalize(n + vec3<f32>(0.0, select(0.35, 1.2, extent > 4.0), 0.0));
+}
+
 fn gb_is_far(w: i32) -> bool {
     return (u32(w) & FAR_FLAG) != 0u;
 }
 
 fn gb_far_normal(g: vec4<i32>) -> vec3<f32> {
     return vec3<f32>(bitcast<f32>(g.x), bitcast<f32>(g.y), bitcast<f32>(g.z));
+}
+
+
+// First t in [ta, tb] where the ray is below max(terrain, water), EXACTLY, for a segment inside
+// ONE dual cell (between four plan cell centres). Along a ray the bilinear patch is a quadratic
+// in t, so the crossing is a quadratic root: no sampling, no missed grazing bumps (the saw-tooth
+// silhouettes of a sampled march). Returns -1 for no hit.
+fn hf_cell(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32) -> f32 {
+    let cs = frame.far_b.x;
+    let pm = o + d * (0.5 * (ta + tb));
+    let ij = vec2<i32>(floor(vec2<f32>(pm.x, pm.z) / cs - vec2<f32>(0.5)));
+    // (terrain, water) at the four nodes of the cell.
+    let n00 = far_node(ij.x, ij.y).xy;
+    let n10 = far_node(ij.x + 1, ij.y).xy;
+    let n01 = far_node(ij.x, ij.y + 1).xy;
+    let n11 = far_node(ij.x + 1, ij.y + 1).xy;
+    let p0 = o + d * ta;
+    let s0 = p0.x / cs - 0.5 - f32(ij.x);
+    let w0 = p0.z / cs - 0.5 - f32(ij.y);
+    let a = d.x / cs;
+    let b = d.z / cs;
+    // H(s, w) = n00 + B s + C w + D s w; along the ray s = s0 + a tau, w = w0 + b tau.
+    let bb = n10 - n00;
+    let cc = n01 - n00;
+    let dd = n11 - n10 - n01 + n00;
+    let h0 = n00 + bb * s0 + cc * w0 + dd * (s0 * w0);
+    let h1 = bb * a + cc * b + dd * (a * w0 + b * s0);
+    let h2 = dd * (a * b);
+    let len = tb - ta;
+    var best = len + 1.0;
+    for (var ch = 0; ch < 2; ch++) {
+        let c0 = p0.y - h0[ch];
+        if (c0 <= 0.0) {
+            return ta;
+        }
+        let c1 = d.y - h1[ch];
+        let c2 = -h2[ch];
+        var tau = -1.0;
+        if (abs(c2) < 1.0e-7) {
+            if (c1 < 0.0) {
+                tau = -c0 / c1;
+            }
+        } else {
+            let disc = c1 * c1 - 4.0 * c2 * c0;
+            if (disc >= 0.0) {
+                let q = -0.5 * (c1 + select(-1.0, 1.0, c1 >= 0.0) * sqrt(disc));
+                // Roots q / c2 and c0 / q; c0 > 0, so the first crossing is the smaller
+                // non-negative one.
+                let r1 = q / c2;
+                let r2 = select(-1.0, c0 / q, abs(q) > 1.0e-30);
+                if (r1 >= 0.0 && r2 >= 0.0) {
+                    tau = min(r1, r2);
+                } else if (r1 >= 0.0) {
+                    tau = r1;
+                } else if (r2 >= 0.0) {
+                    tau = r2;
+                }
+            }
+        }
+        if (tau >= 0.0 && tau <= len) {
+            best = min(best, tau);
+        }
+    }
+    return select(-1.0, ta + best, best <= len);
+}
+
+const FAR_MAX_ITERATIONS: i32 = 384;
+
+// Distance (voxels) at which the ray leaves the window box, or 0 if it does not cross it.
+fn window_exit(o: vec3<f32>, d: vec3<f32>) -> f32 {
+    let inv = safe_inv(d);
+    let vdims = vec3<f32>(frame.chunk_dims.xyz) * 32.0;
+    let ta = (vec3<f32>(0.0) - o) * inv;
+    let tb = (vdims - o) * inv;
+    let tlo = min(ta, tb);
+    let thi = max(ta, tb);
+    let t_enter = max(max(tlo.x, tlo.y), max(tlo.z, 0.0));
+    let t_exit = min(min(thi.x, thi.y), thi.z);
+    if (t_enter >= t_exit) {
+        return 0.0;
+    }
+    return t_exit;
+}
+
+// First hit of the ray (world metres, unit d) with the height field in [t0, t1], or -1.
+fn far_march(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32) -> f32 {
+    let cs = frame.far_b.x;
+    let gmax = frame.far_b.w;
+    var t = t0;
+    if (o.y + d.y * t > gmax) {
+        if (d.y >= 0.0) {
+            return -1.0;
+        }
+        t = max(t, (gmax - o.y) / d.y);
+    }
+    let inv = safe_inv(d);
+    let fwd = vec2<f32>(select(0.0, 1.0, d.x > 0.0), select(0.0, 1.0, d.z > 0.0));
+    let levels = i32(frame.far_a.z);
+    let nodes = vec2<i32>(i32(frame.far_a.x), i32(frame.far_a.y));
+    var lvl = min(3, levels - 1);
+    for (var it = 0; it < FAR_MAX_ITERATIONS; it++) {
+        if (t >= t1) {
+            break;
+        }
+        let p = o + d * t;
+        // Dual cell: node coordinate s = x / cs + 0.5, cell k = floor(s); level L covers 2^L cells.
+        let k = vec2<i32>(floor(vec2<f32>(p.x, p.z) / cs + vec2<f32>(0.5)));
+        let sh = u32(lvl);
+        let kl = vec2<i32>(k.x >> sh, k.y >> sh);
+        let size = f32(1u << sh);
+        let sb = (vec2<f32>(kl) + fwd) * size;
+        let xb = (sb - vec2<f32>(0.5)) * cs;
+        let tn = (xb - vec2<f32>(o.x, o.z)) * vec2<f32>(inv.x, inv.z);
+        var t_exit = min(tn.x, tn.y);
+        if (t_exit <= t) {
+            t_exit = t + 0.01;
+        }
+        t_exit = min(t_exit, t1);
+        // Level dimensions: ceil((nodes + 1) / 2^L).
+        let lw = ((nodes.x + 1) + (1 << sh) - 1) >> sh;
+        let lh = ((nodes.y + 1) + (1 << sh) - 1) >> sh;
+        let off = frame.far_levels[sh >> 2u][sh & 3u];
+        let mx = far_max[off + u32(clamp(kl.y, 0, lh - 1) * lw + clamp(kl.x, 0, lw - 1))];
+        let y_out = o.y + d.y * t_exit;
+        if (min(p.y, y_out) > mx) {
+            t = t_exit + 0.01;
+            lvl = min(lvl + 1, levels - 1);
+        } else if (lvl > 0) {
+            lvl -= 1;
+        } else {
+            let th = hf_cell(o, d, t, t_exit);
+            if (th >= 0.0) {
+                return th;
+            }
+            t = t_exit + 0.01;
+        }
+    }
+    return -1.0;
+}
+
+
+// Longest sun shadow cast by the far terrain (metres along the ray).
+const FAR_SHADOW_MAX_M: f32 = 1500.0;
+
+// Does the far terrain (the plan height field outside the voxel window) block the ray from
+// `o_vox` (voxels, window space) in direction `d`? The part inside the window is the caller's
+// job (`trace`); the march starts where the ray leaves the window.
+fn far_shadow_hit(o_vox: vec3<f32>, d: vec3<f32>) -> bool {
+    if ((frame.win_wrap.w & 1u) == 0u) {
+        return false;
+    }
+    let o_w = o_vox * VOXEL_M + frame.far_origin.xyz;
+    let t0 = window_exit(o_vox, d) * VOXEL_M;
+    return far_march(o_w, d, t0, FAR_SHADOW_MAX_M) >= 0.0;
+}
+
+// Albedo of the height field at world position `p` (metres): the surface colours of the four
+// plan cells around it blended bilinearly, times a smooth per-cell brightness variation, so the
+// far field shows neither square colour blocks nor flat colour.
+const FAR_VARIATION: f32 = 0.08;
+
+fn far_albedo(p: vec3<f32>) -> vec3<f32> {
+    let cs = frame.far_b.x;
+    let u = p.x / cs - 0.5;
+    let v = p.z / cs - 0.5;
+    let fu = floor(u);
+    let fv = floor(v);
+    let i = i32(fu);
+    let j = i32(fv);
+    let f = vec2<f32>(u - fu, v - fv);
+    var acc = vec3<f32>(0.0);
+    var var_acc = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1);
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let node = far_node(i + o.x, j + o.y);
+        acc += w * materials[u32(node.z)].albedo_flags.rgb;
+        var_acc += w * hash3(vec3<i32>(i + o.x, j + o.y, 17));
+    }
+    return acc * (1.0 + (var_acc - 0.5) * 2.0 * FAR_VARIATION);
 }

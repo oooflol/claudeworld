@@ -71,6 +71,18 @@
             fold_scale: 2.0,
         ),
     ],
+    // Lateral variation of the strata. Layer thickness is scaled by two smooth noise fields (a
+    // regional one and a finer one) with a random weight per layer, so beds thicken, thin and
+    // pinch out along a province instead of repeating regularly (thickness_amplitude is a
+    // fraction of the nominal thickness; layers pinch out where it exceeds 1 / |noise|). Every
+    // province also dips by an angle from dip_deg in a random direction.
+    variation: (
+        thickness_amplitude: 0.9,
+        thickness_frequency_per_m: 0.0028,
+        detail_amplitude: 0.5,
+        detail_frequency_per_m: 0.011,
+        dip_deg: (0.3, 1.4),
+    ),
     // 3D worm caves: the intersection of two noise zero-surfaces. Rock-specific factor scales the
     // tube radius (limestone dissolves, granite barely does).
     caves: (
@@ -83,5 +95,8 @@
         // Radius scale for materials not listed below.
         default_factor: 0.0,
         factors: [("limestone", 1.8), ("sandstone", 0.9), ("shale", 0.6), ("granite", 0.5), ("basalt", 0.7)],
+        // Caves below the water table are flooded. The table is the highest river, lake or sea
+        // surface reaching a point, falling by `gradient` per metre of distance from it.
+        groundwater: (gradient: 0.02),
     ),
 )

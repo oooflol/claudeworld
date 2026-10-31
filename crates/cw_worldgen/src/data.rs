@@ -429,6 +429,66 @@ pub struct BiomesData {
     pub alluvium: AlluviumData,
     /// Biomes in priority order.
     pub biomes: Vec<BiomeData>,
+    /// Patches of a different surface layer inside a biome (wet hollows, steep ground).
+    #[serde(default)]
+    pub soil_patches: SoilPatchesData,
+}
+
+/// Soil patches: where the first matching patch applies, its `surface` replaces the biome's.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoilPatchesData {
+    /// Frequency of the patch noise (patch size is about 1 / frequency).
+    pub frequency_per_m: f32,
+    /// Biomes that keep their own surface (beach sand, bare rock, ice).
+    pub except_biomes: Vec<String>,
+    /// The patches in priority order.
+    pub patches: Vec<SoilPatchData>,
+}
+
+impl Default for SoilPatchesData {
+    fn default() -> Self {
+        Self {
+            frequency_per_m: 0.05,
+            except_biomes: Vec::new(),
+            patches: Vec::new(),
+        }
+    }
+}
+
+/// Conditions of a soil patch; every present range must contain the column's value.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PatchConditions {
+    /// Slope range (rise/run).
+    pub slope: Option<Range>,
+    /// Moisture index range: ln(discharge in m3/s) - ln(max(slope, 0.01)), high in hollows and
+    /// valley bottoms.
+    pub moisture: Option<Range>,
+    /// Range of the patch noise (-1 to 1), which makes the patches irregular.
+    pub noise: Option<Range>,
+}
+
+impl PatchConditions {
+    /// Whether all present ranges contain the given values.
+    pub fn matches(&self, slope: f32, moisture: f32, noise: f32) -> bool {
+        let ok = |r: &Option<Range>, v: f32| r.is_none_or(|(lo, hi)| v >= lo && v <= hi);
+        ok(&self.slope, slope) && ok(&self.moisture, moisture) && ok(&self.noise, noise)
+    }
+}
+
+/// One soil patch.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoilPatchData {
+    /// Snake_case name.
+    pub name: String,
+    /// When the patch applies.
+    pub conditions: PatchConditions,
+    /// Soil layers top-down as `(material, depth m)`; empty = bare rock.
+    pub surface: Vec<(String, f32)>,
+    /// Slope at which this soil has thinned to nothing.
+    pub max_soil_slope: f32,
 }
 
 /// Materials under standing and flowing water, as `(material, depth m)` layers top-down.
@@ -548,6 +608,29 @@ impl BiomesData {
         for (_, m) in &self.alluvium.by_slope {
             check_material(F, registry, m)?;
         }
+        check_positive(
+            F,
+            "soil_patches.frequency_per_m",
+            self.soil_patches.frequency_per_m,
+        )?;
+        for name in &self.soil_patches.except_biomes {
+            if !self.biomes.iter().any(|b| &b.name == name) {
+                return Err(invalid(F, format!("soil_patches: unknown biome `{name}`")));
+            }
+        }
+        for p in &self.soil_patches.patches {
+            check_layers(F, registry, &p.name, &p.surface)?;
+            check_positive(F, "soil patch max_soil_slope", p.max_soil_slope)?;
+            for (what, r) in [
+                ("slope", p.conditions.slope),
+                ("moisture", p.conditions.moisture),
+                ("noise", p.conditions.noise),
+            ] {
+                if let Some(r) = r {
+                    check_range(F, &format!("{} {what}", p.name), r)?;
+                }
+            }
+        }
         if self.biomes.is_empty() || self.biomes.len() > 250 {
             return Err(invalid(F, "need between 1 and 250 biomes"));
         }
@@ -616,6 +699,51 @@ pub struct GeologyData {
     pub provinces: Vec<ProvinceData>,
     /// Cave parameters.
     pub caves: CavesData,
+    /// Lateral variation of the strata (thickness, pinch-outs, dip).
+    #[serde(default)]
+    pub variation: VariationData,
+}
+
+/// Lateral variation of the stratigraphic columns. Layer thickness is scaled by two smooth
+/// noise fields (a regional one and a finer one) with a different random weight per layer, so
+/// the bedding thickens, thins and pinches out along the province instead of repeating
+/// regularly; every province also tilts gently in a random direction. All zero = off.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VariationData {
+    /// Regional thickness variation: fraction of a layer's nominal thickness (about 0 to 1;
+    /// layers pinch out where it exceeds 1 / |noise|).
+    pub thickness_amplitude: f32,
+    /// Frequency of the regional thickness noise.
+    pub thickness_frequency_per_m: f32,
+    /// Finer thickness variation, same unit.
+    pub detail_amplitude: f32,
+    /// Frequency of the finer thickness noise.
+    pub detail_frequency_per_m: f32,
+    /// Range of the dip angle of a province's beds in degrees (direction random per province).
+    pub dip_deg: Range,
+}
+
+impl Default for VariationData {
+    fn default() -> Self {
+        Self {
+            thickness_amplitude: 0.0,
+            thickness_frequency_per_m: 0.003,
+            detail_amplitude: 0.0,
+            detail_frequency_per_m: 0.012,
+            dip_deg: (0.0, 0.0),
+        }
+    }
+}
+
+/// Groundwater: the water table is the highest water surface (river, lake, sea) reaching a
+/// point minus a gradient per metre of distance; caves below it are flooded.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GroundwaterData {
+    /// Fall of the water table per metre away from the nearest water surface; 0 floods only
+    /// the caves directly under open water.
+    pub gradient: f32,
 }
 
 /// Folding of the strata.
@@ -675,6 +803,9 @@ pub struct CavesData {
     pub default_factor: f32,
     /// Radius factor by host material.
     pub factors: Vec<(String, f32)>,
+    /// Flooding of caves below the water table.
+    #[serde(default)]
+    pub groundwater: GroundwaterData,
 }
 
 impl GeologyData {
@@ -717,6 +848,33 @@ impl GeologyData {
                     format!("{}: datum_m must exceed basement_m", p.name),
                 ));
             }
+        }
+        let v = &self.variation;
+        for (what, x) in [
+            ("variation.thickness_amplitude", v.thickness_amplitude),
+            ("variation.detail_amplitude", v.detail_amplitude),
+            (
+                "caves.groundwater.gradient",
+                self.caves.groundwater.gradient,
+            ),
+        ] {
+            if !x.is_finite() || x < 0.0 {
+                return Err(invalid(F, format!("{what} must be >= 0")));
+            }
+        }
+        check_positive(
+            F,
+            "variation.thickness_frequency_per_m",
+            v.thickness_frequency_per_m,
+        )?;
+        check_positive(
+            F,
+            "variation.detail_frequency_per_m",
+            v.detail_frequency_per_m,
+        )?;
+        check_range(F, "variation.dip_deg", v.dip_deg)?;
+        if v.dip_deg.0 < 0.0 || v.dip_deg.1 > 30.0 {
+            return Err(invalid(F, "variation.dip_deg must be within 0..=30"));
         }
         for (m, f) in &self.caves.factors {
             check_material(F, registry, m)?;

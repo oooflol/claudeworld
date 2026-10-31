@@ -29,7 +29,7 @@ const SHADOW_MAX_VOXELS: f32 = 3000.0;
 const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
 const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
 const JITTER: f32 = 0.06;
-const AO_MAX_VOXELS: f32 = 600.0;
+const AO_MAX_VOXELS: f32 = 300.0;
 
 // The sky dome is displayed at this fraction of its radiance. The default exposure is raised so
 // that dim terrain albedo and ambient-only faces clear the toe of the tone curve; this keeps the
@@ -144,9 +144,11 @@ fn sun_visibility(px: vec2<i32>, depth_m: f32, ncode: u32, shadow_origin: vec3<f
     if (wsum > 0.05) {
         return acc / wsum;
     }
+    r_thr = -1.0;
     let sh = trace(shadow_origin, frame.sun_dir.xyz, SHADOW_MAX_VOXELS,
-        vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS));
-    return select(1.0, 0.0, sh.hit);
+        vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS),
+        vec2<f32>(1.0e30, 1.0));
+    return select(1.0, 0.0, sh.hit || far_shadow_hit(shadow_origin, frame.sun_dir.xyz));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -181,8 +183,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var v = g.xyz;
     let mat = u32(g.w) & MATERIAL_MASK;
     // Coarse (LOD) hit: `v` is the brick's minimum corner and the face spans 8 voxels.
-    let is_lod = (u32(g.w) & LOD_HIT_FLAG) != 0u;
-    let extent = select(1.0, 8.0, is_lod);
+    let extent = gb_extent(g.w);
+    let is_lod = extent > 1.5;
     let ncode = u32(g.w) >> 16u;
     var n = decode_normal(ncode);
     var nf = vec3<f32>(n);
@@ -196,6 +198,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         shadow_bias = FAR_SHADOW_BIAS_VOXELS;
     } else {
         p = surface_point(v, n, d, t_vox, extent);
+        nf = lod_shading_normal(nf, extent);
     }
 
     if (view == VIEW_NORMALS) {
@@ -217,7 +220,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let m = materials[mat];
     let abs_voxel = v + frame.origin_brick.xyz * 8;
     let jitter = 1.0 + (hash3(abs_voxel) - 0.5) * 2.0 * JITTER;
-    let albedo = m.albedo_flags.rgb * jitter;
+    var albedo = m.albedo_flags.rgb * jitter;
+    if (is_far && mat != frame.far_a.w) {
+        albedo = far_albedo(p * VOXEL_M + frame.far_origin.xyz);
+    }
     if (view == VIEW_ALBEDO) {
         textureStore(out_color, px, vec4<f32>(albedo,depth_m));
         return;

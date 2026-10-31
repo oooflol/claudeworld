@@ -45,6 +45,8 @@ pub struct FrameUniform {
     pub far_origin: [f32; 4],
     /// Offsets of the far max-height mip levels (levels 0..3, then 4..7).
     pub far_levels: [[u32; 4]; 2],
+    /// x: mid-LOD start in voxels. y: its fade width. zw: unused.
+    pub lod_mid: [f32; 4],
 }
 
 /// One entry of the material table (`struct MaterialGpu` in `common.wgsl`).
@@ -63,7 +65,7 @@ mod tests {
     fn sizes_and_offsets() {
         assert_eq!(
             std::mem::size_of::<FrameUniform>(),
-            176 + 16 + 16 + 64 + 16 + 16 + 16 * 4 + 32
+            176 + 16 + 16 + 64 + 16 + 16 + 16 * 4 + 32 + 16
         );
         assert_eq!(std::mem::size_of::<MaterialGpu>(), 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, camera_pos), 64);

@@ -251,6 +251,8 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
     match key {
         "lod" => settings.lod_distance_m = value,
         "lod_fade" => settings.lod_fade_m = value,
+        "lod_mid" => settings.lod_mid_distance_m = value,
+        "lod_mid_fade" => settings.lod_mid_fade_m = value,
         "shadow_lod" => settings.shadow_lod_distance_m = value,
         "taa" => settings.taa = value > 0.5,
         "taa_history" => settings.taa_history_weight = value,
@@ -1062,6 +1064,11 @@ impl App {
                         egui::Slider::new(&mut game.settings.lod_distance_m, 24.0..=400.0)
                             .logarithmic(true)
                             .text("LOD distance (m)"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut game.settings.lod_mid_distance_m, 8.0..=400.0)
+                            .logarithmic(true)
+                            .text("mid LOD distance (m)"),
                     );
                     ui.add(
                         egui::Slider::new(&mut game.settings.shadow_lod_distance_m, 16.0..=400.0)

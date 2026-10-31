@@ -67,6 +67,7 @@ fn frame_uniform_matches_shader() {
         ("far_b", offset_of!(FrameUniform, far_b)),
         ("far_origin", offset_of!(FrameUniform, far_origin)),
         ("far_levels", offset_of!(FrameUniform, far_levels)),
+        ("lod_mid", offset_of!(FrameUniform, lod_mid)),
     ];
     assert_eq!(members.len(), expected.len());
     for ((name, offset), (want_name, want_offset)) in members.iter().zip(expected) {
@@ -87,7 +88,7 @@ fn material_struct_matches_shader() {
 #[test]
 fn slot_constants_are_generated_from_rust() {
     let header = shaders::header();
-    assert!(header.contains("const SLOT_WORDS: u32 = 89u;"));
+    assert!(header.contains("const SLOT_WORDS: u32 = 99u;"));
     assert!(header.contains("const SOLID_FLAG: u32 = 0x80000000u;"));
     assert!(header.contains("const MATERIAL_MASK: u32 = 0xfffu;"));
 }

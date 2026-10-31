@@ -71,6 +71,7 @@ fn gpu_primary_rays_match_cpu_raycast() {
     // LOD 0 everywhere: the CPU raycast is the exact reference.
     let settings = RenderSettings {
         lod_distance_m: 1.0e9,
+        lod_mid_distance_m: 1.0e9,
         taa: false,
         ..RenderSettings::default()
     };
@@ -154,6 +155,146 @@ fn gpu_primary_rays_match_cpu_raycast() {
         mismatches * 1000 <= total,
         "{mismatches} of {total} rays differ from the CPU reference"
     );
+}
+
+/// CPU reference of the mid LOD: a cell of 2 x 2 x 2 voxels is solid when at least 4 of its
+/// voxels are. Returns the first solid cell and the distance (m) at which the ray enters it.
+fn cpu_mid_march(
+    world: &cw_voxel::VoxelWorld,
+    table: &OpaqueTable,
+    origin: Vec3,
+    dir: Vec3,
+    max_m: f64,
+) -> Option<(cw_core::glam::IVec3, f64)> {
+    use cw_core::glam::{DVec3, IVec3};
+    let solid = |c: IVec3| {
+        let mut n = 0;
+        for k in 0..8 {
+            let v = VoxelPos::new(
+                c.x * 2 + (k & 1),
+                c.y * 2 + ((k >> 1) & 1),
+                c.z * 2 + (k >> 2),
+            );
+            n += i32::from(table.is_opaque(world.get(v).material()));
+        }
+        n >= 4
+    };
+    let size = 0.2f64;
+    let o = origin.as_dvec3();
+    let d = dir.as_dvec3().normalize();
+    let mut cell = (o / size).floor().as_ivec3();
+    let step = IVec3::new(
+        if d.x > 0.0 { 1 } else { -1 },
+        if d.y > 0.0 { 1 } else { -1 },
+        if d.z > 0.0 { 1 } else { -1 },
+    );
+    let next = |p: i32, s: i32| f64::from(if s > 0 { p + 1 } else { p }) * size;
+    let inv = DVec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+    let mut t_max = DVec3::new(
+        (next(cell.x, step.x) - o.x) * inv.x,
+        (next(cell.y, step.y) - o.y) * inv.y,
+        (next(cell.z, step.z) - o.z) * inv.z,
+    );
+    let t_delta = (inv * size).abs();
+    let mut t = 0.0;
+    while t < max_m {
+        if solid(cell) {
+            return Some((cell, t));
+        }
+        if t_max.x <= t_max.y && t_max.x <= t_max.z {
+            t = t_max.x;
+            t_max.x += t_delta.x;
+            cell.x += step.x;
+        } else if t_max.y <= t_max.z {
+            t = t_max.y;
+            t_max.y += t_delta.y;
+            cell.y += step.y;
+        } else {
+            t = t_max.z;
+            t_max.z += t_delta.z;
+            cell.z += step.z;
+        }
+    }
+    None
+}
+
+/// Every data brick forced to the mid LOD (2 x 2 x 2-voxel cells): the G-buffer must match a CPU
+/// march over the majority-downsampled cells.
+#[test]
+fn mid_lod_matches_cpu_downsampled_march() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let registry = MaterialRegistry::load_bundled().expect("materials");
+    let mut world = cw_worldgen::generate(&registry, 7, (64.0, 64.0)).expect("scene");
+    let table = OpaqueTable::from_registry(&registry);
+    let size = (96u32, 54u32);
+    let mut renderer = Renderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        &mut world,
+        &registry,
+        size,
+    )
+    .expect("renderer");
+    let view = target_view(&device, size);
+    let settings = RenderSettings {
+        lod_distance_m: 1.0e9,
+        lod_mid_distance_m: 0.0,
+        lod_mid_fade_m: 0.1,
+        taa: false,
+        ..RenderSettings::default()
+    };
+    let cameras = [
+        (DVec3::new(32.0, 80.0, 32.0), 20.0f32, -60.0f32),
+        (DVec3::new(40.0, 30.0, 10.0), 200.0, -10.0),
+        (DVec3::new(10.0, 60.0, 70.0), 150.0, -35.0),
+    ];
+    let (mut total, mut mid_hits, mut bad) = (0usize, 0usize, 0usize);
+    for (position_m, yaw_deg, pitch_deg) in cameras {
+        let camera = CameraView {
+            position_m,
+            forward: forward_of(yaw_deg, pitch_deg),
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.render(&queue, &mut encoder, &view, &camera, &settings);
+        queue.submit(Some(encoder.finish()));
+        let g = renderer.read_gbuffer(&device, &queue);
+        let dirs = pixel_dirs(&renderer, &camera, &settings, size);
+        for (i, d) in dirs.iter().enumerate() {
+            total += 1;
+            let cpu = cpu_mid_march(&world, &table, position_m.as_vec3(), *d, 150.0);
+            let gpu_depth = g.depth_m[i];
+            let gpu_mid = (g.voxel[i][3] as u32 & 0x2000) != 0;
+            let ok = match cpu {
+                // Uniform solid bricks are hit as full voxels, everything else as a mid cell.
+                Some((cell, t)) => {
+                    let depth_ok = gpu_depth >= 0.0 && (f64::from(gpu_depth) - t).abs() < 0.03;
+                    let cell_ok = !gpu_mid
+                        || (g.voxel[i][0] == cell.x * 2
+                            && g.voxel[i][1] == cell.y * 2
+                            && g.voxel[i][2] == cell.z * 2);
+                    mid_hits += usize::from(gpu_mid);
+                    depth_ok && cell_ok
+                }
+                None => !(0.0..=149.0).contains(&gpu_depth),
+            };
+            if !ok {
+                bad += 1;
+                if bad <= 10 {
+                    eprintln!(
+                        "cam {position_m:?} px {i}: cpu {cpu:?} gpu d={gpu_depth:.3} v={:?} mid={gpu_mid}",
+                        g.voxel[i]
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("{total} rays, {mid_hits} mid-cell hits, {bad} mismatches");
+    assert!(mid_hits > total / 5, "the test must exercise mid cells");
+    assert!(bad * 500 <= total, "{bad} of {total} rays differ");
 }
 
 /// Diagnostic: average traversal steps per pixel along the benchmark-like flight on the full
@@ -314,6 +455,7 @@ fn windowed_layout_with_wraparound_matches_cpu_raycast() {
     let view = target_view(&device, size);
     let settings = RenderSettings {
         lod_distance_m: 1.0e9,
+        lod_mid_distance_m: 1.0e9,
         taa: false,
         ..RenderSettings::default()
     };
@@ -495,6 +637,7 @@ fn unloaded_chunks_and_far_terrain_match_a_cpu_height_field_march() {
     let view = target_view(&device, size);
     let settings = RenderSettings {
         lod_distance_m: 1.0e9,
+        lod_mid_distance_m: 1.0e9,
         taa: false,
         ..RenderSettings::default()
     };
@@ -557,8 +700,14 @@ fn unloaded_chunks_and_far_terrain_match_a_cpu_height_field_march() {
             match cpu {
                 Some(c) if c > 0.0 => {
                     ground += 1;
-                    let tol = 0.05 + c * 0.004;
-                    if gpu_depth < 0.0 || (gpu_depth - c).abs() > tol {
+                    let tol = 0.03 + c * 0.0005;
+                    // The coarse CPU steps can skip a grazing bump the exact GPU intersection
+                    // finds: an earlier GPU hit is right if it is a genuine crossing.
+                    let genuine_earlier = gpu_depth >= 0.0
+                        && gpu_depth < c
+                        && !below((gpu_depth - 0.03).max(0.0))
+                        && below(gpu_depth + 0.03);
+                    if !genuine_earlier && (gpu_depth < 0.0 || (gpu_depth - c).abs() > tol) {
                         bad += 1;
                         if bad <= 12 {
                             eprintln!("px {i} yaw {yaw}: cpu {c:.2} gpu {gpu_depth:.2}");
@@ -586,5 +735,5 @@ fn unloaded_chunks_and_far_terrain_match_a_cpu_height_field_march() {
     }
     eprintln!("{total} rays, {ground} ground hits, {bad} bad");
     assert!(ground > total / 2, "most rays should see the ground");
-    assert!(bad * 200 <= total, "{bad} of {total} rays are wrong");
+    assert!(bad * 1000 <= total, "{bad} of {total} rays are wrong");
 }

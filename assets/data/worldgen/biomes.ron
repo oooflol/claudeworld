@@ -23,6 +23,22 @@
         min_depth_m: 0.5,
         by_slope: [(0.10, "gravel"), (0.03, "sand"), (0.0, "silt")],
     ),
+    // Patches of a different soil inside a biome. The first patch whose conditions hold replaces
+    // the biome's `surface` (conditions are inclusive ranges: slope as in the biomes; moisture =
+    // ln(discharge m3/s) - ln(max(slope, 0.01)), high in hollows and valley bottoms; noise = a
+    // patch noise in [-1, 1] that makes the patches irregular, about 1 / frequency_per_m wide).
+    soil_patches: (
+        frequency_per_m: 0.045,
+        except_biomes: ["ocean", "beach", "ice_cap", "bare_rock", "wetland"],
+        patches: [
+            // Steep ground: scree in small patches, exposed reddish clay banks elsewhere.
+            (name: "scree", conditions: (slope: (0.7, 1.3), noise: (0.45, 1.0)), surface: [("gravel", 0.3)], max_soil_slope: 1.4),
+            (name: "clay_bank", conditions: (slope: (0.45, 0.95), noise: (-1.0, -0.4)), surface: [("clay", 0.6)], max_soil_slope: 1.0),
+            // Wet hollows and valley bottoms: dark peaty loam.
+            (name: "wet_hollow", conditions: (moisture: (-3.4, 100.0), slope: (0.0, 0.9)), surface: [("peat", 0.3), ("loam", 0.9)], max_soil_slope: 1.0),
+            (name: "damp_loam", conditions: (moisture: (-4.4, -3.4), slope: (0.0, 0.7), noise: (-0.3, 1.0)), surface: [("loam", 0.8)], max_soil_slope: 0.9),
+        ],
+    ),
     biomes: [
         (
             name: "ocean",

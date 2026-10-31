@@ -123,6 +123,11 @@ pub struct RenderSettings {
     pub lod_distance_m: f32,
     /// Width of the dithered LOD transition band (metres).
     pub lod_fade_m: f32,
+    /// Distance beyond which mixed bricks are traced as 2 x 2 x 2-voxel cells (metres); the
+    /// switch is dithered over `lod_mid_fade_m`. Set above `lod_distance_m` to disable.
+    pub lod_mid_distance_m: f32,
+    /// Width of the dithered full-detail to mid-LOD transition band (metres).
+    pub lod_mid_fade_m: f32,
     /// Distance beyond which shadow rays use coarse bricks (metres).
     pub shadow_lod_distance_m: f32,
     /// Temporal anti-aliasing / upscaling (sub-pixel jitter plus history resolve).
@@ -150,8 +155,10 @@ impl Default for RenderSettings {
             fog_density_per_m: 1.0 / 700.0,
             ao_strength: 0.85,
             ambient: 0.9,
-            lod_distance_m: 96.0,
+            lod_distance_m: 72.0,
             lod_fade_m: 24.0,
+            lod_mid_distance_m: 24.0,
+            lod_mid_fade_m: 12.0,
             shadow_lod_distance_m: 48.0,
             taa: true,
             taa_history_weight: 0.9,
@@ -1016,6 +1023,12 @@ impl Renderer {
                 let o = f.level_offsets;
                 [[o[0], o[1], o[2], o[3]], [o[4], o[5], o[6], o[7]]]
             }),
+            lod_mid: [
+                settings.lod_mid_distance_m / VOXEL_SIZE_M,
+                settings.lod_mid_fade_m / VOXEL_SIZE_M,
+                0.0,
+                0.0,
+            ],
         }
     }
 
