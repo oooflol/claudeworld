@@ -703,6 +703,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cw_sim_granular"
+version = "0.1.0"
+dependencies = [
+ "cw_core",
+ "cw_data",
+ "cw_sim",
+ "cw_voxel",
+ "rayon",
+]
+
+[[package]]
 name = "cw_stream"
 version = "0.1.0"
 dependencies = [
