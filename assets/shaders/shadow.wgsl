@@ -11,6 +11,7 @@
 
 const SHADOW_BIAS_VOXELS: f32 = 0.02;
 const FAR_SHADOW_BIAS_VOXELS: f32 = 4.0;
+const DYN_SHADOW_BIAS_VOXELS: f32 = 0.05;
 const SHADOW_MAX_VOXELS: f32 = 3000.0;
 // Shadow rays stay at full detail for their first 3.2 m.
 const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
@@ -54,6 +55,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (dot(nf, sun) > 0.0) {
             let p = frame.camera_pos.xyz + d * (depth_m / VOXEL_M);
             let po = p + nf * FAR_SHADOW_BIAS_VOXELS;
+            let sh = trace(po, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
+            vis = select(1.0, 0.0, sh.hit || far_shadow_hit(po, sun));
+        }
+    } else if (gb_is_dyn(g.w)) {
+        // Dynamic box: continuous normal; terrain shadows it (boxes do not cast shadows).
+        let nf = gb_dyn_normal(g);
+        if (dot(nf, sun) > 0.0) {
+            let p = frame.camera_pos.xyz + d * (depth_m / VOXEL_M);
+            let po = p + nf * DYN_SHADOW_BIAS_VOXELS;
             let sh = trace(po, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
             vis = select(1.0, 0.0, sh.hit || far_shadow_hit(po, sun));
         }

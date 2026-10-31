@@ -14,6 +14,7 @@ const PRIMARY: &str = include_str!("../../../assets/shaders/primary.wgsl");
 const SHADOW: &str = include_str!("../../../assets/shaders/shadow.wgsl");
 const LIGHTING: &str = include_str!("../../../assets/shaders/lighting.wgsl");
 const TAA: &str = include_str!("../../../assets/shaders/taa.wgsl");
+const DYNAMIC: &str = include_str!("../../../assets/shaders/dynamic.wgsl");
 const FAR: &str = include_str!("../../../assets/shaders/far.wgsl");
 
 /// Constants every voxel shader needs, generated from the Rust layout definitions.
@@ -56,6 +57,11 @@ pub fn far() -> String {
 /// Full source of the sun-shadow pass.
 pub fn shadow() -> String {
     format!("{}{COMMON}\n{SHADOW}", header())
+}
+
+/// Full source of the dynamic box pass (vertex and fragment entry points).
+pub fn dynamic() -> String {
+    format!("{}{COMMON}\n{DYNAMIC}", header())
 }
 
 /// Full source of the temporal resolve + present pass (vertex and fragment entry points).

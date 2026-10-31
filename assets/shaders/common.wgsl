@@ -42,7 +42,8 @@ struct Frame {
     far_origin: vec4<f32>,
     // Offsets of the far max-height mip levels (levels 0..3 in [0], 4..7 in [1]).
     far_levels: array<vec4<u32>, 2>,
-    // x: mid LOD start (voxels from the camera), y: its fade width, zw: unused.
+    // x: mid LOD start (voxels from the camera), y: its fade width, z: 1 if the dynamic box pass
+    // ran this frame (box motion target valid), w: unused.
     lod_mid: vec4<f32>,
 }
 
@@ -72,6 +73,12 @@ const MID_HIT_FLAG: u32 = 0x2000u;
 // G-buffer then holds the smooth normal (bit cast floats) instead of the hit voxel.
 const FAR_FLAG: u32 = 0x4000u;
 const FAR_NORMAL_CODE: u32 = 6u;
+// Set on the material of a G-buffer pixel written by the dynamic box pass (dynamic.wgsl). The
+// G-buffer then holds: x = octahedral normal (pack2x16snorm), y = bit cast albedo jitter factor,
+// z = 0. The normal code is DYN_NORMAL_CODE_BASE + the hit face of the box (0..5), so the
+// shadow upsample only blends texels of the same face.
+const DYN_FLAG: u32 = 0x1000u;
+const DYN_NORMAL_CODE_BASE: u32 = 8u;
 
 const VOXEL_M: f32 = 0.1;
 const MAX_STEPS_PER_LEVEL: u32 = 512u;
@@ -694,6 +701,39 @@ fn gb_is_far(w: i32) -> bool {
 
 fn gb_far_normal(g: vec4<i32>) -> vec3<f32> {
     return vec3<f32>(bitcast<f32>(g.x), bitcast<f32>(g.y), bitcast<f32>(g.z));
+}
+
+fn gb_is_dyn(w: i32) -> bool {
+    return (u32(w) & DYN_FLAG) != 0u;
+}
+
+// Octahedral encoding of a unit vector into [-1, 1]^2.
+fn oct_encode(n: vec3<f32>) -> vec2<f32> {
+    let a = n / (abs(n.x) + abs(n.y) + abs(n.z));
+    var e = a.xy;
+    if (a.z < 0.0) {
+        e = (vec2<f32>(1.0) - abs(a.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), a.xy >= vec2<f32>(0.0));
+    }
+    return e;
+}
+
+fn oct_decode(e: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) {
+        let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0));
+        n = vec3<f32>((vec2<f32>(1.0) - abs(n.yx)) * s, n.z);
+    }
+    return normalize(n);
+}
+
+// Surface normal of a dynamic box pixel.
+fn gb_dyn_normal(g: vec4<i32>) -> vec3<f32> {
+    return oct_decode(unpack2x16snorm(bitcast<u32>(g.x)));
+}
+
+// Albedo jitter factor of a dynamic box pixel (per voxel-sized cell of the box).
+fn gb_dyn_jitter(g: vec4<i32>) -> f32 {
+    return bitcast<f32>(g.y);
 }
 
 
