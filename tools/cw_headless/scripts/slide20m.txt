@@ -1,0 +1,5 @@
+# Granular bench: a 20 m long, 3 m high block of loam (critical height of a vertical cut ~1.7 m) fails
+# on all faces as Culmann wedges and slides out. Run with the default 64 x 64 m scene; the pad is 60 m wide.
+# cargo run --release -p cw_headless -- --ticks 600 --subsystems granular --script tools/cw_headless/scripts/slide20m.txt --print-every 0
+0 box 20 700 20 620 710 620 granite
+1 box 200 710 270 400 740 370 loam

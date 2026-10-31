@@ -184,7 +184,7 @@ impl Structural {
                 SimEvent::VoxelsRemoved { region } | SimEvent::VoxelsAdded { region } => {
                     self.pending_regions.push(grow(*region, 1));
                 }
-                SimEvent::ClusterDetached { .. } => {}
+                SimEvent::ClusterDetached { .. } | SimEvent::PourStream { .. } => {}
             }
         }
     }

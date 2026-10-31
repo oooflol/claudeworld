@@ -5,6 +5,7 @@
 use cw_core::time::{SimTick, TICK_DT_S};
 use cw_data::MaterialRegistry;
 use cw_sim::{Sim, SimEvent};
+use cw_sim_granular::{Granular, GranularHandle};
 use cw_sim_structural::StructuralView;
 use cw_voxel::VoxelWorld;
 use std::time::Instant;
@@ -28,6 +29,7 @@ fn register_subsystems(sim: &mut Sim) -> StructuralView {
 pub struct SimHost {
     sim: Sim,
     structural: StructuralView,
+    granular: GranularHandle,
     accumulator_s: f64,
     paused: bool,
     step_requested: bool,
@@ -42,10 +44,15 @@ impl SimHost {
     /// Creates the scheduler for a world with the given seed and registers the subsystems.
     pub fn new(world_seed: u64) -> Self {
         let mut sim = Sim::new(world_seed);
+        // Granular matter first: later subsystems see its edits of the same tick.
+        let granular = Granular::new();
+        let granular_handle = granular.handle();
+        sim.add_subsystem(Box::new(granular), 1);
         let structural = register_subsystems(&mut sim);
         Self {
             sim,
             structural,
+            granular: granular_handle,
             accumulator_s: 0.0,
             paused: false,
             step_requested: false,
@@ -70,6 +77,21 @@ impl SimHost {
     /// factor between the last two ticks for drawing moving things.
     pub fn alpha(&self) -> f32 {
         (self.accumulator_s / TICK_DT_S).clamp(0.0, 1.0) as f32
+    }
+
+    /// The statistics and grain snapshots of the granular subsystem.
+    pub fn granular(&self) -> &GranularHandle {
+        &self.granular
+    }
+
+    /// Simulated time since the last tick in seconds (0 when paused), to extrapolate moving
+    /// objects between ticks.
+    pub fn since_tick_s(&self) -> f64 {
+        if self.paused {
+            0.0
+        } else {
+            self.accumulator_s.clamp(0.0, TICK_DT_S)
+        }
     }
 
     /// Queues an event (a player edit) for the subsystems.

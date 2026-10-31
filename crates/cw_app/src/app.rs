@@ -5,6 +5,7 @@ use crate::bench::{self, BENCH_FRAMES, BenchStats, FramePhases, WARMUP_FRAMES};
 use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
+use crate::sim_granular::{self, DemoFrame, GranularTool};
 use crate::sim_host::SimHost;
 use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, CollapseDemo};
 use crate::stats::FrameStats;
@@ -142,6 +143,8 @@ struct Game {
     session: Option<Session>,
     /// The simulation scheduler and its real-time controls.
     sim: SimHost,
+    /// Pour tool, grain drawing and the scripted granular scenes.
+    granular: GranularTool,
     /// `--set dyn_demo=N`: the scripted box swarm (created at the first frame, near the camera).
     dyn_demo: Option<DynDemo>,
     /// Box count of the demo (0 = off, `usize::MAX` = default count).
@@ -389,7 +392,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
         settings.view_mode = view;
     }
     for (key, value) in &opts.overrides {
-        if key == DYN_DEMO_KEY || key == COLLAPSE_DEMO_KEY {
+        if key == DYN_DEMO_KEY || key == COLLAPSE_DEMO_KEY || key == sim_granular::DEMO_KEY {
             continue;
         }
         if !apply_setting(&mut settings, key, *value) {
@@ -506,6 +509,11 @@ impl Game {
             "streaming world ready"
         );
         let brush = Brush::new(&registry);
+        let sim = SimHost::new(setup.config.seed);
+        let granular = GranularTool::new(
+            sim.granular().clone(),
+            sim_granular::demo_kind(&opts.overrides),
+        );
         Ok(Self {
             world,
             registry,
@@ -521,7 +529,8 @@ impl Game {
             frames_since_dig: None,
             scene_gen_s: setup.plan_s + setup.source_s,
             upload_s,
-            sim: SimHost::new(setup.config.seed),
+            sim,
+            granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             body_boxes: Vec::new(),
             dyn_demo: None,
@@ -584,6 +593,13 @@ impl Game {
         );
         let brush = Brush::new(&registry);
         let world_stats_initial = world.stats();
+        // The generated scene is the initial state, not an edit: only edits wake chunks.
+        let _ = world.take_edited_chunks();
+        let sim = SimHost::new(SCENE_SEED);
+        let granular = GranularTool::new(
+            sim.granular().clone(),
+            sim_granular::demo_kind(&opts.overrides),
+        );
         Ok(Self {
             world,
             registry,
@@ -599,7 +615,8 @@ impl Game {
             frames_since_dig: None,
             scene_gen_s,
             upload_s,
-            sim: SimHost::new(SCENE_SEED),
+            sim,
+            granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             body_boxes: Vec::new(),
             dyn_demo: None,
@@ -608,6 +625,36 @@ impl Game {
             dyn_boxes: Vec::new(),
             session: None,
         })
+    }
+
+    /// Pour tool: while the button is held, a stream of the selected (granular) material falls
+    /// from above the surface under the crosshair.
+    fn pour(&mut self) {
+        let material = self.brush.material();
+        let granular = self
+            .registry
+            .get(material)
+            .is_some_and(|m| m.phase == cw_data::Phase::Granular);
+        if !granular {
+            return;
+        }
+        let hit = editing::pick(
+            &self.world,
+            &self.registry,
+            self.camera.position_m,
+            self.camera.forward(),
+            self.pick_policy(),
+        );
+        if let Some(hit) = hit
+            && self.world.is_loaded(hit.previous.chunk())
+            && let Some(event) = self.granular.pour(
+                self.sim.tick_index().0,
+                GranularTool::release_point(hit.previous),
+                material,
+            )
+        {
+            self.sim.emit(event);
+        }
     }
 
     /// How picking treats chunks that are not loaded: in the streamed world they are solid
@@ -623,6 +670,9 @@ impl Game {
     /// Dig (`left`) or place (`!left`) at the crosshair. Returns the event describing the change
     /// for the simulation subsystems.
     fn edit(&mut self, left: bool) -> Option<SimEvent> {
+        if left && self.granular.pour_mode {
+            return None; // left click pours (see `Game::pour`)
+        }
         let eye = self.camera.position_m;
         let forward = self.camera.forward();
         let hit = editing::pick(
@@ -834,6 +884,9 @@ impl App {
             game.camera
                 .scroll_speed(std::mem::take(&mut self.input.wheel_notches));
             game.camera.update(move_input, dt_s);
+            if self.input.left_held && game.granular.pour_mode {
+                game.pour();
+            }
             if self.input.left_held || self.input.right_held {
                 self.input.edit_cooldown_s -= dt_s as f32;
                 if self.input.edit_cooldown_s <= 0.0 {
@@ -946,6 +999,25 @@ impl App {
                 demo.boxes(game.dyn_demo_time_s, &mut game.dyn_boxes);
             }
         }
+        let mut granular_events = Vec::new();
+        let frame = DemoFrame {
+            tick: game.sim.tick_index().0,
+            ready: game.session.as_ref().is_none_or(|s| s.idle_frames >= 5),
+            camera_m: game.camera.position_m,
+            forward: game.camera.forward(),
+        };
+        game.granular.run_demo(
+            &mut game.world,
+            &game.registry,
+            &frame,
+            terrain_top_m,
+            &mut granular_events,
+        );
+        for event in granular_events {
+            game.sim.emit(event);
+        }
+        game.granular
+            .append_boxes(game.sim.since_tick_s() as f32, &mut game.dyn_boxes);
         if let Some(demo) = game.collapse_demo.as_mut() {
             let ready = game
                 .session
@@ -1112,6 +1184,12 @@ impl App {
                     };
                     ui.label(format!("{} ({:?})", adapter.name, adapter.backend));
                     game.sim.ui(ui);
+                    game.granular.ui(
+                        ui,
+                        palette_names
+                            .get(game.brush.selected)
+                            .map_or("?", String::as_str),
+                    );
                     ui.separator();
                     let p = game.camera.position_m;
                     ui.label(format!("Camera: {:.1}, {:.1}, {:.1} m", p.x, p.y, p.z));
@@ -1615,6 +1693,11 @@ impl App {
             KeyCode::Escape => event_loop.exit(),
             KeyCode::Tab => self.set_grab(false),
             _ if !self.grabbed => {}
+            KeyCode::KeyP => {
+                if let Some(g) = self.game.as_mut() {
+                    g.granular.pour_mode = !g.granular.pour_mode;
+                }
+            }
             KeyCode::BracketLeft => {
                 if let Some(g) = self.game.as_mut() {
                     g.brush.shrink();

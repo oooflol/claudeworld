@@ -54,6 +54,23 @@ pub enum SimEvent {
         /// The affected region.
         region: VoxelBox,
     },
+    /// A stream of loose granular material is poured from a point for a number of ticks (the
+    /// player's pour tool or a script). Integer units keep the event `Eq`. Subsystems that do
+    /// not handle granular matter ignore it.
+    PourStream {
+        /// Release point, x in millimetres.
+        x_mm: i32,
+        /// Release point, y (up) in millimetres.
+        y_mm: i32,
+        /// Release point, z in millimetres.
+        z_mm: i32,
+        /// Material to pour (must be granular).
+        material: cw_core::ids::MaterialId,
+        /// Mass flow in grams per second.
+        rate_g_s: u32,
+        /// Number of ticks the stream runs, starting with the tick that receives the event.
+        duration_ticks: u16,
+    },
     /// A connected rigid cluster lost its support and was cut out of the world.
     ClusterDetached {
         /// Bounds of the cluster at the moment it was detached.

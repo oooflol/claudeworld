@@ -611,6 +611,7 @@ dependencies = [
  "cw_persist",
  "cw_render",
  "cw_sim",
+ "cw_sim_granular",
  "cw_sim_structural",
  "cw_stream",
  "cw_voxel",
@@ -666,6 +667,7 @@ dependencies = [
  "cw_core",
  "cw_data",
  "cw_sim",
+ "cw_sim_granular",
  "cw_sim_structural",
  "cw_voxel",
  "cw_worldgen",
@@ -727,6 +729,17 @@ version = "0.1.0"
 dependencies = [
  "cw_core",
  "cw_data",
+ "cw_voxel",
+ "rayon",
+]
+
+[[package]]
+name = "cw_sim_granular"
+version = "0.1.0"
+dependencies = [
+ "cw_core",
+ "cw_data",
+ "cw_sim",
  "cw_voxel",
  "rayon",
 ]

@@ -6,6 +6,7 @@ mod camera;
 mod dyn_demo;
 mod editing;
 mod png;
+mod sim_granular;
 mod sim_host;
 mod sim_structural;
 mod stats;
@@ -38,7 +39,9 @@ claudeworld [options]
                              dyn_demo=1 spawns 400 scripted tumbling boxes (dyn_demo=N: N boxes) to test
                              the dynamic object pass; collapse_demo=N digs a scripted gallery under a
                              cliff (default world, seed 1) so it collapses; with --screenshot the shot
-                             is taken N frames after the world is ready (digs happen at frame 60)
+                             is taken N frames after the world is ready (digs happen at frame 60);
+                             granular_demo=1|2|3 runs a scripted scene near the
+                             camera (sand pour | undermined loam embankment slides | sand wall slumps)
   --stream key=value         streaming override (radius, near_radius, surface_below, near_below, above,
                              box, hysteresis, in_flight, workers, insert_budget_ms); repeatable
   --screenshot-after-frames N  frames to render before --screenshot saves (default 30; with

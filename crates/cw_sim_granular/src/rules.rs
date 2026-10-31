@@ -1,0 +1,339 @@
+//! The settling rules as pure functions of a cell classifier: the discrete angle-of-repose slope
+//! test (B1) and the Culmann wedge of a failing cohesive face (B3).
+
+use crate::props::{Class, GRAVITY_M_S2, GranularProps, REACH_CELLS, culmann_critical_height_m};
+use cw_core::consts::VOXEL_SIZE_M;
+use cw_core::glam::IVec3;
+
+/// The eight horizontal neighbour directions `(dx, dz)`: four axis directions, then four
+/// diagonals. Bit `i` of a direction mask refers to entry `i`.
+pub const DIRS: [(i32, i32); 8] = [
+    (1, 0),
+    (-1, 0),
+    (0, 1),
+    (0, -1),
+    (1, 1),
+    (1, -1),
+    (-1, 1),
+    (-1, -1),
+];
+
+const UP: IVec3 = IVec3::Y;
+
+/// Furthest horizontal reach (voxels) of a Culmann face evaluation.
+pub const WEDGE_REACH_CELLS: i32 = 32;
+/// Largest drop (voxels) scanned below a crest when measuring a face.
+pub const MAX_FACE_DROP_CELLS: i32 = 300;
+
+/// Directions in which the exposed granular voxel at `p` (the cell above it must be gas) is
+/// unstable under the angle-of-repose rule, as a bit mask over [`DIRS`].
+///
+/// Direction `d` is unstable when, for some run `k` in `1..=REACH_CELLS`, the column `k` voxels
+/// away (`k sqrt 2` along a diagonal) has its surface more than `allowed[k]` voxels below the
+/// top of `p`, where `allowed[k] = ceil(k * run * tan(phi))` (see [`crate::props::SlopeRule`]).
+/// The neighbour cell beside `p` must be free (it receives the voxel, see [`slide_target`]); a
+/// run is cut short by the first column that is blocked at the height of `p`.
+pub fn unstable_dirs(class_at: &impl Fn(IVec3) -> Class, p: IVec3, g: &GranularProps) -> u8 {
+    let mut mask = 0u8;
+    for (i, &(dx, dz)) in DIRS.iter().enumerate() {
+        let n = p + IVec3::new(dx, 0, dz);
+        if class_at(n) != Class::Gas {
+            continue;
+        }
+        let diag = usize::from(i >= 4);
+        for k in 1..=REACH_CELLS as i32 {
+            let q = p + IVec3::new(dx * k, 0, dz * k);
+            if class_at(q) != Class::Gas {
+                break;
+            }
+            let allowed = g.rule.allowed[diag][k as usize];
+            if (1..=allowed).all(|j| class_at(q - UP * j) == Class::Gas) {
+                mask |= 1 << i;
+                break;
+            }
+        }
+    }
+    mask
+}
+
+/// Where the voxel at `p` goes when it slides in direction `d` (an entry of [`DIRS`]): onto the
+/// surface of the neighbouring column, which means one voxel diagonally down when that cell is
+/// free (the voxel keeps falling next tick if the column is lower still) and the cell beside it
+/// when the neighbour column is exactly one voxel lower. Requires the cell beside `p` to be free.
+pub fn slide_target(class_at: &impl Fn(IVec3) -> Class, p: IVec3, d: (i32, i32)) -> IVec3 {
+    let n = p + IVec3::new(d.0, 0, d.1);
+    if class_at(n - UP) == Class::Gas {
+        n - UP
+    } else {
+        n
+    }
+}
+
+/// One voxel released by a failing wedge.
+#[derive(Clone, Copy, Debug)]
+pub struct WedgeCell {
+    /// Its cell.
+    pub pos: IVec3,
+    /// Initial speed along the failure direction in m/s.
+    pub speed_m_s: f32,
+}
+
+/// A failing wedge cut out of one vertical slice through a crest voxel.
+#[derive(Clone, Debug)]
+pub struct Wedge {
+    /// Horizontal direction the mass moves (`(dx, dz)` of an axis direction).
+    pub dir: (i32, i32),
+    /// The voxels that detach.
+    pub cells: Vec<WedgeCell>,
+}
+
+/// The number of consecutive gas cells below the (gas) cell at `q`, `None` if the cell at `q`
+/// is not gas. If `q` is in the column beside a crest voxel `p`, the surface of that column
+/// lies `drop + 1` voxels below the top of the crest voxel.
+fn drop_at(class_at: &impl Fn(IVec3) -> Class, q: IVec3) -> Option<i32> {
+    if class_at(q) != Class::Gas {
+        return None;
+    }
+    let mut d = 0;
+    while d < MAX_FACE_DROP_CELLS && class_at(q - UP * (d + 1)) == Class::Gas {
+        d += 1;
+    }
+    Some(d)
+}
+
+/// Strength parameters of one granular voxel as seen by the face analysis.
+#[derive(Clone, Copy, Debug)]
+pub struct VoxelStrength {
+    /// Cohesion in pascals (zero for remolded soil).
+    pub cohesion_pa: f32,
+    /// Unit weight in N/m3.
+    pub unit_weight_n_m3: f32,
+    /// Friction angle proxy (angle of repose) in radians.
+    pub repose_rad: f32,
+}
+
+/// Evaluates the cut face seen from the crest voxel `p` towards the axis direction `dir`
+/// and returns the failing Culmann wedge if the face is higher than its critical height.
+///
+/// For each run `k` (voxels from the crest column to the column at the toe) the face has height
+/// `H` (crest top to toe surface, in voxels times 0.1 m) and inclination `beta = atan(H / k
+/// voxels)`, measured between column centres: a vertical wall of `n` voxels is seen as
+/// `atan(n)`, 87 degrees for 2 m, so its critical height comes out about 10 % above the exact
+/// vertical-cut value (on the safe side of stability, never below it). The soil of a layered
+/// face is replaced by the depth average of cohesion, unit weight and friction angle over the
+/// face height under the crest. If `beta > phi` and `H > H_c(beta)`
+/// ([`culmann_critical_height_m`]) the face fails. The failure plane runs through the toe at
+/// the Culmann angle `theta = (beta + phi) / 2`; the voxels of the slice above the plane and
+/// below the ground surface form the wedge. Each wedge voxel starts with the speed a block
+/// would reach after sliding the distance `L` along the plane to the toe against Coulomb
+/// friction `tan(phi)`: `v = sqrt(2 g L (sin theta - tan(phi) cos theta))` (`theta > phi`
+/// always holds, so the radicand is positive). Only granular voxels are released; rigid cells
+/// inside the wedge stay.
+pub fn find_wedge(
+    class_at: &impl Fn(IVec3) -> Class,
+    strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
+    p: IVec3,
+    dir: (i32, i32),
+) -> Option<Wedge> {
+    let step = IVec3::new(dir.0, 0, dir.1);
+    // Prefix sums of the strength parameters down the crest column.
+    let mut sums: Vec<[f64; 3]> = vec![[0.0; 3]];
+    while (sums.len() as i32) <= MAX_FACE_DROP_CELLS {
+        let depth = sums.len() as i32 - 1;
+        if class_at(p - UP * depth) != Class::Granular {
+            break;
+        }
+        let Some(s) = strength_at(p - UP * depth) else {
+            break;
+        };
+        let last = sums[sums.len() - 1];
+        sums.push([
+            last[0] + f64::from(s.cohesion_pa),
+            last[1] + f64::from(s.unit_weight_n_m3),
+            last[2] + f64::from(s.repose_rad),
+        ]);
+    }
+    let soil_depth = sums.len() as i32 - 1;
+    for k in 1..=WEDGE_REACH_CELLS {
+        let q = p + step * k;
+        let Some(drop) = drop_at(class_at, q) else {
+            break;
+        };
+        // Surface to surface: the crest voxel's top to the toe column's top, but the soil face
+        // only reaches down to the bottom of the soil under the crest (a soil mantle on a rock
+        // cliff has a face as high as the mantle is thick, not as high as the cliff).
+        let rise = (f64::from(drop) + 1.0).min(f64::from(soil_depth));
+        let height_m = rise * f64::from(VOXEL_SIZE_M);
+        let beta = (rise / f64::from(k)).atan();
+        let n = rise as usize;
+        let [c_sum, w_sum, phi_sum] = sums[n.min(sums.len() - 1)];
+        let (cohesion, gamma, phi) = (c_sum / n as f64, w_sum / n as f64, phi_sum / n as f64);
+        if beta <= phi {
+            continue;
+        }
+        let h_c = culmann_critical_height_m(cohesion, gamma, phi, beta);
+        if height_m <= h_c {
+            continue;
+        }
+        let theta = (beta + phi) / 2.0;
+        let tan_theta = theta.tan();
+        let toe_y = p.y + 1 - rise as i32;
+        let w_max = (rise / tan_theta).ceil() as i32 + 1;
+        let mut cells = Vec::new();
+        for w in 1..=w_max {
+            let col = p + step * (k - w);
+            let plane_y = f64::from(toe_y) + f64::from(w) * tan_theta;
+            let y0 = (plane_y - 0.5).ceil() as i32;
+            let run_m = f64::from(w) * f64::from(VOXEL_SIZE_M);
+            let along_m = run_m / theta.cos();
+            let accel = theta.sin() - phi.tan() * theta.cos();
+            let speed = (2.0 * GRAVITY_M_S2 * along_m * accel.max(0.0)).sqrt() as f32;
+            let mut y = y0;
+            while y <= p.y + MAX_FACE_DROP_CELLS
+                && class_at(IVec3::new(col.x, y, col.z)) == Class::Granular
+            {
+                cells.push(WedgeCell {
+                    pos: IVec3::new(col.x, y, col.z),
+                    speed_m_s: speed,
+                });
+                y += 1;
+            }
+        }
+        if cells.is_empty() {
+            return None;
+        }
+        return Some(Wedge { dir, cells });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::props::SlopeRule;
+    use std::collections::HashSet;
+
+    fn props(phi_deg: f32, cohesion_pa: f32, density: f32) -> GranularProps {
+        let repose_rad = phi_deg.to_radians();
+        let friction = repose_rad.tan();
+        GranularProps {
+            repose_rad,
+            friction,
+            cohesion_pa,
+            density_kg_m3: density,
+            rule: SlopeRule::new(friction),
+        }
+    }
+
+    fn strength(
+        phi_deg: f32,
+        cohesion_pa: f32,
+        density: f32,
+    ) -> impl Fn(IVec3) -> Option<VoxelStrength> {
+        move |_| {
+            Some(VoxelStrength {
+                cohesion_pa,
+                unit_weight_n_m3: density * 9.81,
+                repose_rad: phi_deg.to_radians(),
+            })
+        }
+    }
+
+    /// Solid ground for y < 0 plus the given extra solid-ish cells.
+    fn world(granular: HashSet<IVec3>) -> impl Fn(IVec3) -> Class {
+        move |p| {
+            if p.y < 0 {
+                Class::Solid
+            } else if granular.contains(&p) {
+                Class::Granular
+            } else {
+                Class::Gas
+            }
+        }
+    }
+
+    #[test]
+    fn flat_ground_and_low_steps_are_stable_tall_towers_are_not() {
+        let g = props(34.0, 0.0, 1600.0);
+        let tower = |h: i32| -> HashSet<IVec3> { (0..h).map(|y| IVec3::new(0, y, 0)).collect() };
+        let w = world(tower(1));
+        assert_eq!(
+            unstable_dirs(&w, IVec3::new(0, 0, 0), &g),
+            0,
+            "a lone grain rests"
+        );
+        for h in 2..=4 {
+            let w = world(tower(h));
+            assert_ne!(
+                unstable_dirs(&w, IVec3::new(0, h - 1, 0), &g),
+                0,
+                "tower {h}"
+            );
+        }
+        // A staircase close to 34 degrees (heights 3, 2, 2, 1, 1, 0) is stable, a 45 degree one
+        // (4, 3, 2, 1, 0) is not.
+        let stairs = |heights: &[i32]| -> HashSet<IVec3> {
+            heights
+                .iter()
+                .enumerate()
+                .flat_map(|(x, &h)| (0..h).map(move |y| IVec3::new(x as i32, y, 0)))
+                .collect()
+        };
+        let w = world(stairs(&[3, 2, 2, 1, 1, 0]));
+        assert_eq!(
+            unstable_dirs(&w, IVec3::new(0, 2, 0), &g) & 1,
+            0,
+            "34 degrees holds"
+        );
+        let w = world(stairs(&[4, 3, 2, 1, 0]));
+        assert_eq!(
+            unstable_dirs(&w, IVec3::new(0, 3, 0), &g) & 1,
+            1,
+            "45 degrees slides"
+        );
+    }
+
+    #[test]
+    fn a_vertical_wall_of_cohesionless_material_is_unstable_along_its_normal_only() {
+        let g = props(34.0, 0.0, 1600.0);
+        let mut cells = HashSet::new();
+        for x in -20..=0 {
+            for z in -20..=20 {
+                for y in 0..10 {
+                    cells.insert(IVec3::new(x, y, z));
+                }
+            }
+        }
+        let w = world(cells);
+        let m = unstable_dirs(&w, IVec3::new(0, 9, 0), &g);
+        assert_ne!(m & 1, 0, "+x is the open side");
+        assert_eq!(m & 0b10, 0, "-x is the solid mass");
+    }
+
+    #[test]
+    fn a_cut_above_the_critical_height_forms_a_wedge_a_lower_one_does_not() {
+        // Loam-like: c = 3 kPa, rho = 1400, phi = 36 deg -> vertical H_c about 1.7 m.
+        let st = strength(36.0, 3000.0, 1400.0);
+        let block = |height: i32| -> HashSet<IVec3> {
+            let mut cells = HashSet::new();
+            for x in -40..=0 {
+                for y in 0..height {
+                    cells.insert(IVec3::new(x, y, 0));
+                }
+            }
+            cells
+        };
+        let low = world(block(14));
+        assert!(find_wedge(&low, &st, IVec3::new(0, 13, 0), (1, 0)).is_none());
+        let high = world(block(25));
+        let wedge = find_wedge(&high, &st, IVec3::new(0, 24, 0), (1, 0));
+        let wedge = wedge.expect("a 2.5 m cut fails");
+        assert!(wedge.cells.len() > 50);
+        assert!(
+            wedge
+                .cells
+                .iter()
+                .all(|c| c.speed_m_s >= 0.0 && c.pos.x <= 0)
+        );
+    }
+}

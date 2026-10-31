@@ -1,0 +1,18 @@
+[package]
+name = "cw_sim_granular"
+description = "Granular matter: settling at the angle of repose, falling grains, cohesive slope failure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_sim.workspace = true
+cw_voxel.workspace = true
+rayon.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,4 @@
+# Granular bench: a 5 m3 sand pour (5000 voxels at 1600 kg/s for 5 s) from 2 m above an airborne granite pad.
+# cargo run --release -p cw_headless -- --ticks 600 --subsystems granular --script tools/cw_headless/scripts/pour5m3.txt --print-every 0
+0 box 20 700 20 620 710 620 granite
+1 pour 32.0 73.0 32.0 1600 100 sand
