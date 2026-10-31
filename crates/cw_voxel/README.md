@@ -38,3 +38,7 @@ Sparse voxel storage: the hottest data structure in the project. Depends only on
 ## M2.5
 
 - `ChunkSource::generate_column_chunks(cx, cz, ys, sink)`: default loops over `generate_chunk`; sources override it to share per-column work.
+
+## M3 task A
+
+- `VoxelWorld::take_edited_chunks()`: a third tracker (besides dirty and modified): chunks changed by an edit API since the last call, sorted. It is the wake signal of `cw_sim` and is independent of the renderer and save trackers.
