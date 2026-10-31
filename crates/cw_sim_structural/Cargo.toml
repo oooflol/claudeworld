@@ -1,0 +1,20 @@
+[package]
+name = "cw_sim_structural"
+description = "Structural integrity: connectivity, cantilever load model and rigid-body debris subsystem"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_physics.workspace = true
+cw_sim.workspace = true
+cw_voxel.workspace = true
+rustc-hash.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

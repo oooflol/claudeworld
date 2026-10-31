@@ -34,3 +34,7 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 
 - `sim_host.rs` owns the `cw_sim::Sim` (seeded with the world seed) and the real-time controls: the fixed-timestep accumulator, **pause / step / 1x 4x 16x** (fast-forward runs more ticks per frame, bounded by 5 ticks per speed unit and a 40 ms wall budget per frame) and the "Sim" section of the debug window (tick time, framework overhead, active chunks, events, per-subsystem times). Subsystems are registered in `register_subsystems` there. Player edits (and `--debug-dig`) emit `SimEvent::VoxelsRemoved` / `VoxelsAdded` for the subsystems.
 - `--set dyn_demo=1` (or `dyn_demo=N` for N boxes) spawns 400 scripted tumbling boxes (`dyn_demo.rs`, analytic paths and velocities, no physics) 12 m ahead of the camera. Scripted runs (smoke, bench, screenshot) advance the demo in fixed 1/60 s steps. The simulation subsystems append their own `DynamicBox`es to the same per-frame list (`Game::dyn_boxes`).
+
+## M3 task C
+
+- `sim_structural.rs`: registers `cw_sim_structural`, converts debris boxes to `DynamicBox`es (interpolated by `SimHost::alpha`), debug overlay section and the scripted `--set collapse_demo=N` (digs a gallery and slots under the slope ahead of the camera 60 frames after the world is ready; `--screenshot` is taken N frames after readiness). Scripted runs now step the simulation in fixed 1/60 s frames.

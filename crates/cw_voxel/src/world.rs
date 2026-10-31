@@ -193,6 +193,12 @@ impl VoxelWorld {
         self.edits_need_loaded = on;
     }
 
+    /// Whether edits need a loaded chunk, i.e. this is a streamed world where an unloaded chunk
+    /// means "not generated here" rather than air.
+    pub fn edits_need_loaded(&self) -> bool {
+        self.edits_need_loaded
+    }
+
     /// The storage of the chunk at `pos`, `None` if it is not loaded.
     pub fn slot(&self, pos: ChunkPos) -> Option<&ChunkSlot> {
         self.chunks.get(&pos)

@@ -5,6 +5,7 @@
 use cw_core::time::{SimTick, TICK_DT_S};
 use cw_data::MaterialRegistry;
 use cw_sim::{Sim, SimEvent};
+use cw_sim_structural::StructuralView;
 use cw_voxel::VoxelWorld;
 use std::time::Instant;
 
@@ -19,11 +20,14 @@ const SIM_FRAME_BUDGET_MS: f64 = 40.0;
 
 /// Registers the subsystems of the game, in execution order. M3 tasks B and C add theirs here
 /// with `sim.add_subsystem(Box::new(...), rate_divisor)`.
-fn register_subsystems(_sim: &mut Sim) {}
+fn register_subsystems(sim: &mut Sim) -> StructuralView {
+    crate::sim_structural::register(sim)
+}
 
 /// The simulation scheduler plus the real-time controls around it.
 pub struct SimHost {
     sim: Sim,
+    structural: StructuralView,
     accumulator_s: f64,
     paused: bool,
     step_requested: bool,
@@ -38,9 +42,10 @@ impl SimHost {
     /// Creates the scheduler for a world with the given seed and registers the subsystems.
     pub fn new(world_seed: u64) -> Self {
         let mut sim = Sim::new(world_seed);
-        register_subsystems(&mut sim);
+        let structural = register_subsystems(&mut sim);
         Self {
             sim,
+            structural,
             accumulator_s: 0.0,
             paused: false,
             step_requested: false,
@@ -54,6 +59,17 @@ impl SimHost {
     /// The next tick to run (number of ticks executed so far).
     pub fn tick_index(&self) -> SimTick {
         self.sim.tick_index()
+    }
+
+    /// The structural subsystem's published state (debris to draw, counters).
+    pub fn structural(&self) -> &StructuralView {
+        &self.structural
+    }
+
+    /// How far the fixed-step accumulator is into the next tick, in `0..1`: the interpolation
+    /// factor between the last two ticks for drawing moving things.
+    pub fn alpha(&self) -> f32 {
+        (self.accumulator_s / TICK_DT_S).clamp(0.0, 1.0) as f32
     }
 
     /// Queues an event (a player edit) for the subsystems.
@@ -132,6 +148,7 @@ impl SimHost {
             "active chunks {}   events in/out {}/{}",
             s.active_chunks, s.events_in, s.events_out
         ));
+        crate::sim_structural::ui(&self.structural, ui);
         for sub in &s.subsystems {
             ui.label(format!(
                 "  {}: {:.3} ms (avg {:.3}, max {:.2})",

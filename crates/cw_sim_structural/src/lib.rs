@@ -1,0 +1,620 @@
+//! Structural integrity and rigid-body debris (PLAN section 5, subsystems 2 and 10).
+//!
+//! [`Structural`] is a [`cw_sim::Subsystem`]. It reacts to `VoxelsRemoved` / `VoxelsAdded`
+//! events (player edits, other subsystems), and for the rigid voxels around the edit:
+//!
+//! 1. **Connectivity**: rigid voxels (material phase `Solid`) are connected through faces. A
+//!    cluster that cannot reach ground is detached. Ground is the world's bottom and side
+//!    faces, granular matter directly below, chunks that are not loaded (streamed worlds), or
+//!    any cluster larger than [`StructuralConfig::max_cluster_voxels`] (a "large anchored
+//!    region": big masses are assumed to be bedrock, which also bounds the cost of an edit).
+//! 2. **Load model**: rigid overhangs whose span exceeds the cantilever limit
+//!    `L_max = sqrt(sigma_t h / (3 rho g))` are cut at their roots and detached (see
+//!    [`cantilever_l_max_m`] and the `load` module for the derivation and the heuristic).
+//!
+//! A detached cluster is removed from the world and becomes a rigid body in
+//! [`cw_physics::PhysicsWorld`], which falls and tumbles against greedy-merged terrain
+//! colliders. When the body sleeps its voxels are written back into the world at their rotated,
+//! rounded positions (nearest free cell on conflict): the voxel count per material is exactly
+//! conserved (tracked in a ledger and checked by [`cw_sim::Subsystem::invariants`]).
+//!
+//! Hard impacts (energy above the crushing energy of one voxel of the terrain at the contact)
+//! wake the surrounding chunks so that the granular subsystem can react.
+//!
+//! No material is ever matched by name: classes, strengths and densities come from the
+//! registry.
+
+mod connectivity;
+mod load;
+mod terrain;
+mod view;
+
+pub use load::cantilever_l_max_m;
+pub use view::{BodyBox, StructuralStats, StructuralView};
+
+use crate::connectivity::find_detached;
+use crate::load::{LoadLimits, find_failing_overhangs};
+use crate::terrain::{Class, NEIGHBOURS, Props, Terrain};
+use crate::view::{BodySnapshot, Snapshot};
+use cw_core::consts::VOXEL_SIZE_M;
+use cw_core::coords::{ChunkPos, VoxelPos};
+use cw_core::glam::{IVec3, Vec3};
+use cw_physics::{GRAVITY_M_S2, Impact, MAX_BODY_VOXELS, PhysicsWorld};
+use cw_sim::{InvariantReport, SimContext, SimEvent, Subsystem, VoxelBox};
+use cw_voxel::{Voxel, VoxelWorld};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Depth in metres whose overburden stress is taken as the yield pressure of a loose granular
+/// surface when judging how hard an impact is (a 1 m column of soil weighs `rho g * 1 m`,
+/// 10 to 20 kPa: the order of the bearing pressure of loose sand and fill).
+pub const GRANULAR_REFERENCE_DEPTH_M: f32 = 1.0;
+
+/// Volume of one voxel in m^3.
+const VOXEL_VOLUME_M3: f32 = VOXEL_SIZE_M * VOXEL_SIZE_M * VOXEL_SIZE_M;
+
+/// Limits and budgets of [`Structural`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StructuralConfig {
+    /// Connectivity: clusters with more voxels than this count as anchored. Also the largest
+    /// body that connectivity can produce (200 m^3 of rock by default).
+    pub max_cluster_voxels: usize,
+    /// Load model: overhangs with more columns than this are assumed stable.
+    pub max_overhang_runs: usize,
+    /// Voxel reads allowed per tick for collecting seeds around edits (a single large edit is
+    /// always processed in one tick).
+    pub scan_budget_per_tick: usize,
+    /// Voxels the connectivity search may visit per tick before it defers the remaining seeds
+    /// to the next tick.
+    pub visit_budget_per_tick: usize,
+    /// Terrain colliders (chunks with solids) that may be built per tick. Bodies whose
+    /// surroundings are still waiting for a collider are held until it exists.
+    pub terrain_builds_per_tick: usize,
+    /// A body older than this and nearly at rest is re-voxelised even if rapier keeps it awake.
+    pub max_body_age_s: f32,
+    /// Margin in metres around a body for which terrain colliders are kept.
+    pub terrain_margin_m: f32,
+}
+
+impl Default for StructuralConfig {
+    fn default() -> Self {
+        Self {
+            max_cluster_voxels: 150_000,
+            max_overhang_runs: 30_000,
+            scan_budget_per_tick: 2_000_000,
+            visit_budget_per_tick: 25_000,
+            terrain_builds_per_tick: 6,
+            max_body_age_s: 30.0,
+            terrain_margin_m: 0.6,
+        }
+    }
+}
+
+/// The structural subsystem. Register it with [`cw_sim::Sim::add_subsystem`] and keep the
+/// [`StructuralView`] returned by [`Structural::new`] to draw the bodies.
+pub struct Structural {
+    cfg: StructuralConfig,
+    props: Option<Arc<Props>>,
+    physics: PhysicsWorld,
+    /// Edited regions (already grown by one voxel) waiting to be analysed.
+    pending_regions: Vec<VoxelBox>,
+    /// Seeds left over by the per-tick budget.
+    pending_seeds: Vec<VoxelPos>,
+    /// Events emitted by this subsystem last tick, to ignore when they come back.
+    own_events: Vec<SimEvent>,
+    /// Voxels detached minus voxels re-voxelised, per material id.
+    ledger: BTreeMap<u16, i64>,
+    stats: StructuralStats,
+    view: StructuralView,
+    ticks: u64,
+    cumulative_tick_ms: f64,
+    cumulative_physics_ms: f64,
+    cumulative_detect_ms: f64,
+}
+
+fn grow(r: VoxelBox, by: i32) -> VoxelBox {
+    VoxelBox::new(
+        VoxelPos(r.min.0 - IVec3::splat(by)),
+        VoxelPos(r.max.0 + IVec3::splat(by)),
+    )
+}
+
+fn clip(r: VoxelBox, world: &VoxelWorld) -> Option<VoxelBox> {
+    let b = world.bounds();
+    let min = r.min.0.max(b.min.0);
+    let max = r.max.0.min(b.max.0);
+    min.cmplt(max)
+        .all()
+        .then(|| VoxelBox::new(VoxelPos(min), VoxelPos(max)))
+}
+
+fn volume(r: &VoxelBox) -> usize {
+    let d = r.max.0 - r.min.0;
+    (d.x.max(0) as usize) * (d.y.max(0) as usize) * (d.z.max(0) as usize)
+}
+
+fn bounds_of(cells: &[VoxelPos]) -> VoxelBox {
+    let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
+    for c in cells {
+        lo = lo.min(c.0);
+        hi = hi.max(c.0 + IVec3::ONE);
+    }
+    VoxelBox::new(VoxelPos(lo), VoxelPos(hi))
+}
+
+impl Structural {
+    /// Creates the subsystem with default limits and the view onto its state.
+    pub fn new() -> (Self, StructuralView) {
+        Self::with_config(StructuralConfig::default())
+    }
+
+    /// Creates the subsystem with explicit limits.
+    pub fn with_config(cfg: StructuralConfig) -> (Self, StructuralView) {
+        let view = StructuralView::default();
+        (
+            Self {
+                cfg,
+                props: None,
+                physics: PhysicsWorld::new(),
+                pending_regions: Vec::new(),
+                pending_seeds: Vec::new(),
+                own_events: Vec::new(),
+                ledger: BTreeMap::new(),
+                stats: StructuralStats::default(),
+                view: view.clone(),
+                ticks: 0,
+                cumulative_tick_ms: 0.0,
+                cumulative_physics_ms: 0.0,
+                cumulative_detect_ms: 0.0,
+            },
+            view,
+        )
+    }
+
+    /// Queues the edit events (ignoring the ones this subsystem emitted itself).
+    fn ingest(&mut self, events: &[SimEvent]) {
+        let mut own = std::mem::take(&mut self.own_events);
+        for ev in events {
+            if let Some(i) = own.iter().position(|e| e == ev) {
+                own.remove(i);
+                continue;
+            }
+            match ev {
+                SimEvent::VoxelsRemoved { region } | SimEvent::VoxelsAdded { region } => {
+                    self.pending_regions.push(grow(*region, 1));
+                }
+                SimEvent::ClusterDetached { .. } => {}
+            }
+        }
+    }
+
+    /// Connectivity and load analysis around the queued edits; spawns bodies.
+    fn detect(&mut self, ctx: &mut SimContext<'_>, props: &Arc<Props>) {
+        let mut budget = self.cfg.scan_budget_per_tick;
+        let mut taken: Vec<VoxelBox> = Vec::new();
+        while let Some(&r) = self.pending_regions.first() {
+            let Some(r) = clip(r, ctx.world) else {
+                self.pending_regions.remove(0);
+                continue;
+            };
+            let v = volume(&r);
+            if !taken.is_empty() && v > budget {
+                break;
+            }
+            budget = budget.saturating_sub(v);
+            taken.push(r);
+            self.pending_regions.remove(0);
+        }
+        if taken.is_empty() && self.pending_seeds.is_empty() {
+            return;
+        }
+
+        let (clusters, overhangs, capped) = {
+            let t = Terrain::new(ctx.world, props);
+            // Seeds: rigid voxels with at least one non-rigid face neighbour in the edited
+            // regions (the surface of every cut).
+            let mut seeds = std::mem::take(&mut self.pending_seeds);
+            for r in &taken {
+                for z in r.min.0.z..r.max.0.z {
+                    for y in r.min.0.y..r.max.0.y {
+                        for x in r.min.0.x..r.max.0.x {
+                            let p = IVec3::new(x, y, z);
+                            if t.is_rigid(p) && NEIGHBOURS.iter().any(|d| !t.is_rigid(p + *d)) {
+                                seeds.push(VoxelPos(p));
+                            }
+                        }
+                    }
+                }
+            }
+            seeds.sort_unstable();
+            seeds.dedup();
+            let det = find_detached(
+                &t,
+                &seeds,
+                self.cfg.max_cluster_voxels,
+                self.cfg.visit_budget_per_tick,
+            );
+            self.pending_seeds = seeds[det.seeds_consumed..].to_vec();
+            let load = find_failing_overhangs(
+                &t,
+                &taken,
+                LoadLimits {
+                    max_runs: self.cfg.max_overhang_runs,
+                    max_voxels: MAX_BODY_VOXELS,
+                },
+            );
+            (
+                det.clusters,
+                load.failing,
+                u64::from(det.capped) + u64::from(load.skipped),
+            )
+        };
+        self.stats.capped += capped;
+        if capped > 0 {
+            tracing::info!(capped, "structural analysis skipped (size cap)");
+        }
+        for c in clusters {
+            if self.spawn(ctx, props, &c) {
+                self.stats.disconnected_clusters += 1;
+            }
+        }
+        for o in overhangs {
+            if self.spawn(ctx, props, &o.voxels) {
+                self.stats.overload_clusters += 1;
+                self.stats.last_overload_span_m = o.span_m;
+                self.stats.last_overload_thickness_m = o.thickness_m;
+                self.stats.last_overload_limit_m = o.l_max_m;
+            }
+        }
+    }
+
+    /// Cuts `cells` out of the world and turns them into a body. Returns whether it happened.
+    fn spawn(&mut self, ctx: &mut SimContext<'_>, props: &Props, cells: &[VoxelPos]) -> bool {
+        if cells.is_empty() || cells.len() > MAX_BODY_VOXELS {
+            self.stats.capped += 1;
+            return false;
+        }
+        let mut voxels: Vec<(VoxelPos, Voxel)> = Vec::with_capacity(cells.len());
+        for p in cells {
+            let v = ctx.world.get(*p);
+            if props.class(v) != Class::Rigid {
+                // Already taken by another cluster of this tick.
+                return false;
+            }
+            voxels.push((*p, v));
+        }
+        let Ok(id) = self
+            .physics
+            .add_body(&voxels, Vec3::ZERO, Vec3::ZERO, ctx.registry)
+        else {
+            self.stats.capped += 1;
+            return false;
+        };
+        for (i, (p, _)) in voxels.iter().enumerate() {
+            if !ctx.world.set(*p, Voxel::AIR) {
+                // Blocked (cannot happen for loaded rigid voxels): undo and drop the body.
+                for (q, v) in &voxels[..i] {
+                    ctx.world.set(*q, *v);
+                }
+                self.physics.remove_body(id);
+                return false;
+            }
+        }
+        for (_, v) in &voxels {
+            *self.ledger.entry(v.material().0).or_insert(0) += 1;
+        }
+        self.stats.detached_voxels_total += voxels.len() as u64;
+        let region = bounds_of(cells);
+        tracing::info!(
+            voxels = voxels.len(),
+            min = ?region.min.0,
+            max = ?region.max.0,
+            "structure: cluster detached"
+        );
+        let removed = SimEvent::VoxelsRemoved { region };
+        let detached = SimEvent::ClusterDetached {
+            region,
+            voxel_count: voxels.len() as u32,
+        };
+        ctx.emit(removed);
+        ctx.emit(detached);
+        self.own_events.push(removed);
+        self.own_events.push(detached);
+        true
+    }
+
+    /// Steps the bodies, handles impacts and re-voxelises the ones that came to rest.
+    fn simulate_bodies(&mut self, ctx: &mut SimContext<'_>, props: &Arc<Props>) {
+        if self.physics.body_count() == 0 {
+            // Let the unused terrain colliders expire.
+            self.physics
+                .sync_terrain(ctx.world, &|_| false, &[], ctx.tick.0, 0);
+            return;
+        }
+        let streamed = ctx.world.edits_need_loaded();
+        let b = ctx.world.bounds();
+        self.physics.set_world_bounds(
+            b.min.0.as_dvec3() * f64::from(VOXEL_SIZE_M),
+            b.max.0.as_dvec3() * f64::from(VOXEL_SIZE_M),
+        );
+        let ids = self.physics.body_ids();
+        let footprints: Vec<Vec<ChunkPos>> = ids
+            .iter()
+            .map(|&id| {
+                self.physics
+                    .footprint_chunks(id, 0.15, self.cfg.terrain_margin_m)
+            })
+            .collect();
+        let wanted: Vec<ChunkPos> = footprints
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let is_solid = |v: Voxel| matches!(props.class(v), Class::Rigid | Class::Granular);
+        let deferred = self.physics.sync_terrain(
+            ctx.world,
+            &is_solid,
+            &wanted,
+            ctx.tick.0,
+            self.cfg.terrain_builds_per_tick,
+        );
+        for (&id, fp) in ids.iter().zip(&footprints) {
+            let loaded = !streamed || fp.iter().all(|c| ctx.world.is_loaded(*c));
+            let ready = deferred.iter().all(|c| fp.binary_search(c).is_err());
+            self.physics.set_body_enabled(id, loaded && ready);
+        }
+        self.physics.step(ctx.dt_s);
+        self.stats.physics_step_ms = self.physics.stats().last_step_ms;
+        self.cumulative_physics_ms += self.stats.physics_step_ms;
+
+        for imp in self.physics.take_impacts() {
+            self.handle_impact(ctx, props, imp);
+        }
+        for st in self.physics.states() {
+            let still = st.linvel_m_s.length() < 1.0 && st.angvel_rad_s.length() < 1.0;
+            let forced = st.age_s > self.cfg.max_body_age_s && still;
+            if st.enabled && (st.sleeping || forced) {
+                self.revoxelise(ctx, props, st.id);
+            }
+        }
+    }
+
+    /// Wakes the chunks around a hard impact. The impact is hard when the energy lost exceeds
+    /// the energy needed to crush one voxel of the terrain it hit: `sigma * V_voxel`, with
+    /// `sigma` the compressive strength of a rigid voxel or, for granular matter,
+    /// `rho g * GRANULAR_REFERENCE_DEPTH_M`. The disturbed radius is that of the crushed volume
+    /// `E / sigma` taken as a sphere.
+    fn handle_impact(&mut self, ctx: &mut SimContext<'_>, props: &Props, imp: Impact) {
+        let centre = VoxelPos::from_world_m(imp.point_m.as_vec3());
+        let mut best: Option<(i32, f32)> = None;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let p = VoxelPos(centre.0 + IVec3::new(dx, dy, dz));
+                    let v = ctx.world.get(p);
+                    let sigma = match props.class(v) {
+                        Class::Rigid => props.compressive_pa(v),
+                        Class::Granular => {
+                            props.density_kg_m3(v) * GRAVITY_M_S2 * GRANULAR_REFERENCE_DEPTH_M
+                        }
+                        Class::Empty => continue,
+                    };
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if sigma > 0.0 && best.is_none_or(|(b, _)| d2 < b) {
+                        best = Some((d2, sigma));
+                    }
+                }
+            }
+        }
+        let Some((_, sigma)) = best else {
+            return;
+        };
+        if imp.energy_j < sigma * VOXEL_VOLUME_M3 {
+            return;
+        }
+        self.stats.hard_impacts += 1;
+        let crushed_m3 = imp.energy_j / sigma;
+        let r_m = (3.0 * crushed_m3 / (4.0 * std::f32::consts::PI))
+            .cbrt()
+            .clamp(0.2, 4.0);
+        let r_vox = (r_m / VOXEL_SIZE_M).ceil() as i32;
+        let lo = VoxelPos(centre.0 - IVec3::splat(r_vox)).chunk();
+        let hi = VoxelPos(centre.0 + IVec3::splat(r_vox)).chunk();
+        for z in lo.0.z..=hi.0.z {
+            for y in lo.0.y..=hi.0.y {
+                for x in lo.0.x..=hi.0.x {
+                    ctx.wake(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+    }
+
+    /// Writes a body back into the world if every voxel finds a free cell.
+    fn revoxelise(&mut self, ctx: &mut SimContext<'_>, props: &Props, id: cw_physics::BodyId) {
+        let bounds = ctx.world.bounds();
+        let streamed = ctx.world.edits_need_loaded();
+        let plan = {
+            let world: &VoxelWorld = ctx.world;
+            let mut free = |c: VoxelPos| {
+                bounds.contains(c)
+                    && (!streamed || world.is_loaded(c.chunk()))
+                    && props.class(world.get(c)) == Class::Empty
+            };
+            self.physics.plan_revoxelise(id, &mut free)
+        };
+        let Some(plan) = plan else {
+            self.stats.revoxelise_blocked += 1;
+            return;
+        };
+        let mut previous: Vec<Voxel> = Vec::with_capacity(plan.cells.len());
+        for (i, (c, v)) in plan.cells.iter().enumerate() {
+            previous.push(ctx.world.get(*c));
+            if !ctx.world.set(*c, *v) {
+                for ((q, _), old) in plan.cells[..i].iter().zip(&previous) {
+                    ctx.world.set(*q, *old);
+                }
+                return;
+            }
+        }
+        for (_, v) in &plan.cells {
+            *self.ledger.entry(v.material().0).or_insert(0) -= 1;
+        }
+        self.stats.revoxelised_voxels_total += plan.cells.len() as u64;
+        tracing::info!(
+            voxels = plan.cells.len(),
+            displaced = plan.displaced,
+            "structure: body re-voxelised"
+        );
+        self.physics.remove_body(id);
+        let cells: Vec<VoxelPos> = plan.cells.iter().map(|(c, _)| *c).collect();
+        let added = SimEvent::VoxelsAdded {
+            region: bounds_of(&cells),
+        };
+        ctx.emit(added);
+        self.own_events.push(added);
+    }
+
+    fn publish(&mut self) {
+        let ps = self.physics.stats();
+        self.stats.bodies = ps.bodies;
+        self.stats.sleeping = ps.sleeping;
+        self.stats.collider_chunks = ps.terrain_chunks;
+        self.stats.collider_boxes = ps.terrain_boxes;
+        self.stats.in_flight_voxels = self
+            .stats
+            .detached_voxels_total
+            .saturating_sub(self.stats.revoxelised_voxels_total);
+        self.stats.pending_seeds = self.pending_seeds.len();
+        let bodies: Vec<BodySnapshot> = self
+            .physics
+            .states()
+            .into_iter()
+            .filter_map(|s| {
+                Some(BodySnapshot {
+                    id: s.id,
+                    pose: s.pose,
+                    prev_pose: s.prev_pose,
+                    linvel: s.linvel_m_s,
+                    angvel: s.angvel_rad_s,
+                    boxes: self.physics.local_boxes(s.id)?,
+                })
+            })
+            .collect();
+        if let Ok(mut snap) = self.view.shared.lock() {
+            *snap = Snapshot {
+                bodies,
+                stats: self.stats,
+            };
+        }
+    }
+}
+
+impl Subsystem for Structural {
+    fn name(&self) -> &str {
+        "structural"
+    }
+
+    fn tick(&mut self, ctx: &mut SimContext<'_>) {
+        let t0 = Instant::now();
+        let props = Arc::clone(
+            self.props
+                .get_or_insert_with(|| Arc::new(Props::new(ctx.registry))),
+        );
+        self.ingest(ctx.events());
+        let t1 = Instant::now();
+        self.detect(ctx, &props);
+        self.stats.detect_ms = t1.elapsed().as_secs_f64() * 1e3;
+        self.cumulative_detect_ms += self.stats.detect_ms;
+        self.simulate_bodies(ctx, &props);
+        // This subsystem is driven by events and keeps its own state: it never needs a chunk
+        // to stay awake.
+        let chunks: Vec<ChunkPos> = ctx.active_chunks().to_vec();
+        for c in chunks {
+            ctx.settle(c);
+        }
+        self.stats.tick_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.cumulative_tick_ms += self.stats.tick_ms;
+        self.ticks += 1;
+        self.publish();
+    }
+
+    fn invariants(&self, _world: &VoxelWorld) -> InvariantReport {
+        let mut report = InvariantReport::ok();
+        let mut in_bodies: BTreeMap<u16, i64> = BTreeMap::new();
+        for id in self.physics.body_ids() {
+            if let Some(vs) = self.physics.body_voxels(id) {
+                for v in vs {
+                    *in_bodies.entry(v.voxel.material().0).or_insert(0) += 1;
+                }
+            }
+        }
+        let keys: BTreeSet<u16> = in_bodies
+            .keys()
+            .chain(self.ledger.keys())
+            .copied()
+            .collect();
+        for k in keys {
+            let a = in_bodies.get(&k).copied().unwrap_or(0);
+            let b = self.ledger.get(&k).copied().unwrap_or(0);
+            if a != b {
+                report.violations.push(format!(
+                    "material {k}: {a} voxels in bodies but {b} detached and not yet re-voxelised"
+                ));
+            }
+        }
+        report
+    }
+
+    fn state_hash(&self) -> u64 {
+        let mut h = self.physics.state_hash();
+        for x in [
+            self.stats.detached_voxels_total,
+            self.stats.revoxelised_voxels_total,
+            self.stats.disconnected_clusters,
+            self.stats.overload_clusters,
+            self.stats.hard_impacts,
+            self.pending_seeds.len() as u64,
+            self.pending_regions.len() as u64,
+        ] {
+            h = (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        h
+    }
+
+    fn summary(&self) -> Option<String> {
+        let s = &self.stats;
+        let share = if self.cumulative_tick_ms > 0.0 {
+            100.0 * self.cumulative_physics_ms / self.cumulative_tick_ms
+        } else {
+            0.0
+        };
+        let states = self.physics.states();
+        let fastest = states
+            .iter()
+            .map(|b| b.linvel_m_s.length())
+            .fold(0.0f32, f32::max);
+        Some(format!(
+            "{} bodies awake (fastest {fastest:.2} m/s), {} re-voxelise attempts blocked; detached {} voxels ({} disconnected clusters, {} overloads), re-voxelised {}, in flight {}, {} bodies, {} hard impacts, {} capped; \
+             rapier step {:.1} ms total = {:.0} % of the subsystem's {:.1} ms (detection {:.1} ms); collider chunks {} ({} boxes)",
+            states.iter().filter(|b| !b.sleeping).count(),
+            s.revoxelise_blocked,
+            s.detached_voxels_total,
+            s.disconnected_clusters,
+            s.overload_clusters,
+            s.revoxelised_voxels_total,
+            s.in_flight_voxels,
+            s.bodies,
+            s.hard_impacts,
+            s.capped,
+            self.cumulative_physics_ms,
+            share,
+            self.cumulative_tick_ms,
+            self.cumulative_detect_ms,
+            s.collider_chunks,
+            s.collider_boxes,
+        ))
+    }
+}

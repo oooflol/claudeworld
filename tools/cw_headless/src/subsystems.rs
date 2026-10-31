@@ -3,12 +3,15 @@
 use cw_sim::Subsystem;
 
 /// Names accepted by [`build`], for the usage text.
-pub const NAMES: &[&str] = &[];
+pub const NAMES: &[&str] = &["structural"];
 
 /// Creates the subsystem called `name` with its default tick-rate divisor, `None` if unknown.
 ///
 /// To register a subsystem add its crate to `Cargo.toml`, its name to [`NAMES`] and a line like
 /// `if name == "granular" { return Some((Box::new(cw_sim_granular::Granular::new()), 1)); }`.
-pub fn build(_name: &str) -> Option<(Box<dyn Subsystem>, u32)> {
+pub fn build(name: &str) -> Option<(Box<dyn Subsystem>, u32)> {
+    if name == "structural" {
+        return Some((Box::new(cw_sim_structural::Structural::new().0), 1));
+    }
     None
 }

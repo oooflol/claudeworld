@@ -52,6 +52,12 @@ pub trait Subsystem {
     fn state_hash(&self) -> u64 {
         0
     }
+
+    /// A short human-readable statistics line (counters, cumulative timings) printed by
+    /// `cw_headless` after a run. Default: none.
+    fn summary(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Everything a subsystem may use during one tick.
