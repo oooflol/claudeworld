@@ -1,0 +1,771 @@
+//! The physics world: voxel-cluster rigid bodies and cached terrain colliders on rapier.
+
+use crate::error::PhysicsError;
+use crate::greedy::greedy_boxes;
+use crate::placement::{Placement, place_voxels};
+use crate::terrain::{chunk_boxes, chunk_signature};
+use cw_core::consts::VOXEL_SIZE_M;
+use cw_core::coords::{ChunkPos, VoxelPos};
+use cw_core::glam::{DQuat, DVec3, IVec3, Quat, Vec3};
+use cw_core::ids::MaterialId;
+use cw_data::MaterialRegistry;
+use cw_voxel::{Voxel, VoxelWorld};
+use rapier3d::math::{Pose, Vector};
+use rapier3d::pipeline::PhysicsWorld as Rapier;
+use rapier3d::prelude::{
+    ColliderBuilder, ColliderHandle, MassProperties, RigidBodyBuilder, RigidBodyHandle, SharedShape,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Gravitational acceleration in m/s^2 (standard gravity, rounded as in the plan).
+pub const GRAVITY_M_S2: f32 = 9.81;
+/// Rapier steps per simulation tick. At 20 Hz a tick is 50 ms; two steps of 25 ms keep a body
+/// at 15 m/s (a 11 m fall) below 0.4 m of travel per step, and continuous collision detection
+/// covers the rest.
+pub const SUBSTEPS_PER_TICK: u32 = 2;
+/// Largest body: more voxels than this are rejected (the structural system treats larger
+/// clusters as anchored).
+pub const MAX_BODY_VOXELS: usize = 200_000;
+/// Largest bounding box edge of a body in voxels.
+pub const MAX_BODY_EXTENT_VOXELS: i32 = 512;
+/// A body whose greedy-merged boxes exceed this number uses the convex hull of its voxels as
+/// collider instead of the exact compound (the hull is a superset of the body, so voxels never
+/// end up inside terrain when it rests on the hull). Mass and inertia always come from the
+/// exact boxes.
+pub const MAX_COLLIDER_BOXES: usize = 64;
+/// Coulomb friction coefficient of rock and soil against rock and soil. Dry rock-on-rock is
+/// 0.5 to 0.8 (Byerlee's law: about 0.6 to 0.85 for most rocks), loose soil on rock 0.4 to 0.6.
+pub const FRICTION_COEFFICIENT: f32 = 0.6;
+/// Coefficient of restitution of tumbling rock debris: a rock rebounds very little because the
+/// contact crushes and the energy goes into the ground (typical measured values 0.05 to 0.2).
+pub const RESTITUTION_COEFFICIENT: f32 = 0.05;
+/// Angular damping in 1/s, a proxy for rolling resistance: real rocks are angular and crush
+/// the ground they roll over, so they stop rolling much sooner than the smooth convex hull used
+/// as collider would (rolling resistance coefficients of rock on soil are 0.02 to 0.1).
+pub const ANGULAR_DAMPING_PER_S: f32 = 1.5;
+/// Seconds a body must stay below rapier's sleep thresholds before it is asleep (and gets
+/// re-voxelised by the structural system).
+pub const SLEEP_AFTER_S: f32 = 0.6;
+/// Terrain colliders not requested for this many ticks are dropped.
+pub const TERRAIN_KEEP_TICKS: u64 = 100;
+/// Anchor re-centring granularity in metres (the physics origin is a multiple of this).
+const ANCHOR_GRID_M: f64 = 64.0;
+/// `user_data` marker of terrain colliders.
+const TERRAIN_MARK: u128 = 1;
+
+/// Identifier of a body (monotonic, never reused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BodyId(pub u32);
+
+/// One voxel of a body, in body-local cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyVoxel {
+    /// Cell relative to the body's minimum corner cell.
+    pub cell: IVec3,
+    /// The voxel, kept exactly for re-voxelising.
+    pub voxel: Voxel,
+}
+
+/// A box of a body in body-local metres (origin at the body's pivot), for drawing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalBox {
+    /// Box centre.
+    pub center_m: Vec3,
+    /// Half extents along the body axes.
+    pub half_extents_m: Vec3,
+    /// Material of every voxel in the box.
+    pub material: MaterialId,
+}
+
+/// Position and orientation of a body in world metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyPose {
+    /// World position of the body origin (the pivot: centre of the original bounding box).
+    pub translation_m: DVec3,
+    /// Orientation.
+    pub rotation: Quat,
+}
+
+impl BodyPose {
+    /// The pose between `self` and `other` (linear position, normalised quaternion lerp).
+    pub fn lerp(&self, other: &BodyPose, t: f32) -> BodyPose {
+        BodyPose {
+            translation_m: self.translation_m.lerp(other.translation_m, f64::from(t)),
+            rotation: self.rotation.slerp(other.rotation, t),
+        }
+    }
+
+    /// Transforms a body-local point (metres) to world metres.
+    pub fn transform_point(&self, local: Vec3) -> DVec3 {
+        self.translation_m + (self.rotation * local).as_dvec3()
+    }
+}
+
+/// A snapshot of a body for the application and the structural system.
+#[derive(Clone, Debug)]
+pub struct BodyState {
+    /// The body.
+    pub id: BodyId,
+    /// Current pose.
+    pub pose: BodyPose,
+    /// Pose at the start of the last step (for interpolation).
+    pub prev_pose: BodyPose,
+    /// Linear velocity of the centre of mass in m/s.
+    pub linvel_m_s: Vec3,
+    /// Angular velocity in rad/s (axis times speed).
+    pub angvel_rad_s: Vec3,
+    /// Whether rapier put the body to sleep.
+    pub sleeping: bool,
+    /// Whether the body takes part in the simulation (see [`PhysicsWorld::set_body_enabled`]).
+    pub enabled: bool,
+    /// Total mass in kilograms.
+    pub mass_kg: f32,
+    /// Number of voxels.
+    pub voxel_count: usize,
+    /// Radius of the bounding sphere around the pivot in metres.
+    pub radius_m: f32,
+    /// Seconds since the body was created.
+    pub age_s: f32,
+}
+
+/// A hard contact of a body with terrain during the last tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Impact {
+    /// The body that hit.
+    pub body: BodyId,
+    /// World position of the deepest contact in metres.
+    pub point_m: DVec3,
+    /// Kinetic energy the body lost in the worst single step of the tick, in joules.
+    pub energy_j: f32,
+}
+
+/// Counters for the debug overlay and benchmarks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhysicsStats {
+    /// Bodies in the world.
+    pub bodies: usize,
+    /// Bodies rapier considers asleep.
+    pub sleeping: usize,
+    /// Terrain chunks that currently have a collider.
+    pub terrain_chunks: usize,
+    /// Boxes in all terrain colliders.
+    pub terrain_boxes: usize,
+    /// Colliders in total (bodies plus terrain).
+    pub colliders: usize,
+    /// Terrain colliders (re)built during the last [`PhysicsWorld::sync_terrain`].
+    pub terrain_rebuilt: usize,
+    /// Wall time of the last [`PhysicsWorld::step`] in milliseconds.
+    pub last_step_ms: f64,
+}
+
+struct Body {
+    handle: RigidBodyHandle,
+    collider: ColliderHandle,
+    origin_cell: IVec3,
+    pivot_cells: Vec3,
+    voxels: Vec<BodyVoxel>,
+    boxes: Arc<[LocalBox]>,
+    mass_kg: f32,
+    radius_m: f32,
+    prev_pose: BodyPose,
+    age_s: f32,
+}
+
+struct TerrainEntry {
+    handle: Option<ColliderHandle>,
+    signature: u64,
+    last_used: u64,
+    boxes: usize,
+}
+
+/// Rigid bodies made of voxels and the terrain they collide with. All rapier types stay inside
+/// this struct. Single-threaded and deterministic: the same calls in the same order give
+/// bit-identical results.
+pub struct PhysicsWorld {
+    rapier: Rapier,
+    /// World position (metres) that maps to the rapier origin. Positions are kept relative to
+    /// it so f32 precision stays high far from the world origin.
+    anchor_m: DVec3,
+    bodies: BTreeMap<BodyId, Body>,
+    next_id: u32,
+    terrain: BTreeMap<ChunkPos, TerrainEntry>,
+    impacts: Vec<Impact>,
+    stats: PhysicsStats,
+}
+
+impl Default for PhysicsWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn to_r(v: Vec3) -> Vector {
+    Vector::new(v.x, v.y, v.z)
+}
+
+fn from_r(v: Vector) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+fn quat_from_r(q: rapier3d::math::Rotation) -> Quat {
+    Quat::from_xyzw(q.x, q.y, q.z, q.w)
+}
+
+impl PhysicsWorld {
+    /// An empty world with gravity [`GRAVITY_M_S2`] downwards (-y).
+    pub fn new() -> Self {
+        let mut rapier = Rapier::new();
+        rapier.gravity = Vector::new(0.0, -GRAVITY_M_S2, 0.0);
+        Self {
+            rapier,
+            anchor_m: DVec3::ZERO,
+            bodies: BTreeMap::new(),
+            next_id: 0,
+            terrain: BTreeMap::new(),
+            impacts: Vec::new(),
+            stats: PhysicsStats::default(),
+        }
+    }
+
+    /// Counters (see [`PhysicsStats`]).
+    pub fn stats(&self) -> PhysicsStats {
+        let mut s = self.stats;
+        s.bodies = self.bodies.len();
+        s.sleeping = self
+            .bodies
+            .values()
+            .filter(|b| {
+                self.rapier
+                    .bodies
+                    .get(b.handle)
+                    .is_some_and(|r| r.is_sleeping())
+            })
+            .count();
+        s.terrain_chunks = self.terrain.values().filter(|t| t.handle.is_some()).count();
+        s.terrain_boxes = self.terrain.values().map(|t| t.boxes).sum();
+        s.colliders = self.rapier.colliders.len();
+        s
+    }
+
+    /// Ids of all bodies, ascending.
+    pub fn body_ids(&self) -> Vec<BodyId> {
+        self.bodies.keys().copied().collect()
+    }
+
+    /// Number of bodies.
+    pub fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// Creates a body from a cluster of voxels (world positions, any order) with the given
+    /// initial velocities. Mass, centre of mass and inertia come from the voxel densities
+    /// (exact greedy boxes, one density per box), the collider is the compound of those boxes
+    /// or, beyond [`MAX_COLLIDER_BOXES`], their convex hull.
+    ///
+    /// # Errors
+    /// Fails for an empty or too large cluster and for unknown materials.
+    pub fn add_body(
+        &mut self,
+        voxels: &[(VoxelPos, Voxel)],
+        linvel_m_s: Vec3,
+        angvel_rad_s: Vec3,
+        registry: &MaterialRegistry,
+    ) -> Result<BodyId, PhysicsError> {
+        if voxels.is_empty() {
+            return Err(PhysicsError::EmptyBody);
+        }
+        let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
+        for (p, _) in voxels {
+            lo = lo.min(p.0);
+            hi = hi.max(p.0 + IVec3::ONE);
+        }
+        let dims = hi - lo;
+        if voxels.len() > MAX_BODY_VOXELS || dims.max_element() > MAX_BODY_EXTENT_VOXELS {
+            return Err(PhysicsError::TooLarge {
+                voxels: voxels.len(),
+                dims: dims.to_array(),
+            });
+        }
+        let mut local: Vec<BodyVoxel> = voxels
+            .iter()
+            .map(|(p, v)| BodyVoxel {
+                cell: p.0 - lo,
+                voxel: *v,
+            })
+            .collect();
+        local.sort_by_key(|b| (b.cell.y, b.cell.z, b.cell.x));
+        for b in &local {
+            if registry.get(b.voxel.material()).is_none() {
+                return Err(PhysicsError::UnknownMaterial(b.voxel.material().0));
+            }
+        }
+
+        // Greedy boxes merged per material.
+        let n = dims.as_uvec3();
+        let mut labels = vec![0u16; (n.x * n.y * n.z) as usize];
+        for b in &local {
+            let c = b.cell.as_uvec3();
+            labels[(c.x + n.x * (c.y + n.y * c.z)) as usize] = b.voxel.material().0 + 1;
+        }
+        let cell_boxes = greedy_boxes(n, &labels);
+        let pivot_cells = dims.as_vec3() * 0.5;
+        let boxes: Arc<[LocalBox]> = cell_boxes
+            .iter()
+            .map(|b| LocalBox {
+                center_m: ((b.min + b.max).as_vec3() * 0.5 - pivot_cells) * VOXEL_SIZE_M,
+                half_extents_m: (b.max - b.min).as_vec3() * 0.5 * VOXEL_SIZE_M,
+                material: MaterialId(b.label - 1),
+            })
+            .collect();
+
+        // Mass properties from the exact boxes.
+        let mut mass_props: Vec<MassProperties> = Vec::with_capacity(boxes.len());
+        for b in boxes.iter() {
+            let density = registry.get(b.material).map_or(0.0, |m| m.density_kg_m3);
+            mass_props.push(
+                MassProperties::from_cuboid(density, to_r(b.half_extents_m))
+                    .transform_by(&Pose::from_translation(to_r(b.center_m))),
+            );
+        }
+        let total: MassProperties = mass_props.into_iter().sum();
+
+        // Collider.
+        let shape = if boxes.len() <= MAX_COLLIDER_BOXES {
+            SharedShape::compound(
+                boxes
+                    .iter()
+                    .map(|b| {
+                        (
+                            Pose::from_translation(to_r(b.center_m)),
+                            SharedShape::cuboid(
+                                b.half_extents_m.x,
+                                b.half_extents_m.y,
+                                b.half_extents_m.z,
+                            ),
+                        )
+                    })
+                    .collect(),
+            )
+        } else {
+            let mut pts = Vec::with_capacity(boxes.len() * 8);
+            for b in boxes.iter() {
+                for i in 0..8 {
+                    let s = Vec3::new(
+                        if i & 1 == 0 { -1.0 } else { 1.0 },
+                        if i & 2 == 0 { -1.0 } else { 1.0 },
+                        if i & 4 == 0 { -1.0 } else { 1.0 },
+                    );
+                    pts.push(to_r(b.center_m + s * b.half_extents_m));
+                }
+            }
+            SharedShape::convex_hull(&pts).unwrap_or_else(|| {
+                let h = dims.as_vec3() * 0.5 * VOXEL_SIZE_M;
+                SharedShape::cuboid(h.x, h.y, h.z)
+            })
+        };
+        let radius_m = boxes
+            .iter()
+            .map(|b| (b.center_m.abs() + b.half_extents_m).length())
+            .fold(0.0f32, f32::max);
+
+        if self.bodies.is_empty() && self.terrain.is_empty() {
+            let c = (lo.as_dvec3() + dims.as_dvec3() * 0.5) * f64::from(VOXEL_SIZE_M);
+            self.anchor_m = (c / ANCHOR_GRID_M).floor() * ANCHOR_GRID_M;
+        }
+        let translation_m = (lo.as_dvec3() + pivot_cells.as_dvec3()) * f64::from(VOXEL_SIZE_M);
+        let rel = (translation_m - self.anchor_m).as_vec3();
+        let mut rb = RigidBodyBuilder::dynamic()
+            .translation(to_r(rel))
+            .linvel(to_r(linvel_m_s))
+            .angvel(to_r(angvel_rad_s))
+            .additional_mass_properties(total)
+            .angular_damping(ANGULAR_DAMPING_PER_S)
+            .ccd_enabled(true)
+            .can_sleep(true)
+            .build();
+        rb.activation_mut().time_until_sleep = SLEEP_AFTER_S;
+        let handle = self.rapier.bodies.insert(rb);
+        let collider = self.rapier.colliders.insert_with_parent(
+            ColliderBuilder::new(shape)
+                .density(0.0)
+                .friction(FRICTION_COEFFICIENT)
+                .restitution(RESTITUTION_COEFFICIENT),
+            handle,
+            &mut self.rapier.bodies,
+        );
+        let id = BodyId(self.next_id);
+        self.next_id += 1;
+        let pose = BodyPose {
+            translation_m,
+            rotation: Quat::IDENTITY,
+        };
+        self.bodies.insert(
+            id,
+            Body {
+                handle,
+                collider,
+                origin_cell: lo,
+                pivot_cells,
+                voxels: local,
+                boxes,
+                mass_kg: total.mass(),
+                radius_m,
+                prev_pose: pose,
+                age_s: 0.0,
+            },
+        );
+        Ok(id)
+    }
+
+    fn pose_of(&self, body: &Body) -> BodyPose {
+        match self.rapier.bodies.get(body.handle) {
+            Some(r) => {
+                let p = r.position();
+                BodyPose {
+                    translation_m: self.anchor_m + from_r(p.translation).as_dvec3(),
+                    rotation: quat_from_r(p.rotation),
+                }
+            }
+            None => body.prev_pose,
+        }
+    }
+
+    fn state_of(&self, id: BodyId, body: &Body) -> BodyState {
+        let (linvel, angvel, sleeping, enabled) = match self.rapier.bodies.get(body.handle) {
+            Some(r) => (
+                from_r(r.linvel()),
+                from_r(r.angvel()),
+                r.is_sleeping(),
+                r.is_enabled(),
+            ),
+            None => (Vec3::ZERO, Vec3::ZERO, true, false),
+        };
+        BodyState {
+            id,
+            pose: self.pose_of(body),
+            prev_pose: body.prev_pose,
+            linvel_m_s: linvel,
+            angvel_rad_s: angvel,
+            sleeping,
+            enabled,
+            mass_kg: body.mass_kg,
+            voxel_count: body.voxels.len(),
+            radius_m: body.radius_m,
+            age_s: body.age_s,
+        }
+    }
+
+    /// The state of one body.
+    pub fn state(&self, id: BodyId) -> Option<BodyState> {
+        self.bodies.get(&id).map(|b| self.state_of(id, b))
+    }
+
+    /// The states of all bodies, ascending by id.
+    pub fn states(&self) -> Vec<BodyState> {
+        self.bodies
+            .iter()
+            .map(|(&id, b)| self.state_of(id, b))
+            .collect()
+    }
+
+    /// The body's boxes in body-local metres (shared, built once per body).
+    pub fn local_boxes(&self, id: BodyId) -> Option<Arc<[LocalBox]>> {
+        self.bodies.get(&id).map(|b| Arc::clone(&b.boxes))
+    }
+
+    /// The voxels of a body (body-local cells with exact values).
+    pub fn body_voxels(&self, id: BodyId) -> Option<&[BodyVoxel]> {
+        self.bodies.get(&id).map(|b| b.voxels.as_slice())
+    }
+
+    /// Enables or disables a body. A disabled body is frozen and ignored by the simulation
+    /// (used while the terrain under it is not loaded).
+    pub fn set_body_enabled(&mut self, id: BodyId, enabled: bool) {
+        if let Some(b) = self.bodies.get(&id)
+            && let Some(r) = self.rapier.bodies.get_mut(b.handle)
+            && r.is_enabled() != enabled
+        {
+            r.set_enabled(enabled);
+        }
+    }
+
+    /// Overrides the velocities of a body (and wakes it).
+    pub fn set_velocity(&mut self, id: BodyId, linvel_m_s: Vec3, angvel_rad_s: Vec3) {
+        if let Some(b) = self.bodies.get(&id)
+            && let Some(r) = self.rapier.bodies.get_mut(b.handle)
+        {
+            r.set_linvel(to_r(linvel_m_s), true);
+            r.set_angvel(to_r(angvel_rad_s), true);
+        }
+    }
+
+    /// The chunks a body may touch during the next `lookahead_s` seconds: its bounding sphere,
+    /// grown by the distance it can travel and `margin_m`. Ascending order.
+    pub fn footprint_chunks(&self, id: BodyId, lookahead_s: f32, margin_m: f32) -> Vec<ChunkPos> {
+        let Some(s) = self.state(id) else {
+            return Vec::new();
+        };
+        let r = f64::from(s.radius_m + margin_m + s.linvel_m_s.length() * lookahead_s);
+        let lo = (s.pose.translation_m - DVec3::splat(r)) / f64::from(VOXEL_SIZE_M);
+        let hi = (s.pose.translation_m + DVec3::splat(r)) / f64::from(VOXEL_SIZE_M);
+        let lo = VoxelPos(lo.floor().as_ivec3()).chunk();
+        let hi = VoxelPos(hi.floor().as_ivec3()).chunk();
+        let mut v = Vec::new();
+        for z in lo.0.z..=hi.0.z {
+            for y in lo.0.y..=hi.0.y {
+                for x in lo.0.x..=hi.0.x {
+                    v.push(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+        v.sort_unstable();
+        v
+    }
+
+    /// Makes sure the chunks in `wanted` (ascending, unique) have an up-to-date terrain
+    /// collider and drops colliders unused for [`TERRAIN_KEEP_TICKS`]. A chunk collider is
+    /// rebuilt when the chunk's content signature changed (edits invalidate it). `is_solid`
+    /// decides which voxels collide. Unloaded chunks get no collider.
+    pub fn sync_terrain(
+        &mut self,
+        world: &VoxelWorld,
+        is_solid: &dyn Fn(Voxel) -> bool,
+        wanted: &[ChunkPos],
+        tick: u64,
+    ) {
+        let mut rebuilt = 0;
+        for &chunk in wanted {
+            let Some(sig) = chunk_signature(world, chunk) else {
+                continue;
+            };
+            if let Some(e) = self.terrain.get_mut(&chunk)
+                && e.signature == sig
+            {
+                e.last_used = tick;
+                continue;
+            }
+            if let Some(old) = self.terrain.remove(&chunk)
+                && let Some(h) = old.handle
+            {
+                self.rapier.remove_collider(h);
+            }
+            let boxes = chunk_boxes(world, chunk, is_solid);
+            let handle = if boxes.is_empty() {
+                None
+            } else {
+                let origin_m = chunk.origin().0.as_dvec3() * f64::from(VOXEL_SIZE_M);
+                let rel = (origin_m - self.anchor_m).as_vec3();
+                let shapes: Vec<(Pose, SharedShape)> = boxes
+                    .iter()
+                    .map(|b| {
+                        let half = (b.max - b.min).as_vec3() * 0.5 * VOXEL_SIZE_M;
+                        let center = (b.min + b.max).as_vec3() * 0.5 * VOXEL_SIZE_M;
+                        (
+                            Pose::from_translation(to_r(center)),
+                            SharedShape::cuboid(half.x, half.y, half.z),
+                        )
+                    })
+                    .collect();
+                Some(
+                    self.rapier.insert_collider(
+                        ColliderBuilder::new(SharedShape::compound(shapes))
+                            .translation(to_r(rel))
+                            .friction(FRICTION_COEFFICIENT)
+                            .restitution(RESTITUTION_COEFFICIENT)
+                            .user_data(TERRAIN_MARK),
+                        None,
+                    ),
+                )
+            };
+            rebuilt += 1;
+            self.terrain.insert(
+                chunk,
+                TerrainEntry {
+                    handle,
+                    signature: sig,
+                    last_used: tick,
+                    boxes: boxes.len(),
+                },
+            );
+        }
+        let stale: Vec<ChunkPos> = self
+            .terrain
+            .iter()
+            .filter(|(_, e)| e.last_used + TERRAIN_KEEP_TICKS < tick)
+            .map(|(&c, _)| c)
+            .collect();
+        for c in stale {
+            if let Some(e) = self.terrain.remove(&c)
+                && let Some(h) = e.handle
+            {
+                self.rapier.remove_collider(h);
+            }
+        }
+        self.stats.terrain_rebuilt = rebuilt;
+    }
+
+    /// Advances the world by `dt_s` seconds ([`SUBSTEPS_PER_TICK`] rapier steps) and records
+    /// impacts (see [`PhysicsWorld::take_impacts`]).
+    pub fn step(&mut self, dt_s: f64) {
+        let t0 = Instant::now();
+        let sub = SUBSTEPS_PER_TICK;
+        let h = (dt_s / f64::from(sub)) as f32;
+        self.rapier.integration_parameters.dt = h;
+        let ids: Vec<BodyId> = self.bodies.keys().copied().collect();
+        for id in &ids {
+            let pose = self.bodies.get(id).map(|b| self.pose_of(b));
+            if let (Some(pose), Some(b)) = (pose, self.bodies.get_mut(id)) {
+                b.prev_pose = pose;
+                b.age_s += dt_s as f32;
+            }
+        }
+        let mut worst: BTreeMap<BodyId, (f32, DVec3)> = BTreeMap::new();
+        for _ in 0..sub {
+            let before: Vec<(BodyId, f32)> = ids
+                .iter()
+                .filter_map(|id| {
+                    let b = self.bodies.get(id)?;
+                    let r = self.rapier.bodies.get(b.handle)?;
+                    (r.is_enabled() && !r.is_sleeping())
+                        .then(|| (*id, 0.5 * b.mass_kg * r.linvel().length_squared()))
+                })
+                .collect();
+            self.rapier.step();
+            for (id, e0) in before {
+                let Some(b) = self.bodies.get(&id) else {
+                    continue;
+                };
+                let Some(r) = self.rapier.bodies.get(b.handle) else {
+                    continue;
+                };
+                let e1 = 0.5 * b.mass_kg * r.linvel().length_squared();
+                let lost = e0 - e1;
+                if lost <= 0.0 {
+                    continue;
+                }
+                if let Some(point) = self.terrain_contact_point(b) {
+                    let entry = worst.entry(id).or_insert((0.0, point));
+                    if lost > entry.0 {
+                        *entry = (lost, point);
+                    }
+                }
+            }
+        }
+        for (body, (energy_j, point_m)) in worst {
+            self.impacts.push(Impact {
+                body,
+                point_m,
+                energy_j,
+            });
+        }
+        self.stats.last_step_ms = t0.elapsed().as_secs_f64() * 1e3;
+    }
+
+    /// World position of the deepest contact between `body` and any terrain collider.
+    fn terrain_contact_point(&self, body: &Body) -> Option<DVec3> {
+        let mut best: Option<(f32, Vector)> = None;
+        for pair in self.rapier.narrow_phase.contact_pairs_with(body.collider) {
+            let other = if pair.collider1 == body.collider {
+                pair.collider2
+            } else {
+                pair.collider1
+            };
+            if self.rapier.colliders.get(other)?.user_data != TERRAIN_MARK {
+                continue;
+            }
+            let Some((_, contact)) = pair.find_deepest_contact() else {
+                continue;
+            };
+            let local = if pair.collider1 == body.collider {
+                contact.local_p1
+            } else {
+                contact.local_p2
+            };
+            let world = self
+                .rapier
+                .colliders
+                .get(body.collider)?
+                .position()
+                .transform_point(local);
+            if best.is_none_or(|(d, _)| contact.dist < d) {
+                best = Some((contact.dist, world));
+            }
+        }
+        best.map(|(_, p)| self.anchor_m + from_r(p).as_dvec3())
+    }
+
+    /// The impacts recorded since the last call (ascending by body id).
+    pub fn take_impacts(&mut self) -> Vec<Impact> {
+        std::mem::take(&mut self.impacts)
+    }
+
+    /// Where the voxels of `id` would land if it were written back now: rotated by the body's
+    /// pose, rounded to the grid, with taken cells resolved by [`place_voxels`]. `is_free`
+    /// says whether a cell may receive a voxel (empty and loaded). `None` when the body does
+    /// not exist or no placement was possible.
+    pub fn plan_revoxelise(
+        &self,
+        id: BodyId,
+        is_free: &mut dyn FnMut(VoxelPos) -> bool,
+    ) -> Option<Placement> {
+        let body = self.bodies.get(&id)?;
+        let pose = self.pose_of(body);
+        let voxels: Vec<Voxel> = body.voxels.iter().map(|b| b.voxel).collect();
+        let centers: Vec<DVec3> = body
+            .voxels
+            .iter()
+            .map(|b| {
+                ((b.cell.as_vec3() + Vec3::splat(0.5) - body.pivot_cells) * VOXEL_SIZE_M).as_dvec3()
+            })
+            .collect();
+        let rot = DQuat::from_xyzw(
+            f64::from(pose.rotation.x),
+            f64::from(pose.rotation.y),
+            f64::from(pose.rotation.z),
+            f64::from(pose.rotation.w),
+        )
+        .normalize();
+        place_voxels(&voxels, &centers, pose.translation_m, rot, is_free)
+    }
+
+    /// Removes a body and its collider, returning its voxels as world cells at the body's
+    /// original (detach-time) position, for callers that must put them back unchanged.
+    pub fn remove_body(&mut self, id: BodyId) -> Option<Vec<(VoxelPos, Voxel)>> {
+        let body = self.bodies.remove(&id)?;
+        self.rapier.remove_body(body.handle);
+        Some(
+            body.voxels
+                .iter()
+                .map(|b| (VoxelPos(body.origin_cell + b.cell), b.voxel))
+                .collect(),
+        )
+    }
+
+    /// A hash of all body states (poses, velocities, sleep flags), for determinism tests.
+    pub fn state_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |x: u64| {
+            h = (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+        };
+        for (id, b) in &self.bodies {
+            mix(u64::from(id.0));
+            let s = self.state_of(*id, b);
+            mix(s.pose.translation_m.x.to_bits());
+            mix(s.pose.translation_m.y.to_bits());
+            mix(s.pose.translation_m.z.to_bits());
+            for f in s.pose.rotation.to_array() {
+                mix(u64::from(f.to_bits()));
+            }
+            for f in s.linvel_m_s.to_array() {
+                mix(u64::from(f.to_bits()));
+            }
+            for f in s.angvel_rad_s.to_array() {
+                mix(u64::from(f.to_bits()));
+            }
+            mix(u64::from(s.sleeping));
+        }
+        h
+    }
+}

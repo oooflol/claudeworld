@@ -15,8 +15,10 @@ cw_core = { path = "crates/cw_core" }
 cw_data = { path = "crates/cw_data" }
 cw_gpu = { path = "crates/cw_gpu" }
 cw_persist = { path = "crates/cw_persist" }
+cw_physics = { path = "crates/cw_physics" }
 cw_render = { path = "crates/cw_render" }
 cw_sim = { path = "crates/cw_sim" }
+cw_sim_structural = { path = "crates/cw_sim_structural" }
 cw_stream = { path = "crates/cw_stream" }
 cw_voxel = { path = "crates/cw_voxel" }
 cw_worldgen = { path = "crates/cw_worldgen" }
@@ -43,6 +45,9 @@ fastnoise-lite = "1.1.1"
 zstd = "0.13.3"
 lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 png = "0.18.1"
+# Rigid bodies. `enhanced-determinism` for cross-platform reproducible results; the `parallel`
+# feature is deliberately off (single-threaded stepping keeps the simulation deterministic).
+rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std", "enhanced-determinism"] }
 
 # Errors / logging
 thiserror = "2.0.21"
