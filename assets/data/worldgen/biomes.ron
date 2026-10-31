@@ -9,6 +9,10 @@
 // nothing as the slope approaches max_soil_slope, exposing the rock below.
 (
     snow_material: "snow",
+    // Generated soils are thinned, or removed to expose rock, until the dry infinite-slope factor
+    // of safety FS = c / (gamma z sin(b) cos(b)) + tan(phi) / tan(b) of every layer boundary is
+    // at least this (c = cohesion_dry_pa, phi = angle of repose of the material; b = plan slope).
+    stability: (min_factor_of_safety: 1.2),
     beds: (
         river: [("gravel", 0.8)],
         lake: [("silt", 2.5)],

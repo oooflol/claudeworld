@@ -14,7 +14,9 @@ pub mod noise;
 pub mod plan;
 pub mod test_scene;
 
-pub use chunk::{OreBody, OreTonnage, PlanChunkSource};
+pub use chunk::{
+    Layer, OreBody, OreTonnage, PlanChunkSource, SoilProps, factor_of_safety, stable_stack,
+};
 pub use config::WorldConfig;
 pub use data::{WorldgenData, worldgen_dir};
 pub use error::WorldgenError;

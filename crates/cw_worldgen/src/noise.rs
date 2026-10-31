@@ -60,6 +60,14 @@ pub mod stream {
     pub const STRATA_DETAIL: u64 = 21;
     /// Soil patch noise.
     pub const SOIL_PATCH: u64 = 22;
+    /// Bending of the cliff riser lines.
+    pub const CLIFF_WARP: u64 = 23;
+    /// Step height variation of the cliffs.
+    pub const CLIFF_STEP: u64 = 24;
+    /// Notch depth and height of the overhangs.
+    pub const CLIFF_NOTCH: u64 = 25;
+    /// Patchiness of the cliff terraces.
+    pub const CLIFF_PATCH: u64 = 26;
 }
 
 /// Builds an OpenSimplex2 noise source.
