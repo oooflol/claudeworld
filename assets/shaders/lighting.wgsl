@@ -29,7 +29,7 @@ const SHADOW_MAX_VOXELS: f32 = 3000.0;
 const SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
 const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
 const JITTER: f32 = 0.06;
-const AO_MAX_VOXELS: f32 = 600.0;
+const AO_MAX_VOXELS: f32 = 300.0;
 
 // The sky dome is displayed at this fraction of its radiance. The default exposure is raised so
 // that dim terrain albedo and ambient-only faces clear the toe of the tone curve; this keeps the

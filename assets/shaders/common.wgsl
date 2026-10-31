@@ -836,7 +836,7 @@ fn far_march(o: vec3<f32>, d: vec3<f32>, t0: f32, t1: f32) -> f32 {
 
 
 // Longest sun shadow cast by the far terrain (metres along the ray).
-const FAR_SHADOW_MAX_M: f32 = 3000.0;
+const FAR_SHADOW_MAX_M: f32 = 1500.0;
 
 // Does the far terrain (the plan height field outside the voxel window) block the ray from
 // `o_vox` (voxels, window space) in direction `d`? The part inside the window is the caller's
