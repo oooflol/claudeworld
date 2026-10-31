@@ -37,4 +37,4 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 
 ## M3 task C
 
-- `sim_structural.rs`: registers `cw_sim_structural`, converts debris boxes to `DynamicBox`es (interpolated by `SimHost::alpha`), debug overlay section and the scripted `--set collapse_demo=N` (digs a gallery and slots under the slope ahead of the camera 60 frames after the world is ready; `--screenshot` is taken N frames after readiness). Scripted runs now step the simulation in fixed 1/60 s frames.
+- `sim_structural.rs`: registers `cw_sim_structural`, converts debris boxes to `DynamicBox`es (interpolated by `SimHost::alpha`), debug overlay section and the scripted `--set collapse_demo=N` (digs a gallery and slots under the slope ahead of the camera 60 frames after the world is ready; `--screenshot` is taken N frames after readiness). Scripted runs now step the simulation in fixed 1/60 s frames. `--set collapse_dig=M` cuts a slot across the largest debris body at frame M (via `StructuralView::bodies` and `SimEvent::DigBody`). Left click on moving debris (nearest hit wins over terrain) queues a `DigBody` event; right click on debris does nothing.

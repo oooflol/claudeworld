@@ -14,6 +14,12 @@ use cw_voxel::{Voxel, VoxelWorld};
 /// `--set` key of the scripted cliff collapse. The value is the number of frames after the world
 /// is ready at which a `--screenshot` is taken (the digs happen at [`DIG_FRAME`], 60).
 pub const COLLAPSE_DEMO_KEY: &str = "collapse_demo";
+/// `--set` key of the scripted dig into the falling slab: the frame (after the world is ready)
+/// at which a slot is cut across the largest body through the structural view.
+pub const COLLAPSE_DIG_KEY: &str = "collapse_dig";
+/// Radius of the spheres of the scripted slot in metres, and their spacing.
+const SLOT_RADIUS_M: f32 = 0.9;
+const SLOT_SPACING_M: f32 = 1.0;
 /// Frames after the world is ready at which the demo digs.
 const DIG_FRAME: u32 = 60;
 
@@ -90,6 +96,8 @@ pub struct CollapseDemo {
     shot_frames: u32,
     frames_ready: u32,
     dug: bool,
+    /// Frame of the scripted body dig, if requested.
+    body_dig_frame: Option<u32>,
 }
 
 /// The highest non-air voxel row of the column (voxel coordinates).
@@ -112,6 +120,11 @@ impl CollapseDemo {
                 shot_frames: v.max(0.0) as u32,
                 frames_ready: 0,
                 dug: false,
+                body_dig_frame: overrides
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == COLLAPSE_DIG_KEY)
+                    .map(|(_, v)| v.max(0.0) as u32),
             })
     }
 
@@ -197,6 +210,9 @@ impl CollapseDemo {
             return;
         }
         self.frames_ready += 1;
+        if self.body_dig_frame == Some(self.frames_ready) {
+            Self::dig_slot(sim);
+        }
         if self.frames_ready == DIG_FRAME && !self.dug {
             self.dug = true;
             let flat =
@@ -213,6 +229,44 @@ impl CollapseDemo {
                 });
             }
         }
+    }
+
+    /// Cuts a slot through the middle of the largest body, perpendicular to its longest
+    /// horizontal axis, with a grid of spheres over the other two axes. Like a player's clicks,
+    /// it goes through the structural view and `SimEvent::DigBody`.
+    fn dig_slot(sim: &mut SimHost) {
+        let Some(info) = sim
+            .structural()
+            .bodies()
+            .into_iter()
+            .max_by_key(|b| (b.voxel_count, std::cmp::Reverse(b.body)))
+        else {
+            tracing::warn!("collapse_dig: no body to dig");
+            return;
+        };
+        let d = info.dims_m;
+        // Axis 0 = x, 2 = z: the slot is perpendicular to the longer one.
+        let along = if d.x >= d.z { 0 } else { 2 };
+        let (a, b) = if along == 0 { (1, 2) } else { (0, 1) };
+        let steps = |len: f32| (len / SLOT_SPACING_M).ceil().max(1.0) as i32;
+        let (na, nb) = (steps(d[a]), steps(d[b]));
+        let mut count = 0;
+        for i in 0..na {
+            for j in 0..nb {
+                let mut c = Vec3::ZERO;
+                c[a] = (i as f32 + 0.5 - na as f32 * 0.5) * SLOT_SPACING_M;
+                c[b] = (j as f32 + 0.5 - nb as f32 * 0.5) * SLOT_SPACING_M;
+                sim.emit(SimEvent::DigBody {
+                    body: info.body,
+                    x_mm: (c.x * 1000.0) as i32,
+                    y_mm: (c.y * 1000.0) as i32,
+                    z_mm: (c.z * 1000.0) as i32,
+                    radius_mm: (SLOT_RADIUS_M * 1000.0) as u32,
+                });
+                count += 1;
+            }
+        }
+        tracing::info!(body = info.body, voxels = info.voxel_count, dims = ?d, digs = count, "collapse_dig: slot cut");
     }
 
     /// Whether the frame at which the screenshot was requested has come.

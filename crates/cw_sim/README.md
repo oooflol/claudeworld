@@ -17,6 +17,8 @@ Simulation framework (PLAN section 5, ADR 0002). Subsystem crates implement `Sub
 
 **Depends on:** `cw_core`, `cw_data`, `cw_voxel` (`rayon` in tests).
 
+- `SimEvent` variants: `VoxelsRemoved`, `VoxelsAdded`, `PourStream`, `ClusterDetached`, `DigBody` (a body-local sphere dug out of a moving rigid body).
+
 **Tests:** same seed and scripted edits give the same state hash for 1, 3 and 8 rayon threads; wake/sleep rules; unloaded chunks; event order and delivery tick; rate divisors; RNG stream independence.
 
 **M3 task C addition:** `Subsystem::summary()` (optional statistics line) and `Sim::summaries()`, printed by `cw_headless`.

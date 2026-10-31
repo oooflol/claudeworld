@@ -30,7 +30,7 @@ mod terrain;
 mod view;
 
 pub use load::cantilever_l_max_m;
-pub use view::{BodyBox, StructuralStats, StructuralView};
+pub use view::{BodyBox, BodyInfo, BodyPick, StructuralStats, StructuralView};
 
 use crate::connectivity::find_detached;
 use crate::load::{LoadLimits, find_failing_overhangs};
@@ -39,7 +39,7 @@ use crate::view::{BodySnapshot, Snapshot};
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Vec3};
-use cw_physics::{GRAVITY_M_S2, Impact, MAX_BODY_VOXELS, PhysicsWorld};
+use cw_physics::{BodyId, GRAVITY_M_S2, Impact, MAX_BODY_VOXELS, PhysicsWorld};
 use cw_sim::{InvariantReport, SimContext, SimEvent, Subsystem, VoxelBox};
 use cw_voxel::{Voxel, VoxelWorld};
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,6 +91,13 @@ impl Default for StructuralConfig {
     }
 }
 
+/// A queued dig into a body.
+struct PendingDig {
+    body: BodyId,
+    centre_m: Vec3,
+    radius_m: f32,
+}
+
 /// The structural subsystem. Register it with [`cw_sim::Sim::add_subsystem`] and keep the
 /// [`StructuralView`] returned by [`Structural::new`] to draw the bodies.
 pub struct Structural {
@@ -99,6 +106,8 @@ pub struct Structural {
     physics: PhysicsWorld,
     /// Edited regions (already grown by one voxel) waiting to be analysed.
     pending_regions: Vec<VoxelBox>,
+    /// Digs into bodies queued by `DigBody` events, applied at the start of the next tick.
+    pending_digs: Vec<PendingDig>,
     /// Seeds left over by the per-tick budget.
     pending_seeds: Vec<VoxelPos>,
     /// Events emitted by this subsystem last tick, to ignore when they come back.
@@ -158,6 +167,7 @@ impl Structural {
                 props: None,
                 physics: PhysicsWorld::new(),
                 pending_regions: Vec::new(),
+                pending_digs: Vec::new(),
                 pending_seeds: Vec::new(),
                 own_events: Vec::new(),
                 ledger: BTreeMap::new(),
@@ -184,7 +194,64 @@ impl Structural {
                 SimEvent::VoxelsRemoved { region } | SimEvent::VoxelsAdded { region } => {
                     self.pending_regions.push(grow(*region, 1));
                 }
+                SimEvent::DigBody {
+                    body,
+                    x_mm,
+                    y_mm,
+                    z_mm,
+                    radius_mm,
+                } => self.pending_digs.push(PendingDig {
+                    body: BodyId(*body),
+                    centre_m: Vec3::new(*x_mm as f32, *y_mm as f32, *z_mm as f32) * 0.001,
+                    radius_m: *radius_mm as f32 * 0.001,
+                }),
                 SimEvent::ClusterDetached { .. } | SimEvent::PourStream { .. } => {}
+            }
+        }
+    }
+
+    /// Applies the queued body digs in event order. A dig aimed at a body that an earlier dig of
+    /// this batch split is applied to each of its pieces (at the piece's own local position);
+    /// a dig aimed at a body that no longer exists (re-voxelised meanwhile) is dropped.
+    fn apply_digs(&mut self, ctx: &SimContext<'_>) {
+        let digs = std::mem::take(&mut self.pending_digs);
+        let mut replaced: BTreeMap<BodyId, Vec<(BodyId, Vec3)>> = BTreeMap::new();
+        for d in digs {
+            let mut todo = vec![(d.body, d.centre_m)];
+            while let Some((id, centre)) = todo.pop() {
+                if let Some(pieces) = replaced.get(&id) {
+                    // Reverse so that pieces are processed in ascending order (stack).
+                    for &(pid, shift) in pieces.iter().rev() {
+                        todo.push((pid, centre - shift));
+                    }
+                    continue;
+                }
+                let Some(dig) = self
+                    .physics
+                    .dig_sphere(id, centre, d.radius_m, ctx.registry)
+                else {
+                    self.stats.dropped_digs += 1;
+                    continue;
+                };
+                if dig.removed.is_empty() {
+                    continue;
+                }
+                for v in &dig.removed {
+                    *self.ledger.entry(v.material().0).or_insert(0) -= 1;
+                }
+                self.stats.dug_voxels_total += dig.removed.len() as u64;
+                if dig.pieces.len() > 1 {
+                    self.stats.body_splits += 1;
+                    tracing::info!(
+                        body = id.0,
+                        removed = dig.removed.len(),
+                        pieces = ?dig.pieces.iter().map(|p| (p.id.0, p.voxel_count)).collect::<Vec<_>>(),
+                        "structure: body split by a dig"
+                    );
+                }
+                if dig.pieces.len() != 1 || dig.pieces[0].id != id {
+                    replaced.insert(id, dig.pieces.iter().map(|p| (p.id, p.shift_m)).collect());
+                }
             }
         }
     }
@@ -486,7 +553,7 @@ impl Structural {
         self.stats.in_flight_voxels = self
             .stats
             .detached_voxels_total
-            .saturating_sub(self.stats.revoxelised_voxels_total);
+            .saturating_sub(self.stats.revoxelised_voxels_total + self.stats.dug_voxels_total);
         self.stats.pending_seeds = self.pending_seeds.len();
         let bodies: Vec<BodySnapshot> = self
             .physics
@@ -495,6 +562,8 @@ impl Structural {
             .filter_map(|s| {
                 Some(BodySnapshot {
                     id: s.id,
+                    grid: self.physics.grid(s.id)?,
+                    voxel_count: s.voxel_count,
                     pose: s.pose,
                     prev_pose: s.prev_pose,
                     linvel: s.linvel_m_s,
@@ -525,6 +594,7 @@ impl Subsystem for Structural {
         );
         self.ingest(ctx.events());
         let t1 = Instant::now();
+        self.apply_digs(ctx);
         self.detect(ctx, &props);
         self.stats.detect_ms = t1.elapsed().as_secs_f64() * 1e3;
         self.cumulative_detect_ms += self.stats.detect_ms;
@@ -578,6 +648,8 @@ impl Subsystem for Structural {
             self.stats.hard_impacts,
             self.pending_seeds.len() as u64,
             self.pending_regions.len() as u64,
+            self.stats.dug_voxels_total,
+            self.stats.body_splits,
         ] {
             h = (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
