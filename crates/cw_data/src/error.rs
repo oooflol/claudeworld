@@ -39,6 +39,15 @@ pub enum ValidationKind {
     /// Angle of repose is not strictly between 0 and 90 degrees.
     #[error("angle_of_repose_deg must be within (0, 90), got {0}")]
     BadAngleOfRepose(f32),
+    /// A solid material has no `strength` group.
+    #[error("strength group is required for solid materials")]
+    MissingStrength,
+    /// A non-solid material has a `strength` group.
+    #[error("strength group is only allowed for solid materials")]
+    UnexpectedStrength,
+    /// A strength value is not a positive finite number.
+    #[error("invalid strength: {0}")]
+    BadStrength(String),
     /// Melting point is not below boiling point.
     #[error("melting point {melting_k} K must be below boiling point {boiling_k} K")]
     MeltingNotBelowBoiling {

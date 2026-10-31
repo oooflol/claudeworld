@@ -32,6 +32,20 @@ pub struct Thermal {
     pub boiling_point_k: Option<f32>,
 }
 
+/// Structural strength of an intact solid.
+///
+/// Values are for intact material at room temperature, in the direction a load is usually
+/// carried (along the grain for wood). They feed simple load models (cantilever, pillar), not
+/// a full failure criterion.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Strength {
+    /// Unconfined compressive strength in pascals.
+    pub compressive_pa: f32,
+    /// Tensile strength in pascals (direct or Brazilian tensile test).
+    pub tensile_pa: f32,
+}
+
 /// Parameters for loose, granular materials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +82,9 @@ pub struct Material {
     pub hardness_mohs: Option<f32>,
     /// Thermal properties.
     pub thermal: Thermal,
+    /// Structural strength. Required if and only if the phase is solid.
+    #[serde(default)]
+    pub strength: Option<Strength>,
     /// Granular parameters. Required if and only if the phase is granular.
     #[serde(default)]
     pub granular: Option<Granular>,
@@ -156,6 +173,22 @@ impl Material {
                         "erodibility must be within [0, 1], got {}",
                         g.erodibility
                     )));
+                }
+            }
+            (None, false) => {}
+        }
+
+        match (&self.strength, self.phase == Phase::Solid) {
+            (None, true) => return Err(V::MissingStrength),
+            (Some(_), false) => return Err(V::UnexpectedStrength),
+            (Some(s), true) => {
+                for (label, v) in [
+                    ("compressive_pa", s.compressive_pa),
+                    ("tensile_pa", s.tensile_pa),
+                ] {
+                    if !(v.is_finite() && v > 0.0) {
+                        return Err(V::BadStrength(format!("{label} must be positive, got {v}")));
+                    }
                 }
             }
             (None, false) => {}

@@ -3,6 +3,8 @@
 // dry sand ~34 deg, angular gravel ~38 deg; apparent cohesion of damp sand ~1-3 kPa,
 // loam ~3-10 kPa, clay tens of kPa. hardness_mohs of soils is the effective hardness of
 // the aggregate (used to gate digging tools), not of the constituent minerals.
+// Reviewed for M3: dry sand and gravel are cohesionless (0 Pa), clay is 10-50 kPa, loam,
+// topsoil and silt are a few kPa. Simulation reads the dry values; the wet column waits for M4.
 #![enable(implicit_some)]
 [
     (

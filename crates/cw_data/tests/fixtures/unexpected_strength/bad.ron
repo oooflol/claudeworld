@@ -1,0 +1,5 @@
+#![enable(implicit_some)]
+[(name: "pond", display_name: "Test", phase: Liquid, density_kg_m3: 1000.0, color_srgb: (9, 9, 9),
+  strength: (compressive_pa: 1.0e6, tensile_pa: 1.0e5),
+  thermal: (specific_heat_j_kgk: 4000.0, conductivity_w_mk: 0.6),
+  composition: [("H2O", 1.0)])]
