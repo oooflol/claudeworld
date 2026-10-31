@@ -933,69 +933,84 @@ impl HydroGpu {
 
     /// A blocking copy of the whole grid state.
     pub fn snapshot(&self) -> Result<GridSnapshot, HydroError> {
-        let n2 = (self.n as usize) * (self.n as usize);
-        let sources = [
-            (&self.buf.gd, n2 * 8),
-            (&self.buf.flux, n2 * 16),
-            (&self.buf.soilw, n2 * 4),
-            (&self.buf.soilp, n2 * 16),
-        ];
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("hydro snapshot"),
-            });
-        let stagings: Vec<wgpu::Buffer> = sources
-            .iter()
-            .map(|(buffer, size)| {
-                let s = staging(&self.device, "hydro snapshot staging", *size as u64);
-                enc.copy_buffer_to_buffer(buffer, 0, &s, 0, *size as u64);
-                s
-            })
-            .collect();
-        self.queue.submit([enc.finish()]);
-        let mut raw: Vec<Vec<u32>> = Vec::new();
-        for (s, (_, size)) in stagings.iter().zip(&sources) {
-            let slice = s.slice(0..*size as u64);
-            let state = Arc::new(AtomicU8::new(MM_MAPPING));
-            let s2 = state.clone();
-            slice.map_async(wgpu::MapMode::Read, move |r| {
-                s2.store(
-                    if r.is_ok() { MM_READY } else { MM_IDLE },
-                    Ordering::Release,
-                );
-            });
-            self.wait_for(&state)?;
-            raw.push(bytemuck::cast_slice(&slice.get_mapped_range()).to_vec());
-            s.unmap();
-        }
-        let gd = &raw[0];
-        let flux = &raw[1];
-        let soilp = &raw[3];
-        Ok(GridSnapshot {
-            ground_um: (0..n2).map(|i| gd[2 * i] as i32).collect(),
-            depth_hu: (0..n2).map(|i| gd[2 * i + 1] as i32).collect(),
-            flux: (0..n2)
-                .map(|i| {
-                    [
-                        flux[4 * i] as i32,
-                        flux[4 * i + 1] as i32,
-                        flux[4 * i + 2] as i32,
-                        flux[4 * i + 3] as i32,
-                    ]
-                })
-                .collect(),
-            soil_w_hu: raw[2].clone(),
-            soil_params: (0..n2)
-                .map(|i| {
-                    [
-                        soilp[4 * i],
-                        soilp[4 * i + 1],
-                        soilp[4 * i + 2],
-                        soilp[4 * i + 3],
-                    ]
-                })
-                .collect(),
-        })
+        snapshot_grid(&self.device, &self.queue, &self.buffers())
     }
+}
+
+/// A blocking copy of the whole state of a grid, for tests, hashing and debugging. Ordered after
+/// everything submitted to the queue so far.
+pub fn snapshot_grid(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    grid: &GridBuffers,
+) -> Result<GridSnapshot, HydroError> {
+    let n2 = (grid.cells as usize) * (grid.cells as usize);
+    let sources = [
+        (&grid.ground_depth, n2 * 8),
+        (&grid.flux, n2 * 16),
+        (&grid.soil_water, n2 * 4),
+        (&grid.soil_params, n2 * 16),
+    ];
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("hydro snapshot"),
+    });
+    let stagings: Vec<wgpu::Buffer> = sources
+        .iter()
+        .map(|(buffer, size)| {
+            let s = staging(device, "hydro snapshot staging", *size as u64);
+            enc.copy_buffer_to_buffer(buffer, 0, &s, 0, *size as u64);
+            s
+        })
+        .collect();
+    queue.submit([enc.finish()]);
+    let mut raw: Vec<Vec<u32>> = Vec::new();
+    for (s, (_, size)) in stagings.iter().zip(&sources) {
+        let slice = s.slice(0..*size as u64);
+        let state = Arc::new(AtomicU8::new(MM_MAPPING));
+        let s2 = state.clone();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            s2.store(
+                if r.is_ok() { MM_READY } else { MM_IDLE },
+                Ordering::Release,
+            );
+        });
+        while state.load(Ordering::Acquire) == MM_MAPPING {
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| HydroError::Readback(format!("{e:?}")))?;
+        }
+        if state.load(Ordering::Acquire) != MM_READY {
+            return Err(HydroError::Readback("buffer mapping failed".into()));
+        }
+        raw.push(bytemuck::cast_slice(&slice.get_mapped_range()).to_vec());
+        s.unmap();
+    }
+    let gd = &raw[0];
+    let flux = &raw[1];
+    let soilp = &raw[3];
+    Ok(GridSnapshot {
+        ground_um: (0..n2).map(|i| gd[2 * i] as i32).collect(),
+        depth_hu: (0..n2).map(|i| gd[2 * i + 1] as i32).collect(),
+        flux: (0..n2)
+            .map(|i| {
+                [
+                    flux[4 * i] as i32,
+                    flux[4 * i + 1] as i32,
+                    flux[4 * i + 2] as i32,
+                    flux[4 * i + 3] as i32,
+                ]
+            })
+            .collect(),
+        soil_w_hu: raw[2].clone(),
+        soil_params: (0..n2)
+            .map(|i| {
+                [
+                    soilp[4 * i],
+                    soilp[4 * i + 1],
+                    soilp[4 * i + 2],
+                    soilp[4 * i + 3],
+                ]
+            })
+            .collect(),
+    })
 }

@@ -1,0 +1,509 @@
+//! Reads the voxel columns under hydro cells (ground height, soil store, sky-exposed water) and
+//! writes water back into them.
+//!
+//! A hydro cell covers 4 x 4 voxel columns; a *chunk column* (32 x 32 voxel columns) holds 8 x 8
+//! cells and is the unit of scanning. "Sky-exposed" water is the liquid above the first solid or
+//! granular voxel of a column, scanning down from the top of the world; everything below that
+//! first solid (cave ponds) is voxel water and left alone.
+
+use crate::HydroError;
+use crate::units::{
+    CELL_VOXELS, CELLS_PER_CHUNK, FULL_FILL, VOXEL_UM, W_PER_FILL, W_PER_HU, fill_of_aux,
+};
+use cw_core::consts::CHUNK_SIZE;
+use cw_core::coords::{ChunkPos, VoxelPos};
+use cw_core::ids::MaterialId;
+use cw_data::{MaterialRegistry, Phase};
+use cw_voxel::{ChunkSlot, Voxel, VoxelWorld};
+
+/// Voxel columns per chunk column.
+const COLUMNS: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
+/// Cells per chunk column.
+pub const CELLS_PER_COLUMN: usize = (CELLS_PER_CHUNK * CELLS_PER_CHUNK) as usize;
+/// Voxel columns per cell.
+const COLUMNS_PER_CELL: f64 = (CELL_VOXELS * CELL_VOXELS) as f64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Gas,
+    Liquid,
+    Solid,
+    Granular,
+}
+
+/// Per-material tables read from the registry (no material is ever matched by name or id,
+/// except that the liquid used for write-back is the first liquid tagged `water`).
+#[derive(Clone, Debug)]
+pub struct MaterialTables {
+    water: MaterialId,
+    class: Vec<Class>,
+    /// Saturated hydraulic conductivity in um/s (0 for liquids and gases).
+    k_um_s: Vec<f32>,
+    /// Porosity (0 for liquids and gases).
+    porosity: Vec<f32>,
+}
+
+impl MaterialTables {
+    /// Builds the tables; fails when the registry has no liquid tagged `water`.
+    pub fn new(registry: &MaterialRegistry) -> Result<Self, HydroError> {
+        let n = registry
+            .iter()
+            .map(|(id, _)| id.index() + 1)
+            .max()
+            .unwrap_or(0);
+        let mut class = vec![Class::Gas; n];
+        let mut k_um_s = vec![0.0; n];
+        let mut porosity = vec![0.0; n];
+        let mut water = None;
+        for (id, m) in registry.iter() {
+            let i = id.index();
+            class[i] = match m.phase {
+                Phase::Gas => Class::Gas,
+                Phase::Liquid => Class::Liquid,
+                Phase::Solid => Class::Solid,
+                Phase::Granular => Class::Granular,
+            };
+            k_um_s[i] = m.hydraulic_conductivity_m_s().unwrap_or(0.0) * 1.0e6;
+            porosity[i] = m.porosity().unwrap_or(0.0);
+            if water.is_none() && m.phase == Phase::Liquid && m.tags.iter().any(|t| t == "water") {
+                water = Some(id);
+            }
+        }
+        let water = water.ok_or_else(|| {
+            HydroError::Readback("the registry has no liquid tagged `water`".into())
+        })?;
+        Ok(Self {
+            water,
+            class,
+            k_um_s,
+            porosity,
+        })
+    }
+
+    /// The liquid water is written back as.
+    pub fn water(&self) -> MaterialId {
+        self.water
+    }
+
+    fn class_of(&self, v: Voxel) -> Class {
+        self.class
+            .get(v.material().index())
+            .copied()
+            .unwrap_or(Class::Gas)
+    }
+}
+
+/// A run of sky-exposed liquid voxels `y0..y1` in the voxel column `(x, z)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaterRun {
+    /// Voxel x.
+    pub x: i32,
+    /// Voxel z.
+    pub z: i32,
+    /// Lowest voxel y of the run.
+    pub y0: i32,
+    /// One past the highest voxel y.
+    pub y1: i32,
+}
+
+/// What a scan found in one voxel column.
+#[derive(Clone, Copy, Debug, Default)]
+struct Column {
+    /// 0 searching for ground, 1 counting soil, 2 done.
+    phase: u8,
+    /// Index of the first free voxel above the ground.
+    ground_y: i32,
+    /// Sum of the fill levels (1..=255 per voxel) of the sky-exposed liquid.
+    fill_sum: u32,
+    /// One past the highest sky-exposed liquid voxel (`ground_y` if none).
+    liquid_top: i32,
+    /// Exclusive top of the currently open liquid run, -1 if none.
+    run_top: i32,
+    soil_voxels: i32,
+    /// Porosity-weighted soil depth in um.
+    pore_um: f64,
+    ks_um_s: f32,
+    kb_um_s: f32,
+}
+
+/// The scan of one chunk column.
+#[derive(Clone, Debug)]
+pub struct ColumnProfile {
+    /// Chunk column x.
+    pub ccx: i32,
+    /// Chunk column z.
+    pub ccz: i32,
+    /// False when an unloaded chunk was met above the ground of some column (or the column
+    /// lies outside the world): nothing can be said about it.
+    pub ready: bool,
+    cols: Vec<Column>,
+    /// Sky-exposed liquid runs, in scan order.
+    pub runs: Vec<WaterRun>,
+    /// Lowest chunk y that holds ground of this chunk column.
+    pub lowest_ground_chunk: i32,
+}
+
+/// The aggregate of one cell (4 x 4 columns).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CellScan {
+    /// Mean ground height in um (exact: a multiple of 6250).
+    pub ground_um: i32,
+    /// Sky-exposed water in W (1/255 HU).
+    pub water_w: u64,
+    /// Soil store capacity in HU (porosity times granular depth, capped).
+    pub soil_cap_hu: u32,
+    /// Mean surface conductivity in um/s.
+    pub ks_um_s: f32,
+    /// Mean conductivity below the soil store in um/s.
+    pub kb_um_s: f32,
+}
+
+/// Scans the chunk column `(ccx, ccz)`. `soil_cap_voxels` caps the soil store depth.
+pub fn scan_column(
+    world: &VoxelWorld,
+    tables: &MaterialTables,
+    ccx: i32,
+    ccz: i32,
+    soil_cap_voxels: i32,
+) -> ColumnProfile {
+    let bounds = world.bounds();
+    let streamed = world.edits_need_loaded();
+    let mut cols = vec![Column::default(); COLUMNS];
+    let mut runs = Vec::new();
+    let mut ready = true;
+    let x0 = ccx * CHUNK_SIZE;
+    let z0 = ccz * CHUNK_SIZE;
+    if x0 < bounds.min.0.x
+        || z0 < bounds.min.0.z
+        || x0 + CHUNK_SIZE > bounds.max.0.x
+        || z0 + CHUNK_SIZE > bounds.max.0.z
+    {
+        return ColumnProfile {
+            ccx,
+            ccz,
+            ready: false,
+            cols,
+            runs,
+            lowest_ground_chunk: 0,
+        };
+    }
+    let cy_lo = bounds.min.0.y.div_euclid(CHUNK_SIZE);
+    let cy_hi = (bounds.max.0.y - 1).div_euclid(CHUNK_SIZE);
+    let mut lowest_ground_chunk = cy_hi;
+    let mut open = COLUMNS;
+
+    // Closes the open run of a column at the voxel above `y_bottom`.
+    fn close_run(col: &mut Column, x: i32, z: i32, y_bottom: i32, runs: &mut Vec<WaterRun>) {
+        if col.run_top >= 0 {
+            runs.push(WaterRun {
+                x,
+                z,
+                y0: y_bottom,
+                y1: col.run_top,
+            });
+            col.run_top = -1;
+        }
+    }
+
+    for cy in (cy_lo..=cy_hi).rev() {
+        if open == 0 {
+            break;
+        }
+        let slot = world.slot(ChunkPos::new(ccx, cy, ccz));
+        let y_base = cy * CHUNK_SIZE;
+        let uniform: Option<Voxel> = match slot {
+            Some(ChunkSlot::Uniform(v)) => Some(*v),
+            None if !streamed => Some(Voxel::AIR),
+            _ => None,
+        };
+        let chunk = match slot {
+            Some(ChunkSlot::Mixed(c)) => Some(c),
+            _ => None,
+        };
+        if slot.is_none() && streamed {
+            // Unloaded: columns still above their ground cannot be known; soil counting stops.
+            for (k, col) in cols.iter_mut().enumerate() {
+                match col.phase {
+                    0 => {
+                        ready = false;
+                        col.phase = 2;
+                        open -= 1;
+                    }
+                    1 => {
+                        col.kb_um_s = 0.0;
+                        col.phase = 2;
+                        open -= 1;
+                    }
+                    _ => {}
+                }
+                let _ = k;
+            }
+            continue;
+        }
+        if let Some(v) = uniform
+            && tables.class_of(v) == Class::Gas
+        {
+            for col in cols.iter_mut() {
+                if col.phase == 1 {
+                    col.kb_um_s = 0.0;
+                    col.phase = 2;
+                    open -= 1;
+                }
+            }
+            // Open liquid runs continue through gas only after being closed by it: a gas
+            // chunk ends them.
+            for (k, col) in cols.iter_mut().enumerate() {
+                if col.phase == 0 && col.run_top >= 0 {
+                    let (x, z) = (x0 + (k as i32 % CHUNK_SIZE), z0 + (k as i32 / CHUNK_SIZE));
+                    close_run(col, x, z, y_base + CHUNK_SIZE, &mut runs);
+                }
+            }
+            continue;
+        }
+        for (k, col) in cols.iter_mut().enumerate() {
+            if col.phase == 2 {
+                continue;
+            }
+            let lx = k as i32 % CHUNK_SIZE;
+            let lz = k as i32 / CHUNK_SIZE;
+            let (x, z) = (x0 + lx, z0 + lz);
+            for ly in (0..CHUNK_SIZE).rev() {
+                let v = match (uniform, chunk) {
+                    (Some(v), _) => v,
+                    (None, Some(c)) => {
+                        c.get(cw_core::glam::UVec3::new(lx as u32, ly as u32, lz as u32))
+                    }
+                    _ => Voxel::AIR,
+                };
+                let y = y_base + ly;
+                let class = tables.class_of(v);
+                if col.phase == 0 {
+                    match class {
+                        Class::Gas => close_run(col, x, z, y + 1, &mut runs),
+                        Class::Liquid => {
+                            col.fill_sum += u32::from(fill_of_aux(v.aux()));
+                            if col.run_top < 0 {
+                                col.run_top = y + 1;
+                                if col.liquid_top == 0 {
+                                    col.liquid_top = y + 1;
+                                }
+                            }
+                        }
+                        Class::Solid | Class::Granular => {
+                            close_run(col, x, z, y + 1, &mut runs);
+                            col.ground_y = y + 1;
+                            if col.liquid_top == 0 {
+                                col.liquid_top = col.ground_y;
+                            }
+                            col.ks_um_s = tables.k_um_s[v.material().index()];
+                            lowest_ground_chunk = lowest_ground_chunk.min(cy);
+                            if class == Class::Granular && soil_cap_voxels > 0 {
+                                col.phase = 1;
+                                col.soil_voxels = 1;
+                                col.pore_um = f64::from(tables.porosity[v.material().index()])
+                                    * f64::from(VOXEL_UM);
+                            } else {
+                                col.kb_um_s = col.ks_um_s;
+                                col.phase = 2;
+                                open -= 1;
+                            }
+                        }
+                    }
+                } else {
+                    // Soil store: granular voxels below the ground, down to the cap.
+                    if class == Class::Granular && col.soil_voxels < soil_cap_voxels {
+                        col.soil_voxels += 1;
+                        col.pore_um +=
+                            f64::from(tables.porosity[v.material().index()]) * f64::from(VOXEL_UM);
+                    } else {
+                        col.kb_um_s = match class {
+                            Class::Solid | Class::Granular => tables.k_um_s[v.material().index()],
+                            _ => 0.0,
+                        };
+                        col.phase = 2;
+                        open -= 1;
+                    }
+                }
+                if col.phase == 2 {
+                    break;
+                }
+            }
+        }
+    }
+    // Columns that reached the bottom of the world.
+    for (k, col) in cols.iter_mut().enumerate() {
+        match col.phase {
+            0 => {
+                let (x, z) = (x0 + (k as i32 % CHUNK_SIZE), z0 + (k as i32 / CHUNK_SIZE));
+                close_run(col, x, z, bounds.min.0.y, &mut runs);
+                col.ground_y = bounds.min.0.y;
+                if col.liquid_top == 0 {
+                    col.liquid_top = col.ground_y;
+                }
+            }
+            1 => col.kb_um_s = 0.0,
+            _ => {}
+        }
+    }
+    ColumnProfile {
+        ccx,
+        ccz,
+        ready,
+        cols,
+        runs,
+        lowest_ground_chunk,
+    }
+}
+
+impl ColumnProfile {
+    /// The aggregate of cell `(cx, cz)` of this chunk column (`0..8` each).
+    pub fn cell(&self, cx: i32, cz: i32) -> CellScan {
+        let mut ground = 0i64;
+        let mut fill = 0u64;
+        let mut pore = 0.0f64;
+        let mut ks = 0.0f64;
+        let mut kb = 0.0f64;
+        for j in 0..CELL_VOXELS {
+            for i in 0..CELL_VOXELS {
+                let lx = cx * CELL_VOXELS + i;
+                let lz = cz * CELL_VOXELS + j;
+                let c = &self.cols[(lz * CHUNK_SIZE + lx) as usize];
+                ground += i64::from(c.ground_y);
+                fill += u64::from(c.fill_sum);
+                pore += c.pore_um;
+                ks += f64::from(c.ks_um_s);
+                kb += f64::from(c.kb_um_s);
+            }
+        }
+        CellScan {
+            // 16 columns, VOXEL_UM per voxel: sum * 100000 / 16 = sum * 6250.
+            ground_um: (ground * i64::from(VOXEL_UM) / COLUMNS_PER_CELL as i64) as i32,
+            water_w: fill * W_PER_FILL,
+            soil_cap_hu: (pore / COLUMNS_PER_CELL).round() as u32,
+            ks_um_s: (ks / COLUMNS_PER_CELL) as f32,
+            kb_um_s: (kb / COLUMNS_PER_CELL) as f32,
+        }
+    }
+}
+
+/// How much of a cell's water [`pour_cell`] could place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PourResult {
+    /// Water written into voxels, in W.
+    pub placed_w: u64,
+    /// Liquid voxels that were already there above the ground and were overwritten, in W
+    /// (they are part of `placed_w`'s budget: the caller adds this to the water it keeps).
+    pub replaced_w: u64,
+}
+
+/// Writes `w_total` W of water into the 16 columns of cell `(cell_x, cell_z)` (absolute cell
+/// coordinates) as full voxels plus one partial voxel per column, using the scan of its chunk
+/// column. The water surface is a common level over the column bottoms; the last fill steps go
+/// to the first columns, so at most one fill step of the remainder (6250 W) is left over.
+/// Liquid voxels already standing above the ground of these columns are replaced and counted
+/// in the budget. Returns `None` (nothing written) when the chunk column is not ready.
+pub fn pour_cell(
+    world: &mut VoxelWorld,
+    tables: &MaterialTables,
+    profile: &ColumnProfile,
+    cell_x: i32,
+    cell_z: i32,
+    w_total: u64,
+) -> Option<PourResult> {
+    if !profile.ready {
+        return None;
+    }
+    let lcx = cell_x.rem_euclid(CELLS_PER_CHUNK);
+    let lcz = cell_z.rem_euclid(CELLS_PER_CHUNK);
+    let mut bases = [0i64; 16];
+    let mut tops = [0i32; 16];
+    let mut coords = [(0i32, 0i32); 16];
+    let mut replaced_fill = 0u64;
+    for j in 0..CELL_VOXELS {
+        for i in 0..CELL_VOXELS {
+            let k = (j * CELL_VOXELS + i) as usize;
+            let lx = lcx * CELL_VOXELS + i;
+            let lz = lcz * CELL_VOXELS + j;
+            let c = &profile.cols[(lz * CHUNK_SIZE + lx) as usize];
+            bases[k] = i64::from(c.ground_y) * i64::from(FULL_FILL);
+            tops[k] = c.liquid_top;
+            replaced_fill += u64::from(c.fill_sum);
+            coords[k] = (profile.ccx * CHUNK_SIZE + lx, profile.ccz * CHUNK_SIZE + lz);
+        }
+    }
+    let replaced_w = replaced_fill * W_PER_FILL;
+    let budget = (w_total + replaced_w) / W_PER_FILL; // fill steps available
+    // Highest common level L (in fill steps) with volume(L) <= budget.
+    let volume = |level: i64| -> i64 { bases.iter().map(|&b| (level - b).max(0)).sum() };
+    let b_min = *bases.iter().min().unwrap_or(&0);
+    let (mut lo, mut hi) = (b_min, b_min + budget as i64 + 1);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if volume(mid) <= budget as i64 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let level = lo;
+    let mut left = budget as i64 - volume(level);
+    // One more step for the first columns that sit at or below the level.
+    let mut extra = [0i64; 16];
+    for k in 0..16 {
+        if left > 0 && bases[k] <= level {
+            extra[k] = 1;
+            left -= 1;
+        }
+    }
+    let water = Voxel::from_material(tables.water());
+    let mut placed = 0u64;
+    for k in 0..16 {
+        let (x, z) = coords[k];
+        let base_y = (bases[k] / i64::from(FULL_FILL)) as i32;
+        let fill = ((level - bases[k]).max(0) + extra[k]) as u32;
+        let full = (fill / u32::from(FULL_FILL)) as i32;
+        let partial = (fill % u32::from(FULL_FILL)) as u8;
+        // Clear what stood there above the new surface, then write the water.
+        let new_top = base_y + full + i32::from(partial > 0);
+        if tops[k] > new_top {
+            world.fill_box(
+                VoxelPos::new(x, new_top, z),
+                VoxelPos::new(x + 1, tops[k], z + 1),
+                Voxel::AIR,
+            );
+        }
+        if full > 0 {
+            world.fill_box(
+                VoxelPos::new(x, base_y, z),
+                VoxelPos::new(x + 1, base_y + full, z + 1),
+                water.with_aux(FULL_FILL),
+            );
+        }
+        if partial > 0 {
+            world.set(VoxelPos::new(x, base_y + full, z), water.with_aux(partial));
+        }
+        placed += u64::from(fill);
+    }
+    let placed_w = placed * W_PER_FILL;
+    // Anything left in `replaced_w` that did not fit is the caller's remainder too.
+    Some(PourResult {
+        placed_w,
+        replaced_w,
+    })
+}
+
+/// Removes the sky-exposed liquid runs found by a scan from the world.
+pub fn remove_runs(world: &mut VoxelWorld, runs: &[WaterRun]) {
+    for r in runs {
+        world.fill_box(
+            VoxelPos::new(r.x, r.y0, r.z),
+            VoxelPos::new(r.x + 1, r.y1, r.z + 1),
+            Voxel::AIR,
+        );
+    }
+}
+
+/// Remainder helper: splits W into whole HU and the part below one HU.
+pub fn split_w(w: u64) -> (u64, u64) {
+    (w / W_PER_HU, w % W_PER_HU)
+}
