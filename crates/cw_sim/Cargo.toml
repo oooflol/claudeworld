@@ -1,0 +1,19 @@
+[package]
+name = "cw_sim"
+description = "Simulation framework: fixed tick scheduler, chunk activity, events, deterministic RNG streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_voxel.workspace = true
+
+[dev-dependencies]
+rayon.workspace = true
+
+[lints]
+workspace = true

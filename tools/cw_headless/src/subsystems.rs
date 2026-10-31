@@ -1,0 +1,14 @@
+//! Name to subsystem constructor table. Milestone tasks add their crate and one entry here.
+
+use cw_sim::Subsystem;
+
+/// Names accepted by [`build`], for the usage text.
+pub const NAMES: &[&str] = &[];
+
+/// Creates the subsystem called `name` with its default tick-rate divisor, `None` if unknown.
+///
+/// To register a subsystem add its crate to `Cargo.toml`, its name to [`NAMES`] and a line like
+/// `if name == "granular" { return Some((Box::new(cw_sim_granular::Granular::new()), 1)); }`.
+pub fn build(_name: &str) -> Option<(Box<dyn Subsystem>, u32)> {
+    None
+}
