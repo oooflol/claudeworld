@@ -1,0 +1,142 @@
+//! Hosts the simulation in the app: the fixed-timestep accumulator, pause / step / speed and the
+//! debug panel. Subsystems are registered in [`register_subsystems`] (one line per subsystem,
+//! kept here so milestone tasks do not touch the main loop).
+
+use cw_core::time::{SimTick, TICK_DT_S};
+use cw_data::MaterialRegistry;
+use cw_sim::{Sim, SimEvent};
+use cw_voxel::VoxelWorld;
+use std::time::Instant;
+
+/// Tick rate multipliers offered by the debug UI (fast-forward of the active zone).
+pub const SPEEDS: [u32; 3] = [1, 4, 16];
+/// Upper bound on simulation ticks per rendered frame and unit of speed (prevents a spiral of
+/// death when the simulation is slower than real time).
+const MAX_TICKS_PER_FRAME_PER_SPEED: u32 = 5;
+/// Wall-clock budget per frame for extra ticks: once the first tick of a frame has run, more
+/// ticks start only while the frame's simulation time is below this (milliseconds).
+const SIM_FRAME_BUDGET_MS: f64 = 40.0;
+
+/// Registers the subsystems of the game, in execution order. M3 tasks B and C add theirs here
+/// with `sim.add_subsystem(Box::new(...), rate_divisor)`.
+fn register_subsystems(_sim: &mut Sim) {}
+
+/// The simulation scheduler plus the real-time controls around it.
+pub struct SimHost {
+    sim: Sim,
+    accumulator_s: f64,
+    paused: bool,
+    step_requested: bool,
+    speed: u32,
+    ticks_last_frame: u32,
+    sim_ms_last_frame: f64,
+    /// Slowest tick executed through this host so far.
+    worst_tick_ms: f64,
+}
+
+impl SimHost {
+    /// Creates the scheduler for a world with the given seed and registers the subsystems.
+    pub fn new(world_seed: u64) -> Self {
+        let mut sim = Sim::new(world_seed);
+        register_subsystems(&mut sim);
+        Self {
+            sim,
+            accumulator_s: 0.0,
+            paused: false,
+            step_requested: false,
+            speed: 1,
+            ticks_last_frame: 0,
+            sim_ms_last_frame: 0.0,
+            worst_tick_ms: 0.0,
+        }
+    }
+
+    /// The next tick to run (number of ticks executed so far).
+    pub fn tick_index(&self) -> SimTick {
+        self.sim.tick_index()
+    }
+
+    /// Queues an event (a player edit) for the subsystems.
+    pub fn emit(&mut self, event: SimEvent) {
+        self.sim.emit(event);
+    }
+
+    /// Runs as many fixed steps as the elapsed render time (times the speed) requires, capped per
+    /// frame, or a single step when paused and one was requested.
+    pub fn advance(&mut self, dt_s: f64, world: &mut VoxelWorld, registry: &MaterialRegistry) {
+        let started = Instant::now();
+        let mut ticks = 0;
+        if self.paused {
+            self.accumulator_s = 0.0;
+            if std::mem::take(&mut self.step_requested) {
+                self.sim.tick(world, registry);
+                ticks = 1;
+            }
+        } else {
+            self.accumulator_s += dt_s * f64::from(self.speed);
+            let cap = MAX_TICKS_PER_FRAME_PER_SPEED * self.speed;
+            while self.accumulator_s >= TICK_DT_S && ticks < cap {
+                if ticks > 0 && started.elapsed().as_secs_f64() * 1e3 > SIM_FRAME_BUDGET_MS {
+                    break;
+                }
+                self.sim.tick(world, registry);
+                self.accumulator_s -= TICK_DT_S;
+                ticks += 1;
+                self.worst_tick_ms = self.worst_tick_ms.max(self.sim.stats().last_tick_ms);
+            }
+            if self.accumulator_s >= TICK_DT_S {
+                // Fell behind: drop the backlog rather than spiralling.
+                self.accumulator_s = self.accumulator_s.min(TICK_DT_S);
+            }
+        }
+        self.ticks_last_frame = ticks;
+        self.sim_ms_last_frame = started.elapsed().as_secs_f64() * 1e3;
+    }
+
+    /// The simulation section of the debug window: controls, tick time per subsystem, activity.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let s = self.sim.stats();
+        ui.horizontal(|ui| {
+            ui.label("Sim:");
+            if ui
+                .selectable_label(self.paused, if self.paused { "paused" } else { "pause" })
+                .clicked()
+            {
+                self.paused = !self.paused;
+            }
+            if ui
+                .add_enabled(self.paused, egui::Button::new("step"))
+                .clicked()
+            {
+                self.step_requested = true;
+            }
+            for speed in SPEEDS {
+                if ui
+                    .selectable_label(self.speed == speed, format!("{speed}x"))
+                    .clicked()
+                {
+                    self.speed = speed;
+                }
+            }
+        });
+        ui.label(format!(
+            "tick {}  last {:.3} ms (framework {:.3})  worst {:.2} ms  {} tick(s) in {:.2} ms this frame",
+            s.ticks,
+            s.last_tick_ms,
+            s.last_overhead_ms,
+            self.worst_tick_ms,
+            self.ticks_last_frame,
+            self.sim_ms_last_frame
+        ));
+        ui.label(format!(
+            "active chunks {}   events in/out {}/{}",
+            s.active_chunks, s.events_in, s.events_out
+        ));
+        for sub in &s.subsystems {
+            ui.label(format!(
+                "  {}: {:.3} ms (avg {:.3}, max {:.2})",
+                sub.name, sub.last_ms, sub.avg_ms, sub.max_ms
+            ));
+        }
+    }
+}

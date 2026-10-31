@@ -14,6 +14,7 @@ const PRIMARY: &str = include_str!("../../../assets/shaders/primary.wgsl");
 const SHADOW: &str = include_str!("../../../assets/shaders/shadow.wgsl");
 const LIGHTING: &str = include_str!("../../../assets/shaders/lighting.wgsl");
 const TAA: &str = include_str!("../../../assets/shaders/taa.wgsl");
+const DYNAMIC_BOUNDS: &str = include_str!("../../../assets/shaders/dynamic_bounds.wgsl");
 const DYNAMIC: &str = include_str!("../../../assets/shaders/dynamic.wgsl");
 const FAR: &str = include_str!("../../../assets/shaders/far.wgsl");
 
@@ -62,6 +63,11 @@ pub fn shadow() -> String {
 /// Full source of the dynamic box pass (vertex and fragment entry points).
 pub fn dynamic() -> String {
     format!("{}{COMMON}\n{DYNAMIC}", header())
+}
+
+/// Full source of the dynamic box bounds pass (compute).
+pub fn dynamic_bounds() -> String {
+    format!("{}{COMMON}\n{DYNAMIC_BOUNDS}", header())
 }
 
 /// Full source of the temporal resolve + present pass (vertex and fragment entry points).

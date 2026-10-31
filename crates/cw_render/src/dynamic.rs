@@ -16,6 +16,9 @@ const PARALLEL_CONVERT_MIN: usize = 16 * 1024;
 pub(crate) const DYN_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Format of the motion target (surface displacement in voxels since the previous frame).
 pub(crate) const TARGET_FORMAT_MOTION: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Threads per workgroup of the bounds pass (`dynamic_bounds.wgsl`). The instance capacity is a
+/// multiple of it, so the last workgroup never indexes past the buffers.
+const BOUNDS_WORKGROUP: u32 = 64;
 const INITIAL_CAPACITY: usize = 1024;
 
 /// One oriented box to draw this frame, in world metres. Boxes do not cast shadows; they
@@ -79,6 +82,12 @@ fn convert(b: &DynamicBox, origin_vox: DVec3, frame_dt_s: f32) -> DynamicBoxGpu 
     let vox = 1.0 / VOXEL_SIZE_M;
     let motion = b.linear_velocity_m_s * (frame_dt_s * vox);
     let spin = b.angular_velocity_rad_s * frame_dt_s;
+    let angle = spin.length();
+    let (axis, sin, cos) = if angle > 1.0e-7 {
+        (spin / angle, angle.sin(), angle.cos())
+    } else {
+        (Vec3::Z, 0.0, 1.0)
+    };
     let half = b.half_extents_m * vox;
     DynamicBoxGpu {
         center_mat: [
@@ -89,16 +98,24 @@ fn convert(b: &DynamicBox, origin_vox: DVec3, frame_dt_s: f32) -> DynamicBoxGpu 
         ],
         half_id: [half.x, half.y, half.z, f32::from_bits(b.id)],
         rot: b.rotation.normalize().to_array(),
-        motion: [motion.x, motion.y, motion.z, 0.0],
-        spin: [spin.x, spin.y, spin.z, 0.0],
+        motion: [motion.x, motion.y, motion.z, sin],
+        spin: [axis.x, axis.y, axis.z, cos],
     }
 }
 
 /// GPU state of the dynamic box pass: pipeline, instance buffer and the CPU-side staging copy.
 pub(crate) struct DynamicPass {
     pipeline: wgpu::RenderPipeline,
+    bounds_pipeline: wgpu::ComputePipeline,
+    /// Group 0 of the bounds pass: the frame uniform only.
+    frame_bind: wgpu::BindGroup,
     layout: wgpu::BindGroupLayout,
+    bounds_layout: wgpu::BindGroupLayout,
     buffer: wgpu::Buffer,
+    /// Screen bounds per instance (`vec4`), written by the compute pass, read by the vertex shader.
+    bounds: wgpu::Buffer,
+    render_bind: Option<wgpu::BindGroup>,
+    bounds_bind: Option<wgpu::BindGroup>,
     capacity: usize,
     staging: Vec<DynamicBoxGpu>,
     /// Window origin chunk the staged centres are relative to.
@@ -115,11 +132,40 @@ fn create_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     })
 }
 
+fn create_bounds_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("dynamic box bounds"),
+        size: (capacity * 16) as u64,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+fn storage_entry(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    read_only: bool,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 impl DynamicPass {
-    /// Builds the pipeline. `scene_bgl` is the renderer's group 0 layout (frame uniform).
+    /// Builds the pipelines. `scene_bgl` is the renderer's group 0 layout (frame uniform and the
+    /// voxel buffers); the bounds pass only needs the frame uniform, so it gets its own small
+    /// group 0 (keeping it below the per-stage storage buffer limit).
     pub(crate) fn new(
         device: &wgpu::Device,
         scene_bgl: &wgpu::BindGroupLayout,
+        frame_buffer: &wgpu::Buffer,
         voxel_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
     ) -> Self {
@@ -127,16 +173,7 @@ impl DynamicPass {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("dynamic boxes bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: both,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                storage_entry(0, both, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -147,7 +184,54 @@ impl DynamicPass {
                     },
                     count: None,
                 },
+                storage_entry(2, wgpu::ShaderStages::VERTEX, true),
             ],
+        });
+        let bounds_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dynamic box bounds bgl"),
+            entries: &[
+                storage_entry(0, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(1, wgpu::ShaderStages::COMPUTE, false),
+            ],
+        });
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dynamic box frame bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dynamic box frame"),
+            layout: &frame_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_buffer.as_entire_binding(),
+            }],
+        });
+        let bounds_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dynamic box bounds"),
+            source: wgpu::ShaderSource::Wgsl(shaders::dynamic_bounds().into()),
+        });
+        let bounds_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("dynamic box bounds"),
+                bind_group_layouts: &[Some(&frame_layout), Some(&bounds_layout)],
+                immediate_size: 0,
+            });
+        let bounds_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("dynamic box bounds"),
+            layout: Some(&bounds_pipeline_layout),
+            module: &bounds_module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("dynamic boxes"),
@@ -198,8 +282,14 @@ impl DynamicPass {
         });
         Self {
             pipeline,
+            bounds_pipeline,
+            frame_bind,
             layout,
+            bounds_layout,
             buffer: create_buffer(device, INITIAL_CAPACITY),
+            bounds: create_bounds_buffer(device, INITIAL_CAPACITY),
+            render_bind: None,
+            bounds_bind: None,
             capacity: INITIAL_CAPACITY,
             staging: Vec::new(),
             staged_origin: IVec3::ZERO,
@@ -215,6 +305,7 @@ impl DynamicPass {
         boxes: &[DynamicBox],
         frame_dt_s: f32,
         origin_chunk: IVec3,
+        terrain_depth: &wgpu::TextureView,
     ) {
         let boxes = &boxes[..boxes.len().min(MAX_DYNAMIC_BOXES)];
         let origin_vox = origin_voxels(origin_chunk);
@@ -233,7 +324,53 @@ impl DynamicPass {
         if boxes.len() > self.capacity {
             self.capacity = boxes.len().next_power_of_two();
             self.buffer = create_buffer(device, self.capacity);
+            self.bounds = create_bounds_buffer(device, self.capacity);
+            self.render_bind = None;
+            self.bounds_bind = None;
         }
+        self.rebind(device, terrain_depth);
+    }
+
+    /// (Re)creates the bind groups for the current buffers and terrain depth copy. Called every
+    /// frame by `set_boxes` (cheap) and after the targets are rebuilt.
+    pub(crate) fn rebind(&mut self, device: &wgpu::Device, terrain_depth: &wgpu::TextureView) {
+        if self.staging.is_empty() {
+            self.render_bind = None;
+            self.bounds_bind = None;
+            return;
+        }
+        self.render_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dynamic boxes"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(terrain_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.bounds.as_entire_binding(),
+                },
+            ],
+        }));
+        self.bounds_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dynamic box bounds"),
+            layout: &self.bounds_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.bounds.as_entire_binding(),
+                },
+            ],
+        }));
     }
 
     /// Number of staged boxes.
@@ -261,26 +398,24 @@ impl DynamicPass {
         self.dirty = false;
     }
 
-    /// Bind group for the pass (group 1): instances and the terrain depth copy.
-    pub(crate) fn bind_group(
-        &self,
-        device: &wgpu::Device,
-        terrain_depth: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("dynamic boxes"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(terrain_depth),
-                },
-            ],
-        })
+    /// Records the compute pass that computes the screen bounds of every instance.
+    pub(crate) fn dispatch_bounds(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(bind) = self.bounds_bind.as_ref() else {
+            return;
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("dynamic box bounds"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.bounds_pipeline);
+        pass.set_bind_group(0, &self.frame_bind, &[]);
+        pass.set_bind_group(1, bind, &[]);
+        pass.dispatch_workgroups(self.count().div_ceil(BOUNDS_WORKGROUP), 1, 1);
+    }
+
+    /// Bind group (group 1) of the draw.
+    pub(crate) fn render_bind(&self) -> Option<&wgpu::BindGroup> {
+        self.render_bind.as_ref()
     }
 
     /// The render pipeline.

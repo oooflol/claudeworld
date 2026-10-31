@@ -29,3 +29,8 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 ## M2.5 task P
 
 - `--bench-render` prints per-phase CPU timings (stream update, upload/sync, egui, present wait, encode, submit) and streamer phase times. `--stream key=value` overrides the streaming config (radius, near_radius, surface_below, near_below, above, box, hysteresis, in_flight, workers, insert_budget_ms). The brick pool and block capacities are sized from the stream config.
+
+## M3 task A: simulation host and dynamic box demo
+
+- `sim_host.rs` owns the `cw_sim::Sim` (seeded with the world seed) and the real-time controls: the fixed-timestep accumulator, **pause / step / 1x 4x 16x** (fast-forward runs more ticks per frame, bounded by 5 ticks per speed unit and a 40 ms wall budget per frame) and the "Sim" section of the debug window (tick time, framework overhead, active chunks, events, per-subsystem times). Subsystems are registered in `register_subsystems` there. Player edits (and `--debug-dig`) emit `SimEvent::VoxelsRemoved` / `VoxelsAdded` for the subsystems.
+- `--set dyn_demo=1` (or `dyn_demo=N` for N boxes) spawns 400 scripted tumbling boxes (`dyn_demo.rs`, analytic paths and velocities, no physics) 12 m ahead of the camera. Scripted runs (smoke, bench, screenshot) advance the demo in fixed 1/60 s steps. The simulation subsystems append their own `DynamicBox`es to the same per-frame list (`Game::dyn_boxes`).

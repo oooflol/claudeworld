@@ -4,9 +4,11 @@
 //! adapter is available.
 #![allow(clippy::expect_used)] // test helpers, not `#[test]` functions
 
+use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, Quat, Vec3, Vec4};
 use cw_data::MaterialRegistry;
 use cw_render::{CameraView, DynamicBox, GBufferReadback, RenderSettings, Renderer};
+use cw_voxel::Voxel;
 
 const SIZE: (u32, u32) = (192, 108);
 const DYN_FLAG: u32 = 0x1000;
@@ -45,9 +47,22 @@ struct Harness {
 
 impl Harness {
     fn new() -> Option<Self> {
+        Self::with_roof(false)
+    }
+
+    /// With `roof`, a 24 m x 16 m granite slab floats 88 m above the ground of the scene.
+    fn with_roof(roof: bool) -> Option<Self> {
         let (device, queue) = device()?;
         let registry = MaterialRegistry::load_bundled().expect("materials");
         let mut world = cw_worldgen::generate(&registry, 7, (64.0, 64.0)).expect("scene");
+        if roof {
+            let granite = registry.id_of("granite").expect("granite");
+            world.fill_box(
+                VoxelPos::new(200, 880, 140),
+                VoxelPos::new(440, 890, 300),
+                Voxel::from_material(granite),
+            );
+        }
         let renderer = Renderer::new(
             &device,
             &queue,
@@ -314,4 +329,197 @@ fn terrain_in_front_hides_the_box() {
     let g = h.render(&camera, &[floating]);
     assert!(is_dyn(&g, i), "a box above the surface is visible");
     assert!((g.depth_m[i] - (ground - 3.5)).abs() < 0.02);
+}
+
+/// Mean of the red, green and blue channels of the 3 x 3 pixels around `(x, y)` in an RGBA image.
+fn brightness(rgba: &[u8], x: u32, y: u32) -> f32 {
+    let mut sum = 0.0;
+    for dy in 0..3 {
+        for dx in 0..3 {
+            let i = (((y + dy - 1) * SIZE.0 + x + dx - 1) * 4) as usize;
+            sum += f32::from(rgba[i]) + f32::from(rgba[i + 1]) + f32::from(rgba[i + 2]);
+        }
+    }
+    sum / 27.0
+}
+
+#[test]
+fn terrain_shadows_fall_on_boxes() {
+    let Some(mut h) = Harness::with_roof(true) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    // The sun is high in the south (towards -z): faces looking at -z are lit unless the roof
+    // blocks the sun. Camera below the roof, looking along +z.
+    h.settings.sun_azimuth_deg = 180.0;
+    h.settings.sun_elevation_deg = 70.0;
+    let camera = CameraView {
+        position_m: DVec3::new(32.0, 86.5, 5.0),
+        forward: Vec3::Z,
+    };
+    let under_roof = DynamicBox::new(
+        DVec3::new(32.0, 86.5, 20.0),
+        Vec3::splat(0.5),
+        Quat::IDENTITY,
+        h.material,
+        1,
+    );
+    let in_sun = DynamicBox::new(
+        DVec3::new(48.0, 86.5, 20.0),
+        Vec3::splat(0.5),
+        Quat::IDENTITY,
+        h.material,
+        1,
+    );
+    let g = h.render(&camera, &[under_roof, in_sun]);
+    let (w, hh, rgba) = h.renderer.read_lit_image_srgb8(&h.device, &h.queue);
+    assert_eq!((w, hh), SIZE);
+    let row = SIZE.1 / 2;
+    let i = |x: u32| (row * SIZE.0 + x) as usize;
+    // The shadowed box is in the middle of the row; the sunlit one is to the screen left (world
+    // +x). Sample the middle of each front face (normal code 8 + 5: the -z face).
+    let front = |x: u32| is_dyn(&g, i(x)) && (g.voxel[i(x)][3] as u32 >> 16) == 13;
+    assert!(front(SIZE.0 / 2));
+    let lit_x = (0..SIZE.0 / 2 - 12)
+        .rev()
+        .find(|&x| (x.saturating_sub(2)..=x + 2).all(&front))
+        .expect("the sunlit box is visible");
+    let shadowed = brightness(&rgba, SIZE.0 / 2, row);
+    let lit = brightness(&rgba, lit_x, row);
+    assert!(
+        shadowed * 1.3 < lit,
+        "roof shadow: shadowed {shadowed}, lit {lit}"
+    );
+}
+
+/// GPU cost of the dynamic pass: whole-frame GPU time (timestamps) with no boxes, 20 k and
+/// 200 k one-voxel grains in front of the camera, at 1600 x 900 internal resolution. Run with
+/// `cargo test --release -p cw_render --test dynamic_pass -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark"]
+fn bench_dynamic_pass_cost() {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        eprintln!("no timestamp queries; skipping");
+        return;
+    }
+    let supported = adapter.limits();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("bench device"),
+        required_features: wgpu::Features::TIMESTAMP_QUERY,
+        required_limits: wgpu::Limits {
+            max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+            max_buffer_size: supported.max_buffer_size,
+            ..wgpu::Limits::default()
+        },
+        ..Default::default()
+    }))
+    .expect("device");
+    let registry = MaterialRegistry::load_bundled().expect("materials");
+    let mut world = cw_worldgen::generate(&registry, 7, (64.0, 64.0)).expect("scene");
+    let size = (1600u32, 900u32);
+    let mut renderer = Renderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        &mut world,
+        &registry,
+        size,
+    )
+    .expect("renderer");
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("target"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let settings = RenderSettings::default();
+    let camera = CameraView {
+        position_m: DVec3::new(32.0, 30.0, 5.0),
+        forward: Vec3::new(0.0, -0.2, 1.0).normalize(),
+    };
+    let material = registry.id_of("sand").expect("sand");
+    let mut state = 0x1234_5678_u64;
+    let mut rnd = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut all: Vec<DynamicBox> = (0..200_000u32)
+        .map(|i| {
+            DynamicBox::new(
+                DVec3::new(
+                    f64::from(rnd() * 40.0 + 12.0),
+                    f64::from(rnd() * 20.0 + 15.0),
+                    f64::from(rnd() * 40.0 + 10.0),
+                ),
+                Vec3::splat(0.05),
+                Quat::from_rotation_y(rnd() * std::f32::consts::TAU),
+                material,
+                i,
+            )
+            .with_velocity(Vec3::new(0.0, -3.0, 0.0), Vec3::ZERO)
+        })
+        .collect();
+    for count in [0usize, 1, 2_000, 20_000, 60_000, 200_000] {
+        let mut totals = Vec::new();
+        for frame in 0..160 {
+            for b in &mut all[..count] {
+                b.center_m.y -= 0.0001; // keep the upload path honest
+            }
+            let t0 = std::time::Instant::now();
+            renderer.set_dynamic_boxes(&device, &all[..count], 1.0 / 60.0);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(&queue, &mut encoder, &view, &camera, &settings);
+            queue.submit(Some(encoder.finish()));
+            let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            renderer.end_frame(&device);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            renderer.end_frame(&device);
+            if frame >= 20 {
+                for t in renderer.drain_gpu_timings() {
+                    totals.push((f64::from(t.total_ms), cpu_ms));
+                }
+            }
+        }
+        // Pipelined throughput: submit many frames, wait once.
+        let frames = 200;
+        let t0 = std::time::Instant::now();
+        for _ in 0..frames {
+            renderer.set_dynamic_boxes(&device, &all[..count], 1.0 / 60.0);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(&queue, &mut encoder, &view, &camera, &settings);
+            queue.submit(Some(encoder.finish()));
+            renderer.end_frame(&device);
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        println!(
+            "boxes {count:7}: pipelined {:.3} ms/frame",
+            t0.elapsed().as_secs_f64() * 1000.0 / f64::from(frames)
+        );
+        totals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let median = totals.get(totals.len() / 2).copied().unwrap_or_default();
+        println!(
+            "boxes {count:7}: GPU total median {:.3} ms (p25 {:.3}, min {:.3}), CPU convert+encode {:.2} ms",
+            median.0,
+            totals.get(totals.len() / 4).map_or(0.0, |t| t.0),
+            totals.first().map_or(0.0, |t| t.0),
+            median.1
+        );
+    }
 }

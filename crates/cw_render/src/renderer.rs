@@ -261,8 +261,6 @@ pub struct Renderer {
     history_valid: bool,
     prev: Option<PrevFrame>,
     dynamic: DynamicPass,
-    /// Bind group of the dynamic box pass for the current targets and instance buffer.
-    dynamic_bind: Option<wgpu::BindGroup>,
 }
 
 fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -644,8 +642,13 @@ impl Renderer {
 
         let targets =
             Self::create_targets(device, &layouts, &sampler, internal_size, internal_size);
-        let dynamic =
-            DynamicPass::new(device, &scene_bgl, TARGET_FORMAT_VOXEL, TARGET_FORMAT_DEPTH);
+        let dynamic = DynamicPass::new(
+            device,
+            &scene_bgl,
+            &frame_buffer,
+            TARGET_FORMAT_VOXEL,
+            TARGET_FORMAT_DEPTH,
+        );
         Ok(Self {
             uploader,
             frame_buffer,
@@ -666,7 +669,6 @@ impl Renderer {
             history_valid: false,
             prev: None,
             dynamic,
-            dynamic_bind: None,
         })
     }
 
@@ -868,12 +870,7 @@ impl Renderer {
         self.targets = Self::create_targets(device, &self.layouts, &self.sampler, internal, output);
         self.history_valid = false;
         self.history_index = 0;
-        if self.dynamic_bind.is_some() {
-            self.dynamic_bind = Some(
-                self.dynamic
-                    .bind_group(device, &self.targets.depth_copy_view),
-            );
-        }
+        self.dynamic.rebind(device, &self.targets.depth_copy_view);
     }
 
     /// Sets the dynamic boxes drawn this frame (replaces the previous set; an empty slice turns
@@ -892,11 +889,13 @@ impl Renderer {
         frame_dt_s: f32,
     ) {
         let origin = self.uploader.origin_chunk();
-        self.dynamic.set_boxes(device, boxes, frame_dt_s, origin);
-        self.dynamic_bind = (self.dynamic.count() > 0).then(|| {
-            self.dynamic
-                .bind_group(device, &self.targets.depth_copy_view)
-        });
+        self.dynamic.set_boxes(
+            device,
+            boxes,
+            frame_dt_s,
+            origin,
+            &self.targets.depth_copy_view,
+        );
     }
 
     /// Number of dynamic boxes that will be drawn.
@@ -1218,12 +1217,9 @@ impl Renderer {
                 pass.dispatch_workgroups(groups.0, groups.1, 1);
             }
         }
-        if let Some(bind) = self
-            .dynamic_bind
-            .as_ref()
-            .filter(|_| self.dynamic.count() > 0)
-        {
-            self.dynamic.upload(queue, self.uploader.origin_chunk());
+        self.dynamic.upload(queue, self.uploader.origin_chunk());
+        if let Some(bind) = self.dynamic.render_bind() {
+            self.dynamic.dispatch_bounds(encoder);
             let extent = wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -1275,7 +1271,7 @@ impl Renderer {
             pass.set_pipeline(self.dynamic.pipeline());
             pass.set_bind_group(0, &self.scene_bind, &[]);
             pass.set_bind_group(1, bind, &[]);
-            pass.draw(0..36, 0..self.dynamic.count());
+            pass.draw(0..6, 0..self.dynamic.count());
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {

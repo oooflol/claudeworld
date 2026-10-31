@@ -595,6 +595,7 @@ dependencies = [
  "cw_gpu",
  "cw_persist",
  "cw_render",
+ "cw_sim",
  "cw_stream",
  "cw_voxel",
  "cw_worldgen",
