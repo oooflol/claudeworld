@@ -738,7 +738,6 @@ dependencies = [
  "cw_physics",
  "cw_sim",
  "cw_voxel",
- "cw_worldgen",
  "rustc-hash 2.1.3",
 ]
 

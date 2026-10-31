@@ -1,0 +1,20 @@
+# cw_sim_structural
+
+Structural integrity and rigid-body debris (PLAN section 5, subsystems 2 and 10). A `cw_sim::Subsystem` that owns a `cw_physics::PhysicsWorld`. Depends on `cw_core`, `cw_data`, `cw_physics`, `cw_sim`, `cw_voxel`, `rustc-hash`.
+
+**Public API**
+- `Structural::new() -> (Structural, StructuralView)` / `with_config(StructuralConfig)`: register the first with `Sim::add_subsystem(Box::new(..), 1)`, keep the view in the app.
+- `StructuralView`: `stats() -> StructuralStats` (bodies, sleeping, collider chunks/boxes, voxels in flight, detached / re-voxelised totals, disconnected / overload clusters, hard impacts, capped analyses, pending seeds, detection and rapier step times, last overload span / thickness / limit) and `boxes(alpha, &mut Vec<BodyBox>)` (world-space boxes of all bodies, pose interpolated between the last two ticks, with velocities for TAA motion).
+- `cantilever_l_max_m(tensile_pa, thickness_m, density_kg_m3)`.
+- `StructuralConfig` (caps and budgets, see below).
+
+**Behaviour**
+- Reacts to `VoxelsRemoved` / `VoxelsAdded` events (ignoring the ones it emits itself), so every edit source must announce its edits. Work is proportional to the edit: seeds are the rigid voxels on the surface of the edited region (grown by one voxel).
+- **Connectivity**: rigid voxels (phase `Solid`) connect through faces. A cluster is *anchored* when it contains a voxel at the world's bottom or side faces, resting on granular matter, touching a chunk that is not loaded (streamed worlds), or when it is larger than `max_cluster_voxels` (150 000 voxels = 150 m^3 by default: "large anchored region", which also bounds the cost). Otherwise it is detached. The search is best-first (lowest voxel first) with a cheap column probe in front, so an edit in solid terrain costs a descent, and a detaching cluster costs its own size. Per-tick budgets (`scan_budget_per_tick`, `visit_budget_per_tick`) defer excess seeds to later ticks, never drop them.
+- **Load model** (cantilever, `L_max = sqrt(sigma_t h / (3 rho g))`, derivation and heuristic in `src/load.rs`): vertical runs of rigid voxels without ground below form overhangs through their lateral contacts; if the span (chamfer distance from the root) exceeds `L_max` for the root thickness, tensile strength and density, the whole overhang is cut at its roots. Granite 1 m thick holds 11.2 m, 20 cm of sandstone 3.8 m. Overhangs with more than `max_overhang_runs` columns are assumed stable.
+- **Bodies**: detached voxels leave the world and become a `cw_physics` body (exact voxel values kept). The tick runs: events -> detection -> rapier step -> impacts -> re-voxelise sleeping bodies. Terrain colliders are requested for the chunks around each body; a body whose surroundings are not loaded (streamed world) is frozen until they are.
+- **Re-voxelise**: when a body sleeps (or is old and nearly at rest) its voxels are written at their rotated, rounded cells; liquid and gas cells count as free (water displaced by debris is deleted until the fluid sims of M4 take over), solids and granular cells do not; blocked cells go to the nearest free cell; nothing is written unless every voxel finds a place. A ledger of voxels per material (detached minus re-voxelised) is checked against the bodies by `invariants()`.
+- **Impacts**: energy lost by a body in one physics step against terrain; hard when above `sigma * V_voxel` (compressive strength of the terrain voxel, or `rho g * 1 m` for granular matter). The chunks within the crushed-volume radius are woken so the granular subsystem can react.
+- The subsystem settles every chunk it is given (it is event driven). Only the main thread, single-threaded, deterministic.
+
+**Tests** (`tests/structural.rs`): ring cut detaches a pillar of rock, a ring with a bridge does not, a cave roof connected on one side stays, granite slab 1 m thick holds ~11 m and fails at 12.5 m, thin sandstone ledge fails at 4.5 m, undermining a slab, cap and budget behaviour, per-material conservation through detach -> fall -> re-voxelise with per-tick invariants, debris comes to rest grounded, determinism (hash of every tick), hard impact detection.

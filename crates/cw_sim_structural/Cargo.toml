@@ -15,8 +15,5 @@ cw_sim.workspace = true
 cw_voxel.workspace = true
 rustc-hash.workspace = true
 
-[dev-dependencies]
-cw_worldgen.workspace = true
-
 [lints]
 workspace = true

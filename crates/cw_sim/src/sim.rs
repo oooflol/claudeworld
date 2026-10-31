@@ -235,6 +235,15 @@ impl Sim {
         h
     }
 
+    /// The statistics lines of the subsystems that provide one (`Subsystem::summary`), with the
+    /// subsystem name, in registration order.
+    pub fn summaries(&self) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .filter_map(|e| Some((e.subsystem.name().to_owned(), e.subsystem.summary()?)))
+            .collect()
+    }
+
     /// Runs every subsystem's invariant check and returns the reports that found violations,
     /// with the subsystem name.
     pub fn check_invariants(&self, world: &VoxelWorld) -> Vec<(String, InvariantReport)> {
