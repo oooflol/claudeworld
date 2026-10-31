@@ -352,3 +352,89 @@ fn edits_far_from_any_overhang_cost_nothing_and_detach_nothing() {
     assert_eq!(st.detached_voxels_total, 0);
     assert_eq!(st.bodies, 0);
 }
+
+/// A floating 2.4 x 1 x 2.4 m granite block that detaches at once and falls onto the ground.
+fn falling_block() -> Scene {
+    let mut s = Scene::new(StructuralConfig::default());
+    s.add(p(0, 100, 0), p(24, 110, 24), "granite");
+    s.tick(4); // detached, falling (about 0.2 s: 0.2 m)
+    assert_eq!(s.view.stats().bodies, 1);
+    s
+}
+
+/// Emits the digs of a slot across the middle of the block (body-local x = 0).
+fn dig_slot(s: &mut Scene, body: u32) {
+    for i in -2..=2 {
+        s.sim.emit(SimEvent::DigBody {
+            body,
+            x_mm: 0,
+            y_mm: 0,
+            z_mm: i * 600,
+            radius_mm: 600,
+        });
+    }
+}
+
+#[test]
+fn picking_hits_a_falling_body_and_a_dig_splits_it_without_losing_voxels() {
+    let mut s = falling_block();
+    let total = s.total() + s.view.stats().in_flight_voxels;
+    // A ray from above through the block's xz centre (1.2 m, 1.2 m), well above it.
+    let origin = cw_core::glam::DVec3::new(1.2, 30.0, 1.2);
+    let pick = s
+        .view
+        .pick(origin, cw_core::glam::Vec3::NEG_Y, 100.0, 1.0)
+        .expect("ray hits the falling block");
+    assert!(pick.distance_m < 20.0 && pick.distance_m > 18.0, "{pick:?}");
+    dig_slot(&mut s, pick.body);
+    s.tick(1);
+    let st = s.view.stats();
+    assert_eq!(st.body_splits, 1, "{st:?}");
+    assert_eq!(st.bodies, 2);
+    assert!(st.dug_voxels_total > 1000);
+    assert_eq!(
+        s.total() + st.in_flight_voxels + st.dug_voxels_total,
+        total,
+        "world + bodies + dug must equal the initial count"
+    );
+    assert!(s.sim.check_invariants(&s.world).is_empty());
+    // Both halves fall, settle and are written back; nothing else is lost.
+    for _ in 0..600 {
+        s.tick(1);
+        assert!(s.sim.check_invariants(&s.world).is_empty());
+        if s.view.stats().bodies == 0 {
+            break;
+        }
+    }
+    let st = s.view.stats();
+    assert_eq!(st.bodies, 0, "{st:?}");
+    assert_eq!(s.total() + st.dug_voxels_total, total);
+    // A dig aimed at a body that is gone is dropped, not applied elsewhere.
+    s.sim.emit(SimEvent::DigBody {
+        body: pick.body,
+        x_mm: 0,
+        y_mm: 0,
+        z_mm: 0,
+        radius_mm: 500,
+    });
+    s.tick(1);
+    assert_eq!(s.view.stats().dropped_digs, 1);
+}
+
+#[test]
+fn scripted_body_dig_is_deterministic() {
+    let run = || {
+        let mut s = falling_block();
+        let id = s.view.bodies()[0].body;
+        dig_slot(&mut s, id);
+        let mut hashes = Vec::new();
+        for _ in 0..100 {
+            s.tick(1);
+            hashes.push(s.sim.state_hash(&s.world));
+        }
+        (hashes, s.world.content_hash())
+    };
+    let a = run();
+    assert_eq!(a, run());
+    assert_ne!(a.0.first(), a.0.last());
+}

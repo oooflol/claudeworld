@@ -71,6 +71,20 @@ pub enum SimEvent {
         /// Number of ticks the stream runs, starting with the tick that receives the event.
         duration_ticks: u16,
     },
+    /// The player (or a script) digs a sphere out of a moving rigid body. Applied by the
+    /// structural subsystem at the start of the next tick. Integer units keep the event `Eq`.
+    DigBody {
+        /// Id of the body (`cw_physics::BodyId`), as shown by the structural view.
+        body: u32,
+        /// Sphere centre in body-local space (origin at the body's pivot), x in millimetres.
+        x_mm: i32,
+        /// Sphere centre, y in millimetres.
+        y_mm: i32,
+        /// Sphere centre, z in millimetres.
+        z_mm: i32,
+        /// Sphere radius in millimetres.
+        radius_mm: u32,
+    },
     /// A connected rigid cluster lost its support and was cut out of the world.
     ClusterDetached {
         /// Bounds of the cluster at the moment it was detached.

@@ -2,6 +2,7 @@
 
 use crate::error::PhysicsError;
 use crate::greedy::greedy_boxes;
+use crate::grid::{BodyGrid, BodyRayHit};
 use crate::placement::{Placement, place_voxels};
 use crate::terrain::{chunk_boxes, chunk_signature};
 use cw_core::consts::VOXEL_SIZE_M;
@@ -166,6 +167,38 @@ pub struct PhysicsStats {
     pub last_step_ms: f64,
 }
 
+/// A ray hit on a body (see [`PhysicsWorld::raycast_bodies`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyPick {
+    /// The body that was hit.
+    pub body: BodyId,
+    /// Where on the body (distance, body-local entry point and direction).
+    pub hit: BodyRayHit,
+}
+
+/// One body that came out of a dig (see [`PhysicsWorld::dig_sphere`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyPiece {
+    /// The piece's body id (the dug body's own id when it stayed in one piece).
+    pub id: BodyId,
+    /// Position of the piece's pivot relative to the dug body's pivot, in the dug body's frame
+    /// (metres): a body-local point `p` of the dug body is `p - shift_m` in the piece.
+    pub shift_m: Vec3,
+    /// Voxels in the piece.
+    pub voxel_count: usize,
+}
+
+/// The outcome of digging a body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyDig {
+    /// The voxels that were removed, ascending by (y, z, x) cell of the dug body.
+    pub removed: Vec<Voxel>,
+    /// The bodies that now hold the remaining voxels, in deterministic order (components are
+    /// ordered by their lowest voxel in (y, z, x) order). Empty when everything was removed.
+    /// If nothing was removed this is the dug body itself with zero shift.
+    pub pieces: Vec<BodyPiece>,
+}
+
 struct Body {
     handle: RigidBodyHandle,
     collider: ColliderHandle,
@@ -173,10 +206,113 @@ struct Body {
     pivot_cells: Vec3,
     voxels: Vec<BodyVoxel>,
     boxes: Arc<[LocalBox]>,
+    grid: Arc<BodyGrid>,
+    /// Centre of mass in body-local metres (origin at the pivot).
+    com_local_m: Vec3,
     mass_kg: f32,
     radius_m: f32,
     prev_pose: BodyPose,
     age_s: f32,
+}
+
+/// Shape, mass and collider of a set of body voxels.
+struct Built {
+    boxes: Arc<[LocalBox]>,
+    total: MassProperties,
+    shape: SharedShape,
+    radius_m: f32,
+    pivot_cells: Vec3,
+}
+
+/// Everything needed to put a body into rapier.
+struct NewBody {
+    id: BodyId,
+    built: Built,
+    local: Vec<BodyVoxel>,
+    dims: IVec3,
+    origin_cell: IVec3,
+    pose: BodyPose,
+    prev_pose: BodyPose,
+    linvel_m_s: Vec3,
+    angvel_rad_s: Vec3,
+    age_s: f32,
+}
+
+/// Greedy boxes, mass properties and collider for voxels in cells `0..dims`.
+fn build_shape(local: &[BodyVoxel], dims: IVec3, registry: &MaterialRegistry) -> Built {
+    let n = dims.as_uvec3();
+    let mut labels = vec![0u16; (n.x * n.y * n.z) as usize];
+    for b in local {
+        let c = b.cell.as_uvec3();
+        labels[(c.x + n.x * (c.y + n.y * c.z)) as usize] = b.voxel.material().0 + 1;
+    }
+    let cell_boxes = greedy_boxes(n, &labels);
+    let pivot_cells = dims.as_vec3() * 0.5;
+    let boxes: Arc<[LocalBox]> = cell_boxes
+        .iter()
+        .map(|b| LocalBox {
+            center_m: ((b.min + b.max).as_vec3() * 0.5 - pivot_cells) * VOXEL_SIZE_M,
+            half_extents_m: (b.max - b.min).as_vec3() * 0.5 * VOXEL_SIZE_M,
+            material: MaterialId(b.label - 1),
+        })
+        .collect();
+
+    // Mass properties from the exact boxes.
+    let mut mass_props: Vec<MassProperties> = Vec::with_capacity(boxes.len());
+    for b in boxes.iter() {
+        let density = registry.get(b.material).map_or(0.0, |m| m.density_kg_m3);
+        mass_props.push(
+            MassProperties::from_cuboid(density, to_r(b.half_extents_m))
+                .transform_by(&Pose::from_translation(to_r(b.center_m))),
+        );
+    }
+    let total: MassProperties = mass_props.into_iter().sum();
+
+    // Collider.
+    let shape = if boxes.len() <= MAX_COLLIDER_BOXES {
+        SharedShape::compound(
+            boxes
+                .iter()
+                .map(|b| {
+                    (
+                        Pose::from_translation(to_r(b.center_m)),
+                        SharedShape::cuboid(
+                            b.half_extents_m.x,
+                            b.half_extents_m.y,
+                            b.half_extents_m.z,
+                        ),
+                    )
+                })
+                .collect(),
+        )
+    } else {
+        let mut pts = Vec::with_capacity(boxes.len() * 8);
+        for b in boxes.iter() {
+            for i in 0..8 {
+                let s = Vec3::new(
+                    if i & 1 == 0 { -1.0 } else { 1.0 },
+                    if i & 2 == 0 { -1.0 } else { 1.0 },
+                    if i & 4 == 0 { -1.0 } else { 1.0 },
+                );
+                pts.push(to_r(b.center_m + s * b.half_extents_m));
+            }
+        }
+        SharedShape::convex_hull(&pts).unwrap_or_else(|| {
+            let h = dims.as_vec3() * 0.5 * VOXEL_SIZE_M;
+            SharedShape::cuboid(h.x, h.y, h.z)
+        })
+    };
+    let radius_m = boxes
+        .iter()
+        .map(|b| (b.center_m.abs() + b.half_extents_m).length())
+        .fold(0.0f32, f32::max);
+    Built {
+        boxes,
+        total,
+        shape,
+        radius_m,
+        pivot_cells,
+    }
 }
 
 struct TerrainEntry {
@@ -370,86 +506,59 @@ impl PhysicsWorld {
             }
         }
 
-        // Greedy boxes merged per material.
-        let n = dims.as_uvec3();
-        let mut labels = vec![0u16; (n.x * n.y * n.z) as usize];
-        for b in &local {
-            let c = b.cell.as_uvec3();
-            labels[(c.x + n.x * (c.y + n.y * c.z)) as usize] = b.voxel.material().0 + 1;
-        }
-        let cell_boxes = greedy_boxes(n, &labels);
-        let pivot_cells = dims.as_vec3() * 0.5;
-        let boxes: Arc<[LocalBox]> = cell_boxes
-            .iter()
-            .map(|b| LocalBox {
-                center_m: ((b.min + b.max).as_vec3() * 0.5 - pivot_cells) * VOXEL_SIZE_M,
-                half_extents_m: (b.max - b.min).as_vec3() * 0.5 * VOXEL_SIZE_M,
-                material: MaterialId(b.label - 1),
-            })
-            .collect();
-
-        // Mass properties from the exact boxes.
-        let mut mass_props: Vec<MassProperties> = Vec::with_capacity(boxes.len());
-        for b in boxes.iter() {
-            let density = registry.get(b.material).map_or(0.0, |m| m.density_kg_m3);
-            mass_props.push(
-                MassProperties::from_cuboid(density, to_r(b.half_extents_m))
-                    .transform_by(&Pose::from_translation(to_r(b.center_m))),
-            );
-        }
-        let total: MassProperties = mass_props.into_iter().sum();
-
-        // Collider.
-        let shape = if boxes.len() <= MAX_COLLIDER_BOXES {
-            SharedShape::compound(
-                boxes
-                    .iter()
-                    .map(|b| {
-                        (
-                            Pose::from_translation(to_r(b.center_m)),
-                            SharedShape::cuboid(
-                                b.half_extents_m.x,
-                                b.half_extents_m.y,
-                                b.half_extents_m.z,
-                            ),
-                        )
-                    })
-                    .collect(),
-            )
-        } else {
-            let mut pts = Vec::with_capacity(boxes.len() * 8);
-            for b in boxes.iter() {
-                for i in 0..8 {
-                    let s = Vec3::new(
-                        if i & 1 == 0 { -1.0 } else { 1.0 },
-                        if i & 2 == 0 { -1.0 } else { 1.0 },
-                        if i & 4 == 0 { -1.0 } else { 1.0 },
-                    );
-                    pts.push(to_r(b.center_m + s * b.half_extents_m));
-                }
-            }
-            SharedShape::convex_hull(&pts).unwrap_or_else(|| {
-                let h = dims.as_vec3() * 0.5 * VOXEL_SIZE_M;
-                SharedShape::cuboid(h.x, h.y, h.z)
-            })
-        };
-        let radius_m = boxes
-            .iter()
-            .map(|b| (b.center_m.abs() + b.half_extents_m).length())
-            .fold(0.0f32, f32::max);
-
+        let built = build_shape(&local, dims, registry);
         if self.bodies.is_empty() && self.terrain.is_empty() {
             let c = (lo.as_dvec3() + dims.as_dvec3() * 0.5) * f64::from(VOXEL_SIZE_M);
             self.anchor_m = (c / ANCHOR_GRID_M).floor() * ANCHOR_GRID_M;
             self.rebuild_bounds_colliders();
         }
-        let translation_m = (lo.as_dvec3() + pivot_cells.as_dvec3()) * f64::from(VOXEL_SIZE_M);
-        let rel = (translation_m - self.anchor_m).as_vec3();
+        let translation_m =
+            (lo.as_dvec3() + built.pivot_cells.as_dvec3()) * f64::from(VOXEL_SIZE_M);
+        let pose = BodyPose {
+            translation_m,
+            rotation: Quat::IDENTITY,
+        };
+        let com_velocity = linvel_m_s;
+        let id = BodyId(self.next_id);
+        self.next_id += 1;
+        self.insert_built(NewBody {
+            id,
+            built,
+            local,
+            dims,
+            origin_cell: lo,
+            pose,
+            prev_pose: pose,
+            linvel_m_s: com_velocity,
+            angvel_rad_s,
+            age_s: 0.0,
+        });
+        Ok(id)
+    }
+
+    fn insert_built(&mut self, nb: NewBody) {
+        let NewBody {
+            id,
+            built,
+            local,
+            dims,
+            origin_cell,
+            pose,
+            prev_pose,
+            linvel_m_s,
+            angvel_rad_s,
+            age_s,
+        } = nb;
+        let rel = (pose.translation_m - self.anchor_m).as_vec3();
+        let q = pose.rotation;
         let mut rb = RigidBodyBuilder::dynamic()
-            .translation(to_r(rel))
+            .pose(Pose::from_parts(
+                to_r(rel),
+                rapier3d::math::Rotation::from_xyzw(q.x, q.y, q.z, q.w),
+            ))
             .linvel(to_r(linvel_m_s))
             .angvel(to_r(angvel_rad_s))
-            .additional_mass_properties(total)
+            .additional_mass_properties(built.total)
             .angular_damping(ANGULAR_DAMPING_PER_S)
             .ccd_enabled(true)
             .can_sleep(true)
@@ -458,35 +567,31 @@ impl PhysicsWorld {
         rb.activation_mut().normalized_linear_threshold = SLEEP_SPEED_M_S;
         let handle = self.rapier.bodies.insert(rb);
         let collider = self.rapier.colliders.insert_with_parent(
-            ColliderBuilder::new(shape)
+            ColliderBuilder::new(built.shape)
                 .density(0.0)
                 .friction(FRICTION_COEFFICIENT)
                 .restitution(RESTITUTION_COEFFICIENT),
             handle,
             &mut self.rapier.bodies,
         );
-        let id = BodyId(self.next_id);
-        self.next_id += 1;
-        let pose = BodyPose {
-            translation_m,
-            rotation: Quat::IDENTITY,
-        };
+        let grid = Arc::new(BodyGrid::new(dims, built.pivot_cells, &local));
         self.bodies.insert(
             id,
             Body {
                 handle,
                 collider,
-                origin_cell: lo,
-                pivot_cells,
+                origin_cell,
+                pivot_cells: built.pivot_cells,
                 voxels: local,
-                boxes,
-                mass_kg: total.mass(),
-                radius_m,
-                prev_pose: pose,
-                age_s: 0.0,
+                boxes: built.boxes,
+                grid,
+                com_local_m: from_r(built.total.local_com),
+                mass_kg: built.total.mass(),
+                radius_m: built.radius_m,
+                prev_pose,
+                age_s,
             },
         );
-        Ok(id)
     }
 
     fn pose_of(&self, body: &Body) -> BodyPose {
@@ -824,6 +929,176 @@ impl PhysicsWorld {
         place_voxels(&voxels, &centers, pose.translation_m, rot, is_free)
     }
 
+    /// The occupancy grid of a body (shareable, for picking from other threads).
+    pub fn grid(&self, id: BodyId) -> Option<Arc<BodyGrid>> {
+        self.bodies.get(&id).map(|b| Arc::clone(&b.grid))
+    }
+
+    /// Casts a world ray against all bodies in their current poses and returns the nearest hit
+    /// within `max_m` (`dir` need not be normalised; ties go to the lower id).
+    pub fn raycast_bodies(&self, origin_m: DVec3, dir: Vec3, max_m: f32) -> Option<BodyPick> {
+        let mut best: Option<BodyPick> = None;
+        for (&id, b) in &self.bodies {
+            let pose = self.pose_of(b);
+            if let Some(hit) = b.grid.raycast(&pose, origin_m, dir, max_m)
+                && best.is_none_or(|p| hit.distance_m < p.hit.distance_m)
+            {
+                best = Some(BodyPick { body: id, hit });
+            }
+        }
+        best
+    }
+
+    /// Removes the voxels of body `id` whose centres lie within `radius_m` of the body-local
+    /// point `local_centre_m` (metres, origin at the pivot), then rebuilds mass, inertia and
+    /// collider. The remaining voxels are split into 6-connected components, each becoming its
+    /// own body with the parent's orientation, the parent's angular velocity and the linear
+    /// velocity of the rigid motion at its own centre of mass. A body that stays in one piece
+    /// keeps its id; otherwise the id is retired and the pieces get fresh ascending ids.
+    /// Bodies are woken. Components of any size stay bodies: bodies only hold rigid voxels, so
+    /// there is no granular material to turn into grains.
+    ///
+    /// Returns `None` if the body does not exist.
+    pub fn dig_sphere(
+        &mut self,
+        id: BodyId,
+        local_centre_m: Vec3,
+        radius_m: f32,
+        registry: &MaterialRegistry,
+    ) -> Option<BodyDig> {
+        let body = self.bodies.get(&id)?;
+        let c = local_centre_m / VOXEL_SIZE_M + body.pivot_cells;
+        let r2 = (radius_m / VOXEL_SIZE_M).powi(2);
+        let mut removed = Vec::new();
+        let mut kept: Vec<BodyVoxel> = Vec::with_capacity(body.voxels.len());
+        for v in &body.voxels {
+            let d = v.cell.as_vec3() + Vec3::splat(0.5) - c;
+            if d.length_squared() <= r2 {
+                removed.push(v.voxel);
+            } else {
+                kept.push(*v);
+            }
+        }
+        if removed.is_empty() {
+            return Some(BodyDig {
+                removed,
+                pieces: vec![BodyPiece {
+                    id,
+                    shift_m: Vec3::ZERO,
+                    voxel_count: kept.len(),
+                }],
+            });
+        }
+
+        // 6-connected components of the kept voxels (kept is sorted by (y, z, x)).
+        let index: rustc_hash::FxHashMap<IVec3, usize> =
+            kept.iter().enumerate().map(|(i, v)| (v.cell, i)).collect();
+        let mut comp: Vec<u32> = vec![u32::MAX; kept.len()];
+        let mut comps: Vec<Vec<usize>> = Vec::new();
+        for start in 0..kept.len() {
+            if comp[start] != u32::MAX {
+                continue;
+            }
+            let cid = comps.len() as u32;
+            let mut members = vec![start];
+            comp[start] = cid;
+            let mut head = 0;
+            while head < members.len() {
+                let cell = kept[members[head]].cell;
+                head += 1;
+                for d in [
+                    IVec3::X,
+                    IVec3::NEG_X,
+                    IVec3::Y,
+                    IVec3::NEG_Y,
+                    IVec3::Z,
+                    IVec3::NEG_Z,
+                ] {
+                    if let Some(&j) = index.get(&(cell + d))
+                        && comp[j] == u32::MAX
+                    {
+                        comp[j] = cid;
+                        members.push(j);
+                    }
+                }
+            }
+            comps.push(members);
+        }
+
+        let state = self.state(id)?;
+        let (parent_origin, parent_pivot, parent_com) = {
+            let b = self.bodies.get(&id)?;
+            (b.origin_cell, b.pivot_cells, b.com_local_m)
+        };
+        let parent_prev = state.prev_pose;
+        let rot = state.pose.rotation;
+        let (lin, ang) = (state.linvel_m_s, state.angvel_rad_s);
+        let age_s = state.age_s;
+        let parent_translation = state.pose.translation_m;
+        if let Some(old) = self.bodies.remove(&id) {
+            self.rapier.remove_body(old.handle);
+        }
+        let single = comps.len() == 1;
+        let mut pieces = Vec::with_capacity(comps.len());
+        for members in comps {
+            let (mut lo, mut hi) = (IVec3::MAX, IVec3::MIN);
+            for &i in &members {
+                lo = lo.min(kept[i].cell);
+                hi = hi.max(kept[i].cell + IVec3::ONE);
+            }
+            let dims = hi - lo;
+            let mut local: Vec<BodyVoxel> = members
+                .iter()
+                .map(|&i| BodyVoxel {
+                    cell: kept[i].cell - lo,
+                    voxel: kept[i].voxel,
+                })
+                .collect();
+            local.sort_by_key(|b| (b.cell.y, b.cell.z, b.cell.x));
+            let built = build_shape(&local, dims, registry);
+            let shift_m = (lo.as_vec3() + built.pivot_cells - parent_pivot) * VOXEL_SIZE_M;
+            let com_c = from_r(built.total.local_com);
+            // Rigid-body velocity at the piece's centre of mass.
+            let arm_world = rot * (shift_m + com_c - parent_com);
+            let linvel = lin + ang.cross(arm_world);
+            let new_id = if single {
+                id
+            } else {
+                let n = BodyId(self.next_id);
+                self.next_id += 1;
+                n
+            };
+            let pose = BodyPose {
+                translation_m: parent_translation + (rot * shift_m).as_dvec3(),
+                rotation: rot,
+            };
+            let prev_pose = BodyPose {
+                translation_m: parent_prev.translation_m
+                    + (parent_prev.rotation * shift_m).as_dvec3(),
+                rotation: parent_prev.rotation,
+            };
+            let voxel_count = local.len();
+            self.insert_built(NewBody {
+                id: new_id,
+                built,
+                local,
+                dims,
+                origin_cell: parent_origin + lo,
+                pose,
+                prev_pose,
+                linvel_m_s: linvel,
+                angvel_rad_s: ang,
+                age_s,
+            });
+            pieces.push(BodyPiece {
+                id: new_id,
+                shift_m,
+                voxel_count,
+            });
+        }
+        Some(BodyDig { removed, pieces })
+    }
+
     /// Removes a body and its collider, returning its voxels as world cells at the body's
     /// original (detach-time) position, for callers that must put them back unchanged.
     pub fn remove_body(&mut self, id: BodyId) -> Option<Vec<(VoxelPos, Voxel)>> {
@@ -837,7 +1112,8 @@ impl PhysicsWorld {
         )
     }
 
-    /// A hash of all body states (poses, velocities, sleep flags), for determinism tests.
+    /// A hash of all body states (poses, velocities, sleep flags, voxel content), for
+    /// determinism tests.
     pub fn state_hash(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |x: u64| {
@@ -859,6 +1135,13 @@ impl PhysicsWorld {
                 mix(u64::from(f.to_bits()));
             }
             mix(u64::from(s.sleeping));
+            mix(b.voxels.len() as u64);
+            for v in &b.voxels {
+                mix((v.cell.x as u32 as u64)
+                    | ((v.cell.y as u32 as u64) << 16)
+                    | ((v.cell.z as u32 as u64) << 32));
+                mix(u64::from(v.voxel.raw()));
+            }
         }
         h
     }

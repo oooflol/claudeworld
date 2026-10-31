@@ -2,7 +2,7 @@
 
 use cw_core::glam::{DVec3, Quat, Vec3};
 use cw_core::ids::MaterialId;
-use cw_physics::{BodyId, BodyPose, LocalBox};
+use cw_physics::{BodyGrid, BodyId, BodyPose, LocalBox};
 use std::sync::{Arc, Mutex};
 
 /// One axis-aligned (in body space) box of a debris body, in world space, ready to draw.
@@ -22,6 +22,30 @@ pub struct BodyBox {
     pub linear_velocity_m_s: Vec3,
     /// World angular velocity (axis times rad/s).
     pub angular_velocity_rad_s: Vec3,
+}
+
+/// Where a pick ray hit a moving body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyPick {
+    /// The body (`BodyId.0`), to put into [`cw_sim::SimEvent::DigBody`].
+    pub body: u32,
+    /// Distance from the ray origin in metres.
+    pub distance_m: f32,
+    /// Entry point in body-local metres.
+    pub local_point_m: Vec3,
+    /// Ray direction in body-local space (unit).
+    pub local_dir: Vec3,
+}
+
+/// Size of a body, for scripted edits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyInfo {
+    /// The body id.
+    pub body: u32,
+    /// Voxels in the body.
+    pub voxel_count: usize,
+    /// Bounding box size in body-local metres.
+    pub dims_m: Vec3,
 }
 
 /// Counters of the structural subsystem for the debug overlay and benchmarks.
@@ -57,6 +81,12 @@ pub struct StructuralStats {
     pub capped: u64,
     /// Re-voxelisation attempts that found no room (retried every tick).
     pub revoxelise_blocked: u64,
+    /// Voxels removed from moving bodies by digging.
+    pub dug_voxels_total: u64,
+    /// Digs that cut a body into several.
+    pub body_splits: u64,
+    /// Digs aimed at a body that no longer existed.
+    pub dropped_digs: u64,
     /// Seeds waiting for the per-tick analysis budget.
     pub pending_seeds: usize,
     /// Wall time of the last tick's detection phase in milliseconds.
@@ -69,6 +99,8 @@ pub struct StructuralStats {
 
 pub(crate) struct BodySnapshot {
     pub id: BodyId,
+    pub grid: Arc<BodyGrid>,
+    pub voxel_count: usize,
     pub pose: BodyPose,
     pub prev_pose: BodyPose,
     pub linvel: Vec3,
@@ -93,6 +125,43 @@ impl StructuralView {
     /// The latest counters.
     pub fn stats(&self) -> StructuralStats {
         self.shared.lock().map(|s| s.stats).unwrap_or_default()
+    }
+
+    /// Casts a world ray against the bodies as drawn (poses interpolated by `alpha` as in
+    /// [`StructuralView::boxes`]) and returns the nearest hit within `max_m`.
+    pub fn pick(&self, origin_m: DVec3, dir: Vec3, max_m: f32, alpha: f32) -> Option<BodyPick> {
+        let snap = self.shared.lock().ok()?;
+        let alpha = alpha.clamp(0.0, 1.0);
+        let mut best: Option<BodyPick> = None;
+        for b in &snap.bodies {
+            let pose = b.prev_pose.lerp(&b.pose, alpha);
+            if let Some(h) = b.grid.raycast(&pose, origin_m, dir, max_m)
+                && best.is_none_or(|p| h.distance_m < p.distance_m)
+            {
+                best = Some(BodyPick {
+                    body: b.id.0,
+                    distance_m: h.distance_m,
+                    local_point_m: h.local_point_m,
+                    local_dir: h.local_dir,
+                });
+            }
+        }
+        best
+    }
+
+    /// Size of every body, ascending by id.
+    pub fn bodies(&self) -> Vec<BodyInfo> {
+        let Ok(snap) = self.shared.lock() else {
+            return Vec::new();
+        };
+        snap.bodies
+            .iter()
+            .map(|b| BodyInfo {
+                body: b.id.0,
+                voxel_count: b.voxel_count,
+                dims_m: b.grid.dims().as_vec3() * cw_core::consts::VOXEL_SIZE_M,
+            })
+            .collect()
     }
 
     /// Replaces the contents of `out` with the world-space boxes of all bodies, interpolated

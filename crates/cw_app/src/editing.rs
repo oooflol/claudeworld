@@ -4,6 +4,8 @@ use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::glam::{DVec3, Vec3};
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
+use cw_sim::SimEvent;
+use cw_sim_structural::BodyPick;
 use cw_voxel::{RayHit, UnloadedPolicy, Voxel, VoxelWorld, raycast_with};
 
 /// Maximum picking distance in metres.
@@ -108,6 +110,19 @@ pub fn dig(
     // Centre just inside the surface so even the smallest brush removes the hit voxel.
     let centre = eye_m.as_vec3() + forward.normalize() * (hit.distance_m + 0.25 * VOXEL_SIZE_M);
     world.edit_sphere(centre, brush.radius_m, |_, _| Voxel::AIR)
+}
+
+/// The event that digs the brush sphere out of the moving body that `pick` hit: centred just
+/// inside the surface like [`dig`], in body-local millimetres.
+pub fn dig_body_event(pick: &BodyPick, brush: &Brush) -> SimEvent {
+    let c = pick.local_point_m + pick.local_dir * (0.25 * VOXEL_SIZE_M);
+    SimEvent::DigBody {
+        body: pick.body,
+        x_mm: (c.x * 1000.0).round() as i32,
+        y_mm: (c.y * 1000.0).round() as i32,
+        z_mm: (c.z * 1000.0).round() as i32,
+        radius_mm: (brush.radius_m * 1000.0).round() as u32,
+    }
 }
 
 /// Places a sphere of the selected material centred on the empty voxel in front of the hit

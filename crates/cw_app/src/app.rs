@@ -7,7 +7,7 @@ use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
 use crate::sim_host::SimHost;
-use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, CollapseDemo};
+use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, COLLAPSE_DIG_KEY, CollapseDemo};
 use crate::stats::FrameStats;
 use crate::world::{self, Flight, WorldSetup};
 use anyhow::{Context, Result, anyhow, bail};
@@ -392,7 +392,11 @@ fn make_settings(opts: &Options) -> RenderSettings {
         settings.view_mode = view;
     }
     for (key, value) in &opts.overrides {
-        if key == DYN_DEMO_KEY || key == COLLAPSE_DEMO_KEY || key == sim_granular::DEMO_KEY {
+        if key == DYN_DEMO_KEY
+            || key == COLLAPSE_DEMO_KEY
+            || key == COLLAPSE_DIG_KEY
+            || key == sim_granular::DEMO_KEY
+        {
             continue;
         }
         if !apply_setting(&mut settings, key, *value) {
@@ -675,13 +679,26 @@ impl Game {
         }
         let eye = self.camera.position_m;
         let forward = self.camera.forward();
-        let hit = editing::pick(
+        let terrain = editing::pick(
             &self.world,
             &self.registry,
             eye,
             forward,
             self.pick_policy(),
-        )?;
+        );
+        // Moving debris is not in the voxel world: pick it too, the nearest hit wins. Digging it
+        // is queued as an event (applied at the next tick boundary); placing against it is
+        // refused.
+        let body =
+            self.sim
+                .structural()
+                .pick(eye, forward, editing::PICK_DISTANCE_M, self.sim.alpha());
+        if let Some(b) = body
+            && terrain.as_ref().is_none_or(|h| b.distance_m < h.distance_m)
+        {
+            return left.then(|| editing::dig_body_event(&b, &self.brush));
+        }
+        let hit = terrain?;
         if !self.world.is_loaded(hit.voxel.chunk()) {
             return None;
         }
