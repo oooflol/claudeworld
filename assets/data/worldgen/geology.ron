@@ -83,6 +83,46 @@
         detail_frequency_per_m: 0.011,
         dip_deg: (0.3, 1.4),
     ),
+    // Cliffs. Where the plan slope of a province exceeds slope_start (complete at slope_full) the
+    // surface is remapped onto flat treads joined by near-vertical risers of the province's step
+    // height (resistant beds standing out between weak ones); the foot of each riser is
+    // undercut by a notch (a ledge with a small overhang) whose depth is at most `overhang_safety`
+    // times the cantilever limit L_max = sqrt(tensile strength * roof thickness / (3 density g))
+    // of the province's weakest rock, so the roof carries its own weight. Valley walls within
+    // banks.reach_m of a river become cut banks: steps standing on the water level.
+    cliffs: (
+        slope_start: 0.45,
+        slope_full: 0.80,
+        min_height_above_sea_m: 8.0,
+        warp_amplitude: 0.45,
+        warp_frequency_per_m: 0.02,
+        step_frequency_per_m: 0.004,
+        // Terracing comes in patches: smooth where the patch noise is below the first value.
+        patch_frequency_per_m: 0.02,
+        patch_threshold: (-0.3, 0.1),
+        riser_half_width: 0.004,
+        detail_scale: 0.3,
+        notch_height_m: (0.6, 1.4),
+        notch_depth_m: (0.5, 1.8),
+        overhang_safety: 0.3,
+        min_roof_m: 1.0,
+        default: (strength: 0.5, step_m: (4.0, 8.0)),
+        provinces: [
+            (name: "granite_massif", strength: 1.0, step_m: (6.0, 12.0)),
+            (name: "basalt_plateau", strength: 1.0, step_m: (8.0, 16.0)),
+            (name: "sedimentary_basin", strength: 1.0, step_m: (4.0, 9.0)),
+            (name: "carbonate_platform", strength: 1.0, step_m: (6.0, 12.0)),
+            (name: "clastic_foldbelt", strength: 0.9, step_m: (4.0, 8.0)),
+        ],
+        banks: (
+            strength: 1.0,
+            reach_m: 24.0,
+            slope_start: 0.12,
+            slope_full: 0.35,
+            step_m: (3.0, 6.0),
+            freeboard_m: 0.3,
+        ),
+    ),
     // 3D worm caves: the intersection of two noise zero-surfaces. Rock-specific factor scales the
     // tube radius (limestone dissolves, granite barely does).
     caves: (

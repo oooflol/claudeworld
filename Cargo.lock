@@ -791,6 +791,9 @@ version = "0.1.0"
 dependencies = [
  "cw_core",
  "cw_data",
+ "cw_sim",
+ "cw_sim_granular",
+ "cw_sim_structural",
  "cw_voxel",
  "fastnoise-lite",
  "lz4_flex",

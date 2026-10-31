@@ -11,15 +11,19 @@
 //! carved last and never come within a configurable roof thickness of the surface or any river,
 //! lake or sea bed.
 
+mod cliffs;
 mod ores;
+mod stability;
 mod strata;
 
 pub use ores::{OreBody, OreTonnage};
+pub use stability::{Layer, SoilProps, factor_of_safety, stable_stack};
 
 use crate::data::{BiomeData, PatchConditions, WorldgenData};
 use crate::error::WorldgenError;
 use crate::noise::{Fractal, simplex, smoothstep, stream};
 use crate::plan::{FLAG_LAKE, FLAG_OCEAN, WorldPlan};
+use cliffs::{Cliffs, Terraced};
 use cw_core::consts::{BRICK_SIZE, CHUNK_BRICKS, CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
 use cw_data::MaterialRegistry;
@@ -27,6 +31,7 @@ use cw_voxel::{Brick, BrickArray, Chunk, ChunkSource, Voxel};
 use fastnoise_lite::FastNoiseLite;
 use ores::{OreContext, OreIndex};
 use rayon::prelude::*;
+use stability::GRAVITY_M_S2;
 use std::sync::Arc;
 use strata::{ColumnVariation, Strata};
 
@@ -42,6 +47,26 @@ const MAX_LAYERS: usize = 8;
 const MAX_DETAIL_M: f32 = 0.9;
 /// Horizontal jitter (m) of the province and biome lookup that hides the plan-cell staircase.
 const EDGE_WARP_M: f32 = 5.0;
+
+/// Gradient of the unit surface-detail noise per metre, as a high quantile (the 99th
+/// percentile, measured on the 4-octave simplex fBm: median 0.51, p90 0.92, p99 1.27). Multiplied
+/// by the detail amplitude it bounds the slope the detail adds.
+const DETAIL_GRADIENT_PER_M: f32 = 1.27;
+
+/// The ground surface at a point and what covers it.
+struct Surface<'a> {
+    h_m: f32,
+    wl: f32,
+    ter: Terraced,
+    /// Jittered lookup position for province and biome.
+    xs: f32,
+    zs: f32,
+    /// Plan slope.
+    slope: f32,
+    biome: &'a BiomeRt,
+    soil: &'a [(f32, Voxel)],
+    max_soil_slope: f32,
+}
 
 /// A biome with its layers resolved to voxels.
 struct BiomeRt {
@@ -82,6 +107,8 @@ struct Column {
     ceiling_j: i32,
     /// Highest voxel index of the water table (caves up to it are flooded).
     groundwater_j: i32,
+    /// The undercut under the overhang of this column (bottom, top in metres), if any.
+    notch: Option<(f32, f32)>,
     /// Thickness noise of the strata at this column.
     variation: ColumnVariation,
     /// Fold displacement of the beds (metres, including the province scale and dip).
@@ -121,6 +148,7 @@ pub struct PlanChunkSource {
     max_alluvium_m: f32,
     cave_a: FastNoiseLite,
     cave_b: FastNoiseLite,
+    cliffs_detail_scale: f32,
     cave_threshold: f32,
     cave_factor: Vec<f32>,
     cave_max_factor: f32,
@@ -128,6 +156,13 @@ pub struct PlanChunkSource {
     edge_warp_x: FastNoiseLite,
     edge_warp_z: FastNoiseLite,
     cave_ceiling_m: Vec<f32>,
+    cliffs: Cliffs,
+    /// Strength of each granular material (by material index) for the stability limit.
+    soil_props: Vec<Option<SoilProps>>,
+    /// Smallest dry factor of safety of generated soils.
+    fs_min: f32,
+    /// Whether each material (by index) is granular (no overhang may be carved into it).
+    granular: Vec<bool>,
     chunks_xz: (i32, i32),
     chunks_y: i32,
 }
@@ -250,8 +285,18 @@ impl PlanChunkSource {
         let cave_ceiling_m = cave_ceiling(&plan, caves.roof_m, caves.water_roof_m);
         let groundwater_m = groundwater_table(&plan, caves.groundwater.gradient);
 
-        let (w, h) = plan.cells();
-        let _ = (w, h);
+        let cliffs = Cliffs::new(&plan, &data.geology, registry, seed)?;
+        let soil_props = registry
+            .iter()
+            .map(|(_, m)| {
+                m.granular.as_ref().map(|g| SoilProps {
+                    cohesion_pa: g.cohesion_dry_pa,
+                    tan_phi: g.angle_of_repose_deg.to_radians().tan(),
+                    unit_weight_n_m3: m.density_kg_m3 * GRAVITY_M_S2,
+                })
+            })
+            .collect::<Vec<_>>();
+        let granular = soil_props.iter().map(Option::is_some).collect();
         Ok(Self {
             strata,
             ores,
@@ -287,6 +332,7 @@ impl PlanChunkSource {
                 Fractal::None,
                 1,
             ),
+            cliffs_detail_scale: data.geology.cliffs.detail_scale,
             cave_threshold: caves.threshold,
             cave_factor,
             cave_max_factor,
@@ -294,6 +340,10 @@ impl PlanChunkSource {
             edge_warp_x: simplex(seed, stream::EDGE_WARP_X, 0.09, Fractal::Fbm, 2),
             edge_warp_z: simplex(seed, stream::EDGE_WARP_Z, 0.09, Fractal::Fbm, 2),
             cave_ceiling_m,
+            cliffs,
+            soil_props,
+            fs_min: data.biomes.stability.min_factor_of_safety,
+            granular,
             chunks_xz: (
                 (cfg.size_m.0 / (CHUNK_SIZE as f32 * VOXEL_SIZE_M)).floor() as i32,
                 (cfg.size_m.1 / (CHUNK_SIZE as f32 * VOXEL_SIZE_M)).floor() as i32,
@@ -366,23 +416,89 @@ impl PlanChunkSource {
         (self.chunks_xz.0, self.chunks_y, self.chunks_xz.1)
     }
 
-    /// Surface height in voxels used for a column (exposed for tests and tools).
+    /// Surface height in metres used for a column (exposed for tests and tools): the plan
+    /// height, terraced where there are cliffs, plus the small detail noise.
     pub fn surface_height_m(&self, x_m: f32, z_m: f32) -> f32 {
-        self.column_surface(x_m, z_m).0
+        self.surface(x_m, z_m).h_m
     }
 
-    /// `(surface height m, wet)`; the surface includes the small detail noise.
-    fn column_surface(&self, x_m: f32, z_m: f32) -> (f32, f32) {
+    /// Strength of a granular material as the stability limit sees it (`None` if the material
+    /// is not granular).
+    pub fn soil_props(&self, material: cw_core::ids::MaterialId) -> Option<SoilProps> {
+        self.soil_props.get(material.index()).copied().flatten()
+    }
+
+    /// The configured smallest dry factor of safety of generated soils.
+    pub fn min_factor_of_safety(&self) -> f32 {
+        self.fs_min
+    }
+
+    /// Deepest overhang notch (metres) allowed in a rock province.
+    pub fn notch_cap_m(&self, province: usize) -> f32 {
+        self.cliffs.notch_cap_m(province)
+    }
+
+    /// The ground surface at a point: the plan height, terraced where there are cliffs, plus
+    /// the small detail noise, and the soil that will cover it. The soil is resolved first
+    /// because loose cohesionless soil limits the roughness of the surface (see
+    /// [`DETAIL_GRADIENT_PER_M`]).
+    fn surface(&self, x_m: f32, z_m: f32) -> Surface<'_> {
         let base = self.plan.height_m(x_m, z_m);
         let wl = self.plan.water_level_m(x_m, z_m);
         let slope = self.plan.slope(x_m, z_m);
+        // Province and biome lookups use jittered coordinates to hide the 4 m plan staircase.
+        let xs = x_m + EDGE_WARP_M * self.edge_warp_x.get_noise_2d(x_m, z_m);
+        let zs = z_m + EDGE_WARP_M * self.edge_warp_z.get_noise_2d(x_m, z_m);
         let near_water = if wl.is_nan() {
             1.0
         } else {
             smoothstep(0.0, 1.5, base - wl)
         };
-        let amp = MAX_DETAIL_M * (0.35 + 0.65 * smoothstep(0.1, 0.7, slope)) * near_water;
-        (base + amp * self.detail.get_noise_2d(x_m, z_m), wl)
+        let ter = self.cliffs.apply(x_m, z_m, base, slope, near_water, || {
+            usize::from(self.plan.rock_id(xs, zs)).min(self.strata.len() - 1)
+        });
+        let biome =
+            &self.biomes[usize::from(self.plan.biome_id(xs, zs)).min(self.biomes.len() - 1)];
+        // A soil patch (wet hollow, gravelly slope, bare ground) replaces the biome's soil.
+        let (soil, max_soil_slope) = match biome.patchable.then(|| {
+            let moisture = self.plan.discharge_m3_s(x_m, z_m).max(1e-6).ln() - slope.max(0.01).ln();
+            let noise = self.patch_noise.get_noise_2d(x_m, z_m);
+            self.patches
+                .iter()
+                .find(|p| p.conditions.matches(slope, moisture, noise))
+        }) {
+            Some(Some(p)) => (&p.layers, p.max_soil_slope),
+            _ => (&biome.layers, biome.max_soil_slope),
+        };
+        let mut amp = MAX_DETAIL_M
+            * (0.35 + 0.65 * smoothstep(0.1, 0.7, slope))
+            * near_water
+            * (1.0 - ter.mask * (1.0 - self.cliffs_detail_scale));
+        // Loose cohesionless soil (sand, gravel) rests at its angle of repose: the surface may
+        // not be rougher than the margin left by the macro slope, or the grains would slide
+        // as soon as the area is simulated. Where the macro slope alone exceeds the margin the
+        // soil is removed and the rock keeps its relief.
+        if let Some(p) = soil
+            .first()
+            .and_then(|&(_, v)| self.soil_props.get(v.material().index()).copied().flatten())
+            && p.cohesion_pa <= 0.0
+        {
+            let margin = p.tan_phi / self.fs_min - slope;
+            if margin > 0.0 {
+                amp = amp.min(margin / DETAIL_GRADIENT_PER_M);
+            }
+        }
+        Surface {
+            h_m: ter.height_m + amp * self.detail.get_noise_2d(x_m, z_m),
+            wl,
+            ter,
+            xs,
+            zs,
+            slope,
+            soil,
+            max_soil_slope,
+            biome,
+        }
     }
 
     /// Conservative test for chunks that are entirely air, using only plan cells.
@@ -400,7 +516,7 @@ impl PlanChunkSource {
         let mut top = f32::MIN;
         for j in j0..=j1 {
             for i in i0..=i1 {
-                top = top.max(hg.at(i, j) + MAX_DETAIL_M + 3.0);
+                top = top.max(hg.at(i, j) + MAX_DETAIL_M + 3.0 + self.cliffs.max_rise_m());
                 let wl = wg.at(i, j);
                 if !wl.is_nan() {
                     top = top.max(wl);
@@ -417,7 +533,8 @@ impl PlanChunkSource {
             (vx as f32 + 0.5) * VOXEL_SIZE_M,
             (vz as f32 + 0.5) * VOXEL_SIZE_M,
         );
-        let (h_m, wl) = self.column_surface(xm, zm);
+        let sf = self.surface(xm, zm);
+        let (h_m, wl, ter, xs, zs, slope) = (sf.h_m, sf.wl, sf.ter, sf.xs, sf.zs, sf.slope);
         let top_j = (h_m * 10.0 - 0.5).floor() as i32;
         let water_j = if wl.is_nan() {
             i32::MIN
@@ -426,10 +543,9 @@ impl PlanChunkSource {
         };
         let wet = water_j > top_j;
 
-        // Province and biome lookups use jittered coordinates to hide the 4 m plan staircase.
-        let xs = xm + EDGE_WARP_M * self.edge_warp_x.get_noise_2d(xm, zm);
-        let zs = zm + EDGE_WARP_M * self.edge_warp_z.get_noise_2d(xm, zm);
         let province = self.plan.rock_id(xs, zs).min(self.strata.len() as u8 - 1);
+        // Soil is gone from cliff faces: the clearance fades in over the first part of the mask.
+        let cliff_clear = 1.0 - smoothstep(0.02, 0.25, ter.mask);
         let fold_raw_m = self.strata.fold_raw_m(xm, zm);
         let fold_m = fold_raw_m * self.strata.fold_scale(usize::from(province))
             + self.strata.dip_m(usize::from(province), xm, zm);
@@ -443,6 +559,9 @@ impl PlanChunkSource {
                 *n += 1;
             }
         };
+        // The soil of the column as `(thickness m, voxel)`, limited below to a stable stack.
+        let mut stack = [(0.0f32, Voxel::AIR); MAX_LAYERS];
+        let mut ns = 0usize;
         if wet {
             let flags = self.plan.flags_at(xs, zs);
             let bed = if flags & FLAG_LAKE != 0 {
@@ -456,25 +575,22 @@ impl PlanChunkSource {
             } else {
                 &self.beds.river
             };
+            let mut prev = 0.0f32;
             for &(end, v) in bed {
-                push(&mut layers, &mut n, end, v);
+                if ns < MAX_LAYERS && end > prev {
+                    stack[ns] = (end - prev, v);
+                    ns += 1;
+                }
+                prev = end;
+            }
+            let (keep, scale) = self.stable_soil(&stack[..ns], slope);
+            let mut depth = 0.0f32;
+            for &(d, v) in &stack[..keep] {
+                depth += d * scale;
+                push(&mut layers, &mut n, depth, v);
             }
         } else {
-            let slope = self.plan.slope(xm, zm);
-            let biome =
-                &self.biomes[usize::from(self.plan.biome_id(xs, zs)).min(self.biomes.len() - 1)];
-            // A soil patch (wet hollow, gravelly slope, bare ground) replaces the biome's soil.
-            let (soil, max_soil_slope) = match biome.patchable.then(|| {
-                let moisture =
-                    self.plan.discharge_m3_s(xm, zm).max(1e-6).ln() - slope.max(0.01).ln();
-                let noise = self.patch_noise.get_noise_2d(xm, zm);
-                self.patches
-                    .iter()
-                    .find(|p| p.conditions.matches(slope, moisture, noise))
-            }) {
-                Some(Some(p)) => (&p.layers, p.max_soil_slope),
-                _ => (&biome.layers, biome.max_soil_slope),
-            };
+            let (biome, soil, max_soil_slope) = (sf.biome, sf.soil, sf.max_soil_slope);
             let mut depth = 0.0f32;
             if let Some(limit) = biome.snow_below_temp_k {
                 let t = self.plan.temperature_k(xm, zm);
@@ -483,29 +599,41 @@ impl PlanChunkSource {
                         ((limit - t) / 5.0).clamp(0.2, 1.0) * (1.0 - smoothstep(0.6, 1.4, slope));
                     let d = biome.snow_depth_m * cover;
                     if d > 0.05 {
-                        depth += d;
-                        push(&mut layers, &mut n, depth, self.snow);
+                        // Snow is judged on its own: it must not take the soil below with it.
+                        let (keep, scale) = self.stable_soil(&[(d, self.snow)], slope);
+                        if keep > 0 && d * scale > 0.05 {
+                            depth += d * scale;
+                            push(&mut layers, &mut n, depth, self.snow);
+                        }
                     }
                 }
             }
-            let thin = (1.0 - slope / max_soil_slope).clamp(0.0, 1.0);
+            let thin = (1.0 - slope / max_soil_slope).clamp(0.0, 1.0) * cliff_clear;
             let mut prev = 0.0f32;
             for &(end, v) in soil {
                 let d = (end - prev) * thin;
                 prev = end;
-                if d > 0.02 {
-                    depth += d;
-                    push(&mut layers, &mut n, depth, v);
+                if d > 0.02 && ns < MAX_LAYERS {
+                    stack[ns] = (d, v);
+                    ns += 1;
                 }
             }
             let sed = self.plan.sediment_m(xm, zm).min(self.max_alluvium_m);
-            if sed >= self.alluvium_min_depth_m {
+            if sed >= self.alluvium_min_depth_m && cliff_clear > 0.0 && ns < MAX_LAYERS {
                 let v = self
                     .alluvium
                     .iter()
                     .find(|(min_slope, _)| slope >= *min_slope)
                     .map_or(self.alluvium[self.alluvium.len() - 1].1, |e| e.1);
-                push(&mut layers, &mut n, depth + sed, v);
+                stack[ns] = (sed, v);
+                ns += 1;
+            }
+            let (keep, scale) = self.stable_soil(&stack[..ns], slope);
+            for &(d, v) in &stack[..keep] {
+                if d * scale > 0.02 {
+                    depth += d * scale;
+                    push(&mut layers, &mut n, depth, v);
+                }
             }
         }
         let cell = self.plan.config().plan_cell_m;
@@ -518,6 +646,7 @@ impl PlanChunkSource {
             water_j,
             ceiling_j: (self.cave_ceiling_m[cj * w + ci] * 10.0).floor() as i32,
             groundwater_j: (self.groundwater_m[cj * w + ci] * 10.0 - 0.5).floor() as i32,
+            notch: if wet { None } else { ter.notch },
             variation,
             fold_m,
             fold_raw_m,
@@ -525,6 +654,43 @@ impl PlanChunkSource {
             layer_count: n as u8,
             layers,
         }
+    }
+}
+
+impl PlanChunkSource {
+    /// `(layers kept, thickness scale)` of a soil stack on ground of plan slope `slope`: the
+    /// dry infinite-slope factor of safety of every layer boundary is at least the configured
+    /// minimum (see the `stability` module).
+    fn stable_soil(&self, stack: &[(f32, Voxel)], slope: f32) -> (usize, f32) {
+        if stack.is_empty() {
+            return (0, 0.0);
+        }
+        let mut layers = [Layer {
+            thickness_m: 0.0,
+            props: SoilProps {
+                cohesion_pa: 0.0,
+                tan_phi: 0.0,
+                unit_weight_n_m3: 0.0,
+            },
+        }; MAX_LAYERS];
+        for (l, &(d, v)) in layers.iter_mut().zip(stack) {
+            // A non-granular material in a soil stack (a data error) is treated as rock.
+            let props = self
+                .soil_props
+                .get(v.material().index())
+                .copied()
+                .flatten()
+                .unwrap_or(SoilProps {
+                    cohesion_pa: 1.0e9,
+                    tan_phi: 1.0,
+                    unit_weight_n_m3: 2.0e4,
+                });
+            *l = Layer {
+                thickness_m: d,
+                props,
+            };
+        }
+        stable_stack(&layers[..stack.len()], slope, self.fs_min)
     }
 }
 
@@ -721,6 +887,9 @@ impl PlanChunkSource {
                 let at = (lz * CS + lx) * set.stride;
                 let n = self.strata.bounds_len(usize::from(col.province));
                 self.fill_column(col, base_j, out, &warp, &set.bounds[at..at + n]);
+                if let Some((lo, hi)) = col.notch {
+                    self.carve_notch(lo, hi, base_j, out);
+                }
             }
         }
 
@@ -756,6 +925,24 @@ impl PlanChunkSource {
             None
         } else {
             Some(chunk)
+        }
+    }
+
+    /// Removes the rock voxels between heights `lo` and `hi` (metres) from a column: the
+    /// undercut under an overhang. Granular matter is never carved (it cannot hold a roof).
+    fn carve_notch(&self, lo: f32, hi: f32, base_j: i32, out: &mut [Voxel]) {
+        let first = (lo * 10.0 - 0.5).floor() as i32 + 1;
+        let last = (hi * 10.0 - 0.5).ceil() as i32 - 1;
+        for j in first.max(base_j)..=last.min(base_j + CS as i32 - 1) {
+            let slot = &mut out[(j - base_j) as usize];
+            if !self
+                .granular
+                .get(slot.material().index())
+                .copied()
+                .unwrap_or(false)
+            {
+                *slot = Voxel::AIR;
+            }
         }
     }
 

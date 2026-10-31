@@ -432,6 +432,36 @@ pub struct BiomesData {
     /// Patches of a different surface layer inside a biome (wet hollows, steep ground).
     #[serde(default)]
     pub soil_patches: SoilPatchesData,
+    /// Stability limit applied to every generated soil column.
+    #[serde(default)]
+    pub stability: StabilityData,
+}
+
+/// Stability of generated soils. The soil of a column is thinned (or removed, exposing rock)
+/// until the dry infinite-slope factor of safety of every layer boundary reaches
+/// `min_factor_of_safety`:
+///
+/// ```text
+/// FS = c / (gamma z sin(beta) cos(beta)) + tan(phi) / tan(beta)
+/// ```
+///
+/// with the layer's dry cohesion `c` and angle of repose `phi`, the unit weight `gamma` of the
+/// soil above the plane (density times g), the vertical depth `z` of the plane and the local
+/// surface slope angle `beta` (Lambe and Whitman, *Soil Mechanics*, infinite slope without
+/// seepage); see `docs/milestones/M4.md` (Task E).
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StabilityData {
+    /// Smallest allowed dry factor of safety against shallow sliding.
+    pub min_factor_of_safety: f32,
+}
+
+impl Default for StabilityData {
+    fn default() -> Self {
+        Self {
+            min_factor_of_safety: 1.2,
+        }
+    }
 }
 
 /// Soil patches: where the first matching patch applies, its `surface` replaces the biome's.
@@ -579,6 +609,11 @@ impl BiomesData {
     fn validate(&self, registry: &MaterialRegistry) -> Result<(), WorldgenError> {
         const F: &str = "biomes.ron";
         check_material(F, registry, &self.snow_material)?;
+        if !(self.stability.min_factor_of_safety >= 1.0
+            && self.stability.min_factor_of_safety.is_finite())
+        {
+            return Err(invalid(F, "stability.min_factor_of_safety must be >= 1"));
+        }
         for (label, layers) in [
             ("river bed", &self.beds.river),
             ("lake bed", &self.beds.lake),
@@ -702,6 +737,139 @@ pub struct GeologyData {
     /// Lateral variation of the strata (thickness, pinch-outs, dip).
     #[serde(default)]
     pub variation: VariationData,
+    /// Cliffs, ledges, overhangs and cut banks.
+    #[serde(default)]
+    pub cliffs: CliffsData,
+}
+
+/// Cliff generation. Where the plan slope of a rock province exceeds `slope_start`, or valley
+/// walls rise beside a river, the smooth surface is remapped onto a staircase of flat treads
+/// joined by near-vertical risers (resistant beds standing out between weak ones). The foot of
+/// a riser is undercut by a notch whose depth is a fraction of the cantilever limit of the
+/// province's weakest rock, so the overhang above it carries its own weight.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CliffsData {
+    /// Plan slope (rise over run) at which terracing starts.
+    pub slope_start: f32,
+    /// Plan slope at which it is complete.
+    pub slope_full: f32,
+    /// Terracing only above this height over sea level (keeps coasts and beaches smooth).
+    pub min_height_above_sea_m: f32,
+    /// Horizontal shift of the riser lines by noise, as a fraction of the step height.
+    pub warp_amplitude: f32,
+    /// Frequency of that noise.
+    pub warp_frequency_per_m: f32,
+    /// Frequency of the noise that varies the step height along a province.
+    pub step_frequency_per_m: f32,
+    /// Frequency of the noise that breaks the terraced ground into patches.
+    pub patch_frequency_per_m: f32,
+    /// Patch noise (about -0.7 to 0.7) below the first value leaves the ground smooth, above the
+    /// second terraced; in between the terracing fades in. Lower values terrace more ground.
+    pub patch_threshold: Range,
+    /// Half width of a riser in fractions of the step (smaller is steeper).
+    pub riser_half_width: f32,
+    /// Fraction of the normal surface detail kept on terraced ground.
+    pub detail_scale: f32,
+    /// Height of the undercut at the foot of a riser (metres, drawn per column from noise).
+    pub notch_height_m: Range,
+    /// Depth of the undercut into the face (metres), capped by `overhang_safety` times the
+    /// cantilever limit of the province's weakest rock.
+    pub notch_depth_m: Range,
+    /// Fraction of the cantilever limit an overhang may use (`L_max = sqrt(sigma_t h / (3 rho g))`).
+    pub overhang_safety: f32,
+    /// Rock left above a notch at least.
+    pub min_roof_m: f32,
+    /// Per province: how cliffy it is and its step heights. Provinces not listed get `default`.
+    pub provinces: Vec<CliffProvinceData>,
+    /// Used for provinces that are not listed.
+    pub default: CliffProvinceParams,
+    /// Cut banks along rivers.
+    pub banks: BanksData,
+}
+
+/// Cliff parameters of one rock province.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliffProvinceData {
+    /// Province name from `provinces`.
+    pub name: String,
+    /// 0 (no cliffs) to 1 (full terracing on steep ground).
+    pub strength: f32,
+    /// Range of the step (riser) height in metres, varied along the province.
+    pub step_m: Range,
+}
+
+impl CliffProvinceData {
+    /// The parameters without the name.
+    pub fn params(&self) -> CliffProvinceParams {
+        CliffProvinceParams {
+            strength: self.strength,
+            step_m: self.step_m,
+        }
+    }
+}
+
+/// How cliffy a province is.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliffProvinceParams {
+    /// 0 (no cliffs) to 1 (full terracing on steep ground).
+    pub strength: f32,
+    /// Range of the step (riser) height in metres, varied along the province.
+    pub step_m: Range,
+}
+
+/// Cut banks: valley walls beside rivers become steps standing on the water level.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BanksData {
+    /// 0 turns cut banks off.
+    pub strength: f32,
+    /// Distance from the nearest river cell within which banks form.
+    pub reach_m: f32,
+    /// Plan slope at which banks start and are complete.
+    pub slope_start: f32,
+    /// Plan slope at which banks are complete.
+    pub slope_full: f32,
+    /// Bank step height range in metres.
+    pub step_m: Range,
+    /// Height of the lowest tread above the water surface.
+    pub freeboard_m: f32,
+}
+
+impl Default for CliffsData {
+    fn default() -> Self {
+        Self {
+            slope_start: 0.45,
+            slope_full: 0.8,
+            min_height_above_sea_m: 8.0,
+            warp_amplitude: 0.3,
+            warp_frequency_per_m: 0.012,
+            step_frequency_per_m: 0.004,
+            patch_frequency_per_m: 0.02,
+            patch_threshold: (-0.3, 0.1),
+            riser_half_width: 0.004,
+            detail_scale: 0.3,
+            notch_height_m: (0.6, 1.4),
+            notch_depth_m: (0.5, 1.8),
+            overhang_safety: 0.3,
+            min_roof_m: 1.0,
+            provinces: Vec::new(),
+            default: CliffProvinceParams {
+                strength: 0.0,
+                step_m: (4.0, 8.0),
+            },
+            banks: BanksData {
+                strength: 0.0,
+                reach_m: 24.0,
+                slope_start: 0.12,
+                slope_full: 0.35,
+                step_m: (2.0, 4.0),
+                freeboard_m: 0.3,
+            },
+        }
+    }
 }
 
 /// Lateral variation of the stratigraphic columns. Layer thickness is scaled by two smooth
@@ -808,6 +976,92 @@ pub struct CavesData {
     pub groundwater: GroundwaterData,
 }
 
+impl CliffsData {
+    fn validate(&self, file: &'static str, geo: &GeologyData) -> Result<(), WorldgenError> {
+        let c = self;
+        if !(0.0 < c.slope_start && c.slope_start < c.slope_full) {
+            return Err(invalid(file, "cliffs: need 0 < slope_start < slope_full"));
+        }
+        if !(0.0 < c.banks.slope_start && c.banks.slope_start < c.banks.slope_full) {
+            return Err(invalid(
+                file,
+                "cliffs.banks: need 0 < slope_start < slope_full",
+            ));
+        }
+        for (what, v) in [
+            ("warp_frequency_per_m", c.warp_frequency_per_m),
+            ("step_frequency_per_m", c.step_frequency_per_m),
+            ("patch_frequency_per_m", c.patch_frequency_per_m),
+            ("riser_half_width", c.riser_half_width),
+            ("overhang_safety", c.overhang_safety),
+            ("banks.reach_m", c.banks.reach_m),
+        ] {
+            check_positive(file, &format!("cliffs.{what}"), v)?;
+        }
+        if c.riser_half_width >= 0.25 || c.overhang_safety > 1.0 {
+            return Err(invalid(
+                file,
+                "cliffs: riser_half_width must be < 0.25 and overhang_safety <= 1",
+            ));
+        }
+        for (what, v) in [
+            ("warp_amplitude", c.warp_amplitude),
+            ("min_height_above_sea_m", c.min_height_above_sea_m),
+            ("detail_scale", c.detail_scale),
+            ("min_roof_m", c.min_roof_m),
+            ("banks.strength", c.banks.strength),
+            ("banks.freeboard_m", c.banks.freeboard_m),
+        ] {
+            if !v.is_finite() || v < 0.0 {
+                return Err(invalid(file, format!("cliffs.{what} must be >= 0")));
+            }
+        }
+        check_range(file, "cliffs.patch_threshold", c.patch_threshold)?;
+        check_range(file, "cliffs.notch_height_m", c.notch_height_m)?;
+        check_range(file, "cliffs.notch_depth_m", c.notch_depth_m)?;
+        check_range(file, "cliffs.banks.step_m", c.banks.step_m)?;
+        if c.notch_height_m.0 <= 0.0 || c.notch_depth_m.0 <= 0.0 || c.banks.step_m.0 <= 0.0 {
+            return Err(invalid(
+                file,
+                "cliffs: notch and step sizes must be positive",
+            ));
+        }
+        let mut params = vec![("default".to_owned(), c.default)];
+        for p in &c.provinces {
+            if !geo.provinces.iter().any(|g| g.name == p.name) {
+                return Err(invalid(
+                    file,
+                    format!("cliffs: unknown province `{}`", p.name),
+                ));
+            }
+            params.push((p.name.clone(), p.params()));
+        }
+        for (name, p) in params {
+            check_range(file, &format!("cliffs {name} step_m"), p.step_m)?;
+            if !(0.0..=1.0).contains(&p.strength) {
+                return Err(invalid(
+                    file,
+                    format!("cliffs {name}: strength must be in 0..=1"),
+                ));
+            }
+            // The roof above a notch must keep at least min_roof_m.
+            if p.step_m.0 < c.notch_height_m.1 + c.min_roof_m {
+                return Err(invalid(
+                    file,
+                    format!("cliffs {name}: step_m must exceed notch_height_m + min_roof_m"),
+                ));
+            }
+        }
+        if c.banks.step_m.0 < c.notch_height_m.1 + c.min_roof_m {
+            return Err(invalid(
+                file,
+                "cliffs.banks.step_m must exceed notch_height_m + min_roof_m",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl GeologyData {
     fn validate(&self, registry: &MaterialRegistry) -> Result<(), WorldgenError> {
         const F: &str = "geology.ron";
@@ -872,6 +1126,7 @@ impl GeologyData {
             "variation.detail_frequency_per_m",
             v.detail_frequency_per_m,
         )?;
+        self.cliffs.validate(F, self)?;
         check_range(F, "variation.dip_deg", v.dip_deg)?;
         if v.dip_deg.0 < 0.0 || v.dip_deg.1 > 30.0 {
             return Err(invalid(F, "variation.dip_deg must be within 0..=30"));
@@ -996,6 +1251,32 @@ mod tests {
             last.conditions.slope = Some((0.0, 1.0));
         }
         assert!(data.validate(&reg).is_err());
+    }
+
+    #[test]
+    fn cliff_data_is_validated() {
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        let good = WorldgenData::load_bundled(&reg).expect("worldgen data");
+        assert!(good.geology.cliffs.provinces.len() >= 3);
+
+        let mut data = good.clone();
+        data.geology.cliffs.provinces[0].name = "atlantis".into();
+        assert!(data.validate(&reg).is_err(), "unknown province");
+
+        let mut data = good.clone();
+        data.geology.cliffs.provinces[0].step_m = (1.0, 2.0);
+        assert!(
+            data.validate(&reg).is_err(),
+            "step lower than notch plus roof"
+        );
+
+        let mut data = good.clone();
+        data.geology.cliffs.slope_full = data.geology.cliffs.slope_start;
+        assert!(data.validate(&reg).is_err(), "empty slope ramp");
+
+        let mut data = good;
+        data.biomes.stability.min_factor_of_safety = 1.2;
+        assert!(data.validate(&reg).is_ok());
     }
 
     #[test]
