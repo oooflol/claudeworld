@@ -3,10 +3,12 @@
 //! Nothing in this crate matches on a material name or id: behaviour comes from the phase and
 //! the `granular` block of the material definition.
 
+use cw_core::coords::ChunkPos;
 use cw_core::glam::IVec3;
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
 use cw_voxel::{ChunkSlot, Voxel, VoxelWorld};
+use std::cell::Cell;
 
 /// Standard gravity in m/s^2.
 pub const GRAVITY_M_S2: f64 = 9.81;
@@ -178,6 +180,50 @@ impl Props {
             None => Class::Gas,
             Some(ChunkSlot::Uniform(v)) => self.class_of(*v),
             Some(ChunkSlot::Mixed(c)) => self.class_of(c.get(vp.local_in_chunk())),
+        }
+    }
+}
+
+/// Cell classifier over a world that remembers the last chunk it looked up: neighbourhood
+/// queries (slope tests, sweeps) hit the same chunk many times in a row. One per thread and
+/// task; not `Sync`.
+pub struct Reader<'a> {
+    world: &'a VoxelWorld,
+    props: &'a Props,
+    last: Cell<Option<(ChunkPos, Option<&'a ChunkSlot>)>>,
+}
+
+impl<'a> Reader<'a> {
+    /// A reader over `world`.
+    pub fn new(world: &'a VoxelWorld, props: &'a Props) -> Self {
+        Self {
+            world,
+            props,
+            last: Cell::new(None),
+        }
+    }
+
+    /// Same result as [`Props::cell_class`].
+    #[inline]
+    pub fn class(&self, p: IVec3) -> Class {
+        let vp = cw_core::coords::VoxelPos(p);
+        if !self.world.bounds().contains(vp) {
+            return Class::Solid;
+        }
+        let cp = vp.chunk();
+        let slot = match self.last.get() {
+            Some((c, slot)) if c == cp => slot,
+            _ => {
+                let slot = self.world.slot(cp);
+                self.last.set(Some((cp, slot)));
+                slot
+            }
+        };
+        match slot {
+            None if self.world.edits_need_loaded() => Class::Solid,
+            None => Class::Gas,
+            Some(ChunkSlot::Uniform(v)) => self.props.class_of(*v),
+            Some(ChunkSlot::Mixed(c)) => self.props.class_of(c.get(vp.local_in_chunk())),
         }
     }
 }

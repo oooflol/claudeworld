@@ -27,9 +27,10 @@
 //!   away faster than the angle of repose over some run of up to 10 voxels ([`rules`]). Testing
 //!   runs rather than single steps is what makes angles below 45 degrees representable; the
 //!   residual discretisation error is below one voxel over the reach. The slide speed is a
-//!   documented constant, the front speed scale of a one-grain-thick granular flow
-//!   `sqrt(g d)` (Savage and Hutter), about 1 m/s for 10 cm voxels: an unstable voxel moves
-//!   with probability `v dt / d` per tick (0.5 at 20 Hz), drawn from the chunk's tick stream.
+//!   documented constant, the front speed scale of a thin granular flow `sqrt(g h)`
+//!   (Savage and Hutter) with a flow depth of two voxels, about 1.4 m/s: an unstable voxel
+//!   moves one voxel with probability `v dt / d` per tick (0.70 at 20 Hz), drawn from the
+//!   chunk's tick stream.
 //! * **Falling grains (B2).** Unsupported voxels (below them gas, or a column of such voxels)
 //!   leave the grid and become particles under gravity, speed capped at 40 m/s, swept cell by
 //!   cell. A grain meeting a floor with horizontal speed slides, decelerated by Coulomb
@@ -62,7 +63,7 @@ use cw_core::ids::MaterialId;
 use cw_sim::{InvariantReport, SimContext, SimEvent, Subsystem};
 use cw_voxel::{Voxel, VoxelWorld};
 use grain::{Grain, Outcome, step_grain};
-use props::{Class, GRAVITY_M_S2, Props, REMOLDED_STATE_BIT};
+use props::{Class, GRAVITY_M_S2, Props, REMOLDED_STATE_BIT, Reader};
 use rayon::prelude::*;
 use rules::unstable_dirs;
 use scan::{ChunkProposals, Scratch, scan_chunk};
@@ -77,15 +78,21 @@ pub const QUIET_TICKS: u8 = 5;
 pub const ROLL_STEPS: usize = 3;
 /// Cells searched upwards for a free deposit cell when the landing cell is occupied.
 const DEPOSIT_SEARCH_CELLS: i32 = 4;
+/// Cells searched upwards for a free cell when stacking onto a taken landing cell.
+const STACK_SEARCH_CELLS: i32 = 64;
 /// Cells searched upwards for free space at a pour source.
 const SOURCE_SEARCH_CELLS: i32 = 64;
 /// Voxel volume in m3 ((0.1 m)^3, exact here: `VOXEL_SIZE_M` is an `f32`).
 const VOXEL_VOLUME_M3: f64 = 1.0e-3;
 
-/// Speed scale of a surface granular flow one voxel thick, `sqrt(g d)` in m/s (Savage and
-/// Hutter front speed of a thin layer). Sets how fast unstable voxels move.
+/// Thickness of the moving layer of a slumping slope, in voxels (a few grains deep).
+pub const SLIDE_LAYER_VOXELS: f64 = 2.0;
+
+/// Speed scale of a surface granular flow, `sqrt(g h)` in m/s with the flow depth
+/// `h = SLIDE_LAYER_VOXELS` voxels (Savage and Hutter front speed of a thin layer): about 1.4 m/s.
+/// Sets how fast unstable voxels move: one voxel step per tick with probability `v dt / d`.
 pub fn slide_speed_m_s() -> f64 {
-    (GRAVITY_M_S2 * f64::from(VOXEL_SIZE_M)).sqrt()
+    (GRAVITY_M_S2 * SLIDE_LAYER_VOXELS * f64::from(VOXEL_SIZE_M)).sqrt()
 }
 
 /// What a debug overlay wants to know about the last tick.
@@ -99,6 +106,10 @@ pub struct GranularStats {
     pub released_voxels: u32,
     /// Grains deposited during the tick.
     pub landed_voxels: u32,
+    /// Cells the landings of the tick had to climb because an earlier landing took theirs.
+    pub rerolled_landings: u32,
+    /// Voxels released by cohesive wedge failures during the tick (part of `released_voxels`).
+    pub wedge_voxels: u32,
     /// Cohesive wedge failures (crest slices) triggered during the tick.
     pub wedge_failures: u32,
     /// Wedge failures since the start.
@@ -120,6 +131,8 @@ pub struct GranularStats {
 /// A grain as the renderer sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GrainView {
+    /// Stable id (creation order), for a stable choice of which grains to draw.
+    pub id: u64,
     /// Centre in metres at the end of the last tick.
     pub pos_m: [f32; 3],
     /// Velocity in m/s (to extrapolate between ticks).
@@ -340,47 +353,87 @@ impl Granular {
         self.sources.retain(|s| s.remaining_ticks > 0);
     }
 
-    /// Deposits a grain that came to rest in `cell`. Returns `false` if there was no free cell
-    /// or the world refused the edit; the grain then stays in flight and tries again.
-    fn deposit(ctx: &mut SimContext<'_>, props: &Props, grain: &Grain, cell: IVec3) -> bool {
-        let mut c = cell;
-        let mut free = false;
-        for _ in 0..=DEPOSIT_SEARCH_CELLS {
-            if props.cell_class(ctx.world, c) == Class::Gas {
-                free = true;
-                break;
-            }
-            c.y += 1;
-        }
-        if !free {
-            return false;
-        }
-        if let Some(g) = props.granular(grain.voxel.material()) {
-            // Roll down the surface until it is stable here.
-            let mut rng = ctx.rng(&[grain.id]);
-            for _ in 0..ROLL_STEPS {
-                let world: &VoxelWorld = ctx.world;
-                let class_at = |p: IVec3| props.cell_class(world, p);
-                let mask = unstable_dirs(&class_at, c, g);
-                if mask == 0 {
+    /// Deposits a grain that came to rest in `cell`, preferably at `hint` (the cell the parallel
+    /// pre-pass found against the world before this tick's deposits). Returns `false` if there
+    /// was no free cell or the world refused the edit; the grain then stays in flight and tries
+    /// again.
+    fn deposit(
+        ctx: &mut SimContext<'_>,
+        props: &Props,
+        grain: &Grain,
+        cell: IVec3,
+        hint: Option<IVec3>,
+        stats: &mut GranularStats,
+    ) -> bool {
+        // The hinted cell, or the first free cell above it when an earlier grain of this tick
+        // took it (grains of a falling column land in the same cell one after the other and
+        // simply stack; the repose rule spreads the stack from the next tick on).
+        let mut target = None;
+        if let Some(h) = hint {
+            let mut c = h;
+            for _ in 0..STACK_SEARCH_CELLS {
+                if props.cell_class(ctx.world, c) == Class::Gas {
+                    target = Some(c);
                     break;
                 }
-                let pick = rng.next_u32() % mask.count_ones();
-                let Some(&(dx, dz)) = rules::DIRS
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| mask & (1 << i) != 0)
-                    .map(|(_, d)| d)
-                    .nth(pick as usize)
-                else {
-                    break;
-                };
-                c = rules::slide_target(&class_at, c, (dx, dz));
+                c.y += 1;
+                stats.rerolled_landings += 1;
             }
+        } else {
+            let mut rng = ctx.rng(&[grain.id]);
+            let reader = Reader::new(ctx.world, props);
+            target = rest_cell(&reader, props, grain, cell, &mut rng);
         }
-        let v = remold(grain.voxel);
-        ctx.world.set(VoxelPos(c), v)
+        let Some(c) = target else {
+            return false;
+        };
+        ctx.world.set(VoxelPos(c), remold(grain.voxel))
     }
+}
+
+/// Where a grain that came to rest in `cell` ends up: the first free cell at or above it, then
+/// rolled down the surface by the repose rule for at most [`ROLL_STEPS`] voxels. `None` if there
+/// is no free cell nearby.
+fn rest_cell(
+    reader: &Reader<'_>,
+    props: &Props,
+    grain: &Grain,
+    cell: IVec3,
+    rng: &mut cw_core::rng::Pcg32,
+) -> Option<IVec3> {
+    let mut c = cell;
+    let mut free = false;
+    for _ in 0..=DEPOSIT_SEARCH_CELLS {
+        if reader.class(c) == Class::Gas {
+            free = true;
+            break;
+        }
+        c.y += 1;
+    }
+    if !free {
+        return None;
+    }
+    if let Some(g) = props.granular(grain.voxel.material()) {
+        let class_at = |p: IVec3| reader.class(p);
+        for _ in 0..ROLL_STEPS {
+            let mask = unstable_dirs(&class_at, c, g);
+            if mask == 0 {
+                break;
+            }
+            let pick = rng.next_u32() % mask.count_ones();
+            let Some(&(dx, dz)) = rules::DIRS
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, d)| d)
+                .nth(pick as usize)
+            else {
+                break;
+            };
+            c = rules::slide_target(&class_at, c, (dx, dz));
+        }
+    }
+    Some(c)
 }
 
 /// The voxel with the remolded state bit set.
@@ -457,7 +510,10 @@ fn apply(world: &mut VoxelWorld, props: &Props, prop: &ChunkProposals, sink: &mu
                 continue;
             }
             let vel = Vec3::new(w.dir.0 as f32, 0.0, w.dir.1 as f32) * c.speed_m_s;
-            any |= sink.release(world, c.pos, v, vel);
+            if sink.release(world, c.pos, v, vel) {
+                any = true;
+                sink.stats.wedge_voxels += 1;
+            }
         }
         if any {
             sink.stats.wedge_failures += 1;
@@ -506,12 +562,31 @@ impl Subsystem for Granular {
                 .map(|g| step_grain(world, &props, g, dt))
                 .collect()
         };
+        // Where the landed grains come to rest, computed in parallel against the world as it is
+        // before any of this tick's deposits (a landing whose cell is taken by an earlier
+        // deposit rolls again serially).
+        let hints: Vec<Option<IVec3>> = {
+            let shared_ctx: &SimContext<'_> = ctx;
+            let grains = &self.grains;
+            outcomes
+                .par_iter()
+                .enumerate()
+                .map(|(i, o)| match *o {
+                    Outcome::Landed(cell) => {
+                        let reader = Reader::new(shared_ctx.world, &props);
+                        let mut rng = shared_ctx.rng(&[grains[i].id]);
+                        rest_cell(&reader, &props, &grains[i], cell, &mut rng)
+                    }
+                    Outcome::Moving => None,
+                })
+                .collect()
+        };
         let old = std::mem::take(&mut self.grains);
         let mut kept = Vec::with_capacity(old.len());
-        for (g, o) in old.into_iter().zip(outcomes) {
+        for ((g, o), hint) in old.into_iter().zip(outcomes).zip(hints) {
             match o {
                 Outcome::Landed(cell) => {
-                    if Self::deposit(ctx, &props, &g, cell) {
+                    if Self::deposit(ctx, &props, &g, cell, hint, &mut self.stats) {
                         ledger_entry(&mut self.ledger, g.voxel.material())[1] += 1;
                         self.stats.landed_voxels += 1;
                     } else {
@@ -580,6 +655,7 @@ impl Subsystem for Granular {
                 .grains
                 .iter()
                 .map(|g| GrainView {
+                    id: g.id,
                     pos_m: g.pos_m.to_array(),
                     vel_m_s: g.vel_m_s.to_array(),
                     material: g.voxel.material(),

@@ -101,6 +101,17 @@ fn drop_at(class_at: &impl Fn(IVec3) -> Class, q: IVec3) -> Option<i32> {
     Some(d)
 }
 
+/// Strength parameters of one granular voxel as seen by the face analysis.
+#[derive(Clone, Copy, Debug)]
+pub struct VoxelStrength {
+    /// Cohesion in pascals (zero for remolded soil).
+    pub cohesion_pa: f32,
+    /// Unit weight in N/m3.
+    pub unit_weight_n_m3: f32,
+    /// Friction angle proxy (angle of repose) in radians.
+    pub repose_rad: f32,
+}
+
 /// Evaluates the cut face seen from the crest voxel `p` towards the axis direction `dir`
 /// and returns the failing Culmann wedge if the face is higher than its critical height.
 ///
@@ -108,42 +119,65 @@ fn drop_at(class_at: &impl Fn(IVec3) -> Class, q: IVec3) -> Option<i32> {
 /// `H` (crest top to toe surface, in voxels times 0.1 m) and inclination `beta = atan(H / k
 /// voxels)`, measured between column centres: a vertical wall of `n` voxels is seen as
 /// `atan(n)`, 87 degrees for 2 m, so its critical height comes out about 10 % above the exact
-/// vertical-cut value (on the safe side of stability, never below it). If `beta > phi` and
-/// `H > H_c(beta)` ([`culmann_critical_height_m`], with the cohesion and unit weight of the
-/// soil) the face fails. The failure plane runs through the toe at the Culmann angle
-/// `theta = (beta + phi) / 2`; the voxels of the slice above the plane and below the ground
-/// surface form the wedge. Each wedge voxel starts with the speed a block would reach after
-/// sliding the distance `L` along the plane to the toe against Coulomb friction `tan(phi)`:
-/// `v = sqrt(2 g L (sin theta - tan(phi) cos theta))` (`theta > phi` always holds, so the
-/// radicand is positive). Only granular voxels are released; rigid cells inside the wedge stay.
+/// vertical-cut value (on the safe side of stability, never below it). The soil of a layered
+/// face is replaced by the depth average of cohesion, unit weight and friction angle over the
+/// face height under the crest. If `beta > phi` and `H > H_c(beta)`
+/// ([`culmann_critical_height_m`]) the face fails. The failure plane runs through the toe at
+/// the Culmann angle `theta = (beta + phi) / 2`; the voxels of the slice above the plane and
+/// below the ground surface form the wedge. Each wedge voxel starts with the speed a block
+/// would reach after sliding the distance `L` along the plane to the toe against Coulomb
+/// friction `tan(phi)`: `v = sqrt(2 g L (sin theta - tan(phi) cos theta))` (`theta > phi`
+/// always holds, so the radicand is positive). Only granular voxels are released; rigid cells
+/// inside the wedge stay.
 pub fn find_wedge(
     class_at: &impl Fn(IVec3) -> Class,
+    strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
     p: IVec3,
     dir: (i32, i32),
-    g: &GranularProps,
 ) -> Option<Wedge> {
-    let gamma = g.unit_weight_n_m3();
-    let phi = f64::from(g.repose_rad);
     let step = IVec3::new(dir.0, 0, dir.1);
+    // Prefix sums of the strength parameters down the crest column.
+    let mut sums: Vec<[f64; 3]> = vec![[0.0; 3]];
+    while (sums.len() as i32) <= MAX_FACE_DROP_CELLS {
+        let depth = sums.len() as i32 - 1;
+        if class_at(p - UP * depth) != Class::Granular {
+            break;
+        }
+        let Some(s) = strength_at(p - UP * depth) else {
+            break;
+        };
+        let last = sums[sums.len() - 1];
+        sums.push([
+            last[0] + f64::from(s.cohesion_pa),
+            last[1] + f64::from(s.unit_weight_n_m3),
+            last[2] + f64::from(s.repose_rad),
+        ]);
+    }
+    let soil_depth = sums.len() as i32 - 1;
     for k in 1..=WEDGE_REACH_CELLS {
         let q = p + step * k;
         let Some(drop) = drop_at(class_at, q) else {
             break;
         };
-        // Surface to surface: the crest voxel's top to the toe column's top.
-        let rise = f64::from(drop) + 1.0;
+        // Surface to surface: the crest voxel's top to the toe column's top, but the soil face
+        // only reaches down to the bottom of the soil under the crest (a soil mantle on a rock
+        // cliff has a face as high as the mantle is thick, not as high as the cliff).
+        let rise = (f64::from(drop) + 1.0).min(f64::from(soil_depth));
         let height_m = rise * f64::from(VOXEL_SIZE_M);
         let beta = (rise / f64::from(k)).atan();
+        let n = rise as usize;
+        let [c_sum, w_sum, phi_sum] = sums[n.min(sums.len() - 1)];
+        let (cohesion, gamma, phi) = (c_sum / n as f64, w_sum / n as f64, phi_sum / n as f64);
         if beta <= phi {
             continue;
         }
-        let h_c = culmann_critical_height_m(f64::from(g.cohesion_pa), gamma, phi, beta);
+        let h_c = culmann_critical_height_m(cohesion, gamma, phi, beta);
         if height_m <= h_c {
             continue;
         }
         let theta = (beta + phi) / 2.0;
         let tan_theta = theta.tan();
-        let toe_y = p.y - drop;
+        let toe_y = p.y + 1 - rise as i32;
         let w_max = (rise / tan_theta).ceil() as i32 + 1;
         let mut cells = Vec::new();
         for w in 1..=w_max {
@@ -152,7 +186,7 @@ pub fn find_wedge(
             let y0 = (plane_y - 0.5).ceil() as i32;
             let run_m = f64::from(w) * f64::from(VOXEL_SIZE_M);
             let along_m = run_m / theta.cos();
-            let accel = theta.sin() - f64::from(g.friction) * theta.cos();
+            let accel = theta.sin() - phi.tan() * theta.cos();
             let speed = (2.0 * GRAVITY_M_S2 * along_m * accel.max(0.0)).sqrt() as f32;
             let mut y = y0;
             while y <= p.y + MAX_FACE_DROP_CELLS
@@ -188,6 +222,20 @@ mod tests {
             cohesion_pa,
             density_kg_m3: density,
             rule: SlopeRule::new(friction),
+        }
+    }
+
+    fn strength(
+        phi_deg: f32,
+        cohesion_pa: f32,
+        density: f32,
+    ) -> impl Fn(IVec3) -> Option<VoxelStrength> {
+        move |_| {
+            Some(VoxelStrength {
+                cohesion_pa,
+                unit_weight_n_m3: density * 9.81,
+                repose_rad: phi_deg.to_radians(),
+            })
         }
     }
 
@@ -265,7 +313,7 @@ mod tests {
     #[test]
     fn a_cut_above_the_critical_height_forms_a_wedge_a_lower_one_does_not() {
         // Loam-like: c = 3 kPa, rho = 1400, phi = 36 deg -> vertical H_c about 1.7 m.
-        let g = props(36.0, 3000.0, 1400.0);
+        let st = strength(36.0, 3000.0, 1400.0);
         let block = |height: i32| -> HashSet<IVec3> {
             let mut cells = HashSet::new();
             for x in -40..=0 {
@@ -276,9 +324,9 @@ mod tests {
             cells
         };
         let low = world(block(14));
-        assert!(find_wedge(&low, IVec3::new(0, 13, 0), (1, 0), &g).is_none());
+        assert!(find_wedge(&low, &st, IVec3::new(0, 13, 0), (1, 0)).is_none());
         let high = world(block(25));
-        let wedge = find_wedge(&high, IVec3::new(0, 24, 0), (1, 0), &g);
+        let wedge = find_wedge(&high, &st, IVec3::new(0, 24, 0), (1, 0));
         let wedge = wedge.expect("a 2.5 m cut fails");
         assert!(wedge.cells.len() > 50);
         assert!(

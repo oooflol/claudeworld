@@ -2,8 +2,8 @@
 //! cohesive faces in one chunk, from a read-only world. Results are proposals; they are applied
 //! serially in chunk order (see `lib.rs`).
 
-use crate::props::{Class, Props};
-use crate::rules::{DIRS, Wedge, find_wedge, slide_target, unstable_dirs};
+use crate::props::{Class, Props, REMOLDED_STATE_BIT, Reader};
+use crate::rules::{DIRS, VoxelStrength, Wedge, find_wedge, slide_target, unstable_dirs};
 use cw_core::consts::{BRICK_SIZE, CHUNK_SIZE, CHUNK_VOLUME};
 use cw_core::coords::{ChunkPos, VoxelPos, chunk_brick_coords};
 use cw_core::glam::IVec3;
@@ -118,13 +118,31 @@ pub fn scan_chunk(
     let origin = pos.origin().0;
     let cls = &scratch.cls;
     let vox = &scratch.vox;
+    let reader = Reader::new(world, props);
     let class_at = |p: IVec3| -> Class {
         let l = p - origin;
         if l.min_element() >= 0 && l.max_element() < CHUNK_SIZE {
             cls[idx(l.x, l.y, l.z)]
         } else {
-            props.cell_class(world, p)
+            reader.class(p)
         }
+    };
+    let strength_at = |p: IVec3| -> Option<VoxelStrength> {
+        let l = p - origin;
+        let v = if l.min_element() >= 0 && l.max_element() < CHUNK_SIZE {
+            vox[idx(l.x, l.y, l.z)]
+        } else {
+            world.get(VoxelPos(p))
+        };
+        props.granular(v.material()).map(|g| VoxelStrength {
+            cohesion_pa: if v.state() & REMOLDED_STATE_BIT == 0 {
+                g.cohesion_pa
+            } else {
+                0.0
+            },
+            unit_weight_n_m3: g.unit_weight_n_m3() as f32,
+            repose_rad: g.repose_rad,
+        })
     };
     let state_below_chunk = |p: IVec3| -> Below {
         // Walk down through granular matter to see whether the column is supported.
@@ -142,6 +160,10 @@ pub fn scan_chunk(
         Below::Support
     };
 
+    let mut coin = SlideCoin {
+        rng,
+        probability: slide_probability,
+    };
     for z in 0..CHUNK_SIZE {
         for x in 0..CHUNK_SIZE {
             let mut below = state_below_chunk(origin + IVec3::new(x, -1, z));
@@ -168,11 +190,11 @@ pub fn scan_chunk(
                                 below = Below::Support;
                                 scan_exposed(
                                     &class_at,
+                                    &strength_at,
                                     props,
                                     p,
                                     v,
-                                    rng,
-                                    slide_probability,
+                                    &mut coin,
                                     &mut out,
                                 );
                             }
@@ -185,14 +207,20 @@ pub fn scan_chunk(
     out
 }
 
+/// The random stream and the per-tick probability that an unstable voxel moves.
+struct SlideCoin<'a> {
+    rng: &'a mut Pcg32,
+    probability: f32,
+}
+
 /// Slope and face tests for a supported granular voxel; does nothing unless the cell above is gas.
 fn scan_exposed(
     class_at: &impl Fn(IVec3) -> Class,
+    strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
     props: &Props,
     p: IVec3,
     v: Voxel,
-    rng: &mut Pcg32,
-    slide_probability: f32,
+    coin: &mut SlideCoin<'_>,
     out: &mut ChunkProposals,
 ) {
     if class_at(p + IVec3::Y) != Class::Gas {
@@ -210,7 +238,7 @@ fn scan_exposed(
         // height; only axis-aligned faces are evaluated, a failure removes a whole wedge.
         for (i, &dir) in DIRS.iter().enumerate().take(4) {
             if mask & (1 << i) != 0
-                && let Some(w) = find_wedge(class_at, p, dir, g)
+                && let Some(w) = find_wedge(class_at, strength_at, p, dir)
             {
                 out.wedges.push(w);
                 out.busy = true;
@@ -220,9 +248,9 @@ fn scan_exposed(
     }
     out.busy = true;
     let n = mask.count_ones();
-    let pick = rng.next_u32() % n;
-    let coin = rng.next_f32();
-    if coin >= slide_probability {
+    let pick = coin.rng.next_u32() % n;
+    let flip = coin.rng.next_f32();
+    if flip >= coin.probability {
         return;
     }
     let mut seen = 0;

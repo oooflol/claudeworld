@@ -328,6 +328,44 @@ fn a_cohesive_cut_below_the_critical_height_stands_and_above_it_fails() {
     }
 }
 
+#[test]
+fn sand_poured_onto_water_sinks_by_swapping_places() {
+    let mut s = Scene::new(9);
+    s.fill((-15, 0, -15), (15, 20, 15), "water");
+    s.pour((0.05, 4.0, 0.05), "sand", 6.0, 40);
+    let water = s.id("water");
+    let sand = s.id("sand");
+    let before = s.census();
+    s.run(600);
+    assert_eq!(s.active_chunks(), 0, "did not settle");
+    let after = s.census();
+    assert_eq!(before.get(&water), after.get(&water), "water is conserved");
+    assert_eq!(after.get(&sand).copied(), Some(240));
+    // Sand is denser than water: it ends up under it.
+    let mut top_sand = -1;
+    let mut bottom_water = i32::MAX;
+    for x in -15..15 {
+        for z in -15..15 {
+            for y in 0..30 {
+                let m = s.world.get(VoxelPos::new(x, y, z)).material();
+                if m == sand {
+                    top_sand = top_sand.max(y);
+                }
+                if m == water {
+                    bottom_water = bottom_water.min(y);
+                }
+            }
+        }
+    }
+    assert!(
+        top_sand < 8,
+        "sand lies on the pool floor, highest at {top_sand}"
+    );
+    assert!(bottom_water >= 0);
+    let reports = s.sim.check_invariants(&s.world);
+    assert!(reports.is_empty(), "{reports:?}");
+}
+
 fn combined_hash(threads: usize) -> u64 {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)

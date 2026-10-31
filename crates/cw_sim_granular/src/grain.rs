@@ -1,7 +1,7 @@
 //! Falling and sliding grains (B2): particles that left the voxel grid and will come back as
 //! exactly one voxel each.
 
-use crate::props::{Class, GRAVITY_M_S2, Props};
+use crate::props::{Class, GRAVITY_M_S2, Props, Reader};
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::glam::{IVec3, Vec3};
 use cw_voxel::{Voxel, VoxelWorld};
@@ -43,8 +43,8 @@ pub enum Outcome {
 /// Whether the cell blocks grains: anything that is not gas, out of bounds and unloaded space
 /// included.
 #[inline]
-fn blocked(world: &VoxelWorld, props: &Props, c: IVec3) -> bool {
-    props.cell_class(world, c) != Class::Gas
+fn blocked(reader: &Reader<'_>, c: IVec3) -> bool {
+    reader.class(c) != Class::Gas
 }
 
 /// Voxel cell containing a position in voxel units.
@@ -55,7 +55,7 @@ fn cell_of(p_vox: Vec3) -> IVec3 {
 
 /// Moves `p` (voxel units) by `d` (voxel units) until it enters a blocked cell. Returns the end
 /// position and the axis and direction of the face that stopped it.
-fn sweep(world: &VoxelWorld, props: &Props, p: Vec3, d: Vec3) -> (Vec3, Option<(usize, i32)>) {
+fn sweep(reader: &Reader<'_>, p: Vec3, d: Vec3) -> (Vec3, Option<(usize, i32)>) {
     let mut cell = cell_of(p);
     let step = IVec3::new(sign(d.x), sign(d.y), sign(d.z));
     let mut t_max = Vec3::splat(f32::INFINITY);
@@ -81,7 +81,7 @@ fn sweep(world: &VoxelWorld, props: &Props, p: Vec3, d: Vec3) -> (Vec3, Option<(
             return (p + d, None);
         }
         cell[axis] += step[axis];
-        if blocked(world, props, cell) {
+        if blocked(reader, cell) {
             let mut hit = p + d * t;
             hit[axis] -= step[axis] as f32 * SKIN_CELLS;
             return (hit, Some((axis, step[axis])));
@@ -110,17 +110,19 @@ fn sign(x: f32) -> i32 {
 /// interact only with the voxel world, never with each other: mass is conserved by
 /// deposition, one voxel per grain.
 pub fn step_grain(world: &VoxelWorld, props: &Props, grain: &mut Grain, dt_s: f32) -> Outcome {
+    let reader = Reader::new(world, props);
+    let reader = &reader;
     let to_vox = 1.0 / VOXEL_SIZE_M;
     let mut p = grain.pos_m * to_vox;
     let mut cell = cell_of(p);
 
-    if blocked(world, props, cell) {
+    if blocked(reader, cell) {
         // Buried by an edit: surface at the first free cell above.
         let mut c = cell;
         let mut found = false;
         for _ in 0..UNSTUCK_CELLS {
             c.y += 1;
-            if !blocked(world, props, c) {
+            if !blocked(reader, c) {
                 found = true;
                 break;
             }
@@ -136,7 +138,7 @@ pub fn step_grain(world: &VoxelWorld, props: &Props, grain: &mut Grain, dt_s: f3
     let mu = props
         .granular(grain.voxel.material())
         .map_or(0.5, |g| g.friction);
-    let supported = blocked(world, props, cell - IVec3::Y);
+    let supported = blocked(reader, cell - IVec3::Y);
     let mut v = grain.vel_m_s;
     let mut outcome = Outcome::Moving;
 
@@ -151,7 +153,7 @@ pub fn step_grain(world: &VoxelWorld, props: &Props, grain: &mut Grain, dt_s: f3
             return Outcome::Landed(cell);
         }
         v = horizontal / speed * slowed;
-        let (end, hit) = sweep(world, props, p, v * dt_s * to_vox);
+        let (end, hit) = sweep(reader, p, v * dt_s * to_vox);
         p = end;
         if hit.is_some() {
             grain.vel_m_s = Vec3::ZERO;
@@ -160,7 +162,7 @@ pub fn step_grain(world: &VoxelWorld, props: &Props, grain: &mut Grain, dt_s: f3
         }
     } else {
         v.y = (v.y - GRAVITY_M_S2 as f32 * dt_s).max(-TERMINAL_SPEED_M_S);
-        let (end, hit) = sweep(world, props, p, v * dt_s * to_vox);
+        let (end, hit) = sweep(reader, p, v * dt_s * to_vox);
         p = end;
         if let Some((axis, dir)) = hit {
             if axis == 1 && dir < 0 {
