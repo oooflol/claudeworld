@@ -110,6 +110,8 @@ fn run(o: &Options) -> Result<()> {
         gen_start.elapsed().as_secs_f64()
     );
 
+    // The generated scene is the initial state, not an edit: only scripted edits wake chunks.
+    let _ = world.take_edited_chunks();
     let mut sim = Sim::new(o.seed);
     for name in &o.subsystems {
         let (subsystem, divisor) =

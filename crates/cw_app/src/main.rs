@@ -6,6 +6,7 @@ mod camera;
 mod dyn_demo;
 mod editing;
 mod png;
+mod sim_granular;
 mod sim_host;
 mod stats;
 mod world;
@@ -35,7 +36,8 @@ claudeworld [options]
   --set key=value            render setting override (lod, lod_fade, lod_mid, lod_mid_fade, shadow_lod, taa, taa_history,
                              shadow_half, checker, ao, ambient, exposure, sun_intensity, fog); repeatable.
                              dyn_demo=1 spawns 400 scripted tumbling boxes (dyn_demo=N: N boxes) to test
-                             the dynamic object pass
+                             the dynamic object pass. granular_demo=1|2|3 runs a scripted scene near the
+                             camera (sand pour | undermined loam embankment slides | sand wall slumps)
   --stream key=value         streaming override (radius, near_radius, surface_below, near_below, above,
                              box, hysteresis, in_flight, workers, insert_budget_ms); repeatable
   --screenshot-after-frames N  frames to render before --screenshot saves (default 30; with

@@ -7,6 +7,7 @@
 //! 0  sphere X_M Y_M Z_M RADIUS_M MATERIAL     # edit_sphere (metres); `air` digs
 //! 0  box X0 Y0 Z0 X1 Y1 Z1 MATERIAL           # fill_box (voxel coordinates, max exclusive)
 //! 5  set X Y Z MATERIAL                        # one voxel (voxel coordinates)
+//! 0  pour X_M Y_M Z_M RATE_KG_S TICKS MATERIAL # a granular stream (`SimEvent::PourStream`)
 //! ```
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -36,6 +37,17 @@ pub enum Edit {
         /// Exclusive corner.
         max: VoxelPos,
         /// New material.
+        material: MaterialId,
+    },
+    /// Pour a granular material from a point for a number of ticks.
+    Pour {
+        /// Release point in metres.
+        pos_m: Vec3,
+        /// Mass flow in kg/s.
+        rate_kg_s: f32,
+        /// Duration in ticks.
+        ticks: u16,
+        /// Material poured.
         material: MaterialId,
     },
     /// Set one voxel.
@@ -112,6 +124,16 @@ pub fn parse(text: &str, registry: &MaterialRegistry) -> Result<Vec<Scripted>> {
                     ),
                     material: material(args.get(3), registry)?,
                 },
+                Some("pour") => Edit::Pour {
+                    pos_m: Vec3::new(
+                        num(args.first(), "x")?,
+                        num(args.get(1), "y")?,
+                        num(args.get(2), "z")?,
+                    ),
+                    rate_kg_s: num(args.get(3), "rate")?,
+                    ticks: num(args.get(4), "ticks")?,
+                    material: material(args.get(5), registry)?,
+                },
                 Some(other) => bail!("unknown command `{other}`"),
                 None => bail!("missing command"),
             };
@@ -127,6 +149,21 @@ pub fn parse(text: &str, registry: &MaterialRegistry) -> Result<Vec<Scripted>> {
 pub fn apply(edit: &Edit, world: &mut VoxelWorld) -> SimEvent {
     use cw_core::consts::VOXEL_SIZE_M;
     let (region, material) = match *edit {
+        Edit::Pour {
+            pos_m,
+            rate_kg_s,
+            ticks,
+            material,
+        } => {
+            return SimEvent::PourStream {
+                x_mm: (pos_m.x * 1000.0).round() as i32,
+                y_mm: (pos_m.y * 1000.0).round() as i32,
+                z_mm: (pos_m.z * 1000.0).round() as i32,
+                material,
+                rate_g_s: (rate_kg_s * 1000.0).round() as u32,
+                duration_ticks: ticks,
+            };
+        }
         Edit::Sphere {
             center_m,
             radius_m,
@@ -184,6 +221,7 @@ mod tests {
             "x set 1 2 3 sand",
             "0 zap",
             "0 set 1 2",
+            "0 pour 1 2 3 10 20",
         ] {
             assert!(parse(bad, &reg).is_err(), "{bad}");
         }

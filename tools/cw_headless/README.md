@@ -7,8 +7,9 @@ cargo run --release -p cw_headless -- --ticks 200 --script dig.txt --subsystems 
 ```
 
 - `--ticks N`, `--seed N`, `--size X,Z` (metres), `--threads N` (rayon), `--print-every N`, `--subsystems a,b` (registration order).
-- `--script FILE`: one edit per line, `TICK sphere X_M Y_M Z_M R_M MATERIAL`, `TICK box X0 Y0 Z0 X1 Y1 Z1 MATERIAL` (voxels, max exclusive) or `TICK set X Y Z MATERIAL`; `air` digs. Edits are applied before their tick and announced to the subsystems as `VoxelsRemoved` / `VoxelsAdded` events.
+- `--script FILE`: one edit per line, `TICK sphere X_M Y_M Z_M R_M MATERIAL`, `TICK box X0 Y0 Z0 X1 Y1 Z1 MATERIAL` (voxels, max exclusive) or `TICK set X Y Z MATERIAL` or `TICK pour X_M Y_M Z_M RATE_KG_S TICKS MATERIAL` (a granular stream, `SimEvent::PourStream`); `air` digs. Edits are applied before their tick and announced to the subsystems as `VoxelsRemoved` / `VoxelsAdded` events.
 - Subsystems are registered in `src/subsystems.rs` (one crate dependency and one line per subsystem).
+- The generated scene counts as the initial state: only scripted edits wake chunks. Ready-made benchmark scripts in `scripts/` (`pour5m3.txt`, `slide20m.txt`, `collapse20m.txt`; they build an airborne granite pad so debris never touches the scene terrain).
 - Only the generated test scene is supported; persistent save worlds are not loaded.
 
 **Depends on:** `cw_core`, `cw_data`, `cw_sim`, `cw_voxel`, `cw_worldgen`, `rayon`, `anyhow`, `tracing-subscriber`.
