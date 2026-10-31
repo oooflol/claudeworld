@@ -163,6 +163,9 @@ fn run(o: &Options) -> Result<()> {
         percentile(&tick_ms, 0.95),
         tick_ms.last().copied().unwrap_or(0.0)
     );
+    for (name, line) in sim.summaries() {
+        println!("{name}: {line}");
+    }
     for (name, report) in sim.check_invariants(&world) {
         println!("INVARIANT VIOLATIONS in {name}:");
         for v in &report.violations {

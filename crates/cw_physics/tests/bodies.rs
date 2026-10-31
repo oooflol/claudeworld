@@ -60,7 +60,7 @@ fn run(phys: &mut PhysicsWorld, world: &VoxelWorld, reg: &MaterialRegistry, tick
     let pred = solid(reg);
     for t in 0..ticks {
         let wanted = wanted_chunks(phys, 0.05);
-        phys.sync_terrain(world, &pred, &wanted, t);
+        phys.sync_terrain(world, &pred, &wanted, t, usize::MAX);
         phys.step(DT_S);
     }
     phys.state_hash()
@@ -247,7 +247,7 @@ fn hard_landing_reports_an_impact_at_the_floor() {
     let mut impacts = Vec::new();
     for t in 0..80 {
         let wanted = wanted_chunks(&phys, 0.2);
-        phys.sync_terrain(&world, &pred, &wanted, t);
+        phys.sync_terrain(&world, &pred, &wanted, t, usize::MAX);
         phys.step(DT_S);
         impacts.extend(phys.take_impacts());
     }

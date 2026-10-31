@@ -55,6 +55,8 @@ pub struct StructuralStats {
     pub last_overload_limit_m: f32,
     /// Analyses skipped because of the size caps.
     pub capped: u64,
+    /// Re-voxelisation attempts that found no room (retried every tick).
+    pub revoxelise_blocked: u64,
     /// Seeds waiting for the per-tick analysis budget.
     pub pending_seeds: usize,
     /// Wall time of the last tick's detection phase in milliseconds.

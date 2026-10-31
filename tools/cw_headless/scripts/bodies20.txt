@@ -1,0 +1,22 @@
+# 20 floating rock spheres of about 5000 voxels (r = 1.06 m) over the 64 m test scene.
+# Connectivity detaches every one at tick 0; they fall, tumble, settle and are re-voxelised.
+0 sphere 12.0 75.0 14.0 1.06 granite
+0 sphere 12.0 75.0 26.0 1.06 limestone
+0 sphere 12.0 75.0 38.0 1.06 basalt
+0 sphere 12.0 75.0 50.0 1.06 sandstone
+0 sphere 22.0 75.0 14.0 1.06 shale
+0 sphere 22.0 75.0 26.0 1.06 granite
+0 sphere 22.0 75.0 38.0 1.06 limestone
+0 sphere 22.0 75.0 50.0 1.06 basalt
+0 sphere 32.0 75.0 14.0 1.06 sandstone
+0 sphere 32.0 75.0 26.0 1.06 shale
+0 sphere 32.0 75.0 38.0 1.06 granite
+0 sphere 32.0 75.0 50.0 1.06 limestone
+0 sphere 42.0 75.0 14.0 1.06 basalt
+0 sphere 42.0 75.0 26.0 1.06 sandstone
+0 sphere 42.0 75.0 38.0 1.06 shale
+0 sphere 42.0 75.0 50.0 1.06 granite
+0 sphere 52.0 75.0 14.0 1.06 limestone
+0 sphere 52.0 75.0 26.0 1.06 basalt
+0 sphere 52.0 75.0 38.0 1.06 sandstone
+0 sphere 52.0 75.0 50.0 1.06 shale

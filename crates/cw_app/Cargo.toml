@@ -22,6 +22,7 @@ cw_gpu.workspace = true
 cw_persist.workspace = true
 cw_render.workspace = true
 cw_sim.workspace = true
+cw_sim_structural.workspace = true
 cw_stream.workspace = true
 cw_voxel.workspace = true
 cw_worldgen.workspace = true

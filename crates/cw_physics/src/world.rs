@@ -44,7 +44,11 @@ pub const RESTITUTION_COEFFICIENT: f32 = 0.05;
 /// Angular damping in 1/s, a proxy for rolling resistance: real rocks are angular and crush
 /// the ground they roll over, so they stop rolling much sooner than the smooth convex hull used
 /// as collider would (rolling resistance coefficients of rock on soil are 0.02 to 0.1).
-pub const ANGULAR_DAMPING_PER_S: f32 = 1.5;
+pub const ANGULAR_DAMPING_PER_S: f32 = 3.0;
+/// Speed in m/s of the fastest point of a body below which it counts as at rest for the sleep
+/// timer (rapier's default 0.05 m/s is meant for stacks, not for debris creeping over a stair-
+/// stepped voxel surface; 0.5 m/s is a slow walk).
+pub const SLEEP_SPEED_M_S: f32 = 0.5;
 /// Seconds a body must stay below rapier's sleep thresholds before it is asleep (and gets
 /// re-voxelised by the structural system).
 pub const SLEEP_AFTER_S: f32 = 0.6;
@@ -156,6 +160,8 @@ pub struct PhysicsStats {
     pub colliders: usize,
     /// Terrain colliders (re)built during the last [`PhysicsWorld::sync_terrain`].
     pub terrain_rebuilt: usize,
+    /// Wall time of the last [`PhysicsWorld::sync_terrain`] in milliseconds.
+    pub last_sync_ms: f64,
     /// Wall time of the last [`PhysicsWorld::step`] in milliseconds.
     pub last_step_ms: f64,
 }
@@ -193,6 +199,9 @@ pub struct PhysicsWorld {
     terrain: BTreeMap<ChunkPos, TerrainEntry>,
     impacts: Vec<Impact>,
     stats: PhysicsStats,
+    /// The world's hard edge (min, max in metres), if set.
+    world_bounds_m: Option<(DVec3, DVec3)>,
+    bounds_colliders: Vec<ColliderHandle>,
 }
 
 impl Default for PhysicsWorld {
@@ -226,6 +235,65 @@ impl PhysicsWorld {
             terrain: BTreeMap::new(),
             impacts: Vec::new(),
             stats: PhysicsStats::default(),
+            world_bounds_m: None,
+            bounds_colliders: Vec::new(),
+        }
+    }
+
+    /// Sets the world's hard edge in metres: bodies are kept inside by a floor at `min.y` and
+    /// walls on the four sides (open at the top). Idempotent.
+    pub fn set_world_bounds(&mut self, min_m: DVec3, max_m: DVec3) {
+        if self.world_bounds_m != Some((min_m, max_m)) {
+            self.world_bounds_m = Some((min_m, max_m));
+            self.rebuild_bounds_colliders();
+        }
+    }
+
+    fn rebuild_bounds_colliders(&mut self) {
+        for h in std::mem::take(&mut self.bounds_colliders) {
+            self.rapier.remove_collider(h);
+        }
+        let Some((lo, hi)) = self.world_bounds_m else {
+            return;
+        };
+        const T: f64 = 20.0; // wall half thickness in metres
+        const H: f64 = 1000.0; // wall height above the floor in metres
+        let c = (lo + hi) * 0.5;
+        let e = (hi - lo) * 0.5;
+        // (centre, half extents) of the floor and the four walls.
+        let slabs = [
+            (
+                DVec3::new(c.x, lo.y - T, c.z),
+                DVec3::new(e.x + 2.0 * T, T, e.z + 2.0 * T),
+            ),
+            (
+                DVec3::new(lo.x - T, lo.y + H, c.z),
+                DVec3::new(T, H, e.z + 2.0 * T),
+            ),
+            (
+                DVec3::new(hi.x + T, lo.y + H, c.z),
+                DVec3::new(T, H, e.z + 2.0 * T),
+            ),
+            (
+                DVec3::new(c.x, lo.y + H, lo.z - T),
+                DVec3::new(e.x + 2.0 * T, H, T),
+            ),
+            (
+                DVec3::new(c.x, lo.y + H, hi.z + T),
+                DVec3::new(e.x + 2.0 * T, H, T),
+            ),
+        ];
+        for (centre, half) in slabs {
+            let rel = (centre - self.anchor_m).as_vec3();
+            let h = half.as_vec3();
+            let handle = self.rapier.insert_collider(
+                ColliderBuilder::cuboid(h.x, h.y, h.z)
+                    .translation(to_r(rel))
+                    .friction(FRICTION_COEFFICIENT)
+                    .restitution(RESTITUTION_COEFFICIENT),
+                None,
+            );
+            self.bounds_colliders.push(handle);
         }
     }
 
@@ -373,6 +441,7 @@ impl PhysicsWorld {
         if self.bodies.is_empty() && self.terrain.is_empty() {
             let c = (lo.as_dvec3() + dims.as_dvec3() * 0.5) * f64::from(VOXEL_SIZE_M);
             self.anchor_m = (c / ANCHOR_GRID_M).floor() * ANCHOR_GRID_M;
+            self.rebuild_bounds_colliders();
         }
         let translation_m = (lo.as_dvec3() + pivot_cells.as_dvec3()) * f64::from(VOXEL_SIZE_M);
         let rel = (translation_m - self.anchor_m).as_vec3();
@@ -386,6 +455,7 @@ impl PhysicsWorld {
             .can_sleep(true)
             .build();
         rb.activation_mut().time_until_sleep = SLEEP_AFTER_S;
+        rb.activation_mut().normalized_linear_threshold = SLEEP_SPEED_M_S;
         let handle = self.rapier.bodies.insert(rb);
         let collider = self.rapier.colliders.insert_with_parent(
             ColliderBuilder::new(shape)
@@ -528,14 +598,22 @@ impl PhysicsWorld {
     /// collider and drops colliders unused for [`TERRAIN_KEEP_TICKS`]. A chunk collider is
     /// rebuilt when the chunk's content signature changed (edits invalidate it). `is_solid`
     /// decides which voxels collide. Unloaded chunks get no collider.
+    ///
+    /// At most `max_builds` colliders of chunks that contain solids are built per call (empty
+    /// and unloaded chunks are free). The chunks that were not built because of the budget and
+    /// have no (even outdated) collider yet are returned: bodies near them must not be stepped
+    /// this tick, or they could fall through terrain that has no collider.
     pub fn sync_terrain(
         &mut self,
         world: &VoxelWorld,
         is_solid: &dyn Fn(Voxel) -> bool,
         wanted: &[ChunkPos],
         tick: u64,
-    ) {
+        max_builds: usize,
+    ) -> Vec<ChunkPos> {
+        let t0 = Instant::now();
         let mut rebuilt = 0;
+        let mut deferred = Vec::new();
         for &chunk in wanted {
             let Some(sig) = chunk_signature(world, chunk) else {
                 continue;
@@ -544,6 +622,18 @@ impl PhysicsWorld {
                 && e.signature == sig
             {
                 e.last_used = tick;
+                continue;
+            }
+            let cheap = world
+                .slot(chunk)
+                .and_then(|s| s.uniform_value())
+                .is_some_and(|v| !is_solid(v));
+            if !cheap && rebuilt >= max_builds {
+                if let Some(e) = self.terrain.get_mut(&chunk) {
+                    e.last_used = tick;
+                } else {
+                    deferred.push(chunk);
+                }
                 continue;
             }
             if let Some(old) = self.terrain.remove(&chunk)
@@ -579,7 +669,9 @@ impl PhysicsWorld {
                     ),
                 )
             };
-            rebuilt += 1;
+            if !cheap {
+                rebuilt += 1;
+            }
             self.terrain.insert(
                 chunk,
                 TerrainEntry {
@@ -604,6 +696,8 @@ impl PhysicsWorld {
             }
         }
         self.stats.terrain_rebuilt = rebuilt;
+        self.stats.last_sync_ms = t0.elapsed().as_secs_f64() * 1e3;
+        deferred
     }
 
     /// Advances the world by `dt_s` seconds ([`SUBSTEPS_PER_TICK`] rapier steps) and records

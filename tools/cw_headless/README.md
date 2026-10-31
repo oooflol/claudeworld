@@ -12,3 +12,5 @@ cargo run --release -p cw_headless -- --ticks 200 --script dig.txt --subsystems 
 - Only the generated test scene is supported; persistent save worlds are not loaded.
 
 **Depends on:** `cw_core`, `cw_data`, `cw_sim`, `cw_voxel`, `cw_worldgen`, `rayon`, `anyhow`, `tracing-subscriber`.
+
+`--subsystems structural` registers `cw_sim_structural`; subsystem statistics lines (`Subsystem::summary`) are printed after the run. `scripts/bodies20.txt` is the 20-body benchmark.

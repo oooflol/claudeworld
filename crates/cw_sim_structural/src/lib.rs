@@ -68,6 +68,9 @@ pub struct StructuralConfig {
     /// Voxels the connectivity search may visit per tick before it defers the remaining seeds
     /// to the next tick.
     pub visit_budget_per_tick: usize,
+    /// Terrain colliders (chunks with solids) that may be built per tick. Bodies whose
+    /// surroundings are still waiting for a collider are held until it exists.
+    pub terrain_builds_per_tick: usize,
     /// A body older than this and nearly at rest is re-voxelised even if rapier keeps it awake.
     pub max_body_age_s: f32,
     /// Margin in metres around a body for which terrain colliders are kept.
@@ -80,7 +83,8 @@ impl Default for StructuralConfig {
             max_cluster_voxels: 150_000,
             max_overhang_runs: 30_000,
             scan_budget_per_tick: 2_000_000,
-            visit_budget_per_tick: 600_000,
+            visit_budget_per_tick: 25_000,
+            terrain_builds_per_tick: 6,
             max_body_age_s: 30.0,
             terrain_margin_m: 0.6,
         }
@@ -247,6 +251,9 @@ impl Structural {
             )
         };
         self.stats.capped += capped;
+        if capped > 0 {
+            tracing::info!(capped, "structural analysis skipped (size cap)");
+        }
         for c in clusters {
             if self.spawn(ctx, props, &c) {
                 self.stats.disconnected_clusters += 1;
@@ -299,6 +306,12 @@ impl Structural {
         }
         self.stats.detached_voxels_total += voxels.len() as u64;
         let region = bounds_of(cells);
+        tracing::info!(
+            voxels = voxels.len(),
+            min = ?region.min.0,
+            max = ?region.max.0,
+            "structure: cluster detached"
+        );
         let removed = SimEvent::VoxelsRemoved { region };
         let detached = SimEvent::ClusterDetached {
             region,
@@ -314,22 +327,45 @@ impl Structural {
     /// Steps the bodies, handles impacts and re-voxelises the ones that came to rest.
     fn simulate_bodies(&mut self, ctx: &mut SimContext<'_>, props: &Arc<Props>) {
         if self.physics.body_count() == 0 {
+            // Let the unused terrain colliders expire.
+            self.physics
+                .sync_terrain(ctx.world, &|_| false, &[], ctx.tick.0, 0);
             return;
         }
         let streamed = ctx.world.edits_need_loaded();
-        let mut wanted: BTreeSet<ChunkPos> = BTreeSet::new();
-        for id in self.physics.body_ids() {
-            let fp = self
-                .physics
-                .footprint_chunks(id, 0.15, self.cfg.terrain_margin_m);
-            let ready = !streamed || fp.iter().all(|c| ctx.world.is_loaded(*c));
-            self.physics.set_body_enabled(id, ready);
-            wanted.extend(fp);
-        }
-        let wanted: Vec<ChunkPos> = wanted.into_iter().collect();
+        let b = ctx.world.bounds();
+        self.physics.set_world_bounds(
+            b.min.0.as_dvec3() * f64::from(VOXEL_SIZE_M),
+            b.max.0.as_dvec3() * f64::from(VOXEL_SIZE_M),
+        );
+        let ids = self.physics.body_ids();
+        let footprints: Vec<Vec<ChunkPos>> = ids
+            .iter()
+            .map(|&id| {
+                self.physics
+                    .footprint_chunks(id, 0.15, self.cfg.terrain_margin_m)
+            })
+            .collect();
+        let wanted: Vec<ChunkPos> = footprints
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let is_solid = |v: Voxel| matches!(props.class(v), Class::Rigid | Class::Granular);
-        self.physics
-            .sync_terrain(ctx.world, &is_solid, &wanted, ctx.tick.0);
+        let deferred = self.physics.sync_terrain(
+            ctx.world,
+            &is_solid,
+            &wanted,
+            ctx.tick.0,
+            self.cfg.terrain_builds_per_tick,
+        );
+        for (&id, fp) in ids.iter().zip(&footprints) {
+            let loaded = !streamed || fp.iter().all(|c| ctx.world.is_loaded(*c));
+            let ready = deferred.iter().all(|c| fp.binary_search(c).is_err());
+            self.physics.set_body_enabled(id, loaded && ready);
+        }
         self.physics.step(ctx.dt_s);
         self.stats.physics_step_ms = self.physics.stats().last_step_ms;
         self.cumulative_physics_ms += self.stats.physics_step_ms;
@@ -410,6 +446,7 @@ impl Structural {
             self.physics.plan_revoxelise(id, &mut free)
         };
         let Some(plan) = plan else {
+            self.stats.revoxelise_blocked += 1;
             return;
         };
         let mut previous: Vec<Voxel> = Vec::with_capacity(plan.cells.len());
@@ -426,6 +463,11 @@ impl Structural {
             *self.ledger.entry(v.material().0).or_insert(0) -= 1;
         }
         self.stats.revoxelised_voxels_total += plan.cells.len() as u64;
+        tracing::info!(
+            voxels = plan.cells.len(),
+            displaced = plan.displaced,
+            "structure: body re-voxelised"
+        );
         self.physics.remove_body(id);
         let cells: Vec<VoxelPos> = plan.cells.iter().map(|(c, _)| *c).collect();
         let added = SimEvent::VoxelsAdded {
@@ -549,9 +591,16 @@ impl Subsystem for Structural {
         } else {
             0.0
         };
+        let states = self.physics.states();
+        let fastest = states
+            .iter()
+            .map(|b| b.linvel_m_s.length())
+            .fold(0.0f32, f32::max);
         Some(format!(
-            "detached {} voxels ({} disconnected clusters, {} overloads), re-voxelised {}, in flight {}, {} bodies, {} hard impacts, {} capped; \
+            "{} bodies awake (fastest {fastest:.2} m/s), {} re-voxelise attempts blocked; detached {} voxels ({} disconnected clusters, {} overloads), re-voxelised {}, in flight {}, {} bodies, {} hard impacts, {} capped; \
              rapier step {:.1} ms total = {:.0} % of the subsystem's {:.1} ms (detection {:.1} ms); collider chunks {} ({} boxes)",
+            states.iter().filter(|b| !b.sleeping).count(),
+            s.revoxelise_blocked,
             s.detached_voxels_total,
             s.disconnected_clusters,
             s.overload_clusters,

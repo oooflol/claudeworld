@@ -611,6 +611,7 @@ dependencies = [
  "cw_persist",
  "cw_render",
  "cw_sim",
+ "cw_sim_structural",
  "cw_stream",
  "cw_voxel",
  "cw_worldgen",
@@ -665,6 +666,7 @@ dependencies = [
  "cw_core",
  "cw_data",
  "cw_sim",
+ "cw_sim_structural",
  "cw_voxel",
  "cw_worldgen",
  "rayon",
@@ -739,6 +741,7 @@ dependencies = [
  "cw_sim",
  "cw_voxel",
  "rustc-hash 2.1.3",
+ "tracing",
 ]
 
 [[package]]

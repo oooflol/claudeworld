@@ -6,6 +6,7 @@ use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
 use crate::sim_host::SimHost;
+use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, CollapseDemo};
 use crate::stats::FrameStats;
 use crate::world::{self, Flight, WorldSetup};
 use anyhow::{Context, Result, anyhow, bail};
@@ -148,6 +149,10 @@ struct Game {
     /// Seconds of demo time (advances with the frame time).
     dyn_demo_time_s: f64,
     dyn_boxes: Vec<DynamicBox>,
+    /// `--set collapse_demo=N`: the scripted cliff collapse.
+    collapse_demo: Option<CollapseDemo>,
+    /// Scratch for the structural subsystem's boxes.
+    body_boxes: Vec<cw_sim_structural::BodyBox>,
 }
 
 /// A persistent world: its save, plan and streamer.
@@ -384,7 +389,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
         settings.view_mode = view;
     }
     for (key, value) in &opts.overrides {
-        if key == DYN_DEMO_KEY {
+        if key == DYN_DEMO_KEY || key == COLLAPSE_DEMO_KEY {
             continue;
         }
         if !apply_setting(&mut settings, key, *value) {
@@ -517,6 +522,8 @@ impl Game {
             scene_gen_s: setup.plan_s + setup.source_s,
             upload_s,
             sim: SimHost::new(setup.config.seed),
+            collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
+            body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
             dyn_demo_time_s: 0.0,
@@ -593,6 +600,8 @@ impl Game {
             scene_gen_s,
             upload_s,
             sim: SimHost::new(SCENE_SEED),
+            collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
+            body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
             dyn_demo_time_s: 0.0,
@@ -721,6 +730,10 @@ impl App {
 
     /// Runs the fixed simulation steps the elapsed time requires (see `SimHost::advance`).
     fn advance_simulation(&mut self, dt_s: f64) {
+        // Scripted runs step the simulation in fixed 1/60 s frames so they are reproducible.
+        let scripted =
+            self.opts.smoke_test || self.opts.bench_render || self.opts.screenshot.is_some();
+        let dt_s = if scripted { 1.0 / 60.0 } else { dt_s };
         if let Some(game) = self.game.as_mut() {
             game.sim.advance(dt_s, &mut game.world, &game.registry);
         }
@@ -933,6 +946,26 @@ impl App {
                 demo.boxes(game.dyn_demo_time_s, &mut game.dyn_boxes);
             }
         }
+        if let Some(demo) = game.collapse_demo.as_mut() {
+            let ready = game
+                .session
+                .as_ref()
+                .is_none_or(|s| s.idle_frames >= SETTLE_FRAMES);
+            demo.update(
+                &mut game.world,
+                &game.registry,
+                &mut game.sim,
+                game.camera.position_m,
+                game.camera.forward(),
+                ready,
+            );
+        }
+        sim_structural::append_boxes(
+            game.sim.structural(),
+            game.sim.alpha(),
+            &mut game.body_boxes,
+            &mut game.dyn_boxes,
+        );
         game.renderer
             .set_dynamic_boxes(&gfx.gpu.device, &game.dyn_boxes, demo_dt_s as f32);
         if stream_ms + sync_ms > 40.0 {
@@ -1327,18 +1360,23 @@ impl App {
             .opts
             .screenshot_after_frames
             .unwrap_or(SCREENSHOT_FRAMES);
-        let screenshot_ready = match (self.bench.as_ref(), game.session.as_ref()) {
-            // World benchmark: a frame of the flight (counted from the start of the flight).
-            (Some(b), Some(_)) => b.flight_frame.is_some_and(|f| f + 1 >= want_frames),
-            // Persistent world: wait until everything has streamed in and been uploaded.
-            (None, Some(s)) => {
-                self.frames_presented + 1 >= want_frames
-                    && s.idle_frames >= SETTLE_FRAMES
-                    && game.frames_since_dig.is_none_or(|n| n >= SETTLE_FRAMES)
-                    && !game.debug_dig_pending
-            }
-            _ => self.frames_presented + 1 >= want_frames,
-        };
+        let demo_ready = game
+            .collapse_demo
+            .as_ref()
+            .is_none_or(CollapseDemo::shot_ready);
+        let screenshot_ready = demo_ready
+            && match (self.bench.as_ref(), game.session.as_ref()) {
+                // World benchmark: a frame of the flight (counted from the start of the flight).
+                (Some(b), Some(_)) => b.flight_frame.is_some_and(|f| f + 1 >= want_frames),
+                // Persistent world: wait until everything has streamed in and been uploaded.
+                (None, Some(s)) => {
+                    self.frames_presented + 1 >= want_frames
+                        && s.idle_frames >= SETTLE_FRAMES
+                        && game.frames_since_dig.is_none_or(|n| n >= SETTLE_FRAMES)
+                        && !game.debug_dig_pending
+                }
+                _ => self.frames_presented + 1 >= want_frames,
+            };
         if let Some(path) = self.opts.screenshot.clone()
             && screenshot_ready
         {
