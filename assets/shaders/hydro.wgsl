@@ -4,11 +4,16 @@
 // depth over one 0.4 m cell = 1.6e-7 m^3 (i32, always >= 0) and the volume moved across a face
 // in a substep in HU. Every face volume is computed once (by the cell owning the face, then by the
 // cell sending it) and applied to both neighbours, so conservation is exact and nothing needs
-// atomics. The face discharge is a float state (it does not need to be conserved).
-// Statistics are per-workgroup partial sums in 16-bit digit lanes, added up on the CPU.
+// atomics for the state. The face discharge is a float state (it does not need to be conserved).
+// Statistics are per-tile partial sums in 16-bit digit lanes, added up on the CPU.
 //
 // The grid is toroidal: slot = z * n + x; the window's local (0, 0) sits at slot
-// (origin_x, origin_z). Local coordinates decide what is an edge.
+// (origin_x, origin_z). Local coordinates decide what is an edge. All kernels work on tiles of
+// 16 x 16 local cells (one workgroup each), so a tile never straddles the seam of the torus.
+//
+// Per tick: activity (which tiles run), sources (rain, infiltration, ...), per substep the fused
+// pipe pass (proposals of every face and the limit to what the sender holds, through workgroup
+// memory) and the apply pass, then statistics.
 
 struct Params {
     n: u32,
@@ -32,7 +37,7 @@ struct Params {
     minimap_dim: u32,
     force_active: u32,
     wave_cap_m: f32,    // flow depth limit of the pressure term (wave speed limit)
-    _pad0: u32,
+    tiles: u32,         // tiles per side
     _pad1: u32,
     _pad2: u32,
 };
@@ -48,11 +53,9 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> soilw: array<u32>;
 // capacity (HU), K_s bits (f32 um/s), K_b bits (f32 um/s), flags (bit 0 = blocked)
 @group(0) @binding(4) var<storage, read_write> soilp: array<vec4<u32>>;
-// boundary face volumes of the current substep: side * n + k (0 west, 1 east, 2 north, 3 south)
-@group(0) @binding(5) var<storage, read_write> bv: array<i32>;
 // boundary outflow accumulated over the tick (HU)
 @group(0) @binding(6) var<storage, read_write> edge_acc: array<u32>;
-// per-workgroup partial sums
+// per-tile partial sums (LANES words per tile)
 @group(0) @binding(7) var<storage, read_write> partials: array<u32>;
 // CPU -> GPU cell updates (12 words each)
 @group(0) @binding(8) var<storage, read_write> updates: array<u32>;
@@ -64,8 +67,12 @@ struct Params {
 @group(0) @binding(11) var<storage, read_write> outv: array<vec4<i32>>;
 // proposed face velocities and volumes of the substep (same layout as flux)
 @group(0) @binding(12) var<storage, read_write> prop: array<vec4<i32>>;
-// 1 for the 16 x 16 tiles that hold or border water: only they run the pipe passes
-@group(0) @binding(13) var<storage, read_write> tile_active: array<u32>;
+// per 16 x 16 tile: bit 0 runs the pipe passes, bit 1 runs sources and statistics (the tile holds
+// cells that are not blocked, or water), bit 2 was written by the CPU this tick (wakes the 3 x 3
+// tiles around it)
+@group(0) @binding(13) var<storage, read_write> tile_state: array<atomic<u32>>;
+// cell flags (bit 0 = blocked), a copy of soilp.w
+@group(0) @binding(14) var<storage, read_write> cflags: array<u32>;
 
 // Hydraulic gradient of the water table below the soil store (regional gradients are
 // 0.001 to 0.05, Freeze & Cherry 1979, chapter 6).
@@ -75,6 +82,9 @@ const UPD_WORDS: u32 = 12u;
 // update modes
 const UPD_INIT: u32 = 1u;    // set depth, soil water, clear fluxes
 const UPD_STATIC: u32 = 2u;  // set ground, soil parameters, flags
+// Words per tile in the partial-sum buffers (keep in sync with the Rust side).
+const LANES: u32 = 10u;
+const TILE: u32 = 16u;
 
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
@@ -97,11 +107,27 @@ fn slot_of_local(lx: u32, lz: u32) -> u32 {
     return sz * P.n + sx;
 }
 
-fn local_x(sx: u32) -> u32 { return (sx + P.n - P.origin_x) % P.n; }
-fn local_z(sz: u32) -> u32 { return (sz + P.n - P.origin_z) % P.n; }
+// Slot of an existing local cell (0 <= lx, lz < n) without the modulo.
+fn slot_i(lx: i32, lz: i32) -> u32 {
+    let n = i32(P.n);
+    var sx = lx + i32(P.origin_x);
+    if (sx >= n) { sx = sx - n; }
+    var sz = lz + i32(P.origin_z);
+    if (sz >= n) { sz = sz - n; }
+    return u32(sz) * P.n + u32(sx);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Updates from the CPU
+
+// Marks every cell as blocked (the state of a window that has not been filled yet).
+@compute @workgroup_size(8, 8)
+fn init_blocked(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.n || gid.y >= P.n) { return; }
+    let i = gid.y * P.n + gid.x;
+    soilp[i] = vec4<u32>(0u, 0u, 0u, FLAG_BLOCKED);
+    cflags[i] = FLAG_BLOCKED;
+}
 
 @compute @workgroup_size(64)
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -123,46 +149,64 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((mode & UPD_STATIC) != 0u) {
         g.x = bitcast<i32>(updates[b + 2u]);
         soilp[slot] = vec4<u32>(updates[b + 5u], updates[b + 6u], updates[b + 7u], updates[b + 8u]);
+        cflags[slot] = updates[b + 8u];
     }
     if ((mode & UPD_INIT) != 0u) {
         g.y = bitcast<i32>(updates[b + 3u]);
         soilw[slot] = updates[b + 4u];
         flux[slot] = vec4<i32>(0, 0, 0, 0);
-        prop[slot] = vec4<i32>(0, 0, 0, 0);
-        outv[slot] = vec4<i32>(0, 0, 0, 0);
     }
     g.y = g.y + bitcast<i32>(updates[b + 9u]);
     gd[slot] = g;
+    // Wake the tile (and, in the activity kernel, its neighbours).
+    let n = P.n;
+    let lx = (slot % n + n - P.origin_x) % n;
+    let lz = (slot / n + n - P.origin_z) % n;
+    atomicOr(&tile_state[(lz / TILE) * P.tiles + lx / TILE], 4u);
 }
 
 // ---------------------------------------------------------------------------------------------
-// Workgroup reduction of 8 lanes (sum, or max for lanes in max_mask)
+// Workgroup reduction of LANES lanes over the 64 threads of a tile (each thread handles a 2 x 2
+// block of its 16 x 16 tile): sum, or max for lanes in max_mask
 
-var<workgroup> red: array<u32, 512>;
+var<workgroup> red: array<u32, 640>;
+var<workgroup> wg_flag: u32;
 
-// Each 8 x 8 workgroup covers a 16 x 16 tile; a thread handles a 2 x 2 block of it.
-fn reduce8(tid: u32, max_mask: u32) {
+fn reduce_lanes(tid: u32, max_mask: u32) {
     workgroupBarrier();
     for (var s = 32u; s > 0u; s = s >> 1u) {
         if (tid < s) {
-            for (var l = 0u; l < 8u; l = l + 1u) {
-                let a = red[tid * 8u + l];
-                let b = red[(tid + s) * 8u + l];
-                red[tid * 8u + l] = select(a + b, max(a, b), ((max_mask >> l) & 1u) != 0u);
+            for (var l = 0u; l < LANES; l = l + 1u) {
+                let a = red[tid * LANES + l];
+                let b = red[(tid + s) * LANES + l];
+                red[tid * LANES + l] = select(a + b, max(a, b), ((max_mask >> l) & 1u) != 0u);
             }
         }
         workgroupBarrier();
     }
 }
 
+// Reads the state word of the tile of this workgroup uniformly.
+fn tile_word(tid: u32, t: u32) -> u32 {
+    if (tid == 0u) { wg_flag = atomicLoad(&tile_state[t]); }
+    workgroupBarrier();
+    return workgroupUniformLoad(&wg_flag);
+}
+
+fn write_partials(tid: u32, t: u32) {
+    if (tid == 0u) {
+        for (var l = 0u; l < LANES; l = l + 1u) {
+            partials[t * LANES + l] = red[l];
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sources: rain, evaporation, infiltration, soil drainage. Once per tick.
 
-// Rain, evaporation, infiltration and drainage of one cell: (rain, evaporated, drained,
-// infiltrated) in HU.
-fn source_cell(x: u32, z: u32) -> vec4<u32> {
-    if (x >= P.n || z >= P.n) { return vec4<u32>(0u); }
-    let i = z * P.n + x;
+// Rain, evaporation, infiltration and drainage of the cell in slot i: (rain, evaporated,
+// drained, infiltrated) in HU.
+fn source_cell(i: u32) -> vec4<u32> {
     let sp = soilp[i];
     if ((sp.w & FLAG_BLOCKED) != 0u) { return vec4<u32>(0u); }
     var d = u32(gd[i].y);
@@ -199,35 +243,37 @@ fn sources(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
     @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    var s = vec4<u32>(0u);
-    let x0 = wid.x * 16u + lid.x * 2u;
-    let z0 = wid.y * 16u + lid.y * 2u;
+    let t = wid.y * P.tiles + wid.x;
+    let st = tile_word(tid, t);
     var lo = vec4<u32>(0u);
     var hi = vec4<u32>(0u);
-    for (var dz = 0u; dz < 2u; dz = dz + 1u) {
-        for (var dx = 0u; dx < 2u; dx = dx + 1u) {
-            s = source_cell(x0 + dx, z0 + dz);
-            lo = lo + (s & vec4<u32>(0xFFFFu));
-            hi = hi + (s >> vec4<u32>(16u));
+    if ((st & 2u) != 0u) {
+        for (var dz = 0u; dz < 2u; dz = dz + 1u) {
+            for (var dx = 0u; dx < 2u; dx = dx + 1u) {
+                let lx = wid.x * TILE + lid.x * 2u + dx;
+                let lz = wid.y * TILE + lid.y * 2u + dz;
+                if (lx < P.n && lz < P.n) {
+                    let s = source_cell(slot_i(i32(lx), i32(lz)));
+                    lo = lo + (s & vec4<u32>(0xFFFFu));
+                    hi = hi + (s >> vec4<u32>(16u));
+                }
+            }
         }
     }
-    red[tid * 8u + 0u] = lo.x;
-    red[tid * 8u + 1u] = hi.x;
-    red[tid * 8u + 2u] = lo.y;
-    red[tid * 8u + 3u] = hi.y;
-    red[tid * 8u + 4u] = lo.z;
-    red[tid * 8u + 5u] = hi.z;
-    red[tid * 8u + 6u] = lo.w;
-    red[tid * 8u + 7u] = hi.w;
-    reduce8(tid, 0u);
-    if (tid == 0u) {
-        let wg = wid.y * nwg.x + wid.x;
-        for (var l = 0u; l < 8u; l = l + 1u) {
-            partials[wg * 8u + l] = red[l];
-        }
-    }
+    let b = tid * LANES;
+    red[b + 0u] = lo.x;
+    red[b + 1u] = hi.x;
+    red[b + 2u] = lo.y;
+    red[b + 3u] = hi.y;
+    red[b + 4u] = lo.z;
+    red[b + 5u] = hi.z;
+    red[b + 6u] = lo.w;
+    red[b + 7u] = hi.w;
+    red[b + 8u] = 0u;
+    red[b + 9u] = 0u;
+    reduce_lanes(tid, 0u);
+    write_partials(tid, t);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -282,112 +328,163 @@ fn boundary_volume(q_out: f32, d_edge: i32) -> i32 {
     return i32(trunc(q_out * P.cell_len_m * P.dt / P.hu_m3));
 }
 
-@compute @workgroup_size(16, 16)
-fn flux_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    if (gid.x >= P.n || gid.y >= P.n) { return; }
-    if (tile_active[wid.y * nwg.x + wid.x] == 0u) { return; }
-    let n = P.n;
-    let i = gid.y * n + gid.x;
-    let lx = local_x(gid.x);
-    let lz = local_z(gid.y);
-    let me = gd[i];
-    let blocked = (soilp[i].w & FLAG_BLOCKED) != 0u;
-    let f = flux[i];
-    var east = FaceOut(0.0, 0);
-    var south = FaceOut(0.0, 0);
-    var b_w = 0;
-    var b_e = 0;
-    var b_n = 0;
-    var b_s = 0;
-    if (!blocked) {
-        if (lx + 1u < n) {
-            let j = slot_of_local(lx + 1u, lz);
-            if ((soilp[j].w & FLAG_BLOCKED) == 0u) {
-                let o = gd[j];
-                let q_f = bitcast<f32>(f.x);
-                var q_m = 0.0;
-                var u_m = 0.0;
-                if (lx > 0u) {
-                    let w = slot_of_local(lx - 1u, lz);
-                    q_m = bitcast<f32>(flux[w].x);
-                    let gw = gd[w];
-                    u_m = velocity(q_m, flow_depth_um(gw.x, gw.y, me.x, me.y));
-                }
-                var q_p = 0.0;
-                var u_p = 0.0;
-                if (lx + 2u < n) {
-                    q_p = bitcast<f32>(flux[j].x);
-                    let gp = gd[slot_of_local(lx + 2u, lz)];
-                    u_p = velocity(q_p, flow_depth_um(o.x, o.y, gp.x, gp.y));
-                }
-                east = face(me.x, me.y, o.x, o.y, q_f, q_m, u_m, q_p, u_p);
-            }
-        } else if (n > 1u) {
-            if (lx > 0u) {
-                b_e = boundary_volume(bitcast<f32>(flux[slot_of_local(lx - 1u, lz)].x), me.y);
-            }
-        }
-        if (lz + 1u < n) {
-            let j = slot_of_local(lx, lz + 1u);
-            if ((soilp[j].w & FLAG_BLOCKED) == 0u) {
-                let o = gd[j];
-                let q_f = bitcast<f32>(f.y);
-                var q_m = 0.0;
-                var u_m = 0.0;
-                if (lz > 0u) {
-                    let w = slot_of_local(lx, lz - 1u);
-                    q_m = bitcast<f32>(flux[w].y);
-                    let gw = gd[w];
-                    u_m = velocity(q_m, flow_depth_um(gw.x, gw.y, me.x, me.y));
-                }
-                var q_p = 0.0;
-                var u_p = 0.0;
-                if (lz + 2u < n) {
-                    q_p = bitcast<f32>(flux[j].y);
-                    let gp = gd[slot_of_local(lx, lz + 2u)];
-                    u_p = velocity(q_p, flow_depth_um(o.x, o.y, gp.x, gp.y));
-                }
-                south = face(me.x, me.y, o.x, o.y, q_f, q_m, u_m, q_p, u_p);
-            }
-        } else if (n > 1u) {
-            if (lz > 0u) {
-                b_s = boundary_volume(bitcast<f32>(flux[slot_of_local(lx, lz - 1u)].y), me.y);
-            }
-        }
-        if (lx == 0u && n > 1u) {
-            b_w = boundary_volume(-bitcast<f32>(f.x), me.y);
-        }
-        if (lz == 0u && n > 1u) {
-            b_n = boundary_volume(-bitcast<f32>(f.y), me.y);
-        }
-    }
-    if (lx == 0u) { bv[lz] = b_w; }
-    if (lx + 1u >= n) { bv[n + lz] = b_e; }
-    if (lz == 0u) { bv[2u * n + lx] = b_n; }
-    if (lz + 1u >= n) { bv[3u * n + lx] = b_s; }
-    prop[i] = vec4<i32>(bitcast<i32>(east.q), bitcast<i32>(south.q), east.v, south.v);
+
+// Cells of the tile and a margin of two, with their water, discharges and flags. Index
+// (dz + 2) * 20 + (dx + 2) for dx, dz in -2..=17, relative to the tile origin.
+var<workgroup> s_gd: array<vec2<i32>, 400>;
+var<workgroup> s_q: array<vec2<f32>, 400>;
+// bit 0 the cell exists (inside the window), bit 1 it is not blocked, bit 2 its tile runs
+var<workgroup> s_fl: array<u32, 400>;
+// Proposals (qx bits, qz bits, vx, vz) of the east and south faces of the cells -1..=15 of the
+// tile: index (dz + 1) * 17 + (dx + 1).
+var<workgroup> s_p: array<vec4<i32>, 289>;
+
+fn sidx(dx: i32, dz: i32) -> u32 {
+    return u32((dz + 2) * 20 + (dx + 2));
 }
 
-// Each cell limits what it sends to what it holds. Every directed volume is computed once, by
-// its sender, and applied to both ends by apply_pass.
+fn tile_runs_at(lx: i32, lz: i32) -> bool {
+    let t = u32(lz) / TILE * P.tiles + u32(lx) / TILE;
+    return (atomicLoad(&tile_state[t]) & 1u) != 0u;
+}
+
+// Proposal of the east and south face of the cell at (dx, dz) relative to the tile: both cells
+// of a face must exist, be free of walls and lie in tiles that run (a face towards a sleeping
+// tile carries nothing).
+fn proposal(dx: i32, dz: i32) -> vec4<i32> {
+    let c = sidx(dx, dz);
+    if ((s_fl[c] & 7u) != 7u) { return vec4<i32>(0); }
+    let me = s_gd[c];
+    var east = FaceOut(0.0, 0);
+    var south = FaceOut(0.0, 0);
+    let ce = sidx(dx + 1, dz);
+    if ((s_fl[ce] & 7u) == 7u && flow_depth_um(me.x, me.y, s_gd[ce].x, s_gd[ce].y) > P.h_min_um) {
+        let o = s_gd[ce];
+        let q_f = s_q[c].x;
+        var q_m = 0.0;
+        var u_m = 0.0;
+        let cw = sidx(dx - 1, dz);
+        if ((s_fl[cw] & 1u) != 0u) {
+            q_m = s_q[cw].x;
+            let gw = s_gd[cw];
+            u_m = velocity(q_m, flow_depth_um(gw.x, gw.y, me.x, me.y));
+        }
+        var q_p = 0.0;
+        var u_p = 0.0;
+        let cp = sidx(dx + 2, dz);
+        if ((s_fl[cp] & 1u) != 0u) {
+            q_p = s_q[ce].x;
+            let gp = s_gd[cp];
+            u_p = velocity(q_p, flow_depth_um(o.x, o.y, gp.x, gp.y));
+        }
+        east = face(me.x, me.y, o.x, o.y, q_f, q_m, u_m, q_p, u_p);
+    }
+    let cs = sidx(dx, dz + 1);
+    if ((s_fl[cs] & 7u) == 7u && flow_depth_um(me.x, me.y, s_gd[cs].x, s_gd[cs].y) > P.h_min_um) {
+        let o = s_gd[cs];
+        let q_f = s_q[c].y;
+        var q_m = 0.0;
+        var u_m = 0.0;
+        let cn = sidx(dx, dz - 1);
+        if ((s_fl[cn] & 1u) != 0u) {
+            q_m = s_q[cn].y;
+            let gw = s_gd[cn];
+            u_m = velocity(q_m, flow_depth_um(gw.x, gw.y, me.x, me.y));
+        }
+        var q_p = 0.0;
+        var u_p = 0.0;
+        let cp = sidx(dx, dz + 2);
+        if ((s_fl[cp] & 1u) != 0u) {
+            q_p = s_q[cs].y;
+            let gp = s_gd[cp];
+            u_p = velocity(q_p, flow_depth_um(o.x, o.y, gp.x, gp.y));
+        }
+        south = face(me.x, me.y, o.x, o.y, q_f, q_m, u_m, q_p, u_p);
+    }
+    return vec4<i32>(bitcast<i32>(east.q), bitcast<i32>(south.q), east.v, south.v);
+}
+
+// Proposals of all faces (see `face`) and the limit to what each cell holds, for one tile of
+// 16 x 16 cells. The state of the tile and a margin of two cells is staged in workgroup memory;
+// the proposals of the cell row and column before the tile are recomputed here (the limit of a
+// cell needs the volumes its west and north neighbours send into it), so no proposals travel
+// through global memory except for the apply pass. Every directed volume is still computed once
+// per sender (with identical arithmetic in every tile that needs it); each cell scales what it
+// sends to what it holds with a sequential minimum, which keeps the sum exact.
 @compute @workgroup_size(16, 16)
-fn limit_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    if (gid.x >= P.n || gid.y >= P.n) { return; }
-    if (tile_active[wid.y * nwg.x + wid.x] == 0u) { return; }
-    let n = P.n;
-    let i = gid.y * n + gid.x;
-    let lx = local_x(gid.x);
-    let lz = local_z(gid.y);
-    let own = prop[i];
+fn pipe_pass(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let t = wid.y * P.tiles + wid.x;
+    let st = tile_word(tid, t);
+    if ((st & 1u) == 0u) { return; }
+    let n = i32(P.n);
+    let bx = i32(wid.x * TILE);
+    let bz = i32(wid.y * TILE);
+    for (var k = tid; k < 400u; k = k + 256u) {
+        let dx = i32(k % 20u) - 2;
+        let dz = i32(k / 20u) - 2;
+        let lx = bx + dx;
+        let lz = bz + dz;
+        var g = vec2<i32>(0, 0);
+        var q = vec2<f32>(0.0, 0.0);
+        var fl = 0u;
+        if (lx >= 0 && lz >= 0 && lx < n && lz < n) {
+            let s = slot_i(lx, lz);
+            g = gd[s];
+            let f = flux[s];
+            q = vec2<f32>(bitcast<f32>(f.x), bitcast<f32>(f.y));
+            fl = 1u;
+            if ((cflags[s] & FLAG_BLOCKED) == 0u) { fl = fl | 2u; }
+            let inside = dx >= 0 && dz >= 0 && dx < 16 && dz < 16;
+            if (inside || tile_runs_at(lx, lz)) { fl = fl | 4u; }
+        }
+        s_gd[k] = g;
+        s_q[k] = q;
+        s_fl[k] = fl;
+    }
+    workgroupBarrier();
+    for (var p = tid; p < 289u; p = p + 256u) {
+        s_p[p] = proposal(i32(p % 17u) - 1, i32(p / 17u) - 1);
+    }
+    workgroupBarrier();
+    let dx = i32(lid.x);
+    let dz = i32(lid.y);
+    let lx = bx + dx;
+    let lz = bz + dz;
+    if (lx >= n || lz >= n) { return; }
+    let c = sidx(dx, dz);
+    let me = s_gd[c];
+    let blocked = (s_fl[c] & 2u) == 0u;
+    let pi = u32((dz + 1) * 17 + dx + 1);
+    let own = s_p[pi];
     var a_w = 0;
     var a_e = 0;
     var a_n = 0;
     var a_s = 0;
-    if (lx + 1u < n) { a_e = max(own.z, 0); } else { a_e = bv[n + lz]; }
-    if (lz + 1u < n) { a_s = max(own.w, 0); } else { a_s = bv[3u * n + lx]; }
-    if (lx > 0u) { a_w = max(-prop[slot_of_local(lx - 1u, lz)].z, 0); } else { a_w = bv[lz]; }
-    if (lz > 0u) { a_n = max(-prop[slot_of_local(lx, lz - 1u)].w, 0); } else { a_n = bv[2u * n + lx]; }
-    let d = max(gd[i].y, 0);
+    if (lx + 1 < n) {
+        a_e = max(own.z, 0);
+    } else if (!blocked && n > 1 && lx > 0) {
+        a_e = boundary_volume(s_q[sidx(dx - 1, dz)].x, me.y);
+    }
+    if (lz + 1 < n) {
+        a_s = max(own.w, 0);
+    } else if (!blocked && n > 1 && lz > 0) {
+        a_s = boundary_volume(s_q[sidx(dx, dz - 1)].y, me.y);
+    }
+    if (lx > 0) {
+        a_w = max(-s_p[pi - 1u].z, 0);
+    } else if (!blocked && n > 1) {
+        a_w = boundary_volume(-s_q[c].x, me.y);
+    }
+    if (lz > 0) {
+        a_n = max(-s_p[pi - 17u].w, 0);
+    } else if (!blocked && n > 1) {
+        a_n = boundary_volume(-s_q[c].y, me.y);
+    }
+    let d = max(me.y, 0);
     let total = a_w + a_e + a_n + a_s;
     if (total > d) {
         // Scale to what is there; the sequential minimum keeps the sum exact whatever the
@@ -402,18 +499,20 @@ fn limit_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_
         rest = rest - a_n;
         a_s = min(i32(floor(f32(a_s) * k)), rest);
     }
+    let i = slot_i(lx, lz);
     outv[i] = vec4<i32>(a_w, a_e, a_n, a_s);
+    prop[i] = own;
 }
 
 // Applies the limited volumes to the depths and stores the final face velocities and volumes.
 @compute @workgroup_size(16, 16)
-fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-    if (gid.x >= P.n || gid.y >= P.n) { return; }
-    if (tile_active[wid.y * nwg.x + wid.x] == 0u) { return; }
+fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let n = P.n;
-    let i = gid.y * n + gid.x;
-    let lx = local_x(gid.x);
-    let lz = local_z(gid.y);
+    if (gid.x >= n || gid.y >= n) { return; }
+    if ((atomicLoad(&tile_state[wid.y * P.tiles + wid.x]) & 1u) == 0u) { return; }
+    let lx = gid.x;
+    let lz = gid.y;
+    let i = slot_i(i32(lx), i32(lz));
     let o = outv[i];
     let pr = prop[i];
     var ux = 0.0;
@@ -422,17 +521,17 @@ fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_
     var vz = 0;
     var delta = -(o.x + o.y + o.z + o.w);
     if (lx > 0u) {
-        delta = delta + outv[slot_of_local(lx - 1u, lz)].y;
+        delta = delta + outv[slot_i(i32(lx) - 1, i32(lz))].y;
     } else {
         edge_acc[lz] = edge_acc[lz] + u32(o.x);
     }
     if (lz > 0u) {
-        delta = delta + outv[slot_of_local(lx, lz - 1u)].w;
+        delta = delta + outv[slot_i(i32(lx), i32(lz) - 1)].w;
     } else {
         edge_acc[2u * n + lx] = edge_acc[2u * n + lx] + u32(o.z);
     }
     if (lx + 1u < n) {
-        let ne = outv[slot_of_local(lx + 1u, lz)].x;
+        let ne = outv[slot_i(i32(lx) + 1, i32(lz))].x;
         delta = delta + ne;
         vx = o.y - ne;
         ux = bitcast<f32>(pr.x);
@@ -443,7 +542,7 @@ fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_
         edge_acc[n + lz] = edge_acc[n + lz] + u32(o.y);
     }
     if (lz + 1u < n) {
-        let ns = outv[slot_of_local(lx, lz + 1u)].z;
+        let ns = outv[slot_i(i32(lx), i32(lz) + 1)].z;
         delta = delta + ns;
         vz = o.w - ns;
         uz = bitcast<f32>(pr.y);
@@ -459,9 +558,11 @@ fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_
 
 // ---------------------------------------------------------------------------------------------
 // Tile activity: a tile runs the pipe passes when it or one of its 8 neighbours held moving water
-// at the end of the previous tick (water travels less than a tile per tick); lane 4 of the last
-// statistics pass counts the moving cells of every tile. A tile that goes to sleep has its
-// proposals and limited volumes cleared, so awake neighbours see no stale outflow.
+// at the end of the previous tick (water travels less than a tile per tick) or was written by
+// the CPU this tick; lane 4 of the last statistics pass counts the moving cells of every tile.
+// A tile that goes to sleep has its proposals and limited volumes cleared, so awake neighbours
+// see no stale outflow. A tile holds live cells (sources and statistics run) while it has cells
+// that are not blocked, or water.
 
 var<workgroup> tile_run: u32;
 
@@ -469,9 +570,8 @@ var<workgroup> tile_run: u32;
 fn activity(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let g = nwg.x;
+    let g = P.tiles;
     let t = wid.y * g + wid.x;
     if (lid.x == 0u && lid.y == 0u) {
         var run = P.force_active != 0u;
@@ -480,22 +580,30 @@ fn activity(
                 let tx = i32(wid.x) + dx;
                 let ty = i32(wid.y) + dy;
                 if (tx >= 0 && ty >= 0 && tx < i32(g) && ty < i32(g)) {
-                    if (partials[(u32(ty) * g + u32(tx)) * 8u + 4u] != 0u) { run = true; }
+                    let nt = u32(ty) * g + u32(tx);
+                    if (partials[nt * LANES + 4u] != 0u) { run = true; }
+                    if ((atomicLoad(&tile_state[nt]) & 4u) != 0u) { run = true; }
                 }
             }
         }
-        tile_run = select(0u, 1u, run);
-        let was = tile_active[t];
-        tile_active[t] = tile_run;
-        // remember whether this tile has to be cleared (it was awake and goes to sleep)
-        tile_run = tile_run | (select(0u, 2u, was != 0u && !run));
+        let own = atomicLoad(&tile_state[t]);
+        let b = t * LANES;
+        // (After the window scrolled, the per-tile state belongs to other cells: everything runs.)
+        let live = P.force_active != 0u || (own & 4u) != 0u
+            || (partials[b + 6u] >> 18u) != 0u
+            || (partials[b + 0u] | partials[b + 1u] | partials[b + 2u] | partials[b + 3u]) != 0u;
+        // bits 0 and 1 are replaced, bit 2 (written by the CPU) is kept: neighbours read it
+        // while this runs, and it does not change here.
+        let was = (own & 1u) != 0u;
+        atomicStore(&tile_state[t], select(0u, 1u, run) | select(0u, 2u, live) | (own & 4u));
+        tile_run = select(0u, 1u, run) | select(0u, 2u, was && !run);
     }
     workgroupBarrier();
     if ((tile_run & 2u) != 0u) {
-        let x = wid.x * 16u + lid.x;
-        let z = wid.y * 16u + lid.y;
+        let x = wid.x * TILE + lid.x;
+        let z = wid.y * TILE + lid.y;
         if (x < P.n && z < P.n) {
-            let i = z * P.n + x;
+            let i = slot_i(i32(x), i32(z));
             let f = flux[i];
             flux[i] = vec4<i32>(f.x, f.y, 0, 0);
             prop[i] = vec4<i32>(0, 0, 0, 0);
@@ -505,92 +613,148 @@ fn activity(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Statistics: totals and maximum depth (per-workgroup partial sums)
+// Statistics: totals and maxima (per-tile partial sums). Lanes: 0, 1 surface water (low and
+// high 16 bits), 2, 3 soil water, 4 cells that move, 5 deepest water, 6 wet cells | negative
+// cells << 9 | cells without wall << 18, 7 fastest flow (mm/s, flow depth of at least 2 cm),
+// 8 the wave signal of the cells that move: sqrt(g min(depth, cap)) + 1.25 |u| in mm/s, the
+// speed the time step condition is written for.
+
+var<workgroup> st_gd: array<vec2<i32>, 289>;
+
+// Flow depth below which the flow speed does not count for the time step: thin films empty
+// into their neighbours in one substep whatever the step is (the limit pass keeps that exact),
+// so their speed is a property of the step, not of the flow.
+const SPEED_MIN_DEPTH_UM: i32 = 20000;
+// Margin on the flow speed in the wave signal (the flow may speed up within a tick).
+const SPEED_ALLOWANCE: f32 = 1.25;
+
+// Surface difference in um across a face below which no volume moves in a substep: the volume
+// g h d_eta dt^2 / HU is truncated to whole units, so for deep water 20 um do not flow at all
+// and 600 um over 10 cm of water neither. Such a difference is not motion (it only waits to
+// grow, for instance by the dither of rain on a lake), so it does not keep a tile awake.
+fn rest_threshold_um(h_um: i32) -> i32 {
+    let h = max(min(f32(h_um) * 1.0e-6, P.wave_cap_m), 1.0e-3);
+    let dead = 1.0e6 * P.hu_m3 / (P.gravity * h * P.dt * P.dt);
+    return max(10, i32(min(2.0 * dead, 1.0e9)));
+}
 
 @compute @workgroup_size(8, 8)
 fn stats(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
     @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let x0 = wid.x * 16u + lid.x * 2u;
-    let z0 = wid.y * 16u + lid.y * 2u;
+    let t = wid.y * P.tiles + wid.x;
+    let st = tile_word(tid, t);
     var d_lo = 0u;
     var d_hi = 0u;
     var s_lo = 0u;
     var s_hi = 0u;
-    var wet = 0u;
     var moving = 0u;
-    var neg = 0u;
     var dmax = 0u;
+    var packed = 0u;
     var speed = 0u;
-    for (var dz = 0u; dz < 2u; dz = dz + 1u) {
-        for (var dx = 0u; dx < 2u; dx = dx + 1u) {
-            let x = x0 + dx;
-            let z = z0 + dz;
-            if (x < P.n && z < P.n) {
-                let i = z * P.n + x;
-                let v = gd[i].y;
+    var cfl = 0u;
+    if ((st & 2u) != 0u) {
+        let n = P.n;
+        let bx = wid.x * TILE;
+        let bz = wid.y * TILE;
+        for (var k = tid; k < 289u; k = k + 64u) {
+            let lx = bx + k % 17u;
+            let lz = bz + k / 17u;
+            var g = vec2<i32>(0, 0);
+            if (lx < n && lz < n) { g = gd[slot_i(i32(lx), i32(lz))]; }
+            st_gd[k] = g;
+        }
+        workgroupBarrier();
+        for (var cz = 0u; cz < 2u; cz = cz + 1u) {
+            for (var cx = 0u; cx < 2u; cx = cx + 1u) {
+                let gx = lid.x * 2u + cx;
+                let gz = lid.y * 2u + cz;
+                let lx = bx + gx;
+                let lz = bz + gz;
+                if (lx >= n || lz >= n) { continue; }
+                let i = slot_i(i32(lx), i32(lz));
+                let me = st_gd[gz * 17u + gx];
+                let v = me.y;
                 var d = 0u;
-                if (v < 0) { neg = neg + 1u; } else { d = u32(v); }
+                var neg = 0u;
+                if (v < 0) { neg = 1u; } else { d = u32(v); }
                 let sw = soilw[i];
-                d_lo = d_lo + (d & 0xFFFFu);
-                d_hi = d_hi + (d >> 16u);
-                s_lo = s_lo + (sw & 0xFFFFu);
-                s_hi = s_hi + (sw >> 16u);
-                dmax = max(dmax, d);
+                var wet = 0u;
                 // Wet for the pipe passes: deep enough to carry water (rain films below the
                 // minimum flow depth only wait for more).
                 if (v > P.h_min_um) {
-                    wet = wet + 1u;
+                    wet = 1u;
                     // The cell is moving when water crossed one of its faces, a face holds
                     // momentum, or the surface differs across a face by more than 10 um (the
                     // dither of rain on a lake is smaller): a lake at rest sleeps.
                     // Speed: discharge over the flow depth of the east and south faces.
                     let f = flux[i];
-                    let me = gd[i];
-                    let lx = local_x(x);
-                    let lz = local_z(z);
-                    var moves = f.z != 0 || f.w != 0 || abs(bitcast<f32>(f.x)) > 1.0e-5 || abs(bitcast<f32>(f.y)) > 1.0e-5;
-                    if (lx + 1u < P.n) {
-                        let o = gd[slot_of_local(lx + 1u, lz)];
+                    var ufast = 0.0;
+                    // Discharge that moves half a unit of volume in a substep.
+                    let q_rest = 0.5 * P.hu_m3 / (P.cell_len_m * P.dt);
+                    var core = f.z != 0 || f.w != 0 || abs(bitcast<f32>(f.x)) > q_rest || abs(bitcast<f32>(f.y)) > q_rest;
+                    if (lx + 1u < n) {
+                        let o = st_gd[gz * 17u + gx + 1u];
                         let h = max(me.x + me.y, o.x + o.y) - max(me.x, o.x);
                         if (h > P.h_min_um) {
-                            speed = max(speed, u32(min(abs(bitcast<f32>(f.x)) / (f32(h) * 1.0e-6), 60.0) * 1000.0));
-                            moves = moves || abs((o.x + o.y) - (me.x + me.y)) > 10;
+                            if (h >= SPEED_MIN_DEPTH_UM) {
+                                let u = min(abs(bitcast<f32>(f.x)) / (f32(h) * 1.0e-6), 60.0);
+                                speed = max(speed, u32(u * 1000.0));
+                                ufast = max(ufast, u);
+                            }
+                            core = core || abs((o.x + o.y) - (me.x + me.y)) > rest_threshold_um(h);
                         }
                     }
-                    if (lz + 1u < P.n) {
-                        let o = gd[slot_of_local(lx, lz + 1u)];
+                    if (lz + 1u < n) {
+                        let o = st_gd[(gz + 1u) * 17u + gx];
                         let h = max(me.x + me.y, o.x + o.y) - max(me.x, o.x);
                         if (h > P.h_min_um) {
-                            speed = max(speed, u32(min(abs(bitcast<f32>(f.y)) / (f32(h) * 1.0e-6), 60.0) * 1000.0));
-                            moves = moves || abs((o.x + o.y) - (me.x + me.y)) > 10;
+                            if (h >= SPEED_MIN_DEPTH_UM) {
+                                let u = min(abs(bitcast<f32>(f.y)) / (f32(h) * 1.0e-6), 60.0);
+                                speed = max(speed, u32(u * 1000.0));
+                                ufast = max(ufast, u);
+                            }
+                            core = core || abs((o.x + o.y) - (me.x + me.y)) > rest_threshold_um(h);
                         }
                     }
-                    if (lx == 0u || lz == 0u || lx + 1u >= P.n || lz + 1u >= P.n) {
+                    var moves = core;
+                    if (lx == 0u || lz == 0u || lx + 1u >= n || lz + 1u >= n) {
                         moves = true; // border cells may drain
                     }
                     if (moves) { moving = moving + 1u; }
+                    if (core) {
+                        let c = sqrt(P.gravity * min(f32(d) * 1.0e-6, P.wave_cap_m));
+                        cfl = max(cfl, u32((c + SPEED_ALLOWANCE * ufast) * 1000.0));
+                    }
                 }
+                let free = select(0u, 1u, (cflags[i] & FLAG_BLOCKED) == 0u);
+                d_lo = d_lo + (d & 0xFFFFu);
+                d_hi = d_hi + (d >> 16u);
+                s_lo = s_lo + (sw & 0xFFFFu);
+                s_hi = s_hi + (sw >> 16u);
+                dmax = max(dmax, d);
+                packed = packed + (wet | (neg << 9u) | (free << 18u));
             }
         }
     }
-    red[tid * 8u + 0u] = d_lo;
-    red[tid * 8u + 1u] = d_hi;
-    red[tid * 8u + 2u] = s_lo;
-    red[tid * 8u + 3u] = s_hi;
-    red[tid * 8u + 4u] = moving;
-    red[tid * 8u + 5u] = dmax;
-    red[tid * 8u + 6u] = wet | (neg << 16u);
-    red[tid * 8u + 7u] = speed;
-    reduce8(tid, (1u << 5u) | (1u << 7u));
+    let b = tid * LANES;
+    red[b + 0u] = d_lo;
+    red[b + 1u] = d_hi;
+    red[b + 2u] = s_lo;
+    red[b + 3u] = s_hi;
+    red[b + 4u] = moving;
+    red[b + 5u] = dmax;
+    red[b + 6u] = packed;
+    red[b + 7u] = speed;
+    red[b + 8u] = cfl;
+    red[b + 9u] = 0u;
+    reduce_lanes(tid, (1u << 5u) | (1u << 7u) | (1u << 8u));
+    write_partials(tid, t);
     if (tid == 0u) {
-        let wg = wid.y * nwg.x + wid.x;
-        for (var l = 0u; l < 8u; l = l + 1u) {
-            partials[wg * 8u + l] = red[l];
-        }
+        // The CPU writes of this tick have been seen by the activity kernel.
+        atomicAnd(&tile_state[t], 0xFFFFFFFBu);
     }
 }
 
@@ -639,7 +803,11 @@ fn minimap_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g0 = ground_at(bx + 1u, bz + 1u);
     let gx = ground_at(bx + 5u, bz + 1u) - ground_at(bx - min(bx, 3u), bz + 1u);
     let gz = ground_at(bx + 1u, bz + 5u) - ground_at(bx + 1u, bz - min(bz, 3u));
-    let shade = clamp(0.6 - 0.35 * (gx + gz), 0.15, 1.0);
+    // Lambert shading of the slope over the 8 cells (3.2 m) the differences span, sun from the
+    // north-west at 45 degrees; flat ground is 0.6 and steep ground never gets darker than 0.3,
+    // so a dry cell is never mistaken for a wall (which has its own colour).
+    let nrm = normalize(vec3<f32>(-gx / 3.2, 1.0, -gz / 3.2));
+    let shade = clamp(0.85 * dot(nrm, vec3<f32>(-0.5, 0.7071, -0.5)), 0.3, 1.0);
     var col = vec3<f32>(0.55, 0.5, 0.42) * shade;
     if (blocked > 8.0) { col = vec3<f32>(0.12, 0.12, 0.14); }
     if (P.mode == 0u) {

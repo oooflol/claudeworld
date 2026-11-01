@@ -75,5 +75,5 @@ Per cell: soil store capacity `n x Z` (porosity times the granular depth above r
 ## Consequences
 
 - Surface water in the window is invisible to the voxel renderer until task B draws the grid; until then it can be seen through the debug minimap or after demotion.
-- Voxel chunks that held promoted water are edited (and woken); a crash loses the in-grid water of chunks that were already modified before promotion (autosave does not know the grid). A clean exit flushes the grid to voxels first.
+- Voxel chunks that held promoted water are edited (and woken); a crash would lose the in-grid water, so the hydro writes a checkpoint (water per cell, columns whose voxel water is stale, soil moisture) next to every autosave and on exit (A2). A clean exit flushes the grid to voxels first.
 - The hydro window needs about 80 MB of GPU buffers at 960 x 960 cells; its cost per tick is in the M4 outcome.

@@ -10,6 +10,7 @@ pub mod config;
 pub mod gpu;
 mod hydro;
 pub mod inflow;
+pub mod persist;
 pub mod units;
 pub mod weather;
 

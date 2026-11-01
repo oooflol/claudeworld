@@ -12,6 +12,7 @@ use crate::units::{
 };
 use cw_core::consts::CHUNK_SIZE;
 use cw_core::coords::{ChunkPos, VoxelPos};
+use cw_core::glam::UVec3;
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
 use cw_voxel::{ChunkSlot, Voxel, VoxelWorld};
@@ -287,65 +288,96 @@ pub fn scan_column(
             let lx = k as i32 % CHUNK_SIZE;
             let lz = k as i32 / CHUNK_SIZE;
             let (x, z) = (x0 + lx, z0 + lz);
-            for ly in (0..CHUNK_SIZE).rev() {
-                let v = match (uniform, chunk) {
-                    (Some(v), _) => v,
-                    (None, Some(c)) => {
-                        c.get(cw_core::glam::UVec3::new(lx as u32, ly as u32, lz as u32))
-                    }
-                    _ => Voxel::AIR,
+            // Bricks of 8 x 8 x 8 voxels: a brick of gas is skipped as a whole (it ends a
+            // liquid run, or the soil count, exactly as its first voxel would).
+            'rows: for by in (0..CHUNK_SIZE / 8).rev() {
+                let brick = chunk
+                    .map(|c| c.brick(UVec3::new((lx >> 3) as u32, by as u32, (lz >> 3) as u32)));
+                let uni: Option<Voxel> = match (uniform, brick) {
+                    (Some(v), _) => Some(v),
+                    (None, Some(b)) => b.is_uniform(),
+                    _ => Some(Voxel::AIR),
                 };
-                let y = y_base + ly;
-                let class = tables.class_of(v);
-                if col.phase == 0 {
-                    match class {
-                        Class::Gas => close_run(col, x, z, y + 1, &mut runs),
-                        Class::Liquid => {
-                            col.fill_sum += u32::from(fill_of_aux(v.aux()));
-                            if col.run_top < 0 {
-                                col.run_top = y + 1;
+                if let Some(v) = uni
+                    && tables.class_of(v) == Class::Gas
+                {
+                    match col.phase {
+                        0 => close_run(col, x, z, y_base + by * 8 + 8, &mut runs),
+                        1 => {
+                            col.kb_um_s = 0.0;
+                            col.phase = 2;
+                            open -= 1;
+                        }
+                        _ => {}
+                    }
+                    if col.phase == 2 {
+                        break 'rows;
+                    }
+                    continue;
+                }
+                for ly8 in (0..8).rev() {
+                    let ly = by * 8 + ly8;
+                    let v = match (uni, brick) {
+                        (Some(v), _) => v,
+                        (None, Some(b)) => {
+                            b.get(UVec3::new((lx & 7) as u32, ly8 as u32, (lz & 7) as u32))
+                        }
+                        _ => Voxel::AIR,
+                    };
+                    let y = y_base + ly;
+                    let class = tables.class_of(v);
+                    if col.phase == 0 {
+                        match class {
+                            Class::Gas => close_run(col, x, z, y + 1, &mut runs),
+                            Class::Liquid => {
+                                col.fill_sum += u32::from(fill_of_aux(v.aux()));
+                                if col.run_top < 0 {
+                                    col.run_top = y + 1;
+                                    if col.liquid_top == 0 {
+                                        col.liquid_top = y + 1;
+                                    }
+                                }
+                            }
+                            Class::Solid | Class::Granular => {
+                                close_run(col, x, z, y + 1, &mut runs);
+                                col.ground_y = y + 1;
                                 if col.liquid_top == 0 {
-                                    col.liquid_top = y + 1;
+                                    col.liquid_top = col.ground_y;
+                                }
+                                col.ks_um_s = tables.k_um_s[v.material().index()];
+                                lowest_ground_chunk = lowest_ground_chunk.min(cy);
+                                if class == Class::Granular && soil_cap_voxels > 0 {
+                                    col.phase = 1;
+                                    col.soil_voxels = 1;
+                                    col.pore_um = f64::from(tables.porosity[v.material().index()])
+                                        * f64::from(VOXEL_UM);
+                                } else {
+                                    col.kb_um_s = col.ks_um_s;
+                                    col.phase = 2;
+                                    open -= 1;
                                 }
                             }
                         }
-                        Class::Solid | Class::Granular => {
-                            close_run(col, x, z, y + 1, &mut runs);
-                            col.ground_y = y + 1;
-                            if col.liquid_top == 0 {
-                                col.liquid_top = col.ground_y;
-                            }
-                            col.ks_um_s = tables.k_um_s[v.material().index()];
-                            lowest_ground_chunk = lowest_ground_chunk.min(cy);
-                            if class == Class::Granular && soil_cap_voxels > 0 {
-                                col.phase = 1;
-                                col.soil_voxels = 1;
-                                col.pore_um = f64::from(tables.porosity[v.material().index()])
-                                    * f64::from(VOXEL_UM);
-                            } else {
-                                col.kb_um_s = col.ks_um_s;
-                                col.phase = 2;
-                                open -= 1;
-                            }
+                    } else {
+                        // Soil store: granular voxels below the ground, down to the cap.
+                        if class == Class::Granular && col.soil_voxels < soil_cap_voxels {
+                            col.soil_voxels += 1;
+                            col.pore_um += f64::from(tables.porosity[v.material().index()])
+                                * f64::from(VOXEL_UM);
+                        } else {
+                            col.kb_um_s = match class {
+                                Class::Solid | Class::Granular => {
+                                    tables.k_um_s[v.material().index()]
+                                }
+                                _ => 0.0,
+                            };
+                            col.phase = 2;
+                            open -= 1;
                         }
                     }
-                } else {
-                    // Soil store: granular voxels below the ground, down to the cap.
-                    if class == Class::Granular && col.soil_voxels < soil_cap_voxels {
-                        col.soil_voxels += 1;
-                        col.pore_um +=
-                            f64::from(tables.porosity[v.material().index()]) * f64::from(VOXEL_UM);
-                    } else {
-                        col.kb_um_s = match class {
-                            Class::Solid | Class::Granular => tables.k_um_s[v.material().index()],
-                            _ => 0.0,
-                        };
-                        col.phase = 2;
-                        open -= 1;
+                    if col.phase == 2 {
+                        break 'rows;
                     }
-                }
-                if col.phase == 2 {
-                    break;
                 }
             }
         }
@@ -515,18 +547,89 @@ pub fn pour_cell(
     })
 }
 
-/// Removes the sky-exposed liquid runs found by a scan from the world.
+/// Removes the sky-exposed liquid runs found by a scan from the world. Runs of neighbouring
+/// columns with the same vertical extent are merged into boxes first (a lake is a handful of
+/// boxes, not a thousand columns).
 pub fn remove_runs(world: &mut VoxelWorld, runs: &[WaterRun]) {
-    for r in runs {
+    for (x0, x1, z0, z1, y0, y1) in merge_runs(runs) {
         world.fill_box(
-            VoxelPos::new(r.x, r.y0, r.z),
-            VoxelPos::new(r.x + 1, r.y1, r.z + 1),
+            VoxelPos::new(x0, y0, z0),
+            VoxelPos::new(x1, y1, z1),
             Voxel::AIR,
         );
     }
 }
 
+/// Boxes `(x0, x1, z0, z1, y0, y1)` (exclusive maxima) that cover exactly the voxels of `runs`,
+/// in a deterministic order.
+fn merge_runs(runs: &[WaterRun]) -> Vec<(i32, i32, i32, i32, i32, i32)> {
+    let mut sorted: Vec<&WaterRun> = runs.iter().collect();
+    sorted.sort_unstable_by_key(|r| (r.y0, r.y1, r.z, r.x));
+    // Intervals along x of one row (same y extent and z).
+    let mut rows: Vec<(i32, i32, i32, i32, i32)> = Vec::new(); // (y0, y1, z, x0, x1)
+    for r in sorted {
+        match rows.last_mut() {
+            Some(row) if row.0 == r.y0 && row.1 == r.y1 && row.2 == r.z && row.4 == r.x => {
+                row.4 = r.x + 1;
+            }
+            _ => rows.push((r.y0, r.y1, r.z, r.x, r.x + 1)),
+        }
+    }
+    // Rows with the same y extent and x interval in consecutive z are stacked into one box.
+    let mut by_extent = rows;
+    by_extent.sort_unstable_by_key(|r| (r.0, r.1, r.3, r.4, r.2));
+    let mut boxes: Vec<(i32, i32, i32, i32, i32, i32)> = Vec::new();
+    for (y0, y1, z, x0, x1) in by_extent {
+        match boxes.last_mut() {
+            Some(b) if b.4 == y0 && b.5 == y1 && b.0 == x0 && b.1 == x1 && b.3 == z => {
+                b.3 = z + 1;
+            }
+            _ => boxes.push((x0, x1, z, z + 1, y0, y1)),
+        }
+    }
+    boxes
+}
+
 /// Remainder helper: splits W into whole HU and the part below one HU.
 pub fn split_w(w: u64) -> (u64, u64) {
     (w / W_PER_HU, w % W_PER_HU)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(x: i32, z: i32, y0: i32, y1: i32) -> WaterRun {
+        WaterRun { x, z, y0, y1 }
+    }
+
+    #[test]
+    fn merged_boxes_cover_the_runs_exactly() {
+        let mut runs = Vec::new();
+        for z in 0..4 {
+            for x in 0..6 {
+                runs.push(run(x, z, 10, 20));
+            }
+        }
+        // A ragged edge and a column with another extent.
+        runs.push(run(6, 0, 10, 20));
+        runs.push(run(2, 1, 5, 8));
+        let boxes = merge_runs(&runs);
+        assert!(boxes.len() <= 4, "{boxes:?}");
+        let mut covered = std::collections::BTreeSet::new();
+        for (x0, x1, z0, z1, y0, y1) in boxes {
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    for y in y0..y1 {
+                        assert!(covered.insert((x, y, z)), "voxel covered twice");
+                    }
+                }
+            }
+        }
+        let expected: std::collections::BTreeSet<(i32, i32, i32)> = runs
+            .iter()
+            .flat_map(|r| (r.y0..r.y1).map(move |y| (r.x, y, r.z)))
+            .collect();
+        assert_eq!(covered, expected);
+    }
 }

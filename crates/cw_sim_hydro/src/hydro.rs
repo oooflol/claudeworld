@@ -12,6 +12,7 @@ use crate::gpu::{
 use crate::inflow::{
     Edge, InflowCell, InflowSource, InflowState, NoInflow, RainHistory, RiverCrossing,
 };
+use crate::persist::{HydroState, SOIL_UNKNOWN, SoilColumn};
 use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, cell_of_m};
 use crate::weather::Weather;
 use cw_core::coords::ChunkPos;
@@ -25,14 +26,24 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 /// Ticks between checks whether chunk columns became loaded or were unloaded.
-const READINESS_INTERVAL_TICKS: u64 = 20;
+const READINESS_INTERVAL_TICKS: u64 = 5;
+/// Ticks between forced rescans of columns that are loaded in part but not ready (the number of
+/// loaded chunks, which normally triggers the rescan, may stay the same while chunks swap).
+const FORCED_RECHECK_TICKS: u64 = 200;
+/// Chunk columns scanned at most per readiness check (nearest to the window centre first), so
+/// that the chunks streaming in at start-up do not make one tick scan the whole window.
+const MAX_RESCANS_PER_CHECK: usize = 128;
+/// Not-ready columns looked at per check: the nearest ones, and a rotating slice of the others.
+const WATCH_NEAREST: usize = 256;
+/// See `WATCH_NEAREST`.
+const WATCH_ROTATING: usize = 512;
+/// Chunk columns scanned at most when the window scrolls; the rest is picked up by the readiness
+/// checks.
+const MAX_SCANS_PER_SCROLL: usize = 1536;
 /// Ticks between minimap renders when a view asks for one.
 const MINIMAP_INTERVAL_TICKS: u64 = 4;
 /// Largest violation list kept.
 const MAX_VIOLATIONS: usize = 16;
-/// Margin on the fastest flow of the previous tick in the CFL estimate (the flow may speed up
-/// within a tick).
-const CFL_VELOCITY_ALLOWANCE: f64 = 1.25;
 
 /// Statistics for the debug UI.
 #[derive(Clone, Debug, Default)]
@@ -129,6 +140,8 @@ struct Shared {
     view: Option<GridView>,
     device: Option<(wgpu::Device, wgpu::Queue)>,
     flush_requested: bool,
+    checkpoint_requested: bool,
+    checkpoint: Option<Vec<u8>>,
     flushed: bool,
     enabled: bool,
     store: Vec<StoreEntry>,
@@ -236,6 +249,19 @@ impl HydroHandle {
         lock(&self.shared).flush_requested = true;
     }
 
+    /// Asks for a checkpoint of the hydro state at the next tick (see [`HydroHandle::take_checkpoint`]).
+    pub fn request_checkpoint(&self) {
+        lock(&self.shared).checkpoint_requested = true;
+    }
+
+    /// The latest checkpoint (the serialised [`HydroState`]: water, superseded voxel water and
+    /// soil moisture as of the tick it was taken) if one was made since the last call. Written
+    /// every `checkpoint_interval_ticks`, on request and by [`HydroHandle::flush_and_stop`]. The
+    /// application stores it next to the autosave of the chunks.
+    pub fn take_checkpoint(&self) -> Option<Vec<u8>> {
+        lock(&self.shared).checkpoint.take()
+    }
+
     /// Whether [`HydroHandle::flush_and_stop`] has been carried out.
     pub fn flushed(&self) -> bool {
         lock(&self.shared).flushed
@@ -299,6 +325,9 @@ struct ColumnState {
     ready: bool,
     ever_ready: bool,
     lowest_ground_chunk: i32,
+    /// Chunks of the column that were loaded when it was last scanned (`u32::MAX`: never
+    /// scanned). A column that is not ready is scanned again when this changes.
+    loaded_chunks: u32,
 }
 
 struct ExitCell {
@@ -323,6 +352,104 @@ struct InFlight {
     record: TickRecord,
 }
 
+/// Water held outside the grid per cell (absolute cell coordinates), in W, with a cached total
+/// and a generation that changes with every mutation (so publishing it can be skipped).
+#[derive(Default)]
+struct WaterStore {
+    map: BTreeMap<(i32, i32), u64>,
+    total_w: u64,
+    generation: u64,
+}
+
+impl WaterStore {
+    fn remove(&mut self, cell: &(i32, i32)) -> Option<u64> {
+        let v = self.map.remove(cell);
+        if let Some(w) = v {
+            self.total_w -= w;
+            self.generation += 1;
+        }
+        v
+    }
+
+    fn insert(&mut self, cell: (i32, i32), w: u64) {
+        if let Some(old) = self.map.insert(cell, w) {
+            self.total_w -= old;
+        }
+        self.total_w += w;
+        self.generation += 1;
+    }
+
+    fn add(&mut self, cell: (i32, i32), w: u64) {
+        *self.map.entry(cell).or_insert(0) += w;
+        self.total_w += w;
+        self.generation += 1;
+    }
+
+    fn contains_key(&self, cell: &(i32, i32)) -> bool {
+        self.map.contains_key(cell)
+    }
+
+    fn total_w(&self) -> u64 {
+        self.total_w
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&(i32, i32), &u64)> {
+        self.map.iter()
+    }
+}
+
+/// Time per section of the tick (profiling aid, logged at debug level).
+#[derive(Default)]
+struct Prof {
+    last: Option<Instant>,
+    sum_ms: [f64; 10],
+    max_ms: [f64; 10],
+    ticks: u32,
+}
+
+impl Prof {
+    const NAMES: [&'static str; 10] = [
+        "collect", "scroll", "dirty", "rescan", "weather", "upload", "step", "minimap", "publish",
+        "other",
+    ];
+
+    fn start(&mut self) {
+        self.last = Some(Instant::now());
+    }
+
+    fn mark(&mut self, section: usize) {
+        if let Some(l) = self.last {
+            let ms = l.elapsed().as_secs_f64() * 1.0e3;
+            self.sum_ms[section] += ms;
+            self.max_ms[section] = self.max_ms[section].max(ms);
+        }
+        self.last = Some(Instant::now());
+    }
+
+    fn report(&mut self) {
+        self.ticks += 1;
+        if self.ticks < 400 {
+            return;
+        }
+        let n = f64::from(self.ticks);
+        let text: Vec<String> = Self::NAMES
+            .iter()
+            .zip(self.sum_ms.iter().zip(&self.max_ms))
+            .map(|(name, (sum, max))| format!("{name} {:.2}/{:.1}", sum / n, max))
+            .collect();
+        tracing::debug!(
+            "hydro cpu ms (mean/max) over {} ticks: {}",
+            self.ticks,
+            text.join(", ")
+        );
+        *self = Self::default();
+    }
+}
+
 /// Hydro window and shallow water as a simulation subsystem.
 pub struct Hydro {
     cfg: HydroConfig,
@@ -339,15 +466,30 @@ pub struct Hydro {
     /// Absolute cell coordinates of local cell (0, 0); a multiple of 8.
     origin: Option<(i32, i32)>,
     columns: BTreeMap<(i32, i32), ColumnState>,
+    /// Chunk columns that are not ready, nearest to the window centre first (rebuilt when the
+    /// window scrolls).
+    watch: Vec<(i32, i32)>,
+    watch_cursor: usize,
+    /// The grid was never written (all cells are blocked).
+    fresh_grid: bool,
+    /// Loaded chunks of the world at the last readiness check.
+    last_loaded_total: usize,
     /// Ground height per slot in um (CPU mirror of the GPU).
     ground_um: Vec<i32>,
     /// Chunk versions at the time their column was scanned.
     versions: FxHashMap<ChunkPos, u64>,
     /// Water outside the grid per cell, in W.
-    store: BTreeMap<(i32, i32), u64>,
+    store: WaterStore,
     ledger: Ledger,
+    /// Chunk columns whose sky-exposed voxel water is stale (the checkpoint owns it).
+    superseded: BTreeSet<(i32, i32)>,
+    /// Soil moisture of columns that left the window or were loaded from a checkpoint.
+    soil_store: BTreeMap<(i32, i32), SoilColumn>,
+    /// Generation of the store as last published to the handle.
+    published_store_generation: u64,
     in_flight: Option<InFlight>,
-    last_max_depth_um: u32,
+    /// Fastest wave signal of the cells that moved in the last tick (mm/s).
+    last_wave_mm_s: u32,
     last_max_speed_mm_s: u32,
     last_output: TickOutput,
     /// Cells were written this tick: run every tile.
@@ -357,6 +499,7 @@ pub struct Hydro {
     stopped: bool,
     summary_gpu_ms_max: f32,
     summary_cpu_ms_max: f64,
+    prof: Prof,
 }
 
 impl Hydro {
@@ -389,12 +532,19 @@ impl Hydro {
             n: n as i32,
             origin: None,
             columns: BTreeMap::new(),
+            watch: Vec::new(),
+            watch_cursor: 0,
+            fresh_grid: true,
+            last_loaded_total: usize::MAX,
             ground_um: vec![0; n * n],
             versions: FxHashMap::default(),
-            store: BTreeMap::new(),
+            store: WaterStore::default(),
             ledger: Ledger::default(),
+            superseded: BTreeSet::new(),
+            soil_store: BTreeMap::new(),
+            published_store_generation: u64::MAX,
             in_flight: None,
-            last_max_depth_um: 0,
+            last_wave_mm_s: 0,
             last_max_speed_mm_s: 0,
             last_output: TickOutput::default(),
             force_active: true,
@@ -403,6 +553,7 @@ impl Hydro {
             stopped: false,
             summary_gpu_ms_max: 0.0,
             summary_cpu_ms_max: 0.0,
+            prof: Prof::default(),
         };
         Ok((hydro, HydroHandle { shared }))
     }
@@ -415,8 +566,86 @@ impl Hydro {
     /// Loads water that was stored next to the voxels by an earlier run.
     pub fn load_store(&mut self, entries: &[StoreEntry]) {
         for &(x, z, w) in entries {
-            *self.store.entry((x, z)).or_insert(0) += w;
+            self.store.add((x, z), w);
         }
+    }
+
+    /// Loads a state written by [`HydroState::encode`] (see [`HydroHandle::take_checkpoint`]).
+    /// Call before the first tick; it replaces the water store.
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), crate::persist::StateError> {
+        let state = HydroState::decode(bytes)?;
+        self.store = WaterStore::default();
+        for (cell, w) in state.water {
+            self.store.add(cell, w);
+        }
+        self.superseded = state.superseded;
+        self.soil_store = state.soil;
+        Ok(())
+    }
+
+    /// Soil water in HU for a cell that enters the window: what it held when it left, or the
+    /// baseline saturation.
+    fn entry_soil(&self, cell: (i32, i32), cap_hu: u32) -> u32 {
+        let col = (
+            cell.0.div_euclid(CELLS_PER_CHUNK),
+            cell.1.div_euclid(CELLS_PER_CHUNK),
+        );
+        let idx = (cell.1.rem_euclid(CELLS_PER_CHUNK) * CELLS_PER_CHUNK
+            + cell.0.rem_euclid(CELLS_PER_CHUNK)) as usize;
+        match self.soil_store.get(&col).map(|c| c[idx]) {
+            Some(v) if v != SOIL_UNKNOWN => v,
+            _ => (self.cfg.entry_saturation * f64::from(cap_hu)) as u32,
+        }
+    }
+
+    fn remember_soil(&mut self, cell: (i32, i32), soil_hu: u32) {
+        let col = (
+            cell.0.div_euclid(CELLS_PER_CHUNK),
+            cell.1.div_euclid(CELLS_PER_CHUNK),
+        );
+        let idx = (cell.1.rem_euclid(CELLS_PER_CHUNK) * CELLS_PER_CHUNK
+            + cell.0.rem_euclid(CELLS_PER_CHUNK)) as usize;
+        self.soil_store
+            .entry(col)
+            .or_insert([SOIL_UNKNOWN; crate::columns::CELLS_PER_COLUMN])[idx] = soil_hu;
+    }
+
+    /// The state to write next to an autosave: everything held outside the voxels plus the water
+    /// and soil moisture of the window as of the last applied tick.
+    fn encode_state(&mut self) -> Vec<u8> {
+        let mut st = HydroState {
+            water: self.store.iter().map(|(&c, &w)| (c, w)).collect(),
+            superseded: self.superseded.clone(),
+            soil: self.soil_store.clone(),
+        };
+        if self.origin.is_some() {
+            match self.gpu.snapshot() {
+                Ok(snap) => {
+                    for (&cc, state) in &self.columns {
+                        if !state.ever_ready {
+                            continue;
+                        }
+                        st.superseded.insert(cc);
+                        let mut col = st
+                            .soil
+                            .get(&cc)
+                            .copied()
+                            .unwrap_or([SOIL_UNKNOWN; crate::columns::CELLS_PER_COLUMN]);
+                        for (cx, cz, lx, lz) in Self::column_cells(cc.0, cc.1) {
+                            let slot = self.slot(cx, cz) as usize;
+                            let depth = snap.depth_hu[slot].max(0) as u64;
+                            if depth > 0 {
+                                *st.water.entry((cx, cz)).or_insert(0) += depth * W_PER_HU;
+                            }
+                            col[(lz * CELLS_PER_CHUNK + lx) as usize] = snap.soil_w_hu[slot];
+                        }
+                        st.soil.insert(cc, col);
+                    }
+                }
+                Err(e) => tracing::error!("hydro checkpoint: {e}"),
+            }
+        }
+        st.encode()
     }
 
     /// The cumulative water balance.
@@ -426,7 +655,7 @@ impl Hydro {
 
     /// Water held outside the grid in W.
     pub fn store_total_w(&self) -> u64 {
-        self.store.values().sum()
+        self.store.total_w()
     }
 
     fn slot(&self, cx: i32, cz: i32) -> u32 {
@@ -480,12 +709,17 @@ impl Hydro {
             cells: self.n as u32,
             cell_size_m: CELL_SIZE_M,
         });
-        let store: Vec<StoreEntry> = self.store.iter().map(|(&(x, z), &w)| (x, z, w)).collect();
+        let store: Option<Vec<StoreEntry>> = (self.store.generation()
+            != self.published_store_generation)
+            .then(|| self.store.iter().map(|(&(x, z), &w)| (x, z, w)).collect());
+        self.published_store_generation = self.store.generation();
         let ledger = self.ledger.clone();
         let mut s = lock(&self.shared);
         s.stats = stats;
         s.view = view;
-        s.store = store;
+        if let Some(store) = store {
+            s.store = store;
+        }
         s.ledger = ledger;
     }
 
@@ -520,6 +754,7 @@ impl Hydro {
                         let (depth, soil) = gathered[e.index];
                         exited_surface += depth.max(0) as u64;
                         exited_soil += u64::from(soil);
+                        self.remember_soil(e.cell, soil);
                         by_column
                             .entry((
                                 e.cell.0.div_euclid(CELLS_PER_CHUNK),
@@ -578,7 +813,7 @@ impl Hydro {
         l.exited_surface_hu += exited_surface;
         l.exited_soil_hu += exited_soil;
         l.total_hu = total;
-        self.last_max_depth_um = out.totals.max_depth_um;
+        self.last_wave_mm_s = out.totals.max_wave_mm_s;
         self.last_max_speed_mm_s = out.totals.max_speed_mm_s;
         if let Some(ms) = out.gpu_ms {
             self.summary_gpu_ms_max = self.summary_gpu_ms_max.max(ms);
@@ -684,6 +919,43 @@ impl Hydro {
         }
     }
 
+    /// The chunk column at the centre of the window.
+    fn centre_chunk_column(&self) -> (i32, i32) {
+        let (ox, oz) = self.origin.unwrap_or((0, 0));
+        (
+            (ox + self.n / 2).div_euclid(CELLS_PER_CHUNK),
+            (oz + self.n / 2).div_euclid(CELLS_PER_CHUNK),
+        )
+    }
+
+    /// Rebuilds the list of columns that are not ready, nearest first.
+    fn rebuild_watch(&mut self) {
+        let centre = self.centre_chunk_column();
+        let mut list: Vec<(i64, (i32, i32))> = self
+            .columns
+            .iter()
+            .filter(|(_, s)| !s.ready)
+            .map(|(&cc, _)| {
+                let (dx, dz) = (i64::from(cc.0 - centre.0), i64::from(cc.1 - centre.1));
+                (dx * dx + dz * dz, cc)
+            })
+            .collect();
+        list.sort_unstable();
+        self.watch = list.into_iter().map(|(_, cc)| cc).collect();
+        self.watch_cursor = 0;
+        self.last_loaded_total = usize::MAX;
+    }
+
+    /// Number of loaded chunks of a chunk column.
+    fn loaded_chunks(world: &VoxelWorld, cc: (i32, i32)) -> u32 {
+        let bounds = world.bounds();
+        let cy_lo = bounds.min.0.y.div_euclid(cw_core::consts::CHUNK_SIZE);
+        let cy_hi = (bounds.max.0.y - 1).div_euclid(cw_core::consts::CHUNK_SIZE);
+        (cy_lo..=cy_hi)
+            .filter(|&cy| world.slot(ChunkPos::new(cc.0, cy, cc.1)).is_some())
+            .count() as u32
+    }
+
     /// Moves the window to `desired` (absolute cell coordinates of its minimum corner).
     fn scroll_to(
         &mut self,
@@ -731,13 +1003,53 @@ impl Hydro {
         }
         let soil_cap = self.soil_cap_voxels();
         let world_ref: &VoxelWorld = world;
-        let profiles: Vec<ColumnProfile> = entering
+        // Columns without any loaded chunk (or beyond the scan budget) wait as walls until the
+        // readiness checks find them loaded.
+        let streamed = world_ref.edits_need_loaded();
+        let mut to_scan: Vec<((i32, i32), u32)> = Vec::new();
+        let mut waiting: Vec<((i32, i32), u32)> = Vec::new();
+        for &cc in &entering {
+            let loaded = Self::loaded_chunks(world_ref, cc);
+            if streamed && (loaded == 0 || to_scan.len() >= MAX_SCANS_PER_SCROLL) {
+                waiting.push((cc, loaded));
+            } else {
+                to_scan.push((cc, loaded));
+            }
+        }
+        let profiles: Vec<ColumnProfile> = to_scan
             .par_iter()
-            .map(|&(ccx, ccz)| scan_column(world_ref, &tables, ccx, ccz, soil_cap))
+            .map(|&((ccx, ccz), _)| scan_column(world_ref, &tables, ccx, ccz, soil_cap))
             .collect();
         self.origin = Some(desired);
-        for profile in &profiles {
+        // The tile state is per local tile; it describes other cells now.
+        self.force_active = true;
+        // The cells of a window that was never filled are blocked already (see `HydroGpu::new`).
+        let fresh = std::mem::take(&mut self.fresh_grid);
+        for ((cc, loaded), _) in waiting.iter().map(|w| (*w, ())) {
+            for (cx, cz, _, _) in Self::column_cells(cc.0, cc.1) {
+                let slot = self.slot(cx, cz);
+                self.ground_um[slot as usize] = 0;
+                if fresh {
+                    continue;
+                }
+                let mut u = self.static_record(slot, &crate::columns::CellScan::default(), true);
+                u.mode |= CellUpdate::INIT;
+                updates.insert(slot, u);
+            }
+            self.columns.insert(
+                cc,
+                ColumnState {
+                    ready: false,
+                    ever_ready: false,
+                    lowest_ground_chunk: 0,
+                    // Loaded chunks that were not scanned for lack of budget count as new.
+                    loaded_chunks: if loaded == 0 { 0 } else { u32::MAX },
+                },
+            );
+        }
+        for (profile, &(_, loaded)) in profiles.iter().zip(&to_scan) {
             let cc = (profile.ccx, profile.ccz);
+            let stale = profile.ready && self.superseded.remove(&cc);
             for (cx, cz, lx, lz) in Self::column_cells(cc.0, cc.1) {
                 let slot = self.slot(cx, cz);
                 let scan = profile.cell(lx, lz);
@@ -745,14 +1057,15 @@ impl Hydro {
                 let mut u = self.static_record(slot, &scan, blocked);
                 u.mode |= CellUpdate::INIT;
                 if !blocked {
-                    let promoted = scan.water_w + self.store.remove(&(cx, cz)).unwrap_or(0);
+                    let voxel_w = if stale { 0 } else { scan.water_w };
+                    let promoted = voxel_w + self.store.remove(&(cx, cz)).unwrap_or(0);
                     let depth = promoted / W_PER_HU;
                     let rem = promoted % W_PER_HU;
                     if rem > 0 {
                         self.store.insert((cx, cz), rem);
                     }
                     u.depth_hu = depth as i32;
-                    u.soil_w_hu = (self.cfg.entry_saturation * f64::from(scan.soil_cap_hu)) as u32;
+                    u.soil_w_hu = self.entry_soil((cx, cz), scan.soil_cap_hu);
                     record.entered_surface_hu += depth;
                     record.entered_soil_hu += u64::from(u.soil_w_hu);
                 }
@@ -766,10 +1079,12 @@ impl Hydro {
                     ready: profile.ready,
                     ever_ready: profile.ready,
                     lowest_ground_chunk: profile.lowest_ground_chunk,
+                    loaded_chunks: loaded,
                 },
             );
             self.note_versions(world, cc);
         }
+        self.rebuild_watch();
         self.rebuild_inflow();
     }
 
@@ -802,20 +1117,27 @@ impl Hydro {
         if dirty.is_empty() {
             return;
         }
+        let rescan_started = Instant::now();
         let keys: Vec<(i32, i32)> = dirty.iter().copied().collect();
         let soil_cap = self.soil_cap_voxels();
         let world_ref: &VoxelWorld = world;
+        let loaded: Vec<u32> = keys
+            .iter()
+            .map(|&cc| Self::loaded_chunks(world_ref, cc))
+            .collect();
         let profiles: Vec<ColumnProfile> = keys
             .par_iter()
             .map(|&(ccx, ccz)| scan_column(world_ref, &tables, ccx, ccz, soil_cap))
             .collect();
-        for profile in &profiles {
+        let scan_ms = rescan_started.elapsed().as_secs_f64() * 1.0e3;
+        for (profile, &loaded) in profiles.iter().zip(&loaded) {
             let cc = (profile.ccx, profile.ccz);
             let Some(state) = self.columns.get(&cc) else {
                 continue;
             };
             let was_ready = state.ready;
             let ever_ready = state.ever_ready;
+            let stale = profile.ready && !ever_ready && self.superseded.remove(&cc);
             for (cx, cz, lx, lz) in Self::column_cells(cc.0, cc.1) {
                 let slot = self.slot(cx, cz);
                 let scan = profile.cell(lx, lz);
@@ -843,11 +1165,12 @@ impl Hydro {
                 u.flags = 0;
                 if !ever_ready {
                     u.mode |= CellUpdate::INIT;
-                    u.soil_w_hu = (self.cfg.entry_saturation * f64::from(scan.soil_cap_hu)) as u32;
+                    u.soil_w_hu = self.entry_soil((cx, cz), scan.soil_cap_hu);
                     record.entered_soil_hu += u64::from(u.soil_w_hu);
                 }
-                if scan.water_w > 0 || (!ever_ready && self.store.contains_key(&(cx, cz))) {
-                    let promoted = scan.water_w + self.store.remove(&(cx, cz)).unwrap_or(0);
+                let voxel_w = if stale { 0 } else { scan.water_w };
+                if voxel_w > 0 || (!ever_ready && self.store.contains_key(&(cx, cz))) {
+                    let promoted = voxel_w + self.store.remove(&(cx, cz)).unwrap_or(0);
                     let depth = promoted / W_PER_HU;
                     let rem = promoted % W_PER_HU;
                     if rem > 0 {
@@ -869,9 +1192,31 @@ impl Hydro {
                 state.ready = profile.ready;
                 state.ever_ready |= profile.ready;
                 state.lowest_ground_chunk = profile.lowest_ground_chunk;
+                state.loaded_chunks = loaded;
             }
             self.note_versions(world, cc);
         }
+        // Columns that became ready leave the watch list, columns that were unloaded join it.
+        let mut changed = false;
+        for profile in &profiles {
+            let cc = (profile.ccx, profile.ccz);
+            if profile.ready {
+                changed = true;
+            } else if !self.watch.contains(&cc) {
+                self.watch.push(cc);
+            }
+        }
+        if changed {
+            let columns = &self.columns;
+            self.watch
+                .retain(|cc| columns.get(cc).is_some_and(|s| !s.ready));
+        }
+        tracing::debug!(
+            columns = keys.len(),
+            scan_ms,
+            total_ms = rescan_started.elapsed().as_secs_f64() * 1.0e3,
+            "hydro rescan"
+        );
     }
 
     /// Looks for rivers crossing the border of the current window.
@@ -932,13 +1277,12 @@ impl Hydro {
         self.inflow = InflowState::new(kept, cells);
     }
 
-    /// Substeps from the CFL condition on the deepest water of the previous tick.
+    /// Substeps from the CFL condition on the fastest wave signal of the cells that moved in the
+    /// previous tick (see the statistics kernel; water at rest and thin films do not set the step).
     fn choose_substeps(&mut self, t: u64) -> u32 {
-        let h = (f64::from(self.last_max_depth_um) * 1.0e-6)
-            .max(0.02)
-            .min(f64::from(self.cfg.wave_depth_cap_m));
-        let u = f64::from(self.last_max_speed_mm_s) * 1.0e-3 * CFL_VELOCITY_ALLOWANCE;
-        let c = (GRAVITY_M_S2 * h).sqrt() + u;
+        // Floor: 2 cm of water.
+        let c_min = (GRAVITY_M_S2 * 0.02).sqrt();
+        let c = (f64::from(self.last_wave_mm_s) * 1.0e-3).max(c_min);
         let dt_max = self.cfg.cfl * CELL_SIZE_M / c;
         let needed = (TICK_DT_S / dt_max).ceil().max(1.0) as u32;
         if needed > self.cfg.max_substeps && t >= self.last_warning_tick + 200 {
@@ -946,8 +1290,8 @@ impl Hydro {
             tracing::warn!(
                 needed,
                 cap = self.cfg.max_substeps,
-                max_depth_m = h,
-                "hydro substeps capped: the CFL condition is violated by deep water"
+                wave_m_s = c,
+                "hydro substeps capped: the CFL condition is violated"
             );
         }
         needed.min(self.cfg.max_substeps)
@@ -970,6 +1314,7 @@ impl Hydro {
             }
         };
         let mut by_column: ColumnWater = BTreeMap::new();
+        let mut soil_updates: Vec<((i32, i32), u32)> = Vec::new();
         let mut exited_surface = 0u64;
         let mut exited_soil = 0u64;
         for (&cc, state) in &self.columns {
@@ -978,11 +1323,14 @@ impl Hydro {
                 let depth = snap.depth_hu[slot].max(0) as u64;
                 exited_surface += depth;
                 exited_soil += u64::from(snap.soil_w_hu[slot]);
+                if state.ever_ready {
+                    soil_updates.push(((cx, cz), snap.soil_w_hu[slot]));
+                }
                 if depth > 0 || self.store.contains_key(&(cx, cz)) {
                     if state.ready {
                         by_column.entry(cc).or_default().push(((cx, cz), depth));
                     } else {
-                        *self.store.entry((cx, cz)).or_insert(0) += depth * W_PER_HU;
+                        self.store.add((cx, cz), depth * W_PER_HU);
                     }
                 }
             }
@@ -990,6 +1338,9 @@ impl Hydro {
         // Remainders of cells without water in the grid stay in the store as they are.
         let _ = tables;
         self.demote_columns(world, by_column);
+        for (cell, soil) in soil_updates {
+            self.remember_soil(cell, soil);
+        }
         self.ledger.exited_surface_hu += exited_surface;
         self.ledger.exited_soil_hu += exited_soil;
         self.ledger.total_hu = 0;
@@ -1003,6 +1354,7 @@ impl Hydro {
                 ..CellUpdate::default()
             })
             .collect();
+        self.gpu.set_origin(self.origin_slot());
         self.gpu.apply_updates(&zero);
         self.columns.clear();
         self.origin = None;
@@ -1050,12 +1402,22 @@ impl Subsystem for Hydro {
             self.flush(ctx.world);
             self.stopped = true;
             self.publish(t, 0.0, false);
+            let bytes = self.encode_state();
             let mut s = lock(&self.shared);
+            s.checkpoint = Some(bytes);
             s.flushed = true;
             s.enabled = false;
             return;
         }
+        self.prof.start();
         self.collect_previous(ctx.world);
+        let interval = self.cfg.checkpoint_interval_ticks;
+        let requested = std::mem::take(&mut lock(&self.shared).checkpoint_requested);
+        if requested || (interval > 0 && t > 0 && t.is_multiple_of(interval)) {
+            let bytes = self.encode_state();
+            lock(&self.shared).checkpoint = Some(bytes);
+        }
+        self.prof.mark(0);
         if let Some((peak, duration)) = storm {
             self.weather.trigger(t as f64 * TICK_DT_S, peak, duration);
         }
@@ -1085,6 +1447,7 @@ impl Subsystem for Hydro {
                 self.scroll_to(want, ctx.world, &mut updates, &mut exits, &mut record);
             }
         }
+        self.prof.mark(1);
 
         if self.origin.is_some() {
             // Edited chunks and chunks that came or went.
@@ -1099,20 +1462,70 @@ impl Subsystem for Hydro {
                 }
             }
             if t.is_multiple_of(READINESS_INTERVAL_TICKS) {
-                for (&cc, state) in &self.columns {
-                    let gone = state.ready
-                        && ctx.world.edits_need_loaded()
-                        && !ctx.world.is_loaded(ChunkPos::new(
-                            cc.0,
-                            state.lowest_ground_chunk,
-                            cc.1,
-                        ));
-                    if gone || !state.ready {
-                        dirty.insert(cc);
+                let streamed = ctx.world.edits_need_loaded();
+                // Ready columns whose ground chunk was unloaded.
+                let mut candidates: Vec<(i64, (i32, i32))> = Vec::new();
+                let centre = self.centre_chunk_column();
+                let dist = |cc: (i32, i32)| {
+                    let (dx, dz) = (i64::from(cc.0 - centre.0), i64::from(cc.1 - centre.1));
+                    dx * dx + dz * dz
+                };
+                if streamed {
+                    for (&cc, state) in &self.columns {
+                        if state.ready
+                            && !ctx.world.is_loaded(ChunkPos::new(
+                                cc.0,
+                                state.lowest_ground_chunk,
+                                cc.1,
+                            ))
+                        {
+                            candidates.push((dist(cc), cc));
+                        }
                     }
                 }
+                // Columns that are not ready: look again when more (or other) chunks are
+                // loaded. Only the nearest ones and a rotating slice of the rest are looked at
+                // per check, and only while the number of loaded chunks changes (or every
+                // FORCED_RECHECK_TICKS).
+                let total = ctx.world.loaded_chunk_count();
+                let forced = t.is_multiple_of(FORCED_RECHECK_TICKS);
+                if (total != self.last_loaded_total || forced) && !self.watch.is_empty() {
+                    self.last_loaded_total = total;
+                    let len = self.watch.len();
+                    let near = len.min(WATCH_NEAREST);
+                    let mut indices: Vec<usize> = (0..near).collect();
+                    if len > near {
+                        let rest = len - near;
+                        let take = rest.min(WATCH_ROTATING);
+                        for k in 0..take {
+                            indices.push(near + (self.watch_cursor + k) % rest);
+                        }
+                        self.watch_cursor = (self.watch_cursor + take) % rest;
+                    }
+                    for i in indices {
+                        let cc = self.watch[i];
+                        let Some(state) = self.columns.get_mut(&cc) else {
+                            continue;
+                        };
+                        if state.ready {
+                            continue;
+                        }
+                        let loaded = Self::loaded_chunks(ctx.world, cc);
+                        if loaded == 0 {
+                            state.loaded_chunks = 0;
+                        } else if loaded != state.loaded_chunks || forced {
+                            candidates.push((dist(cc), cc));
+                        }
+                    }
+                }
+                candidates.sort_unstable();
+                for &(_, cc) in candidates.iter().take(MAX_RESCANS_PER_CHECK) {
+                    dirty.insert(cc);
+                }
             }
+            self.prof.mark(2);
             self.rescan(ctx.world, &dirty, &mut updates, &mut record);
+            self.prof.mark(3);
         }
         let awake: Vec<ChunkPos> = ctx.active_chunks().to_vec();
         for c in awake {
@@ -1155,6 +1568,7 @@ impl Subsystem for Hydro {
             }
         }
 
+        self.prof.mark(4);
         // Upload (gather first, scatter second) and remember who left.
         let list: Vec<CellUpdate> = updates.values().copied().collect();
         if !list.is_empty() {
@@ -1164,13 +1578,27 @@ impl Subsystem for Hydro {
                 }
             }
             record.gathered = list.len();
+            self.gpu.set_origin(self.origin_slot());
             self.gpu.apply_updates(&list);
         }
 
+        self.prof.mark(5);
         // The tick itself.
         if self.origin.is_some() {
             let substeps = self.choose_substeps(t);
             self.substeps = substeps;
+            if t.is_multiple_of(100) {
+                tracing::debug!(
+                    t,
+                    substeps,
+                    wet = self.last_output.totals.wet_cells,
+                    wave_m_s = f64::from(self.last_wave_mm_s) * 1.0e-3,
+                    speed_m_s = f64::from(self.last_max_speed_mm_s) * 1.0e-3,
+                    gpu_ms = ?self.last_output.gpu_ms,
+                    pass_ms = ?self.last_output.pass_ms,
+                    "hydro tick"
+                );
+            }
             let evap_um = self.cfg.evaporation_mm_per_day * 1.0e3 / 86_400.0 * TICK_DT_S;
             let want_minimap = minimap_mode.filter(|_| t.is_multiple_of(MINIMAP_INTERVAL_TICKS));
             let pending = self.gpu.step(&TickInput {
@@ -1184,7 +1612,7 @@ impl Subsystem for Hydro {
                 manning_n: self.cfg.manning_n_s_m13,
                 min_flow_depth_um: self.cfg.min_flow_depth_um,
                 minimap_mode: want_minimap,
-                all_tiles_active: std::mem::take(&mut self.force_active) || !list.is_empty(),
+                all_tiles_active: std::mem::take(&mut self.force_active),
                 wave_depth_cap_m: self.cfg.wave_depth_cap_m,
             });
             self.in_flight = Some(InFlight {
@@ -1192,6 +1620,7 @@ impl Subsystem for Hydro {
                 record,
             });
         }
+        self.prof.mark(6);
         if let (Some(pixels), Some((ox, oz))) = (self.gpu.take_minimap(), self.origin) {
             let dim = self.gpu.minimap_dim();
             let rgba: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
@@ -1202,7 +1631,10 @@ impl Subsystem for Hydro {
                 origin_cell: (ox, oz),
             });
         }
+        self.prof.mark(7);
         self.publish(t, rain_m_s, storm_active);
+        self.prof.mark(8);
+        self.prof.report();
         let cpu_ms = started.elapsed().as_secs_f64() * 1.0e3;
         self.summary_cpu_ms_max = self.summary_cpu_ms_max.max(cpu_ms);
         let mut s = lock(&self.shared);
@@ -1228,7 +1660,7 @@ impl Subsystem for Hydro {
     fn state_hash(&self) -> u64 {
         let grid = self.gpu.snapshot().map_or(0, |s| s.hash());
         let mut h = grid ^ 0x9E37_79B9_7F4A_7C15;
-        for (&(x, z), &w) in &self.store {
+        for (&(x, z), &w) in self.store.iter() {
             h = h.rotate_left(7) ^ (x as u64) ^ ((z as u64) << 20) ^ w.wrapping_mul(31);
         }
         h

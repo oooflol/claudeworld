@@ -254,8 +254,8 @@ fn bench_window_cost() {
             }
             if let (Some(p), 150) = (out.pass_ms, rig.tick) {
                 eprintln!(
-                    "  passes ms: sources {:.3} activity {:.3} flux {:.3} limit {:.3} apply {:.3} stats {:.3}",
-                    p[0], p[1], p[2], p[3], p[4], p[5]
+                    "  passes ms: sources {:.3} activity {:.3} pipe {:.3} apply {:.3} stats {:.3}",
+                    p[0], p[1], p[2], p[3], p[4]
                 );
             }
         }
@@ -267,5 +267,58 @@ fn bench_window_cost() {
             gpu_ms[gpu_ms.len() * 95 / 100],
             gpu_ms[gpu_ms.len() - 1]
         );
+    }
+}
+
+/// Prints state hashes of fixed scenarios (run with `--ignored --nocapture`): used to check that
+/// a rewrite of the kernels keeps the arithmetic bit-identical.
+#[test]
+#[ignore = "prints hashes"]
+fn print_reference_hashes() {
+    for (name, n, substeps, ticks) in [("hills", 96u32, 2u32, 200u32), ("hills3", 96, 3, 120)] {
+        let Some(gpu) = headless() else { return };
+        let mut rig = Rig::new(gpu, n, 0.035, |x, z| {
+            let soil = Soil {
+                cap_hu: 100_000,
+                ks_um_s: 3.0,
+                kb_um_s: 0.1,
+            };
+            let lake = (10..40).contains(&x) && (50..80).contains(&z);
+            (
+                if lake {
+                    500_000
+                } else {
+                    1_000_000 + (z as i32) * 9_000 + ((x * 31 + z * 17) % 23) as i32 * 20_000
+                },
+                if lake {
+                    1_500_000
+                } else if x < 6 {
+                    300_000
+                } else {
+                    0
+                },
+                soil,
+            )
+        });
+        let ticks = std::env::var("HYDRO_TICKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(ticks);
+        for t in 0..ticks {
+            rig.step(substeps, if t < 100 { 2.3 } else { 0.0 }, 0.02);
+        }
+        let snap = rig.snapshot();
+        eprintln!("REFHASH {name} {:016x}", snap.hash());
+        if let Ok(dir) = std::env::var("HYDRO_DUMP") {
+            let mut text = String::new();
+            for i in 0..snap.depth_hu.len() {
+                let f = snap.flux[i];
+                text.push_str(&format!(
+                    "{i} {} {} {} {} {} {} {}\n",
+                    snap.ground_um[i], snap.depth_hu[i], f[0], f[1], f[2], f[3], snap.soil_w_hu[i]
+                ));
+            }
+            std::fs::write(format!("{dir}/{name}.txt"), text).expect("dump");
+        }
     }
 }
