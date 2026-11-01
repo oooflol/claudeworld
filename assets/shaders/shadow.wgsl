@@ -43,7 +43,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let g = textureLoad(gb_voxel, px, 0);
-    let ncode = u32(g.w) >> 16u;
+    let ncode = (u32(g.w) >> 16u) & 0xFFu;
     let sun = frame.sun_dir.xyz;
     var vis = 0.0;
     r_thr = -1.0;

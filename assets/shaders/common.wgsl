@@ -92,6 +92,8 @@ struct Hit {
     // Outward face normal (exactly one non-zero component).
     normal: vec3<i32>,
     material: u32,
+    // Fill code of a liquid voxel hit (0 full, 1..14 partial; see FILL_SHIFT in layout.rs).
+    fill: u32,
     // Number of cell visits over all levels (debug heat map).
     steps: u32,
 }
@@ -146,7 +148,7 @@ fn voxel_bit(slot_base: u32, local: vec3<i32>) -> bool {
 
 // Material of a voxel of a pool slot: through the 16-entry palette, or from the dense record
 // for the rare bricks with more materials than that.
-fn voxel_material_at(slot_base: u32, local: vec3<i32>) -> u32 {
+fn voxel_palette_at(slot_base: u32, local: vec3<i32>) -> u32 {
     let idx = u32(local.x + 8 * local.y + 64 * local.z);
     let desc = pool[slot_base + DESC_OFFSET];
     if ((desc & DESC_DENSE_FLAG) != 0u) {
@@ -175,6 +177,11 @@ fn voxel_solid(v: vec3<i32>) -> bool {
         return true;
     }
     return voxel_bit((e - 1u) * SLOT_WORDS, v & vec3<i32>(7));
+}
+
+// Material id of a voxel of a pool slot (palette entry without the liquid fill code).
+fn voxel_material_at(slot_base: u32, local: vec3<i32>) -> u32 {
+    return voxel_palette_at(slot_base, local) & MATERIAL_MASK;
 }
 
 fn voxel_material(v: vec3<i32>) -> u32 {
@@ -251,6 +258,7 @@ fn set_hit(t: f32, voxel: vec3<i32>, axis: u32, material: u32) {
     r_hit.voxel = voxel;
     r_hit.normal = -axis_unit(axis) * step_vec(r_stp, axis);
     r_hit.material = material;
+    r_hit.fill = 0u;
 }
 
 // Walks the 512 voxels of one data brick. Sets r_hit and returns true if any solid voxel is
@@ -268,7 +276,9 @@ fn trace_brick(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u3
         n += 1u;
         let local = vc - vmin;
         if (voxel_bit(slot_base, local)) {
-            set_hit(t_cur, vc, axis, voxel_material_at(slot_base, local));
+            let entry = voxel_palette_at(slot_base, local);
+            set_hit(t_cur, vc, axis, entry & MATERIAL_MASK);
+            r_hit.fill = entry >> FILL_SHIFT;
             r_hit.steps += n;
             return true;
         }
@@ -296,7 +306,7 @@ fn mid_material(slot_base: u32, cell: u32) -> u32 {
         return (desc >> DESC_SURFACE_SHIFT) & MATERIAL_MASK;
     }
     let k = (pool[slot_base + MID_INDEX_OFFSET + (cell >> 3u)] >> ((cell & 7u) * 4u)) & 15u;
-    return (pool[slot_base + PALETTE_OFFSET + (k >> 1u)] >> ((k & 1u) * 16u)) & 0xFFFFu;
+    return (pool[slot_base + PALETTE_OFFSET + (k >> 1u)] >> ((k & 1u) * 16u)) & MATERIAL_MASK;
 }
 
 // Walks the 4x4x4 mid-LOD cells (2x2x2 voxels each, solid when at least half of the voxels are)
@@ -490,6 +500,7 @@ fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32, lod: vec4<f32>, mid: vec2<f32>)
     r_hit.t = t_max;
     r_hit.steps = 0u;
     r_hit.material = 0u;
+    r_hit.fill = 0u;
     r_hit.voxel = vec3<i32>(0);
     r_hit.normal = vec3<i32>(0, 1, 0);
     r_far_n = vec3<f32>(0.0, 1.0, 0.0);

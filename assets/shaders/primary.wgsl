@@ -149,7 +149,8 @@ fn trace_pixel(gid: vec2<u32>) -> PixelResult {
                 bitcast<i32>(r_far_n.x), bitcast<i32>(r_far_n.y), bitcast<i32>(r_far_n.z),
                 i32(h.material | (FAR_NORMAL_CODE << 16u)));
         } else {
-            packed = vec4<i32>(h.voxel, i32(h.material | (normal_code(h.normal) << 16u)));
+            // Bits 24..27: fill code of a liquid voxel (smooth water surface in the lighting pass).
+            packed = vec4<i32>(h.voxel, i32(h.material | (normal_code(h.normal) << 16u) | (h.fill << 24u)));
         }
     }
     return PixelResult(depth_m, packed, h.steps);

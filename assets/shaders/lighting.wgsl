@@ -191,7 +191,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Coarse (LOD) hit: `v` is the brick's minimum corner and the face spans 8 voxels.
     let extent = gb_extent(g.w);
     let is_lod = extent > 1.5;
-    let ncode = u32(g.w) >> 16u;
+    let ncode = (u32(g.w) >> 16u) & 0xFFu;
     var n = decode_normal(ncode);
     var nf = vec3<f32>(n);
     var p = frame.camera_pos.xyz + d * t_vox;
