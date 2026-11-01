@@ -3,6 +3,7 @@
 
 use cw_render::shaders;
 use cw_render::uniforms::{DynamicBoxGpu, FrameUniform, MaterialGpu};
+use cw_render::water::WaterUniform;
 use naga::{Module, TypeInner};
 use std::mem::{offset_of, size_of};
 
@@ -42,6 +43,26 @@ fn shaders_validate() {
     parse("shadow", &shaders::shadow());
     parse("far", &shaders::far());
     parse("dynamic", &shaders::dynamic());
+    parse("water blocks", &shaders::water_blocks());
+    parse("water library", &shaders::water_library());
+}
+
+#[test]
+fn water_params_match_shader() {
+    let module = parse("water library", &shaders::water_library());
+    let (span, members) = struct_layout(&module, "WaterParams");
+    assert_eq!(span as usize, size_of::<WaterUniform>());
+    let expected = [
+        ("info", offset_of!(WaterUniform, info)),
+        ("geom", offset_of!(WaterUniform, geom)),
+        ("origin", offset_of!(WaterUniform, origin)),
+        ("cam", offset_of!(WaterUniform, cam)),
+    ];
+    assert_eq!(members.len(), expected.len());
+    for ((name, offset), (want_name, want_offset)) in members.iter().zip(expected) {
+        assert_eq!(name, want_name);
+        assert_eq!(*offset as usize, want_offset, "offset of {name}");
+    }
 }
 
 #[test]

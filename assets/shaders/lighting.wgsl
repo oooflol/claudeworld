@@ -247,10 +247,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // texels do not match this pixel's surface).
     let sun = frame.sun_dir.xyz;
     let ndl = dot(nf, sun);
-    var sun_light = 0.0;
+    var vis = 0.0;
     if (ndl > 0.0) {
-        sun_light = ndl * frame.sun_dir.w * sun_visibility(px, depth_m, ncode, p + nf * shadow_bias);
+        vis = sun_visibility(px, depth_m, ncode, p + nf * shadow_bias);
     }
+    let sun_light = max(ndl, 0.0) * frame.sun_dir.w * vis;
     let ao = mix(1.0 - frame.params.z, 1.0, ao_f);
     // Hemisphere ambient: sky from above, a bounce off the (sunlit) ground from below.
     let sky_irr = SKY_IRRADIANCE_UP * frame.params.w;
@@ -258,14 +259,84 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ground_bounce = GROUND_ALBEDO * (sun_horizontal + sky_irr);
     let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * nf.y) * ao;
     var col = albedo * (SUN_COLOR * sun_light + ambient);
+    var out_depth = depth_m;
+    var fog_t = t_vox;
 
-    // Water: a cheap Fresnel reflection of the sky.
-    if (m.albedo_flags.w > 0.5) {
-        let fres = 0.04 + 0.96 * pow(1.0 - max(dot(-d, nf), 0.0), 5.0);
-        col = mix(col, sky(reflect(d, nf)), fres);
+    if (view == VIEW_LIT) {
+        let is_liquid = !is_dyn && m.albedo_flags.w > 0.5;
+        if (is_liquid && !is_far) {
+            // Voxel water: a smooth plane at the fill level of the hit voxel, the bed found by
+            // marching through the liquid voxels below.
+            let code = (u32(g.w) >> 24u) & 15u;
+            let fill = select((f32(code) * 16.0 + 8.0) / 256.0, 1.0, code == 0u);
+            var t_s = t_vox;
+            var n_s = nf;
+            if (d.y < -1.0e-4) {
+                let y_pl = f32(v.y) + fill * extent;
+                let t_pl = (y_pl - frame.camera_pos.y) / d.y;
+                let pp = frame.camera_pos.xyz + d * t_pl;
+                let inside = all(vec2<i32>(floor(pp.xz)) >= v.xz)
+                    && all(vec2<i32>(floor(pp.xz)) < v.xz + vec2<i32>(i32(extent)));
+                if (t_pl >= t_vox - 0.002 && inside) {
+                    t_s = t_pl;
+                    n_s = vec3<f32>(0.0, 1.0, 0.0);
+                } else if (n.y > 0) {
+                    n_s = vec3<f32>(0.0, 1.0, 0.0);
+                }
+            }
+            let p_s = frame.camera_pos.xyz + d * t_s;
+            let pw = p_s.xz * VOXEL_M + frame.far_origin.xz;
+            let look = water_surface(n_s, pw, vec2<f32>(0.0), 100.0, t_s * VOXEL_M);
+            let b = liquid_bottom(p_s, d);
+            let path_m = b.t * VOXEL_M;
+            var bed = vec3<f32>(0.0);
+            if (b.found) {
+                let nb = vec3<f32>(b.normal);
+                let p_b = p_s + d * b.t;
+                let ndl_b = max(dot(nb, sun), 0.0);
+                let t_sun = exp(-W_ABSORB * ((p_b.y - p_s.y) * VOXEL_M / max(sun.y, 0.25)));
+                let alb_b = materials[b.material].albedo_flags.rgb
+                    * (1.0 + (hash3(b.voxel + frame.origin_brick.xyz * 8) - 0.5) * 2.0 * JITTER);
+                let amb_b = mix(ground_bounce, sky_irr, 0.5 + 0.5 * nb.y) * mix(1.0 - frame.params.z, 1.0, 0.8);
+                bed = alb_b * (SUN_COLOR * (ndl_b * frame.sun_dir.w * vis) * t_sun + amb_b);
+            }
+            col = water_compose(d, look.n, path_m, bed, vis, look.foam);
+            fog_t = t_s;
+        } else if (is_liquid) {
+            // Far (plan) water: flat, no voxels below; the bed is a mean colour at the plan depth.
+            let pw = p.xz * VOXEL_M + frame.far_origin.xz;
+            let hw = far_hw(pw.x, pw.y);
+            let depth_w = max(hw.y - hw.x, 0.05);
+            let path_m = min(depth_w / max(-d.y, 0.1), W_MAX_PATH_M);
+            let look = water_surface(vec3<f32>(0.0, 1.0, 0.0), pw, vec2<f32>(0.0), 100.0, t_vox * VOXEL_M);
+            let t_sun = exp(-W_ABSORB * (depth_w / max(sun.y, 0.25)));
+            let bed = W_BED_ALBEDO * (SUN_COLOR * (max(sun.y, 0.0) * frame.sun_dir.w * vis) * t_sun + sky_irr);
+            col = water_compose(d, look.n, path_m, bed, vis, look.foam);
+        } else if (wp.info.w == 1u) {
+            // Hydro grid water between the camera and the opaque surface.
+            let o_h = wp.cam.xyz;
+            let submerged = w_blocks[w_cam_offset()] > 0.5;
+            var ts = -1.0;
+            if (!submerged) {
+                ts = w_march(o_h, d, depth_m);
+            }
+            if (ts >= 0.0) {
+                let hp = o_h + d * ts;
+                let wl = w_bilinear(hp.x, hp.z);
+                let sl = w_level_slope(hp.x, hp.z);
+                let vel = w_velocity(hp.x, hp.z, wl.y);
+                let pw = vec2<f32>(hp.x + wp.origin.x, hp.z + wp.origin.z);
+                let look = water_surface(normalize(vec3<f32>(-sl.x, 1.0, -sl.y)), pw, vel, wl.y, ts);
+                let t_sun = exp(-W_ABSORB * (wl.y / max(sun.y, 0.25)));
+                let bed = albedo * (SUN_COLOR * sun_light * t_sun + ambient);
+                col = water_compose(d, look.n, depth_m - ts, bed, vis, look.foam);
+                out_depth = ts;
+                fog_t = ts / VOXEL_M;
+            }
+        }
     }
 
-    let fog = 1.0 - exp(-t_vox * frame.params.y);
+    let fog = 1.0 - exp(-fog_t * frame.params.y);
     col = mix(col, sky_base(d), fog);
-    textureStore(out_color, px, vec4<f32>(aces(col * exposure),depth_m));
+    textureStore(out_color, px, vec4<f32>(aces(col * exposure),out_depth));
 }

@@ -17,6 +17,10 @@ const TAA: &str = include_str!("../../../assets/shaders/taa.wgsl");
 const DYNAMIC_BOUNDS: &str = include_str!("../../../assets/shaders/dynamic_bounds.wgsl");
 const DYNAMIC: &str = include_str!("../../../assets/shaders/dynamic.wgsl");
 const FAR: &str = include_str!("../../../assets/shaders/far.wgsl");
+const WATER_GRID: &str = include_str!("../../../assets/shaders/water_grid.wgsl");
+const WATER: &str = include_str!("../../../assets/shaders/water.wgsl");
+const WATER_BLOCKS: &str = include_str!("../../../assets/shaders/water_blocks.wgsl");
+const WATER_SHADE: &str = include_str!("../../../assets/shaders/water_shade.wgsl");
 
 /// Constants every voxel shader needs, generated from the Rust layout definitions.
 pub fn header() -> String {
@@ -48,7 +52,21 @@ pub fn primary() -> String {
 
 /// Full source of the lighting pass.
 pub fn lighting() -> String {
-    format!("{}{COMMON}\n{LIGHTING}", header())
+    format!(
+        "{}{COMMON}\n{WATER_GRID}\n{WATER}\n{LIGHTING}\n{WATER_SHADE}",
+        header()
+    )
+}
+
+/// Full source of the water block pass (max water level per block of the hydro grid).
+pub fn water_blocks() -> String {
+    format!("{WATER_GRID}\n{WATER_BLOCKS}")
+}
+
+/// The hydro grid access and water surface march on their own (group 2 bindings 0 to 3), for
+/// tests that append their own entry point.
+pub fn water_library() -> String {
+    format!("{WATER_GRID}\n{WATER}")
 }
 
 /// Full source of the far terrain pass (height field march for rays that left the window).

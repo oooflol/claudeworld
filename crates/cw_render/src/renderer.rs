@@ -8,6 +8,7 @@ use crate::shaders;
 use crate::timing::{GpuTimer, GpuTimings};
 use crate::uniforms::FrameUniform;
 use crate::uploader::{SyncStats, WindowConfig, WorldUploader};
+use crate::water::{WaterGrid, WaterPass, WaterState};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
 use cw_core::glam::{DVec3, Mat4, Vec3, Vec4};
@@ -141,6 +142,9 @@ pub struct RenderSettings {
     /// other half copy the depth-consistent neighbour of their 8 x 8 tile; the temporal resolve
     /// accumulates the rest. Needs `taa`.
     pub checkerboard: bool,
+    /// Draw the smooth surface of the hydro grid water (see [`Renderer::set_water_grid`]). Off
+    /// shows the voxel ground only (a debugging and benchmarking switch).
+    pub water: bool,
 }
 
 impl Default for RenderSettings {
@@ -165,6 +169,7 @@ impl Default for RenderSettings {
             taa_history_weight: 0.9,
             shadow_half_res: true,
             checkerboard: true,
+            water: true,
         }
     }
 }
@@ -261,6 +266,9 @@ pub struct Renderer {
     history_valid: bool,
     prev: Option<PrevFrame>,
     dynamic: DynamicPass,
+    water: WaterPass,
+    water_grid: Option<WaterGrid>,
+    water_state: WaterState,
 }
 
 fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -550,7 +558,11 @@ impl Renderer {
             }),
         };
 
-        let make_compute = |label: &str, source: String, group1: &wgpu::BindGroupLayout| {
+        let water = WaterPass::new(device);
+        let make_compute = |label: &str,
+                            source: String,
+                            group1: &wgpu::BindGroupLayout,
+                            group2: Option<&wgpu::BindGroupLayout>| {
             // SAFETY: the voxel shaders only index with values derived from the uploaded grid
             // layout (cell coordinates are clamped to the volume, pool slots come from the
             // allocator and stay below the pool capacity), and the `gpu_march` test compares
@@ -567,7 +579,7 @@ impl Renderer {
             };
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[Some(&scene_bgl), Some(group1)],
+                bind_group_layouts: &[Some(&scene_bgl), Some(group1), group2],
                 immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -579,10 +591,16 @@ impl Renderer {
                 cache: None,
             })
         };
-        let primary_pipeline = make_compute("primary rays", shaders::primary(), &layouts.primary);
-        let far_pipeline = make_compute("far terrain", shaders::far(), &layouts.far);
-        let shadow_pipeline = make_compute("sun shadows", shaders::shadow(), &layouts.shadow);
-        let lighting_pipeline = make_compute("lighting", shaders::lighting(), &layouts.lighting);
+        let primary_pipeline =
+            make_compute("primary rays", shaders::primary(), &layouts.primary, None);
+        let far_pipeline = make_compute("far terrain", shaders::far(), &layouts.far, None);
+        let shadow_pipeline = make_compute("sun shadows", shaders::shadow(), &layouts.shadow, None);
+        let lighting_pipeline = make_compute(
+            "lighting",
+            shaders::lighting(),
+            &layouts.lighting,
+            Some(water.light_layout()),
+        );
 
         let taa_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("taa resolve"),
@@ -669,6 +687,9 @@ impl Renderer {
             history_valid: false,
             prev: None,
             dynamic,
+            water,
+            water_grid: None,
+            water_state: WaterState::default(),
         })
     }
 
@@ -993,6 +1014,19 @@ impl Renderer {
         Ok(())
     }
 
+    /// Sets the hydro grid whose water surface is drawn (call every frame: the placement
+    /// scrolls and the buffers may be replaced). `None` draws only voxel and far water. The
+    /// buffers are bound as they are, nothing is copied.
+    pub fn set_water_grid(&mut self, device: &wgpu::Device, grid: Option<WaterGrid>) {
+        self.water.set_grid(device, grid.as_ref());
+        self.water_grid = grid;
+    }
+
+    /// Sets the animation time and rain intensity of the water look.
+    pub fn set_water_state(&mut self, state: WaterState) {
+        self.water_state = state;
+    }
+
     /// The world uploader (pool statistics, layout).
     pub fn uploader(&self) -> &WorldUploader {
         &self.uploader
@@ -1178,6 +1212,13 @@ impl Renderer {
     ) {
         let uniform = self.frame_uniform(camera, settings);
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+        self.water.update(
+            queue,
+            self.water_grid.as_ref(),
+            self.water_state,
+            camera.position_m,
+            settings.water,
+        );
 
         let (w, h) = (self.targets.width, self.targets.height);
         let shift = u32::from(settings.shadow_half_res);
@@ -1288,9 +1329,12 @@ impl Renderer {
                 label: Some("lighting"),
                 timestamp_writes: ts(4, 5),
             });
+            // The max-level grid of the hydro water (same pass, so its time counts as lighting).
+            self.water.dispatch_blocks(&mut pass);
             pass.set_pipeline(&self.lighting_pipeline);
             pass.set_bind_group(0, &self.scene_bind, &[]);
             pass.set_bind_group(1, &self.targets.lighting_bind, &[]);
+            pass.set_bind_group(2, self.water.light_bind(), &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
         let read = self.history_index;

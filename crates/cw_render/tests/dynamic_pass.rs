@@ -23,11 +23,7 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     }))
     .ok()?;
     let supported = adapter.limits();
-    let required_limits = wgpu::Limits {
-        max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
-        max_buffer_size: supported.max_buffer_size,
-        ..wgpu::Limits::default()
-    };
+    let required_limits = cw_gpu::render_limits(&supported);
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("test device"),
         required_limits,
@@ -412,11 +408,7 @@ fn bench_dynamic_pass_cost() {
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("bench device"),
         required_features: wgpu::Features::TIMESTAMP_QUERY,
-        required_limits: wgpu::Limits {
-            max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
-            max_buffer_size: supported.max_buffer_size,
-            ..wgpu::Limits::default()
-        },
+        required_limits: cw_gpu::render_limits(&supported),
         ..Default::default()
     }))
     .expect("device");
