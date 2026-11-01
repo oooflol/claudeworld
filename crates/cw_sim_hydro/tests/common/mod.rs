@@ -87,7 +87,7 @@ impl Rig {
             manning_n: self.manning,
             min_flow_depth_um: 100,
             minimap_mode: None,
-            all_tiles_active: self.tick == 0,
+            all_tiles_active: self.tick == 0 || std::env::var("HYDRO_FORCE").is_ok(),
             wave_depth_cap_m: 1000.0,
         });
         self.tick += 1;

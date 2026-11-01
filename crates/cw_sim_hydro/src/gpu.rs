@@ -18,7 +18,7 @@ const SHADER: &str = include_str!("../../../assets/shaders/hydro.wgsl");
 /// Threads per workgroup side of the 2D kernels.
 const GROUP_DIM: u32 = 16;
 /// Lanes per workgroup in the partial-sum buffers.
-const LANES: usize = 8;
+const LANES: usize = 10;
 /// Words per cell update record.
 const UPDATE_WORDS: usize = 12;
 /// Minimap block size in cells.
@@ -99,7 +99,8 @@ struct GpuParams {
     minimap_dim: u32,
     force_active: u32,
     wave_cap_m: f32,
-    pad: [u32; 3],
+    tiles: u32,
+    pad: [u32; 2],
 }
 
 /// Inputs of one tick.
@@ -144,8 +145,12 @@ pub struct GridTotals {
     pub wet_cells: u64,
     /// Deepest water in um.
     pub max_depth_um: u32,
-    /// Fastest flow in mm/s (discharge over depth of wet cells, at most 60 m/s).
+    /// Fastest flow in mm/s (discharge over depth, only faces with at least 2 cm of flow depth
+    /// count; at most 60 m/s).
     pub max_speed_mm_s: u32,
+    /// Deepest water in um among the cells that move (surface differences or momentum; the
+    /// border rule does not count): the depth of the wave speed in the time step condition.
+    pub max_moving_depth_um: u32,
     /// Cells with negative depth (must always be 0).
     pub negative_cells: u64,
 }
@@ -174,8 +179,8 @@ pub struct TickOutput {
     pub counters: SourceCounters,
     /// GPU time of the tick's compute passes in milliseconds (needs timestamp queries).
     pub gpu_ms: Option<f32>,
-    /// GPU time of sources, activity, and the first substep's flux, limit and apply passes and
-    /// of the statistics pass in milliseconds (needs timestamp queries).
+    /// GPU time in milliseconds of: sources, activity, the first substep's pipe pass (proposals
+    /// and limit), its apply pass, the statistics pass, and 0 (needs timestamp queries).
     pub pass_ms: Option<[f32; 6]>,
 }
 
@@ -238,7 +243,6 @@ struct Buffers {
     flux: wgpu::Buffer,
     soilw: wgpu::Buffer,
     soilp: wgpu::Buffer,
-    bv: wgpu::Buffer,
     edge_acc: wgpu::Buffer,
     partials_stats: wgpu::Buffer,
     partials_src: wgpu::Buffer,
@@ -247,15 +251,15 @@ struct Buffers {
     minimap: wgpu::Buffer,
     outv: wgpu::Buffer,
     prop: wgpu::Buffer,
-    tile_active: wgpu::Buffer,
+    tile_state: wgpu::Buffer,
+    cflags: wgpu::Buffer,
 }
 
 struct Pipelines {
     gather: wgpu::ComputePipeline,
     scatter: wgpu::ComputePipeline,
     sources: wgpu::ComputePipeline,
-    flux: wgpu::ComputePipeline,
-    limit: wgpu::ComputePipeline,
+    pipe: wgpu::ComputePipeline,
     apply: wgpu::ComputePipeline,
     stats: wgpu::ComputePipeline,
     activity: wgpu::ComputePipeline,
@@ -266,8 +270,7 @@ struct Binds {
     gather: wgpu::BindGroup,
     scatter: wgpu::BindGroup,
     sources: wgpu::BindGroup,
-    flux: wgpu::BindGroup,
-    limit: wgpu::BindGroup,
+    pipe: wgpu::BindGroup,
     apply: wgpu::BindGroup,
     stats: wgpu::BindGroup,
     activity: wgpu::BindGroup,
@@ -309,6 +312,8 @@ pub struct HydroGpu {
     minimap_state: Arc<AtomicU8>,
     minimap_dim: u32,
     gathered_cursor: usize,
+    /// Slot of local cell (0, 0) as of the last tick (tiles are woken in local coordinates).
+    origin: (u32, u32),
     /// Maximum records of one update batch.
     update_capacity: usize,
 }
@@ -352,7 +357,12 @@ fn pipeline(
         layout: None,
         module,
         entry_point: Some(entry),
-        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        // The kernels write their workgroup memory before reading it; the default zeroing is done
+        // by a single thread per workgroup and costs more than the sources pass itself.
+        compilation_options: wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..wgpu::PipelineCompilationOptions::default()
+        },
         cache: None,
     })
 }
@@ -391,10 +401,17 @@ impl HydroGpu {
             flux: storage(&device, "hydro flux", n2 * 16),
             soilw: storage(&device, "hydro soil water", n2 * 4),
             soilp: storage(&device, "hydro soil params", n2 * 16),
-            bv: storage(&device, "hydro boundary volumes", u64::from(n) * 16),
             edge_acc: storage(&device, "hydro boundary outflow", u64::from(n) * 16),
-            partials_stats: storage(&device, "hydro stats partials", workgroups * 32),
-            partials_src: storage(&device, "hydro source partials", workgroups * 32),
+            partials_stats: storage(
+                &device,
+                "hydro stats partials",
+                workgroups * (LANES as u64) * 4,
+            ),
+            partials_src: storage(
+                &device,
+                "hydro source partials",
+                workgroups * (LANES as u64) * 4,
+            ),
             updates: storage(
                 &device,
                 "hydro updates",
@@ -408,7 +425,8 @@ impl HydroGpu {
             ),
             outv: storage(&device, "hydro limited outflow", n2 * 16),
             prop: storage(&device, "hydro proposed fluxes", n2 * 16),
-            tile_active: storage(&device, "hydro tile activity", workgroups * 4),
+            tile_state: storage(&device, "hydro tile state", workgroups * 4),
+            cflags: storage(&device, "hydro cell flags", n2 * 4),
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hydro"),
@@ -418,8 +436,7 @@ impl HydroGpu {
             gather: pipeline(&device, &module, "gather"),
             scatter: pipeline(&device, &module, "scatter"),
             sources: pipeline(&device, &module, "sources"),
-            flux: pipeline(&device, &module, "flux_pass"),
-            limit: pipeline(&device, &module, "limit_pass"),
+            pipe: pipeline(&device, &module, "pipe_pass"),
             apply: pipeline(&device, &module, "apply_pass"),
             stats: pipeline(&device, &module, "stats"),
             activity: pipeline(&device, &module, "activity"),
@@ -449,8 +466,8 @@ impl HydroGpu {
                     (3, &buf.soilw),
                     (4, &buf.soilp),
                     (8, &buf.updates),
-                    (11, &buf.outv),
-                    (12, &buf.prop),
+                    (13, &buf.tile_state),
+                    (14, &buf.cflags),
                 ],
             ),
             sources: bind(
@@ -462,31 +479,20 @@ impl HydroGpu {
                     (3, &buf.soilw),
                     (4, &buf.soilp),
                     (7, &buf.partials_src),
+                    (13, &buf.tile_state),
                 ],
             ),
-            flux: bind(
+            pipe: bind(
                 &device,
-                &pipes.flux,
+                &pipes.pipe,
                 &[
                     (0, &params_tick),
                     (1, &buf.gd),
                     (2, &buf.flux),
-                    (4, &buf.soilp),
-                    (5, &buf.bv),
-                    (12, &buf.prop),
-                    (13, &buf.tile_active),
-                ],
-            ),
-            limit: bind(
-                &device,
-                &pipes.limit,
-                &[
-                    (0, &params_tick),
-                    (1, &buf.gd),
-                    (5, &buf.bv),
                     (11, &buf.outv),
                     (12, &buf.prop),
-                    (13, &buf.tile_active),
+                    (13, &buf.tile_state),
+                    (14, &buf.cflags),
                 ],
             ),
             apply: bind(
@@ -499,7 +505,7 @@ impl HydroGpu {
                     (6, &buf.edge_acc),
                     (11, &buf.outv),
                     (12, &buf.prop),
-                    (13, &buf.tile_active),
+                    (13, &buf.tile_state),
                 ],
             ),
             stats: bind(
@@ -511,6 +517,8 @@ impl HydroGpu {
                     (2, &buf.flux),
                     (3, &buf.soilw),
                     (7, &buf.partials_stats),
+                    (13, &buf.tile_state),
+                    (14, &buf.cflags),
                 ],
             ),
             activity: bind(
@@ -522,7 +530,7 @@ impl HydroGpu {
                     (7, &buf.partials_stats),
                     (11, &buf.outv),
                     (12, &buf.prop),
-                    (13, &buf.tile_active),
+                    (13, &buf.tile_state),
                 ],
             ),
             minimap: bind(
@@ -567,7 +575,7 @@ impl HydroGpu {
             cells = n,
             timestamps = timer.is_some(),
             "hydro grid created ({} MB)",
-            (n2 * (8 + 16 + 4 + 16 + 8 + 8 + 32)) / (1 << 20)
+            (n2 * (8 + 16 + 4 + 16 + 4 + 16 + 16 + 8)) / (1 << 20)
         );
         Self {
             device,
@@ -586,6 +594,7 @@ impl HydroGpu {
             minimap_state: Arc::new(AtomicU8::new(MM_IDLE)),
             minimap_dim,
             gathered_cursor: 0,
+            origin: (0, 0),
             update_capacity,
         }
     }
@@ -644,8 +653,15 @@ impl HydroGpu {
             minimap_dim: self.minimap_dim,
             force_active: u32::from(t.all_tiles_active),
             wave_cap_m: t.wave_depth_cap_m,
-            pad: [0; 3],
+            tiles: self.groups,
+            pad: [0; 2],
         }
+    }
+
+    /// Sets the slot of local cell (0, 0) used to wake tiles by the next [`HydroGpu::apply_updates`]
+    /// (the origin of the window the records are written for; ticks carry their own).
+    pub fn set_origin(&mut self, origin: (u32, u32)) {
+        self.origin = origin;
     }
 
     /// Scatters cell records into the grid. The depth and soil water that `INIT` records
@@ -656,6 +672,9 @@ impl HydroGpu {
         for batch in updates.chunks(self.update_capacity) {
             let mut p = GpuParams {
                 n: self.n,
+                origin_x: self.origin.0,
+                origin_z: self.origin.1,
+                tiles: self.groups,
                 n_updates: batch.len() as u32,
                 gather_base: self.gathered_cursor as u32,
                 ..GpuParams::default()
@@ -769,45 +788,38 @@ impl HydroGpu {
                 label: Some("hydro tick"),
             });
         let g = self.groups;
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("hydro sources"),
-                timestamp_writes: ts(0),
-            });
-            pass.set_pipeline(&self.pipes.sources);
-            pass.set_bind_group(0, &self.binds.sources, &[]);
-            pass.dispatch_workgroups(g, g, 1);
-        }
+        self.origin = t.origin;
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hydro activity"),
-                timestamp_writes: ts(1),
+                timestamp_writes: ts(0),
             });
             pass.set_pipeline(&self.pipes.activity);
             pass.set_bind_group(0, &self.binds.activity, &[]);
             pass.dispatch_workgroups(g, g, 1);
         }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro sources"),
+                timestamp_writes: ts(1),
+            });
+            pass.set_pipeline(&self.pipes.sources);
+            pass.set_bind_group(0, &self.binds.sources, &[]);
+            pass.dispatch_workgroups(g, g, 1);
+        }
         for substep in 0..substeps {
             let first = substep == 0;
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("hydro flux"),
+                label: Some("hydro pipe"),
                 timestamp_writes: if first { ts(2) } else { None },
             });
-            pass.set_pipeline(&self.pipes.flux);
-            pass.set_bind_group(0, &self.binds.flux, &[]);
-            pass.dispatch_workgroups(g, g, 1);
-            drop(pass);
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("hydro limit"),
-                timestamp_writes: if first { ts(3) } else { None },
-            });
-            pass.set_pipeline(&self.pipes.limit);
-            pass.set_bind_group(0, &self.binds.limit, &[]);
+            pass.set_pipeline(&self.pipes.pipe);
+            pass.set_bind_group(0, &self.binds.pipe, &[]);
             pass.dispatch_workgroups(g, g, 1);
             drop(pass);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hydro apply"),
-                timestamp_writes: if first { ts(4) } else { None },
+                timestamp_writes: if first { ts(3) } else { None },
             });
             pass.set_pipeline(&self.pipes.apply);
             pass.set_bind_group(0, &self.binds.apply, &[]);
@@ -816,7 +828,7 @@ impl HydroGpu {
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hydro stats"),
-                timestamp_writes: ts(5),
+                timestamp_writes: ts(4),
             });
             pass.set_pipeline(&self.pipes.stats);
             pass.set_bind_group(0, &self.binds.stats, &[]);
@@ -922,7 +934,7 @@ impl HydroGpu {
                 surface_hu: sum_lanes(stats, 0, 1),
                 soil_hu: sum_lanes(stats, 2, 3),
                 wet_cells: (0..wgs)
-                    .map(|w| u64::from(words[stats + w * LANES + 6] & 0xFFFF))
+                    .map(|w| u64::from(words[stats + w * LANES + 6] & 0x1FF))
                     .sum(),
                 max_depth_um: (0..wgs)
                     .map(|w| words[stats + w * LANES + 5])
@@ -932,8 +944,12 @@ impl HydroGpu {
                     .map(|w| words[stats + w * LANES + 7])
                     .max()
                     .unwrap_or(0),
+                max_moving_depth_um: (0..wgs)
+                    .map(|w| words[stats + w * LANES + 8])
+                    .max()
+                    .unwrap_or(0),
                 negative_cells: (0..wgs)
-                    .map(|w| u64::from(words[stats + w * LANES + 6] >> 16))
+                    .map(|w| u64::from((words[stats + w * LANES + 6] >> 9) & 0x1FF))
                     .sum(),
             };
             let edge = 2 * wgs * LANES;
@@ -958,8 +974,8 @@ impl HydroGpu {
                     let ms = |a: usize, b: usize| {
                         stamp(b).saturating_sub(stamp(a)) as f32 * tm.period_ns * 1.0e-6
                     };
-                    pass_ms = Some([ms(0, 1), ms(2, 3), ms(4, 5), ms(6, 7), ms(8, 9), ms(10, 11)]);
-                    Some(ms(0, 11))
+                    pass_ms = Some([ms(2, 3), ms(0, 1), ms(4, 5), ms(6, 7), ms(8, 9), 0.0]);
+                    Some(ms(0, 9))
                 }
                 _ => None,
             };

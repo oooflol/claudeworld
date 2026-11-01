@@ -347,7 +347,8 @@ pub struct Hydro {
     store: BTreeMap<(i32, i32), u64>,
     ledger: Ledger,
     in_flight: Option<InFlight>,
-    last_max_depth_um: u32,
+    /// Deepest water among the cells that moved in the last tick (um).
+    last_moving_depth_um: u32,
     last_max_speed_mm_s: u32,
     last_output: TickOutput,
     /// Cells were written this tick: run every tile.
@@ -394,7 +395,7 @@ impl Hydro {
             store: BTreeMap::new(),
             ledger: Ledger::default(),
             in_flight: None,
-            last_max_depth_um: 0,
+            last_moving_depth_um: 0,
             last_max_speed_mm_s: 0,
             last_output: TickOutput::default(),
             force_active: true,
@@ -578,7 +579,7 @@ impl Hydro {
         l.exited_surface_hu += exited_surface;
         l.exited_soil_hu += exited_soil;
         l.total_hu = total;
-        self.last_max_depth_um = out.totals.max_depth_um;
+        self.last_moving_depth_um = out.totals.max_moving_depth_um;
         self.last_max_speed_mm_s = out.totals.max_speed_mm_s;
         if let Some(ms) = out.gpu_ms {
             self.summary_gpu_ms_max = self.summary_gpu_ms_max.max(ms);
@@ -932,9 +933,10 @@ impl Hydro {
         self.inflow = InflowState::new(kept, cells);
     }
 
-    /// Substeps from the CFL condition on the deepest water of the previous tick.
+    /// Substeps from the CFL condition on the deepest moving water and the fastest flow of the
+    /// previous tick (water at rest and thin films do not set the step: see the statistics).
     fn choose_substeps(&mut self, t: u64) -> u32 {
-        let h = (f64::from(self.last_max_depth_um) * 1.0e-6)
+        let h = (f64::from(self.last_moving_depth_um) * 1.0e-6)
             .max(0.02)
             .min(f64::from(self.cfg.wave_depth_cap_m));
         let u = f64::from(self.last_max_speed_mm_s) * 1.0e-3 * CFL_VELOCITY_ALLOWANCE;
@@ -1003,6 +1005,7 @@ impl Hydro {
                 ..CellUpdate::default()
             })
             .collect();
+        self.gpu.set_origin(self.origin_slot());
         self.gpu.apply_updates(&zero);
         self.columns.clear();
         self.origin = None;
@@ -1164,6 +1167,7 @@ impl Subsystem for Hydro {
                 }
             }
             record.gathered = list.len();
+            self.gpu.set_origin(self.origin_slot());
             self.gpu.apply_updates(&list);
         }
 
@@ -1184,7 +1188,7 @@ impl Subsystem for Hydro {
                 manning_n: self.cfg.manning_n_s_m13,
                 min_flow_depth_um: self.cfg.min_flow_depth_um,
                 minimap_mode: want_minimap,
-                all_tiles_active: std::mem::take(&mut self.force_active) || !list.is_empty(),
+                all_tiles_active: std::mem::take(&mut self.force_active),
                 wave_depth_cap_m: self.cfg.wave_depth_cap_m,
             });
             self.in_flight = Some(InFlight {
