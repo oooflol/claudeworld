@@ -9,9 +9,9 @@
 // Absorption of liquid water in 1/m for red, green and blue (pure water 0.35 / 0.05 / 0.01 at
 // 650 / 550 / 450 nm, Pope and Fry 1997; raised towards the blue for dissolved organic matter and
 // silt of natural rivers, Kirk 1994).
-const W_ABSORB: vec3<f32> = vec3<f32>(0.45, 0.09, 0.05);
+const W_ABSORB: vec3<f32> = vec3<f32>(0.30, 0.11, 0.08);
 // Reflectance of the water body (light scattered back out of the volume) per colour channel.
-const W_BODY: vec3<f32> = vec3<f32>(0.008, 0.045, 0.065);
+const W_BODY: vec3<f32> = vec3<f32>(0.012, 0.030, 0.030);
 // Reflectance of water at normal incidence ((n - 1)^2 / (n + 1)^2 for n = 1.33).
 const W_F0: f32 = 0.02;
 const W_FOAM_ALBEDO: vec3<f32> = vec3<f32>(0.85, 0.87, 0.90);
@@ -22,6 +22,8 @@ const W_MAX_PATH_M: f32 = 8.0;
 // Ripples fade out between these distances (m).
 const W_RIPPLE_NEAR_M: f32 = 30.0;
 const W_RIPPLE_FAR_M: f32 = 220.0;
+// The fine ripple octave fades out by this distance (m).
+const W_RIPPLE_DETAIL_M: f32 = 60.0;
 // Drift of the ripples of still water (m/s).
 const W_WIND_DRIFT: vec2<f32> = vec2<f32>(0.10, 0.06);
 
@@ -41,15 +43,20 @@ fn water_surface(n_geo: vec3<f32>, pw: vec2<f32>, vel: vec2<f32>, h: f32, dist_m
     let drift = vel + W_WIND_DRIFT * (1.0 - smoothstep(0.0, 0.5, speed));
     let amp = 0.012 + 0.04 * clamp(speed / 3.0, 0.0, 1.0) + 0.03 * rain;
     var slope = vec2<f32>(0.0);
-    slope = w_ripple_slope(pw, drift, t, 2.5) * amp;
-    slope += w_ripple_slope(pw + vec2<f32>(5.3, 1.9), drift * 1.3, t, 7.0) * (amp * 0.35);
+    if (fade > 0.0) {
+        slope = w_ripple_slope(pw, drift, t, 2.5) * amp;
+        if (dist_m < W_RIPPLE_DETAIL_M) {
+            slope += w_ripple_slope(pw + vec2<f32>(5.3, 1.9), drift * 1.3, t, 7.0)
+                * (amp * 0.35 * (1.0 - dist_m / W_RIPPLE_DETAIL_M));
+        }
+    }
     var out: WaterLook;
     out.n = normalize(n_geo + vec3<f32>(-slope.x, 0.0, -slope.y) * fade);
     out.foam = 0.0;
     // Foam: fast flow, shallow fast flow (breaking over the bed) and the thin wet edge.
-    let a_flow = smoothstep(1.6, 3.6, speed);
-    let a_shallow = smoothstep(0.30, 0.05, h) * smoothstep(0.4, 1.6, speed);
-    let a_edge = smoothstep(0.035, 0.006, h) * 0.6;
+    let a_flow = smoothstep(2.5, 5.0, speed);
+    let a_shallow = smoothstep(0.30, 0.05, h) * smoothstep(1.5, 3.5, speed);
+    let a_edge = smoothstep(0.02, 0.004, h) * 0.45;
     let amount = clamp(max(max(a_flow, a_shallow), a_edge), 0.0, 1.0);
     if (amount > 0.01) {
         let thr = mix(0.72, 0.38, amount);

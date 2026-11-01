@@ -47,6 +47,11 @@ fn w_patch(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32, pi: vec2<i32>) -> f32 {
     let l01 = n01.x + n01.y;
     let l11 = n11.x + n11.y;
     let p0 = o + d * ta;
+    // Above all four corners at both ends of the segment: no crossing (the field is bilinear, so
+    // its maximum is at a corner).
+    if (min(p0.y, p0.y + d.y * (tb - ta)) > max(max(l00, l10), max(l01, l11))) {
+        return -1.0;
+    }
     let s0 = p0.x / cs - 0.5 - f32(pi.x);
     let w0 = p0.z / cs - 0.5 - f32(pi.y);
     let a = d.x / cs;

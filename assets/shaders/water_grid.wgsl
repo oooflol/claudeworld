@@ -24,11 +24,16 @@ struct WaterParams {
 
 const W_UM: f32 = 1.0e-6;
 
+fn w_wrap(i: u32) -> u32 {
+    // i < 2 n: one conditional subtraction instead of a division.
+    return select(i, i - wp.info.x, i >= wp.info.x);
+}
+
 fn w_slot(lx: i32, lz: i32) -> u32 {
     let n = i32(wp.info.x);
     let x = u32(clamp(lx, 0, n - 1));
     let z = u32(clamp(lz, 0, n - 1));
-    return ((z + wp.info.z) % wp.info.x) * wp.info.x + (x + wp.info.y) % wp.info.x;
+    return w_wrap(z + wp.info.z) * wp.info.x + w_wrap(x + wp.info.y);
 }
 
 // (ground height, water depth) in metres of local cell (i, j); indices clamp to the window.
