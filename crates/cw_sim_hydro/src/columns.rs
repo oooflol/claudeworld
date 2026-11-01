@@ -191,6 +191,8 @@ pub fn scan_column(
     let cy_hi = (bounds.max.0.y - 1).div_euclid(CHUNK_SIZE);
     let mut lowest_ground_chunk = cy_hi;
     let mut open = COLUMNS;
+    // Streamed worlds: whether a loaded chunk was met on the way down.
+    let mut seen_loaded = false;
 
     // Closes the open run of a column at the voxel above `y_bottom`.
     fn close_run(col: &mut Column, x: i32, z: i32, y_bottom: i32, runs: &mut Vec<WaterRun>) {
@@ -220,9 +222,28 @@ pub fn scan_column(
             Some(ChunkSlot::Mixed(c)) => Some(c),
             _ => None,
         };
+        if slot.is_none() && streamed && !seen_loaded {
+            // Above the loaded shell of the column: sky the streamer never loads.
+            continue;
+        }
+        if streamed && !seen_loaded {
+            // The first loaded chunk from the top must be the all-gas top of the shell
+            // (the streamer loads at least 8 m of sky above the highest surface or water);
+            // anything else means sky or water above it is still missing.
+            seen_loaded = true;
+            if !matches!(uniform, Some(v) if tables.class_of(v) == Class::Gas) {
+                ready = false;
+                for col in cols.iter_mut() {
+                    col.phase = 2;
+                }
+                open = 0;
+                continue;
+            }
+        }
         if slot.is_none() && streamed {
-            // Unloaded: columns still above their ground cannot be known; soil counting stops.
-            for (k, col) in cols.iter_mut().enumerate() {
+            // A hole below loaded chunks: columns still above their ground cannot be known;
+            // soil counting stops.
+            for col in cols.iter_mut() {
                 match col.phase {
                     0 => {
                         ready = false;
@@ -236,7 +257,6 @@ pub fn scan_column(
                     }
                     _ => {}
                 }
-                let _ = k;
             }
             continue;
         }
@@ -329,6 +349,9 @@ pub fn scan_column(
                 }
             }
         }
+    }
+    if streamed && !seen_loaded {
+        ready = false;
     }
     // Columns that reached the bottom of the world.
     for (k, col) in cols.iter_mut().enumerate() {

@@ -30,7 +30,11 @@ struct Params {
     gather_base: u32,   // first record of this batch in the gather buffer
     mode: u32,          // minimap mode
     minimap_dim: u32,
-    _pad: u32,
+    force_active: u32,
+    wave_cap_m: f32,    // flow depth limit of the pressure term (wave speed limit)
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -60,7 +64,12 @@ struct Params {
 @group(0) @binding(11) var<storage, read_write> outv: array<vec4<i32>>;
 // proposed face velocities and volumes of the substep (same layout as flux)
 @group(0) @binding(12) var<storage, read_write> prop: array<vec4<i32>>;
+// 1 for the 16 x 16 tiles that hold or border water: only they run the pipe passes
+@group(0) @binding(13) var<storage, read_write> tile_active: array<u32>;
 
+// Hydraulic gradient of the water table below the soil store (regional gradients are
+// 0.001 to 0.05, Freeze & Cherry 1979, chapter 6).
+const WATER_TABLE_GRADIENT: f32 = 0.02;
 const FLAG_BLOCKED: u32 = 1u;
 const UPD_WORDS: u32 = 12u;
 // update modes
@@ -119,6 +128,8 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
         g.y = bitcast<i32>(updates[b + 3u]);
         soilw[slot] = updates[b + 4u];
         flux[slot] = vec4<i32>(0, 0, 0, 0);
+        prop[slot] = vec4<i32>(0, 0, 0, 0);
+        outv[slot] = vec4<i32>(0, 0, 0, 0);
     }
     g.y = g.y + bitcast<i32>(updates[b + 9u]);
     gd[slot] = g;
@@ -127,11 +138,12 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------------------------
 // Workgroup reduction of 8 lanes (sum, or max for lanes in max_mask)
 
-var<workgroup> red: array<u32, 2048>;
+var<workgroup> red: array<u32, 512>;
 
+// Each 8 x 8 workgroup covers a 16 x 16 tile; a thread handles a 2 x 2 block of it.
 fn reduce8(tid: u32, max_mask: u32) {
     workgroupBarrier();
-    for (var s = 128u; s > 0u; s = s >> 1u) {
+    for (var s = 32u; s > 0u; s = s >> 1u) {
         if (tid < s) {
             for (var l = 0u; l < 8u; l = l + 1u) {
                 let a = red[tid * 8u + l];
@@ -146,54 +158,69 @@ fn reduce8(tid: u32, max_mask: u32) {
 // ---------------------------------------------------------------------------------------------
 // Sources: rain, evaporation, infiltration, soil drainage. Once per tick.
 
-@compute @workgroup_size(16, 16)
+// Rain, evaporation, infiltration and drainage of one cell: (rain, evaporated, drained,
+// infiltrated) in HU.
+fn source_cell(x: u32, z: u32) -> vec4<u32> {
+    if (x >= P.n || z >= P.n) { return vec4<u32>(0u); }
+    let i = z * P.n + x;
+    let sp = soilp[i];
+    if ((sp.w & FLAG_BLOCKED) != 0u) { return vec4<u32>(0u); }
+    var d = u32(gd[i].y);
+    var sw = soilw[i];
+    let cap = sp.x;
+    if (sw > cap) {
+        d = d + (sw - cap);
+        sw = cap;
+    }
+    let rain = dither(P.rain_um, hash3(i, P.tick, P.seed ^ 0x1u));
+    d = d + rain;
+    let evap = min(dither(P.evap_um, hash3(i, P.tick, P.seed ^ 0x2u)), d);
+    d = d - evap;
+    let ks = bitcast<f32>(sp.y);
+    let infil = min(dither(ks * P.tick_dt, hash3(i, P.tick, P.seed ^ 0x3u)), min(d, cap - sw));
+    d = d - infil;
+    sw = sw + infil;
+    var drain = 0u;
+    if (cap > 0u && sw > 0u) {
+        // The store rests on the water table: drainage is Darcy flow under the gradient of the
+        // table, not under unit gradient.
+        let kb = bitcast<f32>(sp.z) * WATER_TABLE_GRADIENT;
+        let sat = f32(sw) / f32(cap);
+        drain = min(dither(kb * P.tick_dt * sat, hash3(i, P.tick, P.seed ^ 0x4u)), sw);
+        sw = sw - drain;
+    }
+    gd[i].y = i32(d);
+    soilw[i] = sw;
+    return vec4<u32>(rain, evap, drain, infil);
+}
+
+@compute @workgroup_size(8, 8)
 fn sources(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    var rain = 0u;
-    var evap = 0u;
-    var drain = 0u;
-    var infil = 0u;
-    if (gid.x < P.n && gid.y < P.n) {
-        let i = gid.y * P.n + gid.x;
-        let sp = soilp[i];
-        if ((sp.w & FLAG_BLOCKED) == 0u) {
-            var d = u32(gd[i].y);
-            var sw = soilw[i];
-            let cap = sp.x;
-            if (sw > cap) {
-                d = d + (sw - cap);
-                sw = cap;
-            }
-            rain = dither(P.rain_um, hash3(i, P.tick, P.seed ^ 0x1u));
-            d = d + rain;
-            evap = min(dither(P.evap_um, hash3(i, P.tick, P.seed ^ 0x2u)), d);
-            d = d - evap;
-            let ks = bitcast<f32>(sp.y);
-            infil = min(dither(ks * P.tick_dt, hash3(i, P.tick, P.seed ^ 0x3u)), min(d, cap - sw));
-            d = d - infil;
-            sw = sw + infil;
-            if (cap > 0u && sw > 0u) {
-                let kb = bitcast<f32>(sp.z);
-                let sat = f32(sw) / f32(cap);
-                drain = min(dither(kb * P.tick_dt * sat, hash3(i, P.tick, P.seed ^ 0x4u)), sw);
-                sw = sw - drain;
-            }
-            gd[i].y = i32(d);
-            soilw[i] = sw;
+    var s = vec4<u32>(0u);
+    let x0 = wid.x * 16u + lid.x * 2u;
+    let z0 = wid.y * 16u + lid.y * 2u;
+    var lo = vec4<u32>(0u);
+    var hi = vec4<u32>(0u);
+    for (var dz = 0u; dz < 2u; dz = dz + 1u) {
+        for (var dx = 0u; dx < 2u; dx = dx + 1u) {
+            s = source_cell(x0 + dx, z0 + dz);
+            lo = lo + (s & vec4<u32>(0xFFFFu));
+            hi = hi + (s >> vec4<u32>(16u));
         }
     }
-    red[tid * 8u + 0u] = rain & 0xFFFFu;
-    red[tid * 8u + 1u] = rain >> 16u;
-    red[tid * 8u + 2u] = evap & 0xFFFFu;
-    red[tid * 8u + 3u] = evap >> 16u;
-    red[tid * 8u + 4u] = drain & 0xFFFFu;
-    red[tid * 8u + 5u] = drain >> 16u;
-    red[tid * 8u + 6u] = infil & 0xFFFFu;
-    red[tid * 8u + 7u] = infil >> 16u;
+    red[tid * 8u + 0u] = lo.x;
+    red[tid * 8u + 1u] = hi.x;
+    red[tid * 8u + 2u] = lo.y;
+    red[tid * 8u + 3u] = hi.y;
+    red[tid * 8u + 4u] = lo.z;
+    red[tid * 8u + 5u] = hi.z;
+    red[tid * 8u + 6u] = lo.w;
+    red[tid * 8u + 7u] = hi.w;
     reduce8(tid, 0u);
     if (tid == 0u) {
         let wg = wid.y * nwg.x + wid.x;
@@ -237,34 +264,28 @@ fn face(zi: i32, di: i32, zj: i32, dj: i32, q_f: f32, q_m: f32, u_m: f32, q_p: f
     let u_f = velocity(q_f, hf);
     let m_i = select(q_f * u_f, q_m * u_m, 0.5 * (u_m + u_f) > 0.0);
     let m_j = select(q_p * u_p, q_f * u_f, 0.5 * (u_f + u_p) > 0.0);
-    var q = q_f - P.dt * ((m_j - m_i) / P.cell_len_m + P.gravity * hfm * slope);
-    q = q / (1.0 + P.gravity * P.dt * P.manning_n * P.manning_n * abs(q_f) / pow(hfm, 7.0 / 3.0));
+    var q = q_f - P.dt * ((m_j - m_i) / P.cell_len_m + P.gravity * min(hfm, P.wave_cap_m) * slope);
+    if (q_f != 0.0) {
+        q = q / (1.0 + P.gravity * P.dt * P.manning_n * P.manning_n * abs(q_f) / pow(hfm, 7.0 / 3.0));
+    }
     q = clamp(q, -60.0, 60.0);
     let v = i32(trunc(q * P.cell_len_m * P.dt / P.hu_m3));
     return FaceOut(q, v);
 }
 
-// Free outflow through the window border: Manning normal-depth discharge driven by the water
-// surface slope towards the border. eta_in is the surface of the neighbour towards the interior
-// (a dry neighbour pushes nothing: its surface is the ground).
-fn boundary_volume(d_edge: i32, eta_edge: i32, d_in: i32, eta_in: i32) -> i32 {
-    if (d_edge <= P.h_min_um || d_in <= P.h_min_um) { return 0; }
-    let s = f32(eta_in - eta_edge) * 1.0e-6 / P.cell_len_m;
-    if (s <= 0.0) { return 0; }
-    let h = f32(d_edge) * 1.0e-6;
-    let q = pow(h, 5.0 / 3.0) * sqrt(s) / P.manning_n;
-    return i32(trunc(q * P.cell_len_m / P.hu_m3 * P.dt));
-}
-
-// (depth, surface) of a cell by local coordinates
-fn depth_surface(lx: u32, lz: u32) -> vec2<i32> {
-    let w = gd[slot_of_local(lx, lz)];
-    return vec2<i32>(w.y, w.x + w.y);
+// Open (transmissive) border: what arrives through the last interior face leaves through the
+// border, so a river runs out of the window and standing water does not drain. `q_out` is the
+// discharge per unit width of that interior face, positive towards the border; the volume is
+// limited later by what the edge cell holds.
+fn boundary_volume(q_out: f32, d_edge: i32) -> i32 {
+    if (q_out <= 0.0 || d_edge <= P.h_min_um) { return 0; }
+    return i32(trunc(q_out * P.cell_len_m * P.dt / P.hu_m3));
 }
 
 @compute @workgroup_size(16, 16)
-fn flux_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn flux_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     if (gid.x >= P.n || gid.y >= P.n) { return; }
+    if (tile_active[wid.y * nwg.x + wid.x] == 0u) { return; }
     let n = P.n;
     let i = gid.y * n + gid.x;
     let lx = local_x(gid.x);
@@ -279,7 +300,6 @@ fn flux_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     var b_n = 0;
     var b_s = 0;
     if (!blocked) {
-        let eta = me.x + me.y;
         if (lx + 1u < n) {
             let j = slot_of_local(lx + 1u, lz);
             if ((soilp[j].w & FLAG_BLOCKED) == 0u) {
@@ -303,8 +323,9 @@ fn flux_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
                 east = face(me.x, me.y, o.x, o.y, q_f, q_m, u_m, q_p, u_p);
             }
         } else if (n > 1u) {
-            let w = depth_surface(lx - 1u, lz);
-            b_e = boundary_volume(me.y, eta, w.x, w.y);
+            if (lx > 0u) {
+                b_e = boundary_volume(bitcast<f32>(flux[slot_of_local(lx - 1u, lz)].x), me.y);
+            }
         }
         if (lz + 1u < n) {
             let j = slot_of_local(lx, lz + 1u);
@@ -329,16 +350,15 @@ fn flux_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
                 south = face(me.x, me.y, o.x, o.y, q_f, q_m, u_m, q_p, u_p);
             }
         } else if (n > 1u) {
-            let w = depth_surface(lx, lz - 1u);
-            b_s = boundary_volume(me.y, eta, w.x, w.y);
+            if (lz > 0u) {
+                b_s = boundary_volume(bitcast<f32>(flux[slot_of_local(lx, lz - 1u)].y), me.y);
+            }
         }
         if (lx == 0u && n > 1u) {
-            let w = depth_surface(1u, lz);
-            b_w = boundary_volume(me.y, eta, w.x, w.y);
+            b_w = boundary_volume(-bitcast<f32>(f.x), me.y);
         }
         if (lz == 0u && n > 1u) {
-            let w = depth_surface(lx, 1u);
-            b_n = boundary_volume(me.y, eta, w.x, w.y);
+            b_n = boundary_volume(-bitcast<f32>(f.y), me.y);
         }
     }
     if (lx == 0u) { bv[lz] = b_w; }
@@ -351,8 +371,9 @@ fn flux_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Each cell limits what it sends to what it holds. Every directed volume is computed once, by
 // its sender, and applied to both ends by apply_pass.
 @compute @workgroup_size(16, 16)
-fn limit_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn limit_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     if (gid.x >= P.n || gid.y >= P.n) { return; }
+    if (tile_active[wid.y * nwg.x + wid.x] == 0u) { return; }
     let n = P.n;
     let i = gid.y * n + gid.x;
     let lx = local_x(gid.x);
@@ -386,8 +407,9 @@ fn limit_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Applies the limited volumes to the depths and stores the final face velocities and volumes.
 @compute @workgroup_size(16, 16)
-fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     if (gid.x >= P.n || gid.y >= P.n) { return; }
+    if (tile_active[wid.y * nwg.x + wid.x] == 0u) { return; }
     let n = P.n;
     let i = gid.y * n + gid.x;
     let lx = local_x(gid.x);
@@ -436,35 +458,134 @@ fn apply_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Statistics: totals and maximum depth (per-workgroup partial sums)
+// Tile activity: a tile runs the pipe passes when it or one of its 8 neighbours held moving water
+// at the end of the previous tick (water travels less than a tile per tick); lane 4 of the last
+// statistics pass counts the moving cells of every tile. A tile that goes to sleep has its
+// proposals and limited volumes cleared, so awake neighbours see no stale outflow.
+
+var<workgroup> tile_run: u32;
 
 @compute @workgroup_size(16, 16)
+fn activity(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let g = nwg.x;
+    let t = wid.y * g + wid.x;
+    if (lid.x == 0u && lid.y == 0u) {
+        var run = P.force_active != 0u;
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                let tx = i32(wid.x) + dx;
+                let ty = i32(wid.y) + dy;
+                if (tx >= 0 && ty >= 0 && tx < i32(g) && ty < i32(g)) {
+                    if (partials[(u32(ty) * g + u32(tx)) * 8u + 4u] != 0u) { run = true; }
+                }
+            }
+        }
+        tile_run = select(0u, 1u, run);
+        let was = tile_active[t];
+        tile_active[t] = tile_run;
+        // remember whether this tile has to be cleared (it was awake and goes to sleep)
+        tile_run = tile_run | (select(0u, 2u, was != 0u && !run));
+    }
+    workgroupBarrier();
+    if ((tile_run & 2u) != 0u) {
+        let x = wid.x * 16u + lid.x;
+        let z = wid.y * 16u + lid.y;
+        if (x < P.n && z < P.n) {
+            let i = z * P.n + x;
+            let f = flux[i];
+            flux[i] = vec4<i32>(f.x, f.y, 0, 0);
+            prop[i] = vec4<i32>(0, 0, 0, 0);
+            outv[i] = vec4<i32>(0, 0, 0, 0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Statistics: totals and maximum depth (per-workgroup partial sums)
+
+@compute @workgroup_size(8, 8)
 fn stats(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(local_invocation_index) tid: u32,
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    var d = 0u;
-    var sw = 0u;
+    let x0 = wid.x * 16u + lid.x * 2u;
+    let z0 = wid.y * 16u + lid.y * 2u;
+    var d_lo = 0u;
+    var d_hi = 0u;
+    var s_lo = 0u;
+    var s_hi = 0u;
     var wet = 0u;
+    var moving = 0u;
     var neg = 0u;
-    if (gid.x < P.n && gid.y < P.n) {
-        let i = gid.y * P.n + gid.x;
-        let v = gd[i].y;
-        if (v < 0) { neg = 1u; } else { d = u32(v); }
-        sw = soilw[i];
-        if (d > 0u) { wet = 1u; }
+    var dmax = 0u;
+    var speed = 0u;
+    for (var dz = 0u; dz < 2u; dz = dz + 1u) {
+        for (var dx = 0u; dx < 2u; dx = dx + 1u) {
+            let x = x0 + dx;
+            let z = z0 + dz;
+            if (x < P.n && z < P.n) {
+                let i = z * P.n + x;
+                let v = gd[i].y;
+                var d = 0u;
+                if (v < 0) { neg = neg + 1u; } else { d = u32(v); }
+                let sw = soilw[i];
+                d_lo = d_lo + (d & 0xFFFFu);
+                d_hi = d_hi + (d >> 16u);
+                s_lo = s_lo + (sw & 0xFFFFu);
+                s_hi = s_hi + (sw >> 16u);
+                dmax = max(dmax, d);
+                // Wet for the pipe passes: deep enough to carry water (rain films below the
+                // minimum flow depth only wait for more).
+                if (v > P.h_min_um) {
+                    wet = wet + 1u;
+                    // The cell is moving when water crossed one of its faces, a face holds
+                    // momentum, or the surface differs across a face by more than 10 um (the
+                    // dither of rain on a lake is smaller): a lake at rest sleeps.
+                    // Speed: discharge over the flow depth of the east and south faces.
+                    let f = flux[i];
+                    let me = gd[i];
+                    let lx = local_x(x);
+                    let lz = local_z(z);
+                    var moves = f.z != 0 || f.w != 0 || abs(bitcast<f32>(f.x)) > 1.0e-5 || abs(bitcast<f32>(f.y)) > 1.0e-5;
+                    if (lx + 1u < P.n) {
+                        let o = gd[slot_of_local(lx + 1u, lz)];
+                        let h = max(me.x + me.y, o.x + o.y) - max(me.x, o.x);
+                        if (h > P.h_min_um) {
+                            speed = max(speed, u32(min(abs(bitcast<f32>(f.x)) / (f32(h) * 1.0e-6), 60.0) * 1000.0));
+                            moves = moves || abs((o.x + o.y) - (me.x + me.y)) > 10;
+                        }
+                    }
+                    if (lz + 1u < P.n) {
+                        let o = gd[slot_of_local(lx, lz + 1u)];
+                        let h = max(me.x + me.y, o.x + o.y) - max(me.x, o.x);
+                        if (h > P.h_min_um) {
+                            speed = max(speed, u32(min(abs(bitcast<f32>(f.y)) / (f32(h) * 1.0e-6), 60.0) * 1000.0));
+                            moves = moves || abs((o.x + o.y) - (me.x + me.y)) > 10;
+                        }
+                    }
+                    if (lx == 0u || lz == 0u || lx + 1u >= P.n || lz + 1u >= P.n) {
+                        moves = true; // border cells may drain
+                    }
+                    if (moves) { moving = moving + 1u; }
+                }
+            }
+        }
     }
-    red[tid * 8u + 0u] = d & 0xFFFFu;
-    red[tid * 8u + 1u] = d >> 16u;
-    red[tid * 8u + 2u] = sw & 0xFFFFu;
-    red[tid * 8u + 3u] = sw >> 16u;
-    red[tid * 8u + 4u] = wet;
-    red[tid * 8u + 5u] = d;     // max lane
-    red[tid * 8u + 6u] = neg;
-    red[tid * 8u + 7u] = 0u;
-    reduce8(tid, 1u << 5u);
+    red[tid * 8u + 0u] = d_lo;
+    red[tid * 8u + 1u] = d_hi;
+    red[tid * 8u + 2u] = s_lo;
+    red[tid * 8u + 3u] = s_hi;
+    red[tid * 8u + 4u] = moving;
+    red[tid * 8u + 5u] = dmax;
+    red[tid * 8u + 6u] = wet | (neg << 16u);
+    red[tid * 8u + 7u] = speed;
+    reduce8(tid, (1u << 5u) | (1u << 7u));
     if (tid == 0u) {
         let wg = wid.y * nwg.x + wid.x;
         for (var l = 0u; l < 8u; l = l + 1u) {

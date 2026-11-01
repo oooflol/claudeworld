@@ -33,15 +33,17 @@ Liquid voxels written by worldgen have `aux = 0`; for liquids `aux = 0` means **
 
 ### Shallow water: the pipe model with a physical pipe area
 
-Each cell face is a virtual pipe (O'Brien & Hapuarachchi 1993; Mei, Decaudin & Hu 2007) whose cross-section is `l x h_flow` with `h_flow = max(eta_i, eta_j) - max(z_i, z_j)` (water surface minus the higher bed), the local-inertial form of de Almeida, Bates et al. (2012) with semi-implicit Manning friction (Bates, Horritt & Fewtrell 2010). Per substep and face (width `l` = 0.4 m, signed `q` in m^2/s):
+Each cell face is a virtual pipe (O'Brien & Hapuarachchi 1993; Mei, Decaudin & Hu 2007) with cross-section `l x h_flow`, `h_flow = max(eta_i, eta_j) - max(z_i, z_j)`. The state is the discharge per unit width `q` of the east and south face of each cell:
 
 ```
-q' = (q - g h_flow dt (eta_j - eta_i) / l) / (1 + g dt n^2 |q| / h_flow^(7/3))
+dq/dt = -d(q u)/dx - g min(h_flow, 3 m) (eta_j - eta_i) / l - g n^2 |q| q / h_flow^(7/3)
 ```
 
-The volume `V = trunc(q' l dt)` (HU) is computed **once**, by the cell that owns the face (the west / north cell), stored, and subtracted from the sender and added to the receiver by the apply pass: conservation is exact by construction. Outflow of a cell is limited to a quarter of its water per face per substep (a cell has 4 faces, so it can never go negative); a limited flux also resets the stored rate so momentum cannot build up behind the cap. Faces with `h_flow` below a wet/dry threshold carry nothing.
+with momentum-conserving first-order upwind advection (Stelling & Duinmeijer 2003) and semi-implicit Manning friction (Bates, Horritt & Fewtrell 2010). The advection term is needed: the local-inertial form without it (de Almeida et al. 2012) runs a dry-bed dam-break front at 0.6 of the Ritter speed in our tests. The pressure depth is capped at 3 m so that deep lakes and the sea do not force tiny substeps (waves there are slower than real ones; rivers and floods are exact).
 
-The substep count comes from the CFL condition `dt <= 0.4 l / sqrt(g h_max)` on the maximum depth of the previous tick (one-tick latency), rounded to a divisor of the tick so that `dt` is an exact number of microseconds; it is capped at 8 with a logged warning.
+Per substep: (1) every face proposes a volume `q l dt` (HU); (2) every cell limits what it sends (4 faces) to what it holds, scaling its outflows and keeping the sum exact with a sequential minimum; (3) the limited volumes are applied to both ends and the face discharge is rescaled where it was limited. Each directed volume is computed once, by its sender, so conservation is exact. The border is open (transmissive): what arrives through the last interior face leaves; standing water does not drain. Cells over unloaded chunks are walls. Tiles that hold no moving water sleep.
+
+Substeps come from `dt <= 0.5 l / (c + 1.25 u_max)` with `c = sqrt(g min(h_max, 3 m))` from the previous tick's statistics, capped at 4 with a logged warning.
 
 ### Determinism
 
@@ -68,10 +70,10 @@ Per cell: soil store capacity `n x Z` (porosity times the granular depth above r
 - **Heightfield only (no voxel water)**: caves and tanks would need a second system anyway, and nothing could be poured or trapped.
 - **Floating-point volumes**: conservation would be approximate and results thread-order dependent on GPU atomics.
 - **Replicating the voxel water in the grid** instead of removing it: two owners of the same water double count and fight; exact hand-over is simpler to reason about and test.
-- **Mei's outflow-only pipes with a global scaling pass**: needs a third pass per substep; the quarter-volume cap is conservative but enough with CFL-limited substeps.
+- **Local-inertial form (no advection)** and **Mei's outflow-only pipes**: both fail the dam-break test (front too slow).
 
 ## Consequences
 
 - Surface water in the window is invisible to the voxel renderer until task B draws the grid; until then it can be seen through the debug minimap or after demotion.
 - Voxel chunks that held promoted water are edited (and woken); a crash loses the in-grid water of chunks that were already modified before promotion (autosave does not know the grid). A clean exit flushes the grid to voxels first.
-- The hydro window needs about 20 MB of GPU buffers at the default size and adds roughly 1 ms per tick (see the M4 outcome).
+- The hydro window needs about 80 MB of GPU buffers at 960 x 960 cells; its cost per tick is in the M4 outcome.

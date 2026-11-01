@@ -15,3 +15,7 @@ cargo run --release -p cw_headless -- --ticks 200 --script dig.txt --subsystems 
 **Depends on:** `cw_core`, `cw_data`, `cw_sim`, `cw_voxel`, `cw_worldgen`, `rayon`, `anyhow`, `tracing-subscriber`.
 
 `--subsystems structural` registers `cw_sim_structural`; subsystem statistics lines (`Subsystem::summary`) are printed after the run. `scripts/bodies20.txt` is the 20-body benchmark.
+
+## M4 task A
+
+`--subsystems hydro` creates a headless GPU context (`cw_gpu::HeadlessGpu`) and runs the hydro subsystem on the scene (window `--hydro-cells`, default 160, centred on the scene; `--rain-mm-h R`); the summary prints the ledger result and GPU / CPU times.

@@ -23,6 +23,7 @@ cw_persist.workspace = true
 cw_render.workspace = true
 cw_sim.workspace = true
 cw_sim_granular.workspace = true
+cw_sim_hydro.workspace = true
 cw_sim_structural.workspace = true
 cw_stream.workspace = true
 cw_voxel.workspace = true

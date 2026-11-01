@@ -14,12 +14,15 @@ path = "src/main.rs"
 [dependencies]
 cw_core.workspace = true
 cw_data.workspace = true
+cw_gpu.workspace = true
+cw_sim_hydro.workspace = true
 cw_sim.workspace = true
 cw_sim_granular.workspace = true
 cw_sim_structural.workspace = true
 cw_voxel.workspace = true
 cw_worldgen.workspace = true
 rayon.workspace = true
+wgpu.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

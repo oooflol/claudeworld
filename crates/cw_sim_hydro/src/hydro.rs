@@ -30,9 +30,9 @@ const READINESS_INTERVAL_TICKS: u64 = 20;
 const MINIMAP_INTERVAL_TICKS: u64 = 4;
 /// Largest violation list kept.
 const MAX_VIOLATIONS: usize = 16;
-/// Largest wave-speed multiplier for the CFL estimate: flow of up to Froude 0.5 at the
-/// deepest water of the previous tick.
-const CFL_VELOCITY_ALLOWANCE: f64 = 1.5;
+/// Margin on the fastest flow of the previous tick in the CFL estimate (the flow may speed up
+/// within a tick).
+const CFL_VELOCITY_ALLOWANCE: f64 = 1.25;
 
 /// Statistics for the debug UI.
 #[derive(Clone, Debug, Default)]
@@ -49,6 +49,8 @@ pub struct HydroStats {
     pub store_m3: f64,
     /// Deepest water in metres.
     pub max_depth_m: f64,
+    /// Fastest flow in m/s.
+    pub max_speed_m_s: f64,
     /// Cells with water.
     pub wet_cells: u64,
     /// Substeps of the last tick.
@@ -132,6 +134,41 @@ struct Shared {
     store: Vec<StoreEntry>,
     rain_override_mm_h: Option<f64>,
     ledger: Ledger,
+    gpu_ms: Vec<f32>,
+    cpu_ms: Vec<f32>,
+}
+
+/// Distribution of per-tick times in milliseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TimingSummary {
+    /// Samples.
+    pub samples: usize,
+    /// Mean.
+    pub mean: f32,
+    /// Median.
+    pub p50: f32,
+    /// 95th percentile.
+    pub p95: f32,
+    /// Largest.
+    pub max: f32,
+}
+
+impl TimingSummary {
+    fn of(samples: &[f32]) -> Self {
+        if samples.is_empty() {
+            return Self::default();
+        }
+        let mut s = samples.to_vec();
+        s.sort_by(f32::total_cmp);
+        let at = |p: f32| s[((s.len() - 1) as f32 * p).round() as usize];
+        Self {
+            samples: s.len(),
+            mean: s.iter().sum::<f32>() / s.len() as f32,
+            p50: at(0.5),
+            p95: at(0.95),
+            max: s[s.len() - 1],
+        }
+    }
 }
 
 fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -202,6 +239,16 @@ impl HydroHandle {
     /// Whether [`HydroHandle::flush_and_stop`] has been carried out.
     pub fn flushed(&self) -> bool {
         lock(&self.shared).flushed
+    }
+
+    /// GPU time of the hydro passes per tick (timestamp queries) over the last 20 000 ticks.
+    pub fn gpu_timing(&self) -> TimingSummary {
+        TimingSummary::of(&lock(&self.shared).gpu_ms)
+    }
+
+    /// CPU time of the hydro tick (excluding the GPU) over the last 20 000 ticks.
+    pub fn cpu_timing(&self) -> TimingSummary {
+        TimingSummary::of(&lock(&self.shared).cpu_ms)
     }
 
     /// The cumulative water balance as of the last applied tick.
@@ -301,7 +348,10 @@ pub struct Hydro {
     ledger: Ledger,
     in_flight: Option<InFlight>,
     last_max_depth_um: u32,
+    last_max_speed_mm_s: u32,
     last_output: TickOutput,
+    /// Cells were written this tick: run every tile.
+    force_active: bool,
     substeps: u32,
     last_warning_tick: u64,
     stopped: bool,
@@ -345,7 +395,9 @@ impl Hydro {
             ledger: Ledger::default(),
             in_flight: None,
             last_max_depth_um: 0,
+            last_max_speed_mm_s: 0,
             last_output: TickOutput::default(),
+            force_active: true,
             substeps: 1,
             last_warning_tick: 0,
             stopped: false,
@@ -403,6 +455,7 @@ impl Hydro {
             soil_m3: to_m3(self.last_output.totals.soil_hu),
             store_m3: self.store_total_w() as f64 / W_PER_HU as f64 * HU_M3,
             max_depth_m: f64::from(self.last_output.totals.max_depth_um) * 1.0e-6,
+            max_speed_m_s: f64::from(self.last_output.totals.max_speed_mm_s) * 1.0e-3,
             wet_cells: self.last_output.totals.wet_cells,
             substeps: self.substeps,
             gpu_ms: self.last_output.gpu_ms,
@@ -526,6 +579,7 @@ impl Hydro {
         l.exited_soil_hu += exited_soil;
         l.total_hu = total;
         self.last_max_depth_um = out.totals.max_depth_um;
+        self.last_max_speed_mm_s = out.totals.max_speed_mm_s;
         if let Some(ms) = out.gpu_ms {
             self.summary_gpu_ms_max = self.summary_gpu_ms_max.max(ms);
         }
@@ -880,8 +934,11 @@ impl Hydro {
 
     /// Substeps from the CFL condition on the deepest water of the previous tick.
     fn choose_substeps(&mut self, t: u64) -> u32 {
-        let h = (f64::from(self.last_max_depth_um) * 1.0e-6).max(0.02);
-        let c = (GRAVITY_M_S2 * h).sqrt() * CFL_VELOCITY_ALLOWANCE;
+        let h = (f64::from(self.last_max_depth_um) * 1.0e-6)
+            .max(0.02)
+            .min(f64::from(self.cfg.wave_depth_cap_m));
+        let u = f64::from(self.last_max_speed_mm_s) * 1.0e-3 * CFL_VELOCITY_ALLOWANCE;
+        let c = (GRAVITY_M_S2 * h).sqrt() + u;
         let dt_max = self.cfg.cfl * CELL_SIZE_M / c;
         let needed = (TICK_DT_S / dt_max).ceil().max(1.0) as u32;
         if needed > self.cfg.max_substeps && t >= self.last_warning_tick + 200 {
@@ -1127,6 +1184,8 @@ impl Subsystem for Hydro {
                 manning_n: self.cfg.manning_n_s_m13,
                 min_flow_depth_um: self.cfg.min_flow_depth_um,
                 minimap_mode: want_minimap,
+                all_tiles_active: std::mem::take(&mut self.force_active) || !list.is_empty(),
+                wave_depth_cap_m: self.cfg.wave_depth_cap_m,
             });
             self.in_flight = Some(InFlight {
                 gpu: pending,
@@ -1146,7 +1205,18 @@ impl Subsystem for Hydro {
         self.publish(t, rain_m_s, storm_active);
         let cpu_ms = started.elapsed().as_secs_f64() * 1.0e3;
         self.summary_cpu_ms_max = self.summary_cpu_ms_max.max(cpu_ms);
-        lock(&self.shared).stats.cpu_ms = cpu_ms;
+        let mut s = lock(&self.shared);
+        s.stats.cpu_ms = cpu_ms;
+        if s.cpu_ms.len() >= 20_000 {
+            s.cpu_ms.remove(0);
+        }
+        s.cpu_ms.push(cpu_ms as f32);
+        if let Some(ms) = self.last_output.gpu_ms {
+            if s.gpu_ms.len() >= 20_000 {
+                s.gpu_ms.remove(0);
+            }
+            s.gpu_ms.push(ms);
+        }
     }
 
     fn invariants(&self, _world: &VoxelWorld) -> InvariantReport {

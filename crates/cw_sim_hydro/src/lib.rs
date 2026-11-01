@@ -18,6 +18,8 @@ pub use gpu::{
     CellUpdate, GridBuffers, GridSnapshot, GridTotals, HydroError, HydroGpu, PendingTick,
     SourceCounters, TickInput, TickOutput, snapshot_grid,
 };
-pub use hydro::{GridView, Hydro, HydroHandle, HydroStats, Ledger, Minimap, StoreEntry};
+pub use hydro::{
+    GridView, Hydro, HydroHandle, HydroStats, Ledger, Minimap, StoreEntry, TimingSummary,
+};
 pub use inflow::{Edge, InflowSource, NoInflow, RiverCrossing};
 pub use weather::{Storm, Weather};

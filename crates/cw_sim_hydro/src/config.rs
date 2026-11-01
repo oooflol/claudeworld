@@ -11,9 +11,9 @@ pub const MANNING_N_S_M13: f32 = 0.035;
 pub const MIN_FLOW_DEPTH_UM: i32 = 100;
 /// Courant number of the wave speed `sqrt(g h)` used to choose the substeps (the local inertial
 /// scheme is stable up to about 0.7, Bates et al. 2010).
-pub const CFL_NUMBER: f64 = 0.4;
+pub const CFL_NUMBER: f64 = 0.5;
 /// Most substeps per tick; beyond that the CFL condition is violated and a warning is logged.
-pub const MAX_SUBSTEPS: u32 = 8;
+pub const MAX_SUBSTEPS: u32 = 4;
 /// Reference evapotranspiration of surface water in mm/day (FAO-56 gives 2 to 5 mm/day for
 /// temperate climates); a constant until the climate model (M7) provides it.
 pub const EVAPORATION_MM_PER_DAY: f64 = 3.0;
@@ -23,6 +23,11 @@ pub const SOIL_DEPTH_CAP_M: f64 = 2.0;
 /// Relative saturation (of the pore capacity) of soil in cells that enter the window: field
 /// capacity is around half of the porosity (Rawls et al. 1982).
 pub const ENTRY_SATURATION: f64 = 0.5;
+/// Flow depth in metres above which the pressure term of the momentum equation stops growing.
+/// A deep lake or sea would otherwise force the explicit scheme to tiny steps for waves
+/// (`c = sqrt(g h)`, 28 m/s at 80 m); capped, waves in deep water are slower than real ones
+/// (at most `sqrt(g * 3 m)` = 5.4 m/s) while rivers and floods (depths below 3 m) are exact.
+pub const WAVE_DEPTH_CAP_M: f32 = 3.0;
 /// Gap in cells between the wanted and the actual window origin before the window scrolls.
 pub const SCROLL_HYSTERESIS_CELLS: i32 = 16;
 
@@ -41,6 +46,8 @@ pub struct HydroConfig {
     pub cfl: f64,
     /// Substep cap.
     pub max_substeps: u32,
+    /// Flow depth cap of the pressure term in metres.
+    pub wave_depth_cap_m: f32,
     /// Evaporation in mm/day.
     pub evaporation_mm_per_day: f64,
     /// Soil store depth cap in metres.
@@ -59,6 +66,7 @@ impl Default for HydroConfig {
             min_flow_depth_um: MIN_FLOW_DEPTH_UM,
             cfl: CFL_NUMBER,
             max_substeps: MAX_SUBSTEPS,
+            wave_depth_cap_m: WAVE_DEPTH_CAP_M,
             evaporation_mm_per_day: EVAPORATION_MM_PER_DAY,
             soil_depth_cap_m: SOIL_DEPTH_CAP_M,
             entry_saturation: ENTRY_SATURATION,

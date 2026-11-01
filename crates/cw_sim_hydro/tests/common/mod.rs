@@ -87,6 +87,8 @@ impl Rig {
             manning_n: self.manning,
             min_flow_depth_um: 100,
             minimap_mode: None,
+            all_tiles_active: self.tick == 0,
+            wave_depth_cap_m: 1000.0,
         });
         self.tick += 1;
         self.gpu.finish(pending).expect("tick results")

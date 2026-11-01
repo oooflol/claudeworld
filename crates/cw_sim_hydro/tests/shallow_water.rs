@@ -21,11 +21,15 @@ fn dam_break_matches_ritter() {
         let depth = if x < dam { (h0_m * 1.0e6) as i32 } else { 0 };
         (GROUND_UM, depth, Soil::default())
     });
-    let total0 = rig.step(2, 0.0, 0.0).totals.surface_hu;
+    let substeps: u32 = std::env::var("HYDRO_SUBSTEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let total0 = rig.step(substeps, 0.0, 0.0).totals.surface_hu;
     let ticks = 400u32; // 20 s
     let mut last = None;
     for _ in 1..ticks {
-        last = Some(rig.step(2, 0.0, 0.0));
+        last = Some(rig.step(substeps, 0.0, 0.0));
     }
     let out = last.expect("ticks");
     let t = f64::from(ticks) * 0.05;
@@ -209,4 +213,59 @@ fn identical_runs_give_identical_state() {
         rig.snapshot().hash()
     };
     assert_eq!(run(g1), run(g2));
+}
+
+/// Cost of the passes on the default 960 x 960 window (run with `--ignored --nocapture`):
+/// a lake over a quarter of it, a 3 % slope with rills, and a storm of 150 mm/h on all of it
+/// (so the whole window carries a film that runs downhill), at 1 to 4 substeps.
+#[test]
+#[ignore = "benchmark"]
+fn bench_window_cost() {
+    let Some(gpu) = headless() else { return };
+    let n = 960u32;
+    let storm = std::env::var("HYDRO_DRY").is_err();
+    let mut rig = Rig::new(gpu, n, 0.035, |x, z| {
+        let lake = x > 480 && z < 480;
+        let rill = ((x * 13 + z * 7) % 41) as i32 * 4000;
+        let ground = if lake {
+            1_000_000
+        } else {
+            6_000_000 + (z as i32) * 12_000 + rill
+        };
+        let depth = if lake { 5_000_000 } else { 0 };
+        (
+            ground,
+            depth,
+            Soil {
+                cap_hu: 400_000,
+                ks_um_s: 3.0,
+                kb_um_s: 0.01,
+            },
+        )
+    });
+    let rain = if storm { 2.1 } else { 0.0 };
+    for substeps in [1u32, 2, 3, 4] {
+        let mut gpu_ms = Vec::new();
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            let out = rig.step(substeps, rain, 0.01);
+            if let Some(ms) = out.gpu_ms {
+                gpu_ms.push(ms);
+            }
+            if let (Some(p), 150) = (out.pass_ms, rig.tick) {
+                eprintln!(
+                    "  passes ms: sources {:.3} activity {:.3} flux {:.3} limit {:.3} apply {:.3} stats {:.3}",
+                    p[0], p[1], p[2], p[3], p[4], p[5]
+                );
+            }
+        }
+        let wall = started.elapsed().as_secs_f64() * 1000.0 / 200.0;
+        gpu_ms.sort_by(f32::total_cmp);
+        eprintln!(
+            "substeps {substeps}: gpu p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms, wall {wall:.2} ms/tick",
+            gpu_ms[gpu_ms.len() / 2],
+            gpu_ms[gpu_ms.len() * 95 / 100],
+            gpu_ms[gpu_ms.len() - 1]
+        );
+    }
 }
