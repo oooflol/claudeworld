@@ -11,3 +11,7 @@ Data-driven registries. Loads and validates RON definitions from `assets/data/`.
 Each material file is a RON list of materials. `air` is mandatory and is id 0; the rest get ids in sorted name order (save files must persist a name-to-id table).
 
 **Depends on:** `cw_core`, `serde`, `ron`, `thiserror`, `tracing`.
+
+## M4 task A
+
+- Hydraulic data (all sourced in the RON comments): `Granular` gains `hydraulic_conductivity_m_s` (saturated `K_s`), `porosity`, `grain_diameter_m` (d50, for Shields) and `cohesion_saturated_pa` (`<= cohesion_wet_pa`); solids get a `hydraulic` group (`Hydraulic { hydraulic_conductivity_m_s, porosity }`, required for solids, forbidden otherwise). `Material::hydraulic_conductivity_m_s()` / `porosity()` give the value for either phase. Validation: `MissingHydraulic`, `UnexpectedHydraulic`, `BadHydraulic`, plus the new granular checks under `BadGranular`.

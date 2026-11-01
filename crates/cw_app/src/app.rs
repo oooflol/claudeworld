@@ -7,6 +7,7 @@ use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
 use crate::sim_host::SimHost;
+use crate::sim_hydro::{self, HydroTool};
 use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, COLLAPSE_DIG_KEY, CollapseDemo};
 use crate::stats::FrameStats;
 use crate::world::{self, Flight, WorldSetup};
@@ -107,6 +108,8 @@ pub struct Options {
     pub seed: Option<u64>,
     /// Run the M1 test scene instead of a persistent world.
     pub test_scene: bool,
+    /// With `--screenshot`: also save the hydro minimap here.
+    pub hydro_png: Option<PathBuf>,
 }
 
 /// Everything that exists only while a window is open.
@@ -154,6 +157,8 @@ struct Game {
     dyn_boxes: Vec<DynamicBox>,
     /// `--set collapse_demo=N`: the scripted cliff collapse.
     collapse_demo: Option<CollapseDemo>,
+    /// The hydro window (persistent worlds only).
+    hydro: Option<HydroTool>,
     /// Scratch for the structural subsystem's boxes.
     body_boxes: Vec<cw_sim_structural::BodyBox>,
 }
@@ -343,7 +348,17 @@ pub fn run(opts: Options) -> Result<()> {
         "starting claudeworld"
     );
     let loop_result = event_loop.run_app(&mut app).context("event loop failed");
-    // Save the world (modified chunks and the region files) before anything else can fail.
+    // Hand the surface water back to the voxels, then save the world (modified chunks and the
+    // region files) before anything else can fail.
+    if let Some(g) = app.game.as_mut()
+        && let Some(hydro) = g.hydro.as_ref()
+    {
+        hydro.handle.flush_and_stop();
+        g.sim.run_ticks(1, &mut g.world, &g.registry);
+        if let Err(e) = hydro.save_store() {
+            tracing::error!("cannot save the stored water: {e:#}");
+        }
+    }
     let saved = app
         .game
         .as_mut()
@@ -396,6 +411,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == COLLAPSE_DEMO_KEY
             || key == COLLAPSE_DIG_KEY
             || key == sim_granular::DEMO_KEY
+            || sim_hydro::KEYS.contains(&key.as_str())
         {
             continue;
         }
@@ -491,6 +507,7 @@ impl Game {
             .context("cannot upload the far terrain")?;
         let upload_s = upload_start.elapsed().as_secs_f64();
 
+        let stream_cfg_radius_m = stream_cfg.horizontal_radius_m;
         let streamer = Streamer::new(
             stream_cfg,
             setup.source.clone(),
@@ -513,7 +530,26 @@ impl Game {
             "streaming world ready"
         );
         let brush = Brush::new(&registry);
-        let sim = SimHost::new(setup.config.seed);
+        let mut sim = SimHost::new(setup.config.seed);
+        let hydro = match sim_hydro::create(
+            gpu.device.clone(),
+            gpu.queue.clone(),
+            setup.config.seed,
+            &dir,
+            setup.plan.clone(),
+            &opts.overrides,
+            (camera.position_m.x, camera.position_m.z),
+            stream_cfg_radius_m,
+        )? {
+            Some((subsystem, tool)) => {
+                sim.add_subsystem(Box::new(subsystem));
+                Some(tool)
+            }
+            None => None,
+        };
+        if let Some(speed) = sim_hydro::override_value(&opts.overrides, sim_hydro::SPEED_KEY) {
+            sim.set_speed(f64::from(speed));
+        }
         let granular = GranularTool::new(
             sim.granular().clone(),
             sim_granular::demo_kind(&opts.overrides),
@@ -536,6 +572,7 @@ impl Game {
             sim,
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
+            hydro,
             body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
@@ -622,6 +659,7 @@ impl Game {
             sim,
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
+            hydro: None,
             body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
@@ -937,6 +975,9 @@ impl App {
         }
         let stream_ms = stream_started.elapsed().as_secs_f64() * 1000.0;
         self.phases.stream_ms = stream_ms;
+        if let Some(hydro) = game.hydro.as_mut() {
+            hydro.frame(game.camera.position_m.x, game.camera.position_m.z);
+        }
         if game.debug_dig_pending {
             let ready = game.session.as_ref().is_none_or(|s| s.streamer.is_idle());
             if ready {
@@ -1201,6 +1242,9 @@ impl App {
                     };
                     ui.label(format!("{} ({:?})", adapter.name, adapter.backend));
                     game.sim.ui(ui);
+                    if let Some(hydro) = game.hydro.as_mut() {
+                        hydro.ui(ui);
+                    }
                     game.granular.ui(
                         ui,
                         palette_names
@@ -1478,6 +1522,15 @@ impl App {
             let (w, h, rgba) = game.renderer.read_lit_image_srgb8(device, queue);
             crate::png::write_rgba8(&path, w, h, &rgba)
                 .with_context(|| format!("cannot write {}", path.display()))?;
+            if let Some(hydro) = game.hydro.as_ref() {
+                tracing::info!(stats = ?hydro.handle.stats(), gpu = ?hydro.handle.gpu_timing(), cpu = ?hydro.handle.cpu_timing(), "hydro at screenshot");
+            }
+            if let (Some(png), Some(hydro)) = (self.opts.hydro_png.as_ref(), game.hydro.as_ref())
+                && let Some((size, pixels)) = hydro.minimap_rgba(3)
+            {
+                crate::png::write_rgba8(png, size, size, &pixels)
+                    .with_context(|| format!("cannot write {}", png.display()))?;
+            }
             tracing::info!(path = %path.display(), width = w, height = h, camera = ?game.camera.position_m, yaw = game.camera.yaw.to_degrees(), "screenshot saved");
             self.screenshot_done = true;
             self.opts.screenshot = None;

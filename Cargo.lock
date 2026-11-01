@@ -612,6 +612,7 @@ dependencies = [
  "cw_render",
  "cw_sim",
  "cw_sim_granular",
+ "cw_sim_hydro",
  "cw_sim_structural",
  "cw_stream",
  "cw_voxel",
@@ -654,6 +655,7 @@ dependencies = [
 name = "cw_gpu"
 version = "0.1.0"
 dependencies = [
+ "pollster",
  "thiserror 2.0.21",
  "tracing",
  "wgpu",
@@ -666,14 +668,17 @@ dependencies = [
  "anyhow",
  "cw_core",
  "cw_data",
+ "cw_gpu",
  "cw_sim",
  "cw_sim_granular",
+ "cw_sim_hydro",
  "cw_sim_structural",
  "cw_voxel",
  "cw_worldgen",
  "rayon",
  "tracing",
  "tracing-subscriber",
+ "wgpu",
 ]
 
 [[package]]
@@ -742,6 +747,26 @@ dependencies = [
  "cw_sim",
  "cw_voxel",
  "rayon",
+]
+
+[[package]]
+name = "cw_sim_hydro"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "cw_core",
+ "cw_data",
+ "cw_gpu",
+ "cw_sim",
+ "cw_voxel",
+ "cw_worldgen",
+ "rayon",
+ "ron",
+ "rustc-hash 2.1.3",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
+ "wgpu",
 ]
 
 [[package]]

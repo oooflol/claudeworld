@@ -8,6 +8,7 @@ mod editing;
 mod png;
 mod sim_granular;
 mod sim_host;
+mod sim_hydro;
 mod sim_structural;
 mod stats;
 mod world;
@@ -42,11 +43,16 @@ claudeworld [options]
                              is taken N frames after the world is ready (digs happen at frame 60);
                              granular_demo=1|2|3 runs a scripted scene near the
                              camera (sand pour | undermined loam embankment slides | sand wall slumps)
+                             hydro: storm_at=F starts a storm F frames after start (storm_mm_h=80,
+                             storm_s=600), rain_mm_h=R constant rain, hydro_map=M minimap mode,
+                             hydro_off=1, hydro_cells=N window size, sim_speed=X simulation speed
   --stream key=value         streaming override (radius, near_radius, surface_below, near_below, above,
                              box, hysteresis, in_flight, workers, insert_budget_ms); repeatable
   --screenshot-after-frames N  frames to render before --screenshot saves (default 30; with
                              --bench-render this is a frame of the scripted flight)
   --debug-dig                dig a 2.5 m sphere at the crosshair on the first frame
+  --hydro-png PATH           with --screenshot: also save the hydro minimap (x3) as PNG; use with
+                             --set hydro_map=0|1|2|3 (depth | speed | moisture | ground)
   --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
 
@@ -91,6 +97,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                 opts.seed = Some(seed as u64);
             }
             "--screenshot" => opts.screenshot = Some(value("--screenshot")?.into()),
+            "--hydro-png" => opts.hydro_png = Some(value("--hydro-png")?.into()),
             "--camera" => {
                 let [x, y, z, yaw, pitch] = parse_floats::<5>("--camera", &value("--camera")?)?;
                 opts.camera = Some(StartCamera {

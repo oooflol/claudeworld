@@ -208,6 +208,62 @@ impl GpuContext {
     }
 }
 
+/// A GPU device without a window or surface, for tools, tests and headless simulation runs.
+pub struct HeadlessGpu {
+    /// The wgpu instance.
+    pub instance: wgpu::Instance,
+    /// The selected physical adapter.
+    pub adapter: wgpu::Adapter,
+    /// The logical device.
+    pub device: wgpu::Device,
+    /// The command queue.
+    pub queue: wgpu::Queue,
+}
+
+impl HeadlessGpu {
+    /// Creates a device on the high-performance adapter without any surface. `options` is used
+    /// like in [`GpuContext::new`] (`vsync` is ignored).
+    pub async fn new(options: GpuConfig) -> Result<Self, GpuError> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            })
+            .await?;
+        let info = adapter.get_info();
+        tracing::info!(adapter = %info.name, backend = ?info.backend, "headless GPU adapter");
+        let supported = adapter.limits();
+        let mut required_limits = wgpu::Limits::default();
+        if options.max_buffer_limits {
+            required_limits.max_storage_buffer_binding_size =
+                supported.max_storage_buffer_binding_size;
+            required_limits.max_buffer_size = supported.max_buffer_size;
+        }
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("claudeworld headless device"),
+                required_features: options.optional_features & adapter.features(),
+                required_limits,
+                ..Default::default()
+            })
+            .await?;
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+        })
+    }
+
+    /// Blocking variant of [`HeadlessGpu::new`].
+    pub fn new_blocking(options: GpuConfig) -> Result<Self, GpuError> {
+        pollster::block_on(Self::new(options))
+    }
+}
+
 /// Creates a shader module with all runtime checks (bounds checks, zero-initialisation) off.
 ///
 /// The voxel ray marcher uses this: its innermost loops index large storage buffers millions of

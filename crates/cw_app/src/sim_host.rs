@@ -34,6 +34,8 @@ pub struct SimHost {
     paused: bool,
     step_requested: bool,
     speed: u32,
+    /// Extra multiplier from `--set sim_speed` (1 = none).
+    speed_factor: f64,
     ticks_last_frame: u32,
     sim_ms_last_frame: f64,
     /// Slowest tick executed through this host so far.
@@ -57,9 +59,27 @@ impl SimHost {
             paused: false,
             step_requested: false,
             speed: 1,
+            speed_factor: 1.0,
             ticks_last_frame: 0,
             sim_ms_last_frame: 0.0,
             worst_tick_ms: 0.0,
+        }
+    }
+
+    /// Registers another subsystem after the built-in ones (hydro).
+    pub fn add_subsystem(&mut self, subsystem: Box<dyn cw_sim::Subsystem>) {
+        self.sim.add_subsystem(subsystem, 1);
+    }
+
+    /// Sets the speed multiplier of the real-time accumulator (any positive number).
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed_factor = speed.max(0.01);
+    }
+
+    /// Runs `n` ticks right now, outside the real-time accumulator.
+    pub fn run_ticks(&mut self, n: u32, world: &mut VoxelWorld, registry: &MaterialRegistry) {
+        for _ in 0..n {
+            self.sim.tick(world, registry);
         }
     }
 
@@ -111,8 +131,9 @@ impl SimHost {
                 ticks = 1;
             }
         } else {
-            self.accumulator_s += dt_s * f64::from(self.speed);
-            let cap = MAX_TICKS_PER_FRAME_PER_SPEED * self.speed;
+            self.accumulator_s += dt_s * f64::from(self.speed) * self.speed_factor;
+            let cap = (f64::from(MAX_TICKS_PER_FRAME_PER_SPEED * self.speed) * self.speed_factor)
+                .ceil() as u32;
             while self.accumulator_s >= TICK_DT_S && ticks < cap {
                 if ticks > 0 && started.elapsed().as_secs_f64() * 1e3 > SIM_FRAME_BUDGET_MS {
                     break;

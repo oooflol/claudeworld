@@ -60,6 +60,26 @@ pub struct Granular {
     /// Relative erodibility index in `[0, 1]` (1 = loose silt/fine sand benchmark).
     /// To be mapped onto physical entrainment parameters in the hydrology milestone.
     pub erodibility: f32,
+    /// Saturated hydraulic conductivity `K_s` in m/s (clean sand about 1e-4, clay 1e-9).
+    pub hydraulic_conductivity_m_s: f32,
+    /// Porosity `n` in `[0, 1)`: pore volume over bulk volume. The water a dry voxel can hold
+    /// is `n * 0.001 m^3`.
+    pub porosity: f32,
+    /// Median grain diameter `d50` in metres, for the Shields parameter of sediment transport.
+    pub grain_diameter_m: f32,
+    /// Effective cohesion `c'` when fully saturated, in pascals (capillary cohesion lost).
+    /// Must not exceed `cohesion_wet_pa`.
+    pub cohesion_saturated_pa: f32,
+}
+
+/// Hydraulic properties of an intact solid.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hydraulic {
+    /// Hydraulic conductivity of the intact material in m/s (0 = impermeable).
+    pub hydraulic_conductivity_m_s: f32,
+    /// Porosity in `[0, 1)`.
+    pub porosity: f32,
 }
 
 /// A material definition as authored in RON.
@@ -88,6 +108,10 @@ pub struct Material {
     /// Granular parameters. Required if and only if the phase is granular.
     #[serde(default)]
     pub granular: Option<Granular>,
+    /// Hydraulic properties of an intact solid. Required if and only if the phase is solid
+    /// (granular materials carry theirs in `granular`).
+    #[serde(default)]
+    pub hydraulic: Option<Hydraulic>,
     /// Composition as (element or compound name, mass fraction); fractions sum to 1.
     pub composition: Vec<(String, f32)>,
     /// Free-form tags such as `ore` or `soil`.
@@ -104,7 +128,41 @@ fn is_snake_case(s: &str) -> bool {
         && !s.starts_with(|c: char| c.is_ascii_digit())
 }
 
+/// Checks a conductivity / porosity pair.
+fn check_hydraulic(conductivity_m_s: f32, porosity: f32) -> Result<(), ValidationKind> {
+    if !(conductivity_m_s.is_finite() && conductivity_m_s >= 0.0) {
+        return Err(ValidationKind::BadHydraulic(format!(
+            "hydraulic_conductivity_m_s must be non-negative, got {conductivity_m_s}"
+        )));
+    }
+    if !(porosity.is_finite() && (0.0..1.0).contains(&porosity)) {
+        return Err(ValidationKind::BadHydraulic(format!(
+            "porosity must be within [0, 1), got {porosity}"
+        )));
+    }
+    Ok(())
+}
+
 impl Material {
+    /// Saturated hydraulic conductivity in m/s of a solid or granular material (`None` for
+    /// liquids and gases).
+    pub fn hydraulic_conductivity_m_s(&self) -> Option<f32> {
+        match (&self.granular, &self.hydraulic) {
+            (Some(g), _) => Some(g.hydraulic_conductivity_m_s),
+            (None, Some(h)) => Some(h.hydraulic_conductivity_m_s),
+            _ => None,
+        }
+    }
+
+    /// Porosity of a solid or granular material (`None` for liquids and gases).
+    pub fn porosity(&self) -> Option<f32> {
+        match (&self.granular, &self.hydraulic) {
+            (Some(g), _) => Some(g.porosity),
+            (None, Some(h)) => Some(h.porosity),
+            _ => None,
+        }
+    }
+
     /// Checks all physical and structural constraints.
     pub fn validate(&self) -> Result<(), ValidationKind> {
         use ValidationKind as V;
@@ -174,6 +232,21 @@ impl Material {
                         g.erodibility
                     )));
                 }
+                check_hydraulic(g.hydraulic_conductivity_m_s, g.porosity)?;
+                if !(g.grain_diameter_m.is_finite() && g.grain_diameter_m > 0.0) {
+                    return Err(V::BadGranular(format!(
+                        "grain_diameter_m must be positive, got {}",
+                        g.grain_diameter_m
+                    )));
+                }
+                if !(cohesion_ok(g.cohesion_saturated_pa)
+                    && g.cohesion_saturated_pa <= g.cohesion_wet_pa)
+                {
+                    return Err(V::BadGranular(format!(
+                        "cohesion_saturated_pa must be within [0, cohesion_wet_pa], got {}",
+                        g.cohesion_saturated_pa
+                    )));
+                }
             }
             (None, false) => {}
         }
@@ -202,6 +275,12 @@ impl Material {
         if self.composition.is_empty() || !fractions_ok || (sum - 1.0).abs() > COMPOSITION_TOLERANCE
         {
             return Err(V::BadComposition(sum));
+        }
+        match (&self.hydraulic, self.phase == Phase::Solid) {
+            (None, true) => return Err(V::MissingHydraulic),
+            (Some(_), false) => return Err(V::UnexpectedHydraulic),
+            (Some(h), true) => check_hydraulic(h.hydraulic_conductivity_m_s, h.porosity)?,
+            (None, false) => {}
         }
         Ok(())
     }

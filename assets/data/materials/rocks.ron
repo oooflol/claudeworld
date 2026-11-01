@@ -11,6 +11,8 @@
         color_srgb: (140, 134, 130),
         hardness_mohs: 6.5, // feldspar 6, quartz 7
         // Strength: UCS 100-250 MPa, Brazilian tensile 7-25 MPa (Goodman 1989; Engineering ToolBox).
+        // Hydraulics: intact crystalline rock K 1e-14..1e-10 m/s, porosity 0-0.02 (Freeze & Cherry 1979 tab. 2.2, 2.4; Domenico & Schwartz 1998).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-11, porosity: 0.01),
         strength: (compressive_pa: 130.0e6, tensile_pa: 10.0e6),
         thermal: (
             specific_heat_j_kgk: 790.0,
@@ -28,6 +30,8 @@
         color_srgb: (70, 70, 74),
         hardness_mohs: 6.0,
         // Strength: UCS 100-300 MPa, tensile 10-20 MPa (Goodman 1989; Jaeger, Cook & Zimmerman).
+        // Hydraulics: unfractured dense basalt K 1e-13..1e-9 m/s, porosity ~0.01-0.05 (Freeze & Cherry 1979; Domenico & Schwartz 1998).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-10, porosity: 0.02),
         strength: (compressive_pa: 200.0e6, tensile_pa: 14.0e6),
         thermal: (
             specific_heat_j_kgk: 840.0,
@@ -45,6 +49,8 @@
         color_srgb: (205, 198, 175),
         hardness_mohs: 3.0, // calcite
         // Strength: UCS 30-250 MPa, tensile 4-10 MPa for competent limestone (Goodman 1989).
+        // Hydraulics: unkarstified limestone K 1e-9..1e-6 m/s (Freeze & Cherry 1979), lower end for intact rock; porosity 0.0-0.20 (Domenico & Schwartz 1998).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.1),
         strength: (compressive_pa: 100.0e6, tensile_pa: 7.0e6),
         thermal: (
             specific_heat_j_kgk: 810.0,
@@ -62,6 +68,8 @@
         color_srgb: (196, 160, 110),
         hardness_mohs: 6.5, // quartz-cemented
         // Strength: UCS 20-170 MPa, tensile 2-10 MPa for quartz-cemented sandstone (Goodman 1989).
+        // Hydraulics: intact sandstone K 1e-10..1e-6 m/s, lower end; porosity 0.05-0.30 (Freeze & Cherry 1979).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.15),
         strength: (compressive_pa: 70.0e6, tensile_pa: 5.0e6),
         thermal: (
             specific_heat_j_kgk: 740.0,
@@ -79,6 +87,8 @@
         color_srgb: (88, 92, 98),
         hardness_mohs: 3.0, // clay-mineral matrix, easily split along bedding
         // Strength: UCS 5-100 MPa, tensile 1-7 MPa, well below the other rocks (Goodman 1989).
+        // Hydraulics: shale K 1e-13..1e-9 m/s, porosity 0.01-0.10 (Freeze & Cherry 1979).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-12, porosity: 0.08),
         strength: (compressive_pa: 40.0e6, tensile_pa: 3.0e6),
         thermal: (
             specific_heat_j_kgk: 800.0,

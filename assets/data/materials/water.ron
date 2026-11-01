@@ -24,6 +24,8 @@
         color_srgb: (200, 230, 245),
         hardness_mohs: 1.5,
         // Strength: polycrystalline ice Ih at -10 C, quasi-static: UCS 5-25 MPa, tensile ~1 MPa (Schulson 2001).
+        // Hydraulics: glacier ice is impermeable at the voxel scale.
+        hydraulic: (hydraulic_conductivity_m_s: 0.0, porosity: 0.0),
         strength: (compressive_pa: 8.0e6, tensile_pa: 1.0e6),
         thermal: (
             specific_heat_j_kgk: 2090.0,
@@ -51,6 +53,10 @@
             cohesion_dry_pa: 500.0,
             cohesion_wet_pa: 1500.0,
             erodibility: 0.6,
+            hydraulic_conductivity_m_s: 1.0e-3,
+            porosity: 0.67,
+            grain_diameter_m: 1.0e-3,
+            cohesion_saturated_pa: 0.0,
         ),
         composition: [("H2O", 1.0)],
         tags: ["snow", "water", "ice"],

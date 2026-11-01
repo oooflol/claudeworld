@@ -21,6 +21,8 @@ cw_headless [options]
   --size X,Z             test scene size in metres (default 64,64)
   --seed N               scene and RNG seed (default 1)
   --threads N            rayon worker threads (default: all)
+  --rain-mm-h R          constant rain for the hydro subsystem (default: the weather)
+  --hydro-cells N        hydro window size in cells (default 160)
   --print-every N        print a line every N ticks (default 10, 0 = only the summary)
   --help                 this text",
         if subsystems::NAMES.is_empty() {
@@ -39,6 +41,8 @@ struct Options {
     seed: u64,
     threads: Option<usize>,
     print_every: u64,
+    rain_mm_h: Option<f64>,
+    hydro_cells: u32,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
@@ -50,6 +54,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
         seed: 1,
         threads: None,
         print_every: 10,
+        rain_mm_h: None,
+        hydro_cells: 160,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -76,6 +82,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             }
             "--seed" => o.seed = value("--seed")?.parse().context("--seed")?,
             "--threads" => o.threads = Some(value("--threads")?.parse().context("--threads")?),
+            "--rain-mm-h" => {
+                o.rain_mm_h = Some(value("--rain-mm-h")?.parse().context("--rain-mm-h")?)
+            }
+            "--hydro-cells" => {
+                o.hydro_cells = value("--hydro-cells")?.parse().context("--hydro-cells")?
+            }
             "--print-every" => {
                 o.print_every = value("--print-every")?.parse().context("--print-every")?;
             }
@@ -113,7 +125,26 @@ fn run(o: &Options) -> Result<()> {
     // The generated scene is the initial state, not an edit: only scripted edits wake chunks.
     let _ = world.take_edited_chunks();
     let mut sim = Sim::new(o.seed);
+    let mut hydro_handle = None;
     for name in &o.subsystems {
+        if name == "hydro" {
+            let gpu = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig {
+                optional_features: wgpu::Features::TIMESTAMP_QUERY,
+                ..cw_gpu::GpuConfig::default()
+            })
+            .context("no GPU for the hydro subsystem")?;
+            let cfg = cw_sim_hydro::HydroConfig {
+                window_cells: o.hydro_cells,
+                ..cw_sim_hydro::HydroConfig::default()
+            };
+            let (hydro, handle) = cw_sim_hydro::Hydro::new(gpu.device, gpu.queue, cfg, o.seed)
+                .context("cannot create the hydro subsystem")?;
+            handle.set_focus(f64::from(o.size_m.0) * 0.5, f64::from(o.size_m.1) * 0.5);
+            handle.set_rain_override_mm_h(o.rain_mm_h);
+            sim.add_subsystem(Box::new(hydro), 1);
+            hydro_handle = Some(handle);
+            continue;
+        }
         let (subsystem, divisor) =
             subsystems::build(name).ok_or_else(|| anyhow!("unknown subsystem `{name}`"))?;
         sim.add_subsystem(subsystem, divisor);
@@ -173,6 +204,15 @@ fn run(o: &Options) -> Result<()> {
         for v in &report.violations {
             println!("  {v}");
         }
+    }
+    if let Some(h) = &hydro_handle {
+        let s = h.stats();
+        println!(
+            "hydro: gpu {:?}, cpu {:?}, ledger exact: {}",
+            h.gpu_timing(),
+            h.cpu_timing(),
+            s.ledger_ok
+        );
     }
     println!("state hash: {:016x}", sim.state_hash(&world));
     Ok(())

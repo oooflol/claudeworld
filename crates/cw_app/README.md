@@ -38,3 +38,8 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 ## M3 task C
 
 - `sim_structural.rs`: registers `cw_sim_structural`, converts debris boxes to `DynamicBox`es (interpolated by `SimHost::alpha`), debug overlay section and the scripted `--set collapse_demo=N` (digs a gallery and slots under the slope ahead of the camera 60 frames after the world is ready; `--screenshot` is taken N frames after readiness). Scripted runs now step the simulation in fixed 1/60 s frames. `--set collapse_dig=M` cuts a slot across the largest debris body at frame M (via `StructuralView::bodies` and `SimEvent::DigBody`). Left click on moving debris (nearest hit wins over terrain) queues a `DigBody` event; right click on debris does nothing.
+
+## M4 task A: hydro
+
+- `sim_hydro.rs` registers `cw_sim_hydro` (persistent worlds only), derives the river inflow from the plan (`PlanInflow`: channel cells flowing into the window, discharge, catchment area), shows the "Hydro" debug section (stats, minimap, storm button), saves the stored water to `hydro_store.ron` on exit after flushing the window into the voxels. `weather.ron` in the save directory overrides the `WeatherConfig`.
+- The window is the loaded radius minus 8 m (920 cells for the default 192 m). `--hydro-png PATH` (with `--screenshot`) writes the minimap; `--set` keys `storm_at=F`, `storm_mm_h`, `storm_s`, `rain_mm_h`, `hydro_map=0..3`, `hydro_off=1`, `hydro_cells`, `sim_speed`.
