@@ -1021,6 +1021,8 @@ impl Hydro {
             .map(|&((ccx, ccz), _)| scan_column(world_ref, &tables, ccx, ccz, soil_cap))
             .collect();
         self.origin = Some(desired);
+        // The tile state is per local tile; it describes other cells now.
+        self.force_active = true;
         // The cells of a window that was never filled are blocked already (see `HydroGpu::new`).
         let fresh = std::mem::take(&mut self.fresh_grid);
         for ((cc, loaded), _) in waiting.iter().map(|w| (*w, ())) {

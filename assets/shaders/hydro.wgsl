@@ -588,7 +588,8 @@ fn activity(
         }
         let own = atomicLoad(&tile_state[t]);
         let b = t * LANES;
-        let live = (own & 4u) != 0u
+        // (After the window scrolled, the per-tile state belongs to other cells: everything runs.)
+        let live = P.force_active != 0u || (own & 4u) != 0u
             || (partials[b + 6u] >> 18u) != 0u
             || (partials[b + 0u] | partials[b + 1u] | partials[b + 2u] | partials[b + 3u]) != 0u;
         // bits 0 and 1 are replaced, bit 2 (written by the CPU) is kept: neighbours read it

@@ -514,3 +514,26 @@ fn checkpoint_survives_a_crash() {
     assert!(got.abs_diff(want) < 100, "soil moisture {got} vs {want}");
     assert!(b.hydro.stats().ledger_ok);
 }
+
+/// The window scrolls while it holds moving water (rain on a pond): the per-tile state of the
+/// kernels describes other cells afterwards and must not hide water from the statistics.
+#[test]
+fn scrolling_with_water_in_the_window_keeps_the_ledger() {
+    let Some(mut s) = scene(quiet_weather(), 4, None) else {
+        return;
+    };
+    dig_pond(&mut s, (200, 280), (220, 260), 92, 7, 100);
+    focus_pond(&s);
+    s.hydro.set_rain_override_mm_h(Some(100.0));
+    s.run(40);
+    for step in 1..=4 {
+        s.hydro.set_focus(24.0 + 5.0 * f64::from(step), 24.0);
+        s.run(30);
+        let st = s.hydro.stats();
+        assert!(
+            st.ledger_ok,
+            "ledger broken after scroll {step}: {:?}",
+            st.violation
+        );
+    }
+}
