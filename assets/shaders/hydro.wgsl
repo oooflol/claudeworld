@@ -120,6 +120,15 @@ fn slot_i(lx: i32, lz: i32) -> u32 {
 // ---------------------------------------------------------------------------------------------
 // Updates from the CPU
 
+// Marks every cell as blocked (the state of a window that has not been filled yet).
+@compute @workgroup_size(8, 8)
+fn init_blocked(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= P.n || gid.y >= P.n) { return; }
+    let i = gid.y * P.n + gid.x;
+    soilp[i] = vec4<u32>(0u, 0u, 0u, FLAG_BLOCKED);
+    cflags[i] = FLAG_BLOCKED;
+}
+
 @compute @workgroup_size(64)
 fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
@@ -349,7 +358,7 @@ fn proposal(dx: i32, dz: i32) -> vec4<i32> {
     var east = FaceOut(0.0, 0);
     var south = FaceOut(0.0, 0);
     let ce = sidx(dx + 1, dz);
-    if ((s_fl[ce] & 7u) == 7u) {
+    if ((s_fl[ce] & 7u) == 7u && flow_depth_um(me.x, me.y, s_gd[ce].x, s_gd[ce].y) > P.h_min_um) {
         let o = s_gd[ce];
         let q_f = s_q[c].x;
         var q_m = 0.0;
@@ -371,7 +380,7 @@ fn proposal(dx: i32, dz: i32) -> vec4<i32> {
         east = face(me.x, me.y, o.x, o.y, q_f, q_m, u_m, q_p, u_p);
     }
     let cs = sidx(dx, dz + 1);
-    if ((s_fl[cs] & 7u) == 7u) {
+    if ((s_fl[cs] & 7u) == 7u && flow_depth_um(me.x, me.y, s_gd[cs].x, s_gd[cs].y) > P.h_min_um) {
         let o = s_gd[cs];
         let q_f = s_q[c].y;
         var q_m = 0.0;
@@ -606,7 +615,8 @@ fn activity(
 // Statistics: totals and maxima (per-tile partial sums). Lanes: 0, 1 surface water (low and
 // high 16 bits), 2, 3 soil water, 4 cells that move, 5 deepest water, 6 wet cells | negative
 // cells << 9 | cells without wall << 18, 7 fastest flow (mm/s, flow depth of at least 2 cm),
-// 8 deepest water of the cells that move (um).
+// 8 the wave signal of the cells that move: sqrt(g min(depth, cap)) + 1.25 |u| in mm/s, the
+// speed the time step condition is written for.
 
 var<workgroup> st_gd: array<vec2<i32>, 289>;
 
@@ -614,6 +624,18 @@ var<workgroup> st_gd: array<vec2<i32>, 289>;
 // into their neighbours in one substep whatever the step is (the limit pass keeps that exact),
 // so their speed is a property of the step, not of the flow.
 const SPEED_MIN_DEPTH_UM: i32 = 20000;
+// Margin on the flow speed in the wave signal (the flow may speed up within a tick).
+const SPEED_ALLOWANCE: f32 = 1.25;
+
+// Surface difference in um across a face below which no volume moves in a substep: the volume
+// g h d_eta dt^2 / HU is truncated to whole units, so for deep water 20 um do not flow at all
+// and 600 um over 10 cm of water neither. Such a difference is not motion (it only waits to
+// grow, for instance by the dither of rain on a lake), so it does not keep a tile awake.
+fn rest_threshold_um(h_um: i32) -> i32 {
+    let h = max(min(f32(h_um) * 1.0e-6, P.wave_cap_m), 1.0e-3);
+    let dead = 1.0e6 * P.hu_m3 / (P.gravity * h * P.dt * P.dt);
+    return max(10, i32(min(2.0 * dead, 1.0e9)));
+}
 
 @compute @workgroup_size(8, 8)
 fn stats(
@@ -668,15 +690,20 @@ fn stats(
                     // dither of rain on a lake is smaller): a lake at rest sleeps.
                     // Speed: discharge over the flow depth of the east and south faces.
                     let f = flux[i];
-                    var core = f.z != 0 || f.w != 0 || abs(bitcast<f32>(f.x)) > 1.0e-5 || abs(bitcast<f32>(f.y)) > 1.0e-5;
+                    var ufast = 0.0;
+                    // Discharge that moves half a unit of volume in a substep.
+                    let q_rest = 0.5 * P.hu_m3 / (P.cell_len_m * P.dt);
+                    var core = f.z != 0 || f.w != 0 || abs(bitcast<f32>(f.x)) > q_rest || abs(bitcast<f32>(f.y)) > q_rest;
                     if (lx + 1u < n) {
                         let o = st_gd[gz * 17u + gx + 1u];
                         let h = max(me.x + me.y, o.x + o.y) - max(me.x, o.x);
                         if (h > P.h_min_um) {
                             if (h >= SPEED_MIN_DEPTH_UM) {
-                                speed = max(speed, u32(min(abs(bitcast<f32>(f.x)) / (f32(h) * 1.0e-6), 60.0) * 1000.0));
+                                let u = min(abs(bitcast<f32>(f.x)) / (f32(h) * 1.0e-6), 60.0);
+                                speed = max(speed, u32(u * 1000.0));
+                                ufast = max(ufast, u);
                             }
-                            core = core || abs((o.x + o.y) - (me.x + me.y)) > 10;
+                            core = core || abs((o.x + o.y) - (me.x + me.y)) > rest_threshold_um(h);
                         }
                     }
                     if (lz + 1u < n) {
@@ -684,9 +711,11 @@ fn stats(
                         let h = max(me.x + me.y, o.x + o.y) - max(me.x, o.x);
                         if (h > P.h_min_um) {
                             if (h >= SPEED_MIN_DEPTH_UM) {
-                                speed = max(speed, u32(min(abs(bitcast<f32>(f.y)) / (f32(h) * 1.0e-6), 60.0) * 1000.0));
+                                let u = min(abs(bitcast<f32>(f.y)) / (f32(h) * 1.0e-6), 60.0);
+                                speed = max(speed, u32(u * 1000.0));
+                                ufast = max(ufast, u);
                             }
-                            core = core || abs((o.x + o.y) - (me.x + me.y)) > 10;
+                            core = core || abs((o.x + o.y) - (me.x + me.y)) > rest_threshold_um(h);
                         }
                     }
                     var moves = core;
@@ -694,7 +723,10 @@ fn stats(
                         moves = true; // border cells may drain
                     }
                     if (moves) { moving = moving + 1u; }
-                    if (core) { cfl = max(cfl, d); }
+                    if (core) {
+                        let c = sqrt(P.gravity * min(f32(d) * 1.0e-6, P.wave_cap_m));
+                        cfl = max(cfl, u32((c + SPEED_ALLOWANCE * ufast) * 1000.0));
+                    }
                 }
                 let free = select(0u, 1u, (cflags[i] & FLAG_BLOCKED) == 0u);
                 d_lo = d_lo + (d & 0xFFFFu);

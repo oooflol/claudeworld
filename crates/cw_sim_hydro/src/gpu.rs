@@ -148,9 +148,10 @@ pub struct GridTotals {
     /// Fastest flow in mm/s (discharge over depth, only faces with at least 2 cm of flow depth
     /// count; at most 60 m/s).
     pub max_speed_mm_s: u32,
-    /// Deepest water in um among the cells that move (surface differences or momentum; the
-    /// border rule does not count): the depth of the wave speed in the time step condition.
-    pub max_moving_depth_um: u32,
+    /// Fastest wave signal in mm/s among the cells that move (surface differences above the
+    /// rest threshold, or momentum; the border rule does not count): `sqrt(g min(h, cap))` plus
+    /// 1.25 times the flow speed, the speed the time step condition is written for.
+    pub max_wave_mm_s: u32,
     /// Cells with negative depth (must always be 0).
     pub negative_cells: u64,
 }
@@ -546,6 +547,36 @@ impl HydroGpu {
                 ],
             ),
         };
+        // A window that was never filled has only blocked cells.
+        {
+            let init = pipeline(&device, &module, "init_blocked");
+            let bg = bind(
+                &device,
+                &init,
+                &[(0, &params_tick), (4, &buf.soilp), (14, &buf.cflags)],
+            );
+            queue.write_buffer(
+                &params_tick,
+                0,
+                bytemuck::bytes_of(&GpuParams {
+                    n,
+                    ..GpuParams::default()
+                }),
+            );
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hydro init"),
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hydro init blocked"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&init);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(n.div_ceil(8), n.div_ceil(8), 1);
+            }
+            queue.submit([enc.finish()]);
+        }
         let timer = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
@@ -944,7 +975,7 @@ impl HydroGpu {
                     .map(|w| words[stats + w * LANES + 7])
                     .max()
                     .unwrap_or(0),
-                max_moving_depth_um: (0..wgs)
+                max_wave_mm_s: (0..wgs)
                     .map(|w| words[stats + w * LANES + 8])
                     .max()
                     .unwrap_or(0),
