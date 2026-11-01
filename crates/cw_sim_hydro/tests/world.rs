@@ -286,6 +286,50 @@ fn scrolling_away_returns_all_water() {
     eprintln!("v0 {v0} v1 {v1} store {store} out {} HU", l.boundary_out_hu);
 }
 
+/// The window runs across the pond in big strides, one tick apart, so cells leave faster than
+/// the per-tick demotion budget writes them back (the water waits in the store meanwhile).
+/// Nothing may be lost or duplicated: ledger exact all along, voxels + store + border outflow
+/// equal the original after the flush.
+#[test]
+fn fast_scrolling_over_water_keeps_every_drop() {
+    let Some(mut s) = scene(config(), 0, None) else {
+        return;
+    };
+    tilt(&mut s);
+    dig_pond(&mut s, (200, 280), (220, 260), 88, 4, 77);
+    let region = ((0, PLATEAU - 40, 0), (SIZE_XZ, PLATEAU + 30, SIZE_XZ));
+    let v0 = s.water_w(region.0, region.1);
+    focus_pond(&s);
+    s.run(120);
+    // Back and forth over the pond, 10 m per tick.
+    for step in 0..24 {
+        let leg = if step % 2 == 0 { 120.0 } else { 0.0 };
+        s.hydro.set_focus(
+            24.0 + leg + f64::from(step),
+            24.0 + 10.0 * f64::from(step % 5),
+        );
+        s.run(1);
+        let st = s.hydro.stats();
+        assert!(
+            st.ledger_ok,
+            "ledger broken at step {step}: {:?}",
+            st.violation
+        );
+    }
+    s.run(60);
+    s.hydro.flush_and_stop();
+    s.run(1);
+    let l = s.hydro.ledger();
+    assert!(l.violations.is_empty(), "{:?}", l.violations);
+    let v1 = s.water_w(region.0, region.1);
+    let store: u64 = s.hydro.store().iter().map(|e| e.2).sum();
+    assert_eq!(
+        i128::from(v0),
+        i128::from(v1) + i128::from(store) + i128::from(W_PER_HU) * i128::from(l.boundary_out_hu),
+        "voxels + store + border outflow = original"
+    );
+}
+
 /// The same inputs give the same world and the same hydro state.
 #[test]
 fn identical_runs_are_identical() {

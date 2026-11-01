@@ -21,7 +21,7 @@ use cw_sim::{InvariantReport, SimContext, Subsystem};
 use cw_voxel::VoxelWorld;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -40,6 +40,10 @@ const WATCH_ROTATING: usize = 512;
 /// Chunk columns scanned at most when the window scrolls; the rest is picked up by the readiness
 /// checks.
 const MAX_SCANS_PER_SCROLL: usize = 1536;
+/// Chunk columns rescanned at most per tick; the others wait in `dirty_backlog`.
+const MAX_RESCANS_PER_TICK: usize = 48;
+/// Chunk columns of water written back into the voxels per tick, plus a tenth of the backlog.
+const DEMOTE_BASE_COLUMNS: usize = 6;
 /// Ticks between minimap renders when a view asks for one.
 const MINIMAP_INTERVAL_TICKS: u64 = 4;
 /// Largest violation list kept.
@@ -480,6 +484,12 @@ pub struct Hydro {
     versions: FxHashMap<ChunkPos, u64>,
     /// Water outside the grid per cell, in W.
     store: WaterStore,
+    /// Chunk columns that left the window with water in the store, waiting to be written into
+    /// the voxels, and the set of the same.
+    demote_queue: VecDeque<(i32, i32)>,
+    demote_queued: BTreeSet<(i32, i32)>,
+    /// Changed chunk columns not yet rescanned (see `MAX_RESCANS_PER_TICK`).
+    dirty_backlog: BTreeSet<(i32, i32)>,
     ledger: Ledger,
     /// Chunk columns whose sky-exposed voxel water is stale (the checkpoint owns it).
     superseded: BTreeSet<(i32, i32)>,
@@ -539,6 +549,9 @@ impl Hydro {
             ground_um: vec![0; n * n],
             versions: FxHashMap::default(),
             store: WaterStore::default(),
+            demote_queue: VecDeque::new(),
+            demote_queued: BTreeSet::new(),
+            dirty_backlog: BTreeSet::new(),
             ledger: Ledger::default(),
             superseded: BTreeSet::new(),
             soil_store: BTreeMap::new(),
@@ -710,8 +723,9 @@ impl Hydro {
             cell_size_m: CELL_SIZE_M,
         });
         let store: Option<Vec<StoreEntry>> = (self.store.generation()
-            != self.published_store_generation)
-            .then(|| self.store.iter().map(|(&(x, z), &w)| (x, z, w)).collect());
+            != self.published_store_generation
+            && (self.demote_queue.is_empty() || t.is_multiple_of(20)))
+        .then(|| self.store.iter().map(|(&(x, z), &w)| (x, z, w)).collect());
         self.published_store_generation = self.store.generation();
         let ledger = self.ledger.clone();
         let mut s = lock(&self.shared);
@@ -732,7 +746,7 @@ impl Hydro {
 
     /// Applies the results of the tick that is in flight: statistics, ledger and the demotion of
     /// the cells that left the window.
-    fn collect_previous(&mut self, world: &mut VoxelWorld) {
+    fn collect_previous(&mut self) {
         let Some(InFlight { gpu, record }) = self.in_flight.take() else {
             return;
         };
@@ -749,21 +763,29 @@ impl Hydro {
         if record.gathered > 0 {
             match self.gpu.read_gathered(record.gathered) {
                 Ok(gathered) => {
-                    let mut by_column: ColumnWater = BTreeMap::new();
+                    // The water waits in the store (cells are walls for the grid) until
+                    // `process_demotions` writes it into the voxels, a few columns per tick.
+                    let mut wet: BTreeSet<(i32, i32)> = BTreeSet::new();
                     for e in &record.exits {
                         let (depth, soil) = gathered[e.index];
                         exited_surface += depth.max(0) as u64;
                         exited_soil += u64::from(soil);
                         self.remember_soil(e.cell, soil);
-                        by_column
-                            .entry((
+                        if depth > 0 {
+                            self.store.add(e.cell, depth as u64 * W_PER_HU);
+                        }
+                        if self.store.contains_key(&e.cell) {
+                            wet.insert((
                                 e.cell.0.div_euclid(CELLS_PER_CHUNK),
                                 e.cell.1.div_euclid(CELLS_PER_CHUNK),
-                            ))
-                            .or_default()
-                            .push((e.cell, depth.max(0) as u64));
+                            ));
+                        }
                     }
-                    self.demote_columns(world, by_column);
+                    for cc in wet {
+                        if self.demote_queued.insert(cc) {
+                            self.demote_queue.push_back(cc);
+                        }
+                    }
                 }
                 Err(e) => tracing::error!("hydro gather failed: {e}"),
             }
@@ -819,6 +841,49 @@ impl Hydro {
             self.summary_gpu_ms_max = self.summary_gpu_ms_max.max(ms);
         }
         self.last_output = out;
+    }
+
+    /// Writes the water of queued chunk columns (cells that left the window) into the world.
+    /// At most `DEMOTE_BASE_COLUMNS` plus a tenth of the backlog per call, or all of them with
+    /// `all`. The budget depends only on the queue, so results do not depend on timing. Columns
+    /// that are in the window again are skipped: their water was promoted from the store.
+    fn process_demotions(&mut self, world: &mut VoxelWorld, all: bool) {
+        let budget = if all {
+            usize::MAX
+        } else {
+            DEMOTE_BASE_COLUMNS + self.demote_queue.len() / 10
+        };
+        let started = Instant::now();
+        let mut by_column: ColumnWater = BTreeMap::new();
+        let mut taken = 0usize;
+        while taken < budget {
+            let Some(cc) = self.demote_queue.pop_front() else {
+                break;
+            };
+            self.demote_queued.remove(&cc);
+            if self.columns.contains_key(&cc) {
+                continue;
+            }
+            taken += 1;
+            let cells: Vec<((i32, i32), u64)> = Self::column_cells(cc.0, cc.1)
+                .filter(|&(cx, cz, _, _)| self.store.contains_key(&(cx, cz)))
+                .map(|(cx, cz, _, _)| ((cx, cz), 0))
+                .collect();
+            if !cells.is_empty() {
+                by_column.insert(cc, cells);
+            }
+        }
+        if by_column.is_empty() {
+            return;
+        }
+        let n = by_column.len();
+        self.demote_columns(world, by_column);
+        tracing::debug!(
+            columns = n,
+            backlog = self.demote_queue.len(),
+            ms = started.elapsed().as_secs_f64() * 1.0e3,
+            "hydro demote"
+        );
     }
 
     /// Writes the water of cells that left the window into the world, or into the store.
@@ -1299,13 +1364,14 @@ impl Hydro {
 
     /// Writes the whole window back into the world (or the store) and empties the grid.
     fn flush(&mut self, world: &mut VoxelWorld) {
-        self.collect_previous(world);
+        self.collect_previous();
         let Some(tables) = self.tables.clone() else {
             return;
         };
         if self.origin.is_none() {
             return;
         }
+        self.process_demotions(world, true);
         let snap = match self.gpu.snapshot() {
             Ok(s) => s,
             Err(e) => {
@@ -1357,6 +1423,7 @@ impl Hydro {
         self.gpu.set_origin(self.origin_slot());
         self.gpu.apply_updates(&zero);
         self.columns.clear();
+        self.dirty_backlog.clear();
         self.origin = None;
         self.inflow = InflowState::default();
         self.versions.clear();
@@ -1410,7 +1477,7 @@ impl Subsystem for Hydro {
             return;
         }
         self.prof.start();
-        self.collect_previous(ctx.world);
+        self.collect_previous();
         let interval = self.cfg.checkpoint_interval_ticks;
         let requested = std::mem::take(&mut lock(&self.shared).checkpoint_requested);
         if requested || (interval > 0 && t > 0 && t.is_multiple_of(interval)) {
@@ -1523,9 +1590,28 @@ impl Subsystem for Hydro {
                     dirty.insert(cc);
                 }
             }
+            // Bounded work per tick: the nearest columns now, the rest on the next ticks.
+            dirty.append(&mut self.dirty_backlog);
+            if dirty.len() > MAX_RESCANS_PER_TICK {
+                let centre = self.centre_chunk_column();
+                let mut order: Vec<(i64, (i32, i32))> = dirty
+                    .iter()
+                    .map(|&cc| {
+                        let (dx, dz) = (i64::from(cc.0 - centre.0), i64::from(cc.1 - centre.1));
+                        (dx * dx + dz * dz, cc)
+                    })
+                    .collect();
+                order.sort_unstable();
+                for &(_, cc) in &order[MAX_RESCANS_PER_TICK..] {
+                    dirty.remove(&cc);
+                    self.dirty_backlog.insert(cc);
+                }
+            }
             self.prof.mark(2);
             self.rescan(ctx.world, &dirty, &mut updates, &mut record);
             self.prof.mark(3);
+            self.process_demotions(ctx.world, false);
+            self.prof.mark(9);
         }
         let awake: Vec<ChunkPos> = ctx.active_chunks().to_vec();
         for c in awake {
