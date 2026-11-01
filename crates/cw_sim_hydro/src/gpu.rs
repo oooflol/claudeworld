@@ -297,6 +297,8 @@ pub struct PendingTick {
 
 /// The hydro grid on the GPU.
 pub struct HydroGpu {
+    /// Last submission of hydro work (what `wait_for` waits for).
+    last_submission: Option<wgpu::SubmissionIndex>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     n: u32,
@@ -609,6 +611,7 @@ impl HydroGpu {
             (n2 * (8 + 16 + 4 + 16 + 4 + 16 + 16 + 8)) / (1 << 20)
         );
         Self {
+            last_submission: None,
             device,
             queue,
             n,
@@ -748,7 +751,7 @@ impl HydroGpu {
                 pass.set_bind_group(0, &self.binds.scatter, &[]);
                 pass.dispatch_workgroups(groups, 1, 1);
             }
-            self.queue.submit([enc.finish()]);
+            self.last_submission = Some(self.queue.submit([enc.finish()]));
             self.gathered_cursor += batch.len();
         }
     }
@@ -783,8 +786,13 @@ impl HydroGpu {
 
     fn wait_for(&self, state: &AtomicU8) -> Result<(), HydroError> {
         while state.load(Ordering::Acquire) == MM_MAPPING {
+            // Wait for the hydro work only: a plain wait would also wait for the render
+            // frames the application submitted after it.
             self.device
-                .poll(wgpu::PollType::wait_indefinitely())
+                .poll(wgpu::PollType::Wait {
+                    submission_index: self.last_submission.clone(),
+                    timeout: None,
+                })
                 .map_err(|e| HydroError::Readback(format!("{e:?}")))?;
         }
         if state.load(Ordering::Acquire) == MM_READY {
@@ -915,7 +923,7 @@ impl HydroGpu {
                 96,
             );
         }
-        self.queue.submit([enc.finish()]);
+        self.last_submission = Some(self.queue.submit([enc.finish()]));
 
         let mapped = Arc::new(AtomicU8::new(MM_MAPPING));
         let m2 = mapped.clone();
