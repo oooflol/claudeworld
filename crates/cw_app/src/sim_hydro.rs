@@ -298,6 +298,25 @@ impl HydroTool {
         }
     }
 
+    /// The hydro grid as the renderer binds it (the simulation's GPU buffers, no copy), once the
+    /// window exists.
+    pub fn water_grid(&self) -> Option<cw_render::WaterGrid> {
+        let view = self.handle.grid_view()?;
+        Some(cw_render::WaterGrid {
+            ground_depth: view.buffers.ground_depth.clone(),
+            flux: view.buffers.flux.clone(),
+            cells: view.cells,
+            origin_slot: view.origin_slot,
+            origin_cell: view.origin_cell,
+            cell_size_m: view.cell_size_m,
+        })
+    }
+
+    /// Rain as a 0 to 1 intensity for the water look (60 mm/h and more count as heavy).
+    pub fn rain_intensity(&self) -> f32 {
+        (self.handle.stats().rain_mm_h / 60.0).clamp(0.0, 1.0) as f32
+    }
+
     /// Writes the water held outside the voxels next to the save (call after `flush_and_stop`).
     pub fn save_store(&self) -> Result<()> {
         let store = self.handle.store();

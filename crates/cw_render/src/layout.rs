@@ -9,7 +9,7 @@ use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, UVec3};
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
-use cw_voxel::{Brick, BrickArray, VoxelBounds};
+use cw_voxel::{Brick, BrickArray, Voxel, VoxelBounds};
 
 /// `u32` words of the occupancy bitmask at the start of a pool slot (512 bits).
 pub const SLOT_BITMASK_WORDS: usize = BRICK_VOLUME / 32;
@@ -49,6 +49,10 @@ pub const DESC_SOLID_MASK: u32 = 0x3FF;
 /// Bit offset of the surface material (12 bits) in the descriptor: the material most columns of
 /// the brick show from above, which is what a coarse LOD cube should be coloured with.
 pub const DESC_SURFACE_SHIFT: u32 = 12;
+/// Bit offset of the fill code of a liquid voxel inside its 16-bit palette entry (the material
+/// id uses the low 12 bits). Code 0 is a full voxel; 1 to 14 are partial fills of
+/// `(code * 16 + 8) / 256` of the voxel's height.
+pub const FILL_SHIFT: u32 = 12;
 /// Brick grid entry flag: the brick is uniform solid and the low 12 bits hold its material.
 pub const GRID_SOLID_FLAG: u32 = 0x8000_0000;
 /// Mask of the material id in a solid grid entry.
@@ -156,12 +160,38 @@ pub enum BrickClass {
     Data,
 }
 
+/// Fill code of a liquid voxel's `aux` byte (see [`FILL_SHIFT`]): 0 for a full voxel (`aux` 0
+/// means full, as does 240 or more), else `aux / 16` clamped to 1..=14.
+pub fn fill_code(aux: u8) -> u16 {
+    if aux == 0 || aux >= 240 {
+        0
+    } else {
+        u16::from((aux >> 4).max(1))
+    }
+}
+
+/// The 16-bit palette key of a voxel: its material, plus the fill code for liquids.
+#[inline]
+pub fn palette_key(v: Voxel, table: &OpaqueTable) -> u16 {
+    let m = v.material();
+    if table.is_liquid(m) {
+        m.0 | (fill_code(v.aux()) << FILL_SHIFT)
+    } else {
+        m.0
+    }
+}
+
 /// Classifies a brick for upload.
 pub fn classify_brick(brick: &Brick, table: &OpaqueTable) -> BrickClass {
     match brick {
         Brick::Uniform(v) => {
             if table.is_opaque(v.material()) {
-                BrickClass::Solid(v.material())
+                if palette_key(*v, table) != v.material().0 {
+                    // A partially filled liquid needs a palette to carry its fill level.
+                    BrickClass::Data
+                } else {
+                    BrickClass::Solid(v.material())
+                }
             } else {
                 BrickClass::Empty
             }
@@ -225,18 +255,22 @@ pub fn pack_brick(
     let mut counts: Vec<(u16, u32)> = Vec::with_capacity(SLOT_PALETTE_ENTRIES + 1);
     let mut solid = 0u32;
     for (i, v) in voxels.iter().enumerate() {
-        let m = v.material();
-        if table.is_opaque(m) {
+        if table.is_opaque(v.material()) {
+            let key = palette_key(*v, table);
             out[i >> 5] |= 1 << (i & 31);
             solid += 1;
-            match counts.iter_mut().find(|(id, _)| *id == m.0) {
+            match counts.iter_mut().find(|(id, _)| *id == key) {
                 Some((_, c)) => *c += 1,
-                None => counts.push((m.0, 1)),
+                None => counts.push((key, 1)),
             }
         }
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let dominant = MaterialId(counts.first().map_or(0, |c| c.0));
+    let dominant = MaterialId(
+        counts
+            .first()
+            .map_or(0, |c| c.0 & GRID_MATERIAL_MASK as u16),
+    );
     let surface = surface_material(voxels, table).unwrap_or(dominant);
     let mut desc = solid | (u32::from(surface.0) << DESC_SURFACE_SHIFT);
     let dense = counts.len() > SLOT_PALETTE_ENTRIES;
@@ -245,7 +279,7 @@ pub fn pack_brick(
         dense_out.fill(0);
         for (i, v) in voxels.iter().enumerate() {
             if table.is_opaque(v.material()) {
-                dense_out[i >> 1] |= u32::from(v.material().0) << ((i & 1) * 16);
+                dense_out[i >> 1] |= u32::from(palette_key(*v, table)) << ((i & 1) * 16);
             }
         }
     } else {
@@ -253,9 +287,10 @@ pub fn pack_brick(
             out[SLOT_PALETTE_OFFSET + (k >> 1)] |= u32::from(*id) << ((k & 1) * 16);
         }
         for (i, v) in voxels.iter().enumerate() {
-            let m = v.material();
-            if table.is_opaque(m)
-                && let Some(k) = counts.iter().position(|(id, _)| *id == m.0)
+            if table.is_opaque(v.material())
+                && let Some(k) = counts
+                    .iter()
+                    .position(|(id, _)| *id == palette_key(*v, table))
             {
                 out[SLOT_INDEX_OFFSET + (i >> 3)] |= (k as u32) << ((i & 7) * 4);
             }
@@ -310,10 +345,11 @@ fn pack_mid_lod(
                 let mut votes = [0u8; SLOT_PALETTE_ENTRIES];
                 for k in 0..8usize {
                     let (x, y, z) = (cx * 2 + (k & 1), cy * 2 + ((k >> 1) & 1), cz * 2 + (k >> 2));
-                    let m = voxels[x + 8 * y + 64 * z].material();
-                    if table.is_opaque(m) {
+                    let v = voxels[x + 8 * y + 64 * z];
+                    if table.is_opaque(v.material()) {
                         solid += 1;
-                        if !dense && let Some(p) = palette.iter().position(|(id, _)| *id == m.0) {
+                        let key = palette_key(v, table);
+                        if !dense && let Some(p) = palette.iter().position(|(id, _)| *id == key) {
                             votes[p] += 1;
                         }
                     }
@@ -335,10 +371,21 @@ fn pack_mid_lod(
     }
 }
 
+/// Reads the palette entry (material plus fill code) of voxel `index` from a packed palette slot.
+fn slot_key(slot: &[u32], index: usize) -> u16 {
+    let k = ((slot[SLOT_INDEX_OFFSET + (index >> 3)] >> ((index & 7) * 4)) & 15) as usize;
+    ((slot[SLOT_PALETTE_OFFSET + (k >> 1)] >> ((k & 1) * 16)) & 0xFFFF) as u16
+}
+
 /// Reads the material of voxel `index` from a packed palette slot (CPU mirror of the shader).
 pub fn slot_material(slot: &[u32], index: usize) -> MaterialId {
-    let k = ((slot[SLOT_INDEX_OFFSET + (index >> 3)] >> ((index & 7) * 4)) & 15) as usize;
-    MaterialId(((slot[SLOT_PALETTE_OFFSET + (k >> 1)] >> ((k & 1) * 16)) & 0xFFFF) as u16)
+    MaterialId(slot_key(slot, index) & GRID_MATERIAL_MASK as u16)
+}
+
+/// Reads the fill code of voxel `index` (0 for full voxels and every non-liquid) from a packed
+/// palette slot (CPU mirror of the shader).
+pub fn slot_fill_code(slot: &[u32], index: usize) -> u16 {
+    slot_key(slot, index) >> FILL_SHIFT
 }
 
 /// Free-list allocator over a fixed number of pool slots.
@@ -663,6 +710,35 @@ mod tests {
         voxels[0] = Voxel::from_material(mat(9));
         let (out, _, _) = pack(&voxels, &table);
         assert_ne!(out[SLOT_DESC_OFFSET] & DESC_LIQUID_FLAG, 0);
+    }
+
+    #[test]
+    fn liquid_fill_codes_travel_in_the_palette() {
+        assert_eq!(fill_code(0), 0);
+        assert_eq!(fill_code(255), 0);
+        assert_eq!(fill_code(240), 0);
+        assert_eq!(fill_code(239), 14);
+        assert_eq!(fill_code(1), 1);
+        assert_eq!(fill_code(128), 8);
+        let table = OpaqueTable::from_fn(|m| m.0 != 0).with_liquids(|m| m.0 == 9);
+        let mut voxels = [Voxel::AIR; BRICK_VOLUME];
+        voxels[0] = Voxel::from_material(mat(9));
+        voxels[1] = Voxel::from_material(mat(9)).with_aux(128);
+        voxels[2] = Voxel::from_material(mat(5)).with_aux(128);
+        let (out, _, p) = pack(&voxels, &table);
+        assert_eq!(p.dominant, mat(5));
+        assert_eq!(slot_material(&out, 0), mat(9));
+        assert_eq!(slot_fill_code(&out, 0), 0);
+        assert_eq!(slot_material(&out, 1), mat(9));
+        assert_eq!(slot_fill_code(&out, 1), 8);
+        // Only liquids carry a fill code.
+        assert_eq!(slot_material(&out, 2), mat(5));
+        assert_eq!(slot_fill_code(&out, 2), 0);
+        // A uniform brick of a partial liquid needs a pool slot, a full one stays in the grid.
+        let part = Brick::Uniform(Voxel::from_material(mat(9)).with_aux(100));
+        assert_eq!(classify_brick(&part, &table), BrickClass::Data);
+        let full = Brick::Uniform(Voxel::from_material(mat(9)));
+        assert_eq!(classify_brick(&full, &table), BrickClass::Solid(mat(9)));
     }
 
     #[test]

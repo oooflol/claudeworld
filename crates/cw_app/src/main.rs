@@ -36,7 +36,7 @@ claudeworld [options]
   --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5)
   --sun az,el                sun azimuth and elevation in degrees
   --set key=value            render setting override (lod, lod_fade, lod_mid, lod_mid_fade, shadow_lod, taa, taa_history,
-                             shadow_half, checker, ao, ambient, exposure, sun_intensity, fog); repeatable.
+                             shadow_half, checker, ao, ambient, exposure, sun_intensity, fog, water); repeatable.
                              dyn_demo=1 spawns 400 scripted tumbling boxes (dyn_demo=N: N boxes) to test
                              the dynamic object pass; collapse_demo=N digs a scripted gallery under a
                              cliff (default world, seed 1) so it collapses; with --screenshot the shot

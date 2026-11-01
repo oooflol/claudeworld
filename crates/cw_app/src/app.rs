@@ -57,6 +57,8 @@ const START_HEIGHT_ABOVE_GROUND_M: f64 = 18.0;
 const SYNC_BUDGET: Duration = Duration::from_millis(4);
 /// Frames with nothing left to stream or upload before a world screenshot is taken.
 const SETTLE_FRAMES: u32 = 30;
+/// Frames averaged for the GPU timings logged next to a screenshot.
+const SCREENSHOT_TIMING_FRAMES: usize = 60;
 /// Frames with nothing left to stream before the world benchmark flight starts.
 const PRELOAD_IDLE_FRAMES: u32 = 60;
 /// Give up preloading the surroundings of the flight start after this long.
@@ -214,6 +216,8 @@ struct App {
     smoke_start: Option<Instant>,
     started: Instant,
     screenshot_done: bool,
+    /// GPU pass timings of the most recent frames while waiting for a screenshot.
+    recent_gpu: std::collections::VecDeque<cw_render::GpuTimings>,
 }
 
 /// Chunks with mixed content per surface-tier column (a thin shell: soil, strata boundaries).
@@ -305,6 +309,7 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
         "exposure" => settings.exposure = value,
         "sun_intensity" => settings.sun_intensity = value,
         "fog" => settings.fog_density_per_m = value,
+        "water" => settings.water = value > 0.5,
         _ => return false,
     }
     true
@@ -340,6 +345,7 @@ pub fn run(opts: Options) -> Result<()> {
         smoke_start: None,
         started: Instant::now(),
         screenshot_done: false,
+        recent_gpu: std::collections::VecDeque::new(),
     };
     tracing::info!(
         smoke_test,
@@ -977,6 +983,12 @@ impl App {
         self.phases.stream_ms = stream_ms;
         if let Some(hydro) = game.hydro.as_mut() {
             hydro.frame(game.camera.position_m.x, game.camera.position_m.z);
+            game.renderer
+                .set_water_grid(&gfx.gpu.device, hydro.water_grid());
+            game.renderer.set_water_state(cw_render::WaterState {
+                time_s: self.started.elapsed().as_secs_f32(),
+                rain: hydro.rain_intensity(),
+            });
         }
         if game.debug_dig_pending {
             let ready = game.session.as_ref().is_none_or(|s| s.streamer.is_idle());
@@ -1516,9 +1528,30 @@ impl App {
                 }
                 _ => self.frames_presented + 1 >= want_frames,
             };
+        if self.opts.screenshot.is_some() && self.bench.is_none() {
+            self.recent_gpu.extend(game.renderer.drain_gpu_timings());
+            while self.recent_gpu.len() > SCREENSHOT_TIMING_FRAMES {
+                self.recent_gpu.pop_front();
+            }
+        }
         if let Some(path) = self.opts.screenshot.clone()
             && screenshot_ready
         {
+            if !self.recent_gpu.is_empty() {
+                let n = self.recent_gpu.len() as f32;
+                let mean = |f: fn(&cw_render::GpuTimings) -> f32| {
+                    self.recent_gpu.iter().map(f).sum::<f32>() / n
+                };
+                tracing::info!(
+                    frames = self.recent_gpu.len(),
+                    total_ms = mean(|t| t.total_ms),
+                    primary_ms = mean(|t| t.primary_ms),
+                    shadow_ms = mean(|t| t.shadow_ms),
+                    lighting_ms = mean(|t| t.lighting_ms),
+                    taa_ms = mean(|t| t.taa_ms),
+                    "gpu timings before screenshot (mean)"
+                );
+            }
             let (w, h, rgba) = game.renderer.read_lit_image_srgb8(device, queue);
             crate::png::write_rgba8(&path, w, h, &rgba)
                 .with_context(|| format!("cannot write {}", path.display()))?;

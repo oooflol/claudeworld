@@ -24,6 +24,23 @@ pub enum GpuError {
     SurfaceValidation,
 }
 
+/// Storage buffers per shader stage the renderer asks for: its scene bindings (8) plus the hydro
+/// water bindings of the lighting pass (3), with some room.
+pub const RENDER_STORAGE_BUFFERS_PER_STAGE: u32 = 12;
+
+/// The device limits the renderer needs, given what the adapter supports: the largest storage
+/// bindings and buffers (the multi-GB voxel brick pool) and more storage buffers per shader
+/// stage than the WebGPU default of 8.
+pub fn render_limits(supported: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
+        max_buffer_size: supported.max_buffer_size,
+        max_storage_buffers_per_shader_stage: RENDER_STORAGE_BUFFERS_PER_STAGE
+            .min(supported.max_storage_buffers_per_shader_stage),
+        ..wgpu::Limits::default()
+    }
+}
+
 /// Options for [`GpuContext::new`].
 #[derive(Clone, Copy, Debug)]
 pub struct GpuConfig {
@@ -108,9 +125,7 @@ impl GpuContext {
 
         let mut required_limits = wgpu::Limits::default();
         if options.max_buffer_limits {
-            required_limits.max_storage_buffer_binding_size =
-                supported.max_storage_buffer_binding_size;
-            required_limits.max_buffer_size = supported.max_buffer_size;
+            required_limits = render_limits(&supported);
         }
         let required_features = options.optional_features & adapter.features();
         let (device, queue) = adapter
@@ -238,9 +253,7 @@ impl HeadlessGpu {
         let supported = adapter.limits();
         let mut required_limits = wgpu::Limits::default();
         if options.max_buffer_limits {
-            required_limits.max_storage_buffer_binding_size =
-                supported.max_storage_buffer_binding_size;
-            required_limits.max_buffer_size = supported.max_buffer_size;
+            required_limits = render_limits(&supported);
         }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {

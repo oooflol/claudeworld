@@ -10,6 +10,7 @@ pub mod shaders;
 pub mod timing;
 pub mod uniforms;
 pub mod uploader;
+pub mod water;
 
 pub use dynamic::{DynamicBox, MAX_DYNAMIC_BOXES};
 pub use error::RenderError;
@@ -17,3 +18,4 @@ pub use far::FarTerrainData;
 pub use renderer::{CameraView, GBufferReadback, RenderSettings, Renderer, ViewMode, taa_jitter};
 pub use timing::GpuTimings;
 pub use uploader::{SyncStats, UploadReport, WindowConfig, WorldUploader};
+pub use water::{WaterGrid, WaterState};

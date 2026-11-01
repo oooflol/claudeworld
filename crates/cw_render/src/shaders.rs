@@ -4,9 +4,9 @@
 
 use crate::layout::{
     BLOCK_WORDS, CHUNK_UNIFORM_FLAG, CHUNK_UNLOADED_FLAG, DENSE_WORDS, DESC_DENSE_FLAG,
-    DESC_LIQUID_FLAG, DESC_SOLID_MASK, DESC_SURFACE_SHIFT, GRID_MATERIAL_MASK, GRID_SOLID_FLAG,
-    SLOT_DESC_OFFSET, SLOT_INDEX_OFFSET, SLOT_MID_INDEX_OFFSET, SLOT_MID_MASK_OFFSET,
-    SLOT_PALETTE_OFFSET, SLOT_WORDS,
+    DESC_LIQUID_FLAG, DESC_SOLID_MASK, DESC_SURFACE_SHIFT, FILL_SHIFT, GRID_MATERIAL_MASK,
+    GRID_SOLID_FLAG, SLOT_DESC_OFFSET, SLOT_INDEX_OFFSET, SLOT_MID_INDEX_OFFSET,
+    SLOT_MID_MASK_OFFSET, SLOT_PALETTE_OFFSET, SLOT_WORDS,
 };
 
 const COMMON: &str = include_str!("../../../assets/shaders/common.wgsl");
@@ -17,6 +17,10 @@ const TAA: &str = include_str!("../../../assets/shaders/taa.wgsl");
 const DYNAMIC_BOUNDS: &str = include_str!("../../../assets/shaders/dynamic_bounds.wgsl");
 const DYNAMIC: &str = include_str!("../../../assets/shaders/dynamic.wgsl");
 const FAR: &str = include_str!("../../../assets/shaders/far.wgsl");
+const WATER_GRID: &str = include_str!("../../../assets/shaders/water_grid.wgsl");
+const WATER: &str = include_str!("../../../assets/shaders/water.wgsl");
+const WATER_BLOCKS: &str = include_str!("../../../assets/shaders/water_blocks.wgsl");
+const WATER_SHADE: &str = include_str!("../../../assets/shaders/water_shade.wgsl");
 
 /// Constants every voxel shader needs, generated from the Rust layout definitions.
 pub fn header() -> String {
@@ -36,6 +40,7 @@ pub fn header() -> String {
          const MATERIAL_MASK: u32 = {GRID_MATERIAL_MASK:#x}u;\n\
          const CHUNK_UNLOADED_FLAG: u32 = {CHUNK_UNLOADED_FLAG:#x}u;\n\
          const CHUNK_UNIFORM_FLAG: u32 = {CHUNK_UNIFORM_FLAG:#x}u;\n\
+         const FILL_SHIFT: u32 = {FILL_SHIFT}u;\n\
          const BLOCK_WORDS: u32 = {BLOCK_WORDS}u;\n\n"
     )
 }
@@ -47,7 +52,21 @@ pub fn primary() -> String {
 
 /// Full source of the lighting pass.
 pub fn lighting() -> String {
-    format!("{}{COMMON}\n{LIGHTING}", header())
+    format!(
+        "{}{COMMON}\n{WATER_GRID}\n{WATER}\n{LIGHTING}\n{WATER_SHADE}",
+        header()
+    )
+}
+
+/// Full source of the water block pass (max water level per block of the hydro grid).
+pub fn water_blocks() -> String {
+    format!("{WATER_GRID}\n{WATER_BLOCKS}")
+}
+
+/// The hydro grid access and water surface march on their own (group 2 bindings 0 to 3), for
+/// tests that append their own entry point.
+pub fn water_library() -> String {
+    format!("{WATER_GRID}\n{WATER}")
 }
 
 /// Full source of the far terrain pass (height field march for rays that left the window).
