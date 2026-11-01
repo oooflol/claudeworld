@@ -16,3 +16,5 @@ Microvoxel world simulator in Rust + wgpu (Metal). Read `docs/PLAN.md` before an
 - Every public item gets a doc comment. Each crate has a short `README.md` (responsibility, public API, dependencies).
 - Match surrounding code style. Don't add speculative abstractions for future milestones.
 - If the spec is ambiguous or wrong, stop and report rather than guessing on architecture.
+- Performance work starts with a napkin bound: before optimizing toward a target, estimate the floor for the current design (bytes touched and steps per ray/cell/voxel × count × rate vs M1 Pro limits: ~200 GB/s memory bandwidth, ~5 TFLOPS FP32, 8 P-cores). Report the achieved number against that bound. If the target is below the bound, say the design must change instead of tuning further.
+- Benchmark comparisons use interleaved pairs (A, B, A, B; ≥ 3 pairs) and the median of the differences; never compare against a number from an earlier session. Check for other running instances first.

@@ -268,6 +268,8 @@ claudeworld/
 
 Benchmarks run in CI-like local scripts. A PR that regresses a budget by >10% must justify it.
 
+Every budget is checked against a **napkin bound** first: the theoretical floor of the chosen design (bytes and steps per item × items × rate, against the hardware limits). A budget below the floor of a design means changing the design, not tuning it. Milestone specs state the bound next to each performance target, and outcomes report achieved vs bound.
+
 ---
 
 ## 8. Roadmap
