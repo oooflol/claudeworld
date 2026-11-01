@@ -802,7 +802,11 @@ fn minimap_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g0 = ground_at(bx + 1u, bz + 1u);
     let gx = ground_at(bx + 5u, bz + 1u) - ground_at(bx - min(bx, 3u), bz + 1u);
     let gz = ground_at(bx + 1u, bz + 5u) - ground_at(bx + 1u, bz - min(bz, 3u));
-    let shade = clamp(0.6 - 0.35 * (gx + gz), 0.15, 1.0);
+    // Lambert shading of the slope over the 8 cells (3.2 m) the differences span, sun from the
+    // north-west at 45 degrees; flat ground is 0.6 and steep ground never gets darker than 0.3,
+    // so a dry cell is never mistaken for a wall (which has its own colour).
+    let nrm = normalize(vec3<f32>(-gx / 3.2, 1.0, -gz / 3.2));
+    let shade = clamp(0.85 * dot(nrm, vec3<f32>(-0.5, 0.7071, -0.5)), 0.3, 1.0);
     var col = vec3<f32>(0.55, 0.5, 0.42) * shade;
     if (blocked > 8.0) { col = vec3<f32>(0.12, 0.12, 0.14); }
     if (P.mode == 0u) {

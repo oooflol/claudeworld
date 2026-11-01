@@ -54,6 +54,9 @@ pub struct HydroConfig {
     pub soil_depth_cap_m: f64,
     /// Relative saturation of soil entering the window.
     pub entry_saturation: f64,
+    /// Ticks between checkpoints of the water and soil moisture of the window (0 = only on
+    /// request); the application stores them with its autosave.
+    pub checkpoint_interval_ticks: u64,
     /// Weather settings.
     pub weather: WeatherConfig,
 }
@@ -70,6 +73,7 @@ impl Default for HydroConfig {
             evaporation_mm_per_day: EVAPORATION_MM_PER_DAY,
             soil_depth_cap_m: SOIL_DEPTH_CAP_M,
             entry_saturation: ENTRY_SATURATION,
+            checkpoint_interval_ticks: 1200,
             weather: WeatherConfig::default(),
         }
     }

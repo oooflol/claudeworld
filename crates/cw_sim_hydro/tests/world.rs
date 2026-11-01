@@ -40,6 +40,16 @@ fn config() -> HydroConfig {
 
 /// A flat plateau of granite with `soil` voxels of loam on top (ground at [`PLATEAU`]).
 fn scene(cfg: HydroConfig, soil: i32, source: Option<Arc<dyn InflowSource>>) -> Option<Scene> {
+    scene_with_state(cfg, soil, source, None)
+}
+
+/// Like [`scene`], with a checkpoint of an earlier run loaded before the first tick.
+fn scene_with_state(
+    cfg: HydroConfig,
+    soil: i32,
+    source: Option<Arc<dyn InflowSource>>,
+    state: Option<&[u8]>,
+) -> Option<Scene> {
     let gpu = headless()?;
     let reg = MaterialRegistry::load_bundled().expect("materials");
     let mut world = VoxelWorld::new(VoxelBounds::new(
@@ -65,6 +75,9 @@ fn scene(cfg: HydroConfig, soil: i32, source: Option<Arc<dyn InflowSource>>) -> 
         Hydro::new(gpu.device.clone(), gpu.queue.clone(), cfg, 7).expect("hydro");
     if let Some(s) = source {
         hydro.set_inflow_source(s);
+    }
+    if let Some(bytes) = state {
+        hydro.load_state(bytes).expect("state");
     }
     let mut sim = Sim::new(7);
     sim.add_subsystem(Box::new(hydro), 1);
@@ -443,4 +456,61 @@ fn quiet_weather() -> HydroConfig {
     let mut cfg = config();
     cfg.weather.storm_interval_mean_days = 1.0e9;
     cfg
+}
+
+/// A crash after an autosave: the checkpoint written at the autosave describes the water of the
+/// window (rain included) and its soil moisture; a new run on the voxels as they were on disk
+/// (still holding the original pond) starts from the checkpoint, not from the stale voxel water.
+#[test]
+fn checkpoint_survives_a_crash() {
+    let mut cfg = quiet_weather();
+    cfg.checkpoint_interval_ticks = 0;
+    let Some(mut a) = scene(cfg.clone(), 4, None) else {
+        return;
+    };
+    dig_pond(&mut a, (200, 280), (220, 260), 92, 7, 100);
+    let boxed = ((190, 85, 210), (290, 105, 270));
+    let original_w = a.water_w(boxed.0, boxed.1);
+    focus_pond(&a);
+    a.hydro.set_rain_override_mm_h(Some(120.0));
+    a.run(200);
+    a.hydro.request_checkpoint();
+    a.run(1);
+    let bytes = a.hydro.take_checkpoint().expect("checkpoint");
+    let state = cw_sim_hydro::persist::HydroState::decode(&bytes).expect("decode");
+    let at_autosave_w: u64 = state.water.values().sum();
+    assert!(
+        at_autosave_w > original_w + 1000 * W_PER_HU,
+        "rain added water: {at_autosave_w} vs {original_w}"
+    );
+    // More rain after the autosave, then the crash: nothing is flushed.
+    a.run(60);
+    drop(a);
+
+    // The restart sees the voxels of the last save (the original pond) and the checkpoint.
+    let Some(mut b) = scene_with_state(cfg, 4, None, Some(&bytes)) else {
+        return;
+    };
+    dig_pond(&mut b, (200, 280), (220, 260), 92, 7, 100);
+    assert_eq!(b.water_w(boxed.0, boxed.1), original_w);
+    focus_pond(&b);
+    b.run(2);
+    let l = b.hydro.ledger();
+    let store_w: u64 = b.hydro.store().iter().map(|e| e.2).sum();
+    let voxel_w = b.water_w(boxed.0, boxed.1);
+    assert_eq!(voxel_w, 0, "the stale voxel water was discarded");
+    assert_eq!(
+        l.entered_surface_hu * W_PER_HU + store_w,
+        at_autosave_w,
+        "the water of the autosave is back, no more, no less"
+    );
+    // Soil moisture of a dry cell is the one of the checkpoint (one tick of flow aside).
+    let want = state.soil[&(5, 5)][0];
+    let snap = b.hydro.snapshot().expect("snapshot");
+    let slot = 40 + 40 * 64;
+    let got = snap.soil_w_hu[slot];
+    eprintln!("soil of cell (40, 40): checkpoint {want}, restored {got}");
+    assert!(want > 0, "the soil of the checkpoint holds water");
+    assert!(got.abs_diff(want) < 100, "soil moisture {got} vs {want}");
+    assert!(b.hydro.stats().ledger_ok);
 }

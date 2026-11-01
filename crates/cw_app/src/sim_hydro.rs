@@ -42,7 +42,11 @@ pub const KEYS: [&str; 8] = [
 /// Distance in metres by which the window stays inside the loaded radius.
 const MARGIN_M: f32 = 8.0;
 /// File names inside the save directory.
-const STORE_FILE: &str = "hydro_store.ron";
+/// Water, superseded voxel water and soil moisture held outside the voxels (binary, written at
+/// every autosave checkpoint and on exit).
+const STATE_FILE: &str = "hydro_state.bin";
+/// The older format of the water store (read if there is no state file).
+const LEGACY_STORE_FILE: &str = "hydro_store.ron";
 const WEATHER_FILE: &str = "weather.ron";
 
 /// Looks up a `--set` value.
@@ -245,12 +249,20 @@ pub fn create(
     let (mut hydro, handle) =
         Hydro::new(device, queue, cfg, seed).context("cannot create the hydro")?;
     hydro.set_inflow_source(Arc::new(PlanInflow::new(plan)));
-    let store_path = dir.join(STORE_FILE);
+    let store_path = dir.join(STATE_FILE);
+    let legacy_path = dir.join(LEGACY_STORE_FILE);
     if store_path.exists() {
-        let text = std::fs::read_to_string(&store_path)
+        let bytes = std::fs::read(&store_path)
             .with_context(|| format!("cannot read {}", store_path.display()))?;
-        let entries: Vec<StoreEntry> = ron::from_str(&text)
+        hydro
+            .load_state(&bytes)
             .with_context(|| format!("cannot parse {}", store_path.display()))?;
+        tracing::info!(bytes = bytes.len(), "loaded the hydro state");
+    } else if legacy_path.exists() {
+        let text = std::fs::read_to_string(&legacy_path)
+            .with_context(|| format!("cannot read {}", legacy_path.display()))?;
+        let entries: Vec<StoreEntry> = ron::from_str(&text)
+            .with_context(|| format!("cannot parse {}", legacy_path.display()))?;
         tracing::info!(entries = entries.len(), "loaded stored water");
         hydro.load_store(&entries);
     }
@@ -296,14 +308,29 @@ impl HydroTool {
             self.handle.trigger_storm(peak, duration);
             self.scripted = None;
         }
+        // The periodic checkpoint goes next to the autosave of the chunks.
+        if let Some(bytes) = self.handle.take_checkpoint()
+            && let Err(e) = self.write_state(&bytes)
+        {
+            tracing::error!("cannot save the hydro state: {e:#}");
+        }
+    }
+
+    /// Writes the state file atomically (a crash never leaves half a file).
+    fn write_state(&self, bytes: &[u8]) -> Result<()> {
+        let tmp = self.store_path.with_extension("bin.tmp");
+        std::fs::write(&tmp, bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.store_path)
+            .with_context(|| format!("cannot replace {}", self.store_path.display()))
     }
 
     /// Writes the water held outside the voxels next to the save (call after `flush_and_stop`).
     pub fn save_store(&self) -> Result<()> {
-        let store = self.handle.store();
-        let text = ron::to_string(&store).context("cannot serialise the stored water")?;
-        std::fs::write(&self.store_path, text)
-            .with_context(|| format!("cannot write {}", self.store_path.display()))
+        let bytes = self
+            .handle
+            .take_checkpoint()
+            .context("the hydro produced no final state")?;
+        self.write_state(&bytes)
     }
 
     /// The latest minimap enlarged by `factor` (nearest neighbour), as `(size, RGBA)`.

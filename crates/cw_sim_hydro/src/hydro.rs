@@ -12,6 +12,7 @@ use crate::gpu::{
 use crate::inflow::{
     Edge, InflowCell, InflowSource, InflowState, NoInflow, RainHistory, RiverCrossing,
 };
+use crate::persist::{HydroState, SOIL_UNKNOWN, SoilColumn};
 use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, cell_of_m};
 use crate::weather::Weather;
 use cw_core::coords::ChunkPos;
@@ -139,6 +140,8 @@ struct Shared {
     view: Option<GridView>,
     device: Option<(wgpu::Device, wgpu::Queue)>,
     flush_requested: bool,
+    checkpoint_requested: bool,
+    checkpoint: Option<Vec<u8>>,
     flushed: bool,
     enabled: bool,
     store: Vec<StoreEntry>,
@@ -244,6 +247,19 @@ impl HydroHandle {
     /// hydro (call before saving and on exit; the window is empty afterwards).
     pub fn flush_and_stop(&self) {
         lock(&self.shared).flush_requested = true;
+    }
+
+    /// Asks for a checkpoint of the hydro state at the next tick (see [`HydroHandle::take_checkpoint`]).
+    pub fn request_checkpoint(&self) {
+        lock(&self.shared).checkpoint_requested = true;
+    }
+
+    /// The latest checkpoint (the serialised [`HydroState`]: water, superseded voxel water and
+    /// soil moisture as of the tick it was taken) if one was made since the last call. Written
+    /// every `checkpoint_interval_ticks`, on request and by [`HydroHandle::flush_and_stop`]. The
+    /// application stores it next to the autosave of the chunks.
+    pub fn take_checkpoint(&self) -> Option<Vec<u8>> {
+        lock(&self.shared).checkpoint.take()
     }
 
     /// Whether [`HydroHandle::flush_and_stop`] has been carried out.
@@ -465,6 +481,10 @@ pub struct Hydro {
     /// Water outside the grid per cell, in W.
     store: WaterStore,
     ledger: Ledger,
+    /// Chunk columns whose sky-exposed voxel water is stale (the checkpoint owns it).
+    superseded: BTreeSet<(i32, i32)>,
+    /// Soil moisture of columns that left the window or were loaded from a checkpoint.
+    soil_store: BTreeMap<(i32, i32), SoilColumn>,
     /// Generation of the store as last published to the handle.
     published_store_generation: u64,
     in_flight: Option<InFlight>,
@@ -520,6 +540,8 @@ impl Hydro {
             versions: FxHashMap::default(),
             store: WaterStore::default(),
             ledger: Ledger::default(),
+            superseded: BTreeSet::new(),
+            soil_store: BTreeMap::new(),
             published_store_generation: u64::MAX,
             in_flight: None,
             last_wave_mm_s: 0,
@@ -546,6 +568,84 @@ impl Hydro {
         for &(x, z, w) in entries {
             self.store.add((x, z), w);
         }
+    }
+
+    /// Loads a state written by [`HydroState::encode`] (see [`HydroHandle::take_checkpoint`]).
+    /// Call before the first tick; it replaces the water store.
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), crate::persist::StateError> {
+        let state = HydroState::decode(bytes)?;
+        self.store = WaterStore::default();
+        for (cell, w) in state.water {
+            self.store.add(cell, w);
+        }
+        self.superseded = state.superseded;
+        self.soil_store = state.soil;
+        Ok(())
+    }
+
+    /// Soil water in HU for a cell that enters the window: what it held when it left, or the
+    /// baseline saturation.
+    fn entry_soil(&self, cell: (i32, i32), cap_hu: u32) -> u32 {
+        let col = (
+            cell.0.div_euclid(CELLS_PER_CHUNK),
+            cell.1.div_euclid(CELLS_PER_CHUNK),
+        );
+        let idx = (cell.1.rem_euclid(CELLS_PER_CHUNK) * CELLS_PER_CHUNK
+            + cell.0.rem_euclid(CELLS_PER_CHUNK)) as usize;
+        match self.soil_store.get(&col).map(|c| c[idx]) {
+            Some(v) if v != SOIL_UNKNOWN => v,
+            _ => (self.cfg.entry_saturation * f64::from(cap_hu)) as u32,
+        }
+    }
+
+    fn remember_soil(&mut self, cell: (i32, i32), soil_hu: u32) {
+        let col = (
+            cell.0.div_euclid(CELLS_PER_CHUNK),
+            cell.1.div_euclid(CELLS_PER_CHUNK),
+        );
+        let idx = (cell.1.rem_euclid(CELLS_PER_CHUNK) * CELLS_PER_CHUNK
+            + cell.0.rem_euclid(CELLS_PER_CHUNK)) as usize;
+        self.soil_store
+            .entry(col)
+            .or_insert([SOIL_UNKNOWN; crate::columns::CELLS_PER_COLUMN])[idx] = soil_hu;
+    }
+
+    /// The state to write next to an autosave: everything held outside the voxels plus the water
+    /// and soil moisture of the window as of the last applied tick.
+    fn encode_state(&mut self) -> Vec<u8> {
+        let mut st = HydroState {
+            water: self.store.iter().map(|(&c, &w)| (c, w)).collect(),
+            superseded: self.superseded.clone(),
+            soil: self.soil_store.clone(),
+        };
+        if self.origin.is_some() {
+            match self.gpu.snapshot() {
+                Ok(snap) => {
+                    for (&cc, state) in &self.columns {
+                        if !state.ever_ready {
+                            continue;
+                        }
+                        st.superseded.insert(cc);
+                        let mut col = st
+                            .soil
+                            .get(&cc)
+                            .copied()
+                            .unwrap_or([SOIL_UNKNOWN; crate::columns::CELLS_PER_COLUMN]);
+                        for (cx, cz, lx, lz) in Self::column_cells(cc.0, cc.1) {
+                            let slot = self.slot(cx, cz) as usize;
+                            let depth = snap.depth_hu[slot].max(0) as u64;
+                            if depth > 0 {
+                                *st.water.entry((cx, cz)).or_insert(0) += depth * W_PER_HU;
+                            }
+                            col[(lz * CELLS_PER_CHUNK + lx) as usize] = snap.soil_w_hu[slot];
+                        }
+                        st.soil.insert(cc, col);
+                    }
+                }
+                Err(e) => tracing::error!("hydro checkpoint: {e}"),
+            }
+        }
+        st.encode()
     }
 
     /// The cumulative water balance.
@@ -654,6 +754,7 @@ impl Hydro {
                         let (depth, soil) = gathered[e.index];
                         exited_surface += depth.max(0) as u64;
                         exited_soil += u64::from(soil);
+                        self.remember_soil(e.cell, soil);
                         by_column
                             .entry((
                                 e.cell.0.div_euclid(CELLS_PER_CHUNK),
@@ -946,6 +1047,7 @@ impl Hydro {
         }
         for (profile, &(_, loaded)) in profiles.iter().zip(&to_scan) {
             let cc = (profile.ccx, profile.ccz);
+            let stale = profile.ready && self.superseded.remove(&cc);
             for (cx, cz, lx, lz) in Self::column_cells(cc.0, cc.1) {
                 let slot = self.slot(cx, cz);
                 let scan = profile.cell(lx, lz);
@@ -953,14 +1055,15 @@ impl Hydro {
                 let mut u = self.static_record(slot, &scan, blocked);
                 u.mode |= CellUpdate::INIT;
                 if !blocked {
-                    let promoted = scan.water_w + self.store.remove(&(cx, cz)).unwrap_or(0);
+                    let voxel_w = if stale { 0 } else { scan.water_w };
+                    let promoted = voxel_w + self.store.remove(&(cx, cz)).unwrap_or(0);
                     let depth = promoted / W_PER_HU;
                     let rem = promoted % W_PER_HU;
                     if rem > 0 {
                         self.store.insert((cx, cz), rem);
                     }
                     u.depth_hu = depth as i32;
-                    u.soil_w_hu = (self.cfg.entry_saturation * f64::from(scan.soil_cap_hu)) as u32;
+                    u.soil_w_hu = self.entry_soil((cx, cz), scan.soil_cap_hu);
                     record.entered_surface_hu += depth;
                     record.entered_soil_hu += u64::from(u.soil_w_hu);
                 }
@@ -1032,6 +1135,7 @@ impl Hydro {
             };
             let was_ready = state.ready;
             let ever_ready = state.ever_ready;
+            let stale = profile.ready && !ever_ready && self.superseded.remove(&cc);
             for (cx, cz, lx, lz) in Self::column_cells(cc.0, cc.1) {
                 let slot = self.slot(cx, cz);
                 let scan = profile.cell(lx, lz);
@@ -1059,11 +1163,12 @@ impl Hydro {
                 u.flags = 0;
                 if !ever_ready {
                     u.mode |= CellUpdate::INIT;
-                    u.soil_w_hu = (self.cfg.entry_saturation * f64::from(scan.soil_cap_hu)) as u32;
+                    u.soil_w_hu = self.entry_soil((cx, cz), scan.soil_cap_hu);
                     record.entered_soil_hu += u64::from(u.soil_w_hu);
                 }
-                if scan.water_w > 0 || (!ever_ready && self.store.contains_key(&(cx, cz))) {
-                    let promoted = scan.water_w + self.store.remove(&(cx, cz)).unwrap_or(0);
+                let voxel_w = if stale { 0 } else { scan.water_w };
+                if voxel_w > 0 || (!ever_ready && self.store.contains_key(&(cx, cz))) {
+                    let promoted = voxel_w + self.store.remove(&(cx, cz)).unwrap_or(0);
                     let depth = promoted / W_PER_HU;
                     let rem = promoted % W_PER_HU;
                     if rem > 0 {
@@ -1207,6 +1312,7 @@ impl Hydro {
             }
         };
         let mut by_column: ColumnWater = BTreeMap::new();
+        let mut soil_updates: Vec<((i32, i32), u32)> = Vec::new();
         let mut exited_surface = 0u64;
         let mut exited_soil = 0u64;
         for (&cc, state) in &self.columns {
@@ -1215,6 +1321,9 @@ impl Hydro {
                 let depth = snap.depth_hu[slot].max(0) as u64;
                 exited_surface += depth;
                 exited_soil += u64::from(snap.soil_w_hu[slot]);
+                if state.ever_ready {
+                    soil_updates.push(((cx, cz), snap.soil_w_hu[slot]));
+                }
                 if depth > 0 || self.store.contains_key(&(cx, cz)) {
                     if state.ready {
                         by_column.entry(cc).or_default().push(((cx, cz), depth));
@@ -1227,6 +1336,9 @@ impl Hydro {
         // Remainders of cells without water in the grid stay in the store as they are.
         let _ = tables;
         self.demote_columns(world, by_column);
+        for (cell, soil) in soil_updates {
+            self.remember_soil(cell, soil);
+        }
         self.ledger.exited_surface_hu += exited_surface;
         self.ledger.exited_soil_hu += exited_soil;
         self.ledger.total_hu = 0;
@@ -1288,13 +1400,21 @@ impl Subsystem for Hydro {
             self.flush(ctx.world);
             self.stopped = true;
             self.publish(t, 0.0, false);
+            let bytes = self.encode_state();
             let mut s = lock(&self.shared);
+            s.checkpoint = Some(bytes);
             s.flushed = true;
             s.enabled = false;
             return;
         }
         self.prof.start();
         self.collect_previous(ctx.world);
+        let interval = self.cfg.checkpoint_interval_ticks;
+        let requested = std::mem::take(&mut lock(&self.shared).checkpoint_requested);
+        if requested || (interval > 0 && t > 0 && t.is_multiple_of(interval)) {
+            let bytes = self.encode_state();
+            lock(&self.shared).checkpoint = Some(bytes);
+        }
         self.prof.mark(0);
         if let Some((peak, duration)) = storm {
             self.weather.trigger(t as f64 * TICK_DT_S, peak, duration);
