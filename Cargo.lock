@@ -758,6 +758,7 @@ dependencies = [
  "cw_data",
  "cw_gpu",
  "cw_sim",
+ "cw_sim_granular",
  "cw_voxel",
  "cw_worldgen",
  "rayon",

@@ -38,8 +38,12 @@ struct Params {
     force_active: u32,
     wave_cap_m: f32,    // flow depth limit of the pressure term (wave speed limit)
     tiles: u32,         // tiles per side
-    _pad1: u32,
-    _pad2: u32,
+    sed_on: u32,        // sediment kernels (hydro_sediment.wgsl) are enabled
+    sed_ch: u32,        // sediment channels
+    sed_cur: u32,       // half of the sediment buffer that holds the truth
+    sed_pad0: u32,
+    sed_pad1: u32,
+    sed_pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -69,7 +73,8 @@ struct Params {
 @group(0) @binding(12) var<storage, read_write> prop: array<vec4<i32>>;
 // per 16 x 16 tile: bit 0 runs the pipe passes, bit 1 runs sources and statistics (the tile holds
 // cells that are not blocked, or water), bit 2 was written by the CPU this tick (wakes the 3 x 3
-// tiles around it)
+// tiles around it), bit 3 the tile holds suspended sediment (hydro_sediment.wgsl). The second half
+// of the buffer holds per tile the number of commit words of the last sediment pass.
 @group(0) @binding(13) var<storage, read_write> tile_state: array<atomic<u32>>;
 // cell flags (bit 0 = blocked), a copy of soilp.w
 @group(0) @binding(14) var<storage, read_write> cflags: array<u32>;
@@ -82,6 +87,7 @@ const UPD_WORDS: u32 = 12u;
 // update modes
 const UPD_INIT: u32 = 1u;    // set depth, soil water, clear fluxes
 const UPD_STATIC: u32 = 2u;  // set ground, soil parameters, flags
+const UPD_FLUX: u32 = 4u;    // set the face discharges (words 10, 11 as f32 bits)
 // Words per tile in the partial-sum buffers (keep in sync with the Rust side).
 const LANES: u32 = 10u;
 const TILE: u32 = 16u;
@@ -155,6 +161,9 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
         g.y = bitcast<i32>(updates[b + 3u]);
         soilw[slot] = updates[b + 4u];
         flux[slot] = vec4<i32>(0, 0, 0, 0);
+    }
+    if ((mode & UPD_FLUX) != 0u) {
+        flux[slot] = vec4<i32>(bitcast<i32>(updates[b + 10u]), bitcast<i32>(updates[b + 11u]), 0, 0);
     }
     g.y = g.y + bitcast<i32>(updates[b + 9u]);
     gd[slot] = g;
@@ -595,7 +604,7 @@ fn activity(
         // bits 0 and 1 are replaced, bit 2 (written by the CPU) is kept: neighbours read it
         // while this runs, and it does not change here.
         let was = (own & 1u) != 0u;
-        atomicStore(&tile_state[t], select(0u, 1u, run) | select(0u, 2u, live) | (own & 4u));
+        atomicStore(&tile_state[t], select(0u, 1u, run) | select(0u, 2u, live) | (own & 12u));
         tile_run = select(0u, 1u, run) | select(0u, 2u, was && !run);
     }
     workgroupBarrier();

@@ -1,0 +1,249 @@
+//! Sediment channels: one per granular material, with the transport parameters derived from the
+//! material data (grain size, density, porosity). The GPU kernels (`hydro_sediment.wgsl`) read
+//! them from a small table.
+//!
+//! Formulas (all with SI units, no tuning constants):
+//!
+//! * relative grain density `s = rho_grain / rho_water` with `rho_grain = rho_bulk / (1 - n)`
+//!   (porosity `n`); a material lighter than water (snow) has `s <= 1`, floats, and is never
+//!   suspended;
+//! * `D* = d [(s - 1) g / nu^2]^(1/3)`;
+//! * settling velocity (Soulsby 1997, *Dynamics of marine sands*, eq. 100):
+//!   `w_s = nu / d (sqrt(10.36^2 + 1.049 D*^3) - 10.36)`;
+//! * critical Shields parameter (Soulsby and Whitehouse 1997):
+//!   `theta_c = 0.30 / (1 + 1.2 D*) + 0.055 (1 - exp(-0.020 D*))`;
+//! * transport (Meyer-Peter and Mueller 1948) `q_s = 8 (theta - theta_c)^1.5 sqrt((s - 1) g d^3)`
+//!   per unit width, used by the kernel as the equilibrium transport.
+//!
+//! The bed cohesion of clay, silt and loam is **not** part of the entrainment threshold: those
+//! grain sizes erode slowly only because their settling velocity (and so the exchange rate with
+//! the bed) is small.
+
+use crate::HydroError;
+use crate::units::GRAVITY_M_S2;
+use cw_core::ids::MaterialId;
+use cw_data::{MaterialRegistry, Phase};
+
+/// Most sediment channels (granular materials) the GPU state holds.
+pub const MAX_CHANNELS: usize = 8;
+/// Density of water in kg/m3.
+pub const WATER_DENSITY_KG_M3: f64 = 1000.0;
+/// Kinematic viscosity of water at 20 degrees C in m2/s.
+pub const KINEMATIC_VISCOSITY_M2_S: f64 = 1.0e-6;
+/// Bits of the cell flags that hold the surface channel plus one (0 = no erodible surface).
+pub const SURFACE_CHANNEL_SHIFT: u32 = 8;
+
+/// Transport parameters of one granular material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Channel {
+    /// The material.
+    pub material: MaterialId,
+    /// Median grain diameter `d50` in m.
+    pub diameter_m: f64,
+    /// Grain density over water density `s`.
+    pub relative_density: f64,
+    /// Porosity of the bed material.
+    pub porosity: f64,
+    /// Settling velocity in m/s (0 for a material that does not sink).
+    pub settling_m_s: f64,
+    /// Critical Shields parameter.
+    pub theta_c: f64,
+    /// Whether the material takes part (it is heavier than water).
+    pub active: bool,
+}
+
+impl Channel {
+    /// The channel of a granular material of bulk density `density_kg_m3`, porosity and grain
+    /// diameter `d50`.
+    pub fn new(material: MaterialId, density_kg_m3: f64, porosity: f64, diameter_m: f64) -> Self {
+        let grain = density_kg_m3 / (1.0 - porosity);
+        let s = grain / WATER_DENSITY_KG_M3;
+        let active = s > 1.0 && diameter_m > 0.0;
+        let (settling, theta_c) = if active {
+            let nu = KINEMATIC_VISCOSITY_M2_S;
+            let d_star = diameter_m * ((s - 1.0) * GRAVITY_M_S2 / (nu * nu)).cbrt();
+            (
+                nu / diameter_m * ((10.36f64 * 10.36 + 1.049 * d_star.powi(3)).sqrt() - 10.36),
+                0.30 / (1.0 + 1.2 * d_star) + 0.055 * (1.0 - (-0.020 * d_star).exp()),
+            )
+        } else {
+            (0.0, f64::INFINITY)
+        };
+        Self {
+            material,
+            diameter_m,
+            relative_density: s,
+            porosity,
+            settling_m_s: settling,
+            theta_c,
+            active,
+        }
+    }
+
+    /// Shear velocity-free MPM transport per unit width (m^2/s of solids) at Shields parameter
+    /// `theta`.
+    pub fn mpm_transport_m2_s(&self, theta: f64) -> f64 {
+        if !self.active || theta <= self.theta_c {
+            return 0.0;
+        }
+        8.0 * (theta - self.theta_c).powf(1.5)
+            * ((self.relative_density - 1.0) * GRAVITY_M_S2 * self.diameter_m.powi(3)).sqrt()
+    }
+
+    /// Shields parameter of a flow of depth `h_m` and discharge per unit width `q_m2_s` over
+    /// this material with Manning roughness `n`: `tau = rho g n^2 q^2 / h^(7/3)` over
+    /// `(rho_s - rho) g d`.
+    pub fn shields(&self, manning_n: f64, h_m: f64, q_m2_s: f64) -> f64 {
+        manning_n * manning_n * q_m2_s * q_m2_s
+            / ((self.relative_density - 1.0) * self.diameter_m * h_m.powf(7.0 / 3.0))
+    }
+}
+
+/// The channels of a registry: every granular material, in material id order.
+#[derive(Clone, Debug)]
+pub struct SedimentParams {
+    channels: Vec<Channel>,
+    /// Channel plus one per material index (0 = not a channel).
+    lookup: Vec<u8>,
+}
+
+impl SedimentParams {
+    /// Reads the granular materials of the registry; fails if there are more than
+    /// [`MAX_CHANNELS`].
+    pub fn new(registry: &MaterialRegistry) -> Result<Self, HydroError> {
+        let n = registry
+            .iter()
+            .map(|(id, _)| id.index() + 1)
+            .max()
+            .unwrap_or(0);
+        let mut channels = Vec::new();
+        let mut lookup = vec![0u8; n];
+        for (id, m) in registry.iter() {
+            if m.phase != Phase::Granular {
+                continue;
+            }
+            let Some(g) = &m.granular else {
+                continue;
+            };
+            if channels.len() == MAX_CHANNELS {
+                return Err(HydroError::Readback(format!(
+                    "more than {MAX_CHANNELS} granular materials: the sediment state has {MAX_CHANNELS} channels"
+                )));
+            }
+            channels.push(Channel::new(
+                id,
+                f64::from(m.density_kg_m3),
+                f64::from(g.porosity),
+                f64::from(g.grain_diameter_m),
+            ));
+            lookup[id.index()] = channels.len() as u8;
+        }
+        Ok(Self { channels, lookup })
+    }
+
+    /// The channels, in index order.
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+
+    /// Number of channels.
+    pub fn len(&self) -> usize {
+        self.channels.len()
+    }
+
+    /// Whether there are no channels.
+    pub fn is_empty(&self) -> bool {
+        self.channels.is_empty()
+    }
+
+    /// Channel index of a material, `None` if it is not granular.
+    pub fn channel_of(&self, material: MaterialId) -> Option<usize> {
+        match self.lookup.get(material.index()) {
+            Some(&c) if c > 0 => Some(usize::from(c) - 1),
+            _ => None,
+        }
+    }
+
+    /// The material of channel `index`.
+    pub fn material(&self, index: usize) -> Option<MaterialId> {
+        self.channels.get(index).map(|c| c.material)
+    }
+
+    /// The table the kernels read: per channel `(d, s - 1, w_s, theta_c)` then
+    /// `(1 - n, sqrt((s - 1) g d^3), active, 0)`.
+    pub fn gpu_table(&self) -> Vec<[f32; 4]> {
+        let mut t = Vec::with_capacity(2 * MAX_CHANNELS);
+        for c in &self.channels {
+            let sm1 = (c.relative_density - 1.0).max(0.0);
+            t.push([
+                c.diameter_m as f32,
+                sm1 as f32,
+                c.settling_m_s as f32,
+                if c.active { c.theta_c as f32 } else { 1.0e30 },
+            ]);
+            t.push([
+                (1.0 - c.porosity) as f32,
+                (sm1 * GRAVITY_M_S2 * c.diameter_m.powi(3)).sqrt() as f32,
+                if c.active { 1.0 } else { 0.0 },
+                0.0,
+            ]);
+        }
+        t.resize(2 * MAX_CHANNELS, [0.0; 4]);
+        t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registry() -> MaterialRegistry {
+        MaterialRegistry::load_bundled().expect("bundled materials")
+    }
+
+    #[test]
+    fn channels_follow_the_granular_materials() {
+        let reg = registry();
+        let p = SedimentParams::new(&reg).expect("params");
+        let granular = reg
+            .iter()
+            .filter(|(_, m)| m.phase == Phase::Granular)
+            .count();
+        assert_eq!(p.len(), granular);
+        assert!(p.len() <= MAX_CHANNELS);
+        for (i, c) in p.channels().iter().enumerate() {
+            assert_eq!(p.channel_of(c.material), Some(i));
+        }
+        let water = reg.id_of("water").expect("water");
+        assert_eq!(p.channel_of(water), None);
+    }
+
+    #[test]
+    fn settling_and_threshold_match_published_values() {
+        // Quartz sand of 0.4 mm: w_s about 5 cm/s (Soulsby 1997 table), theta_c about 0.035.
+        let sand = Channel::new(MaterialId::from_index(1).expect("id"), 1600.0, 0.4, 4.0e-4);
+        assert!(
+            (sand.settling_m_s - 0.05).abs() < 0.015,
+            "{}",
+            sand.settling_m_s
+        );
+        assert!((sand.theta_c - 0.035).abs() < 0.01, "{}", sand.theta_c);
+        // Gravel of 1 cm: theta_c tends to 0.055.
+        let gravel = Channel::new(MaterialId::from_index(2).expect("id"), 1700.0, 0.36, 1.0e-2);
+        assert!((gravel.theta_c - 0.055).abs() < 0.005, "{}", gravel.theta_c);
+        assert!(gravel.settling_m_s > 0.3 && gravel.settling_m_s < 0.6);
+        // Clay of 1 um settles at the Stokes rate, about 1e-6 m/s.
+        let clay = Channel::new(MaterialId::from_index(3).expect("id"), 1800.0, 0.32, 1.0e-6);
+        assert!(clay.settling_m_s > 1.0e-7 && clay.settling_m_s < 1.0e-5);
+        // Snow is lighter than water.
+        let snow = Channel::new(MaterialId::from_index(4).expect("id"), 300.0, 0.67, 1.0e-3);
+        assert!(!snow.active);
+    }
+
+    #[test]
+    fn mpm_vanishes_at_the_threshold() {
+        let sand = Channel::new(MaterialId::from_index(1).expect("id"), 1600.0, 0.4, 4.0e-4);
+        assert_eq!(sand.mpm_transport_m2_s(sand.theta_c), 0.0);
+        assert!(sand.mpm_transport_m2_s(2.0 * sand.theta_c) > 0.0);
+    }
+}
