@@ -126,7 +126,17 @@ fn run(o: &Options) -> Result<()> {
     let _ = world.take_edited_chunks();
     let mut sim = Sim::new(o.seed);
     let mut hydro_handle = None;
+    // `fluid3d` listed before `hydro` is coupled to it through a port.
+    let port = cw_sim_hydro::CouplingPort::new();
+    let coupled = o.subsystems.iter().position(|n| n == "fluid3d")
+        < o.subsystems.iter().position(|n| n == "hydro")
+        && o.subsystems.iter().any(|n| n == "hydro");
     for name in &o.subsystems {
+        if name == "fluid3d" && coupled {
+            let (fluid, _) = cw_sim_fluid3d::Fluid3d::new(cw_sim_fluid3d::Fluid3dConfig::default());
+            sim.add_subsystem(Box::new(fluid.with_port(port.clone())), 1);
+            continue;
+        }
         if name == "hydro" {
             let gpu = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig {
                 optional_features: wgpu::Features::TIMESTAMP_QUERY,
@@ -137,8 +147,11 @@ fn run(o: &Options) -> Result<()> {
                 window_cells: o.hydro_cells,
                 ..cw_sim_hydro::HydroConfig::default()
             };
-            let (hydro, handle) = cw_sim_hydro::Hydro::new(gpu.device, gpu.queue, cfg, o.seed)
+            let (mut hydro, handle) = cw_sim_hydro::Hydro::new(gpu.device, gpu.queue, cfg, o.seed)
                 .context("cannot create the hydro subsystem")?;
+            if coupled {
+                hydro.set_coupling(port.clone());
+            }
             handle.set_focus(f64::from(o.size_m.0) * 0.5, f64::from(o.size_m.1) * 0.5);
             handle.set_rain_override_mm_h(o.rain_mm_h);
             sim.add_subsystem(Box::new(hydro), 1);

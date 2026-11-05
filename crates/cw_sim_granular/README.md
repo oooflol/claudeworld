@@ -16,6 +16,8 @@ Granular matter (PLAN section 5, subsystem 1): sand, gravel, soils and snow sett
 
 **Limits.** Displaced gas is not tracked. Cohesion does not hold overhangs (a voxel over nothing falls). A vertical face is measured between column centres (87 degrees for 2 m), which raises the critical height by about 10 %. Grains over a chunk that is unloaded stay put. Edits into unloaded chunks are blocked by the world and the grain or voxel is retried.
 
+**Water (M4 task D).** Grains and sliding voxels only ever enter gas cells (a grain stops on liquid, rests in the first free cell above it and sinks by swapping places with the liquid voxel below), so they never overwrite water: poured sand and the water of a pond are both conserved with the voxel water running (`cw_sim_fluid3d/tests/debris.rs`). Debris re-voxelised by the structural subsystem is the part that used to delete water (fixed there).
+
 **Depends on:** `cw_core`, `cw_data`, `cw_sim`, `cw_voxel`, `rayon`.
 
 **Tests:** pile angle of sand and gravel against the data, cohesion cut (loam, silt, topsoil) below and above `H_c`, per-tick conservation of voxels plus grains for pour, fall and slide, collapse takes seconds, determinism across 1, 3 and 8 threads, grain physics (free fall, no tunnelling, friction stop), Culmann/Rankine consistency.

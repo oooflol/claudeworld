@@ -6,7 +6,7 @@
 //! ([`Fluid3dHandle::flush`]) never leaves a request unanswered.
 //!
 //! - Liquid voxels carry their fill level (1..=255, 0 = full) in `aux`. Each tick, per awake
-//!   chunk that holds liquid, [`SWEEPS_PER_TICK`](Fluid3dConfig::sweeps_per_tick) sweeps of the
+//!   chunk that holds liquid, [`sweeps_per_tick`](Fluid3dConfig::sweeps_per_tick) sweeps of the
 //!   rules in [`ca`] run on a padded copy of the chunk; checkerboard phases run in parallel and
 //!   are applied serially in chunk order (same result for any thread count). Settled chunks
 //!   sleep. Fill is conserved exactly.
@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 /// Ground scans per tick at most (the rest of the columns waits for the next tick).
-const MAX_GROUND_SCANS_PER_TICK: u64 = 96;
+const MAX_GROUND_SCANS_PER_TICK: u64 = 24;
 /// Ticks after which an unused ground map is dropped.
 const GROUND_MAX_AGE_TICKS: u64 = 400;
 
@@ -53,6 +53,10 @@ const GROUND_MAX_AGE_TICKS: u64 = 400;
 pub struct Fluid3dConfig {
     /// Sweeps of the rules per tick (a falling drop moves this many voxels per tick).
     pub sweeps_per_tick: u32,
+    /// Above this many liquid voxels in the simulated chunks (of the previous tick) a tick runs
+    /// one sweep instead of `sweeps_per_tick`: the cost per tick stays within the budget when a
+    /// whole lake is in motion (M4 napkin bound: 1 M voxels in about 3 ms per sweep).
+    pub full_sweeps_below_voxels: u64,
     /// Verify after every chunk that the fill of the chunk and its halo did not change.
     pub check_conservation: bool,
 }
@@ -61,6 +65,7 @@ impl Default for Fluid3dConfig {
     fn default() -> Self {
         Self {
             sweeps_per_tick: 2,
+            full_sweeps_below_voxels: 400_000,
             check_conservation: false,
         }
     }
@@ -170,6 +175,10 @@ pub struct Fluid3d {
     interface: Interface,
     shared: Arc<Mutex<Shared>>,
     conservation_violations: u64,
+    /// Chunk columns whose faces still have to be computed (scan cap).
+    pending_columns: BTreeSet<(i32, i32)>,
+    /// Liquid voxels in the simulated chunks of the last tick.
+    last_liquid_voxels: u64,
     disabled: bool,
     flushed: bool,
 }
@@ -229,6 +238,8 @@ impl Fluid3d {
                 interface: Interface::default(),
                 shared: shared.clone(),
                 conservation_violations: 0,
+                pending_columns: BTreeSet::new(),
+                last_liquid_voxels: 0,
                 disabled: false,
                 flushed: false,
             },
@@ -251,6 +262,7 @@ impl Fluid3d {
     /// Writes voxels and records the edits for the ground cache.
     fn write(
         grounds: &mut GroundCache,
+        interface: &mut Interface,
         world: &mut VoxelWorld,
         edits: &[(IVec3, Voxel)],
         bricks: Vec<(cw_core::coords::BrickPos, Brick)>,
@@ -272,6 +284,7 @@ impl Fluid3d {
         }
         for (cp, stamp) in before {
             grounds.guard(world, cp, stamp);
+            interface.guard(world, cp, stamp);
         }
     }
 
@@ -343,20 +356,21 @@ impl Subsystem for Fluid3d {
         let t_if = Instant::now();
         let scans_at_start = self.grounds.scans;
         if let (Some(w), Some(port)) = (window, self.port.clone()) {
-            let cols: BTreeSet<(i32, i32)> = active
-                .iter()
-                .map(|c| (c.0.x, c.0.z))
-                .filter(|&cc| interface::column_in_window(&w, cc))
-                .collect();
+            // Columns whose scan was deferred by the cap come first (their chunks may sleep).
+            let mut cols: BTreeSet<(i32, i32)> = std::mem::take(&mut self.pending_columns);
+            cols.extend(
+                active
+                    .iter()
+                    .map(|c| (c.0.x, c.0.z))
+                    .filter(|&cc| interface::column_in_window(&w, cc)),
+            );
             for cc in cols {
                 if self.grounds.scans - scans_at_start >= MAX_GROUND_SCANS_PER_TICK {
-                    break;
+                    self.pending_columns.insert(cc);
+                    continue;
                 }
-                match interface::faces_of_column(ctx.world, &props, &mut self.grounds, &w, cc, tick)
-                {
-                    Some(f) => self.interface.set_faces(cc, f),
-                    None => self.interface.forget(cc),
-                }
+                self.interface
+                    .refresh_column(ctx.world, &props, &mut self.grounds, &w, cc, tick);
             }
             for cc in self.interface.columns() {
                 if !interface::column_in_window(&w, cc) {
@@ -365,8 +379,14 @@ impl Subsystem for Fluid3d {
             }
             let mut edits = Vec::new();
             self.interface
-                .exchange(ctx.world, &props, &port, TICK_DT_S, &mut edits);
-            Self::write(&mut self.grounds, ctx.world, &edits, Vec::new());
+                .exchange(ctx.world, &props, &port, tick, TICK_DT_S, &mut edits);
+            Self::write(
+                &mut self.grounds,
+                &mut self.interface,
+                ctx.world,
+                &edits,
+                Vec::new(),
+            );
         }
         stats.interface_ms = t_if.elapsed().as_secs_f64() * 1e3;
 
@@ -412,7 +432,11 @@ impl Subsystem for Fluid3d {
             }
             todo.push(cp);
         }
-        let sweeps = self.cfg.sweeps_per_tick.max(1);
+        let sweeps = if self.last_liquid_voxels > self.cfg.full_sweeps_below_voxels {
+            1
+        } else {
+            self.cfg.sweeps_per_tick.max(1)
+        };
         let check = self.cfg.check_conservation;
         let params = Params {
             sweeps,
@@ -459,7 +483,13 @@ impl Subsystem for Fluid3d {
                     continue;
                 }
                 changed_chunks.insert(r.cp);
-                Self::write(&mut self.grounds, ctx.world, &r.halo, r.bricks);
+                Self::write(
+                    &mut self.grounds,
+                    &mut self.interface,
+                    ctx.world,
+                    &r.halo,
+                    r.bricks,
+                );
             }
             apply_s += t_apply.elapsed().as_secs_f64();
         }
@@ -474,7 +504,9 @@ impl Subsystem for Fluid3d {
             }
         }
         self.grounds.evict(tick, GROUND_MAX_AGE_TICKS);
+        self.interface.evict(tick, GROUND_MAX_AGE_TICKS);
 
+        self.last_liquid_voxels = stats.liquid_voxels;
         stats.interface = self.interface.stats();
         stats.pool_w = self.interface.pool_total_w();
         stats.in_flight_hu = self.interface.in_flight_hu();

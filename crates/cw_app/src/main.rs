@@ -6,6 +6,7 @@ mod camera;
 mod dyn_demo;
 mod editing;
 mod png;
+mod sim_fluid3d;
 mod sim_granular;
 mod sim_host;
 mod sim_hydro;
@@ -46,6 +47,9 @@ claudeworld [options]
                              hydro: storm_at=F starts a storm F frames after start (storm_mm_h=80,
                              storm_s=600), rain_mm_h=R constant rain, hydro_map=M minimap mode,
                              hydro_off=1, hydro_cells=N window size, sim_speed=X simulation speed
+                             voxel water: fluid_off=1, cave_at=F digs a tunnel F frames after the world is
+                             ready (cave_x,cave_y,cave_z mouth floor in metres, cave_dir 0..3 = +x -x +z -z,
+                             cave_len_m, cave_wait frames a screenshot waits after the dig)
   --stream key=value         streaming override (radius, near_radius, surface_below, near_below, above,
                              box, hysteresis, in_flight, workers, insert_budget_ms); repeatable
   --screenshot-after-frames N  frames to render before --screenshot saves (default 30; with

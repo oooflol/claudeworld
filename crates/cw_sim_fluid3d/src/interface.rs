@@ -17,21 +17,34 @@
 //! one tick later with what it really took and the pool is turned into fill steps. Every W is
 //! in a voxel, a pool, an add in flight, or the grid: nothing is rounded away.
 
-use crate::ground::{GroundCache, GroundMap};
+use crate::ground::{GroundCache, GroundMap, chunk_stamp};
 use crate::props::{FULL, LIQUID, Props, WALL, fill_of, liquid};
 use cw_core::consts::CHUNK_SIZE;
-use cw_core::coords::VoxelPos;
+use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, UVec3};
 use cw_sim_hydro::units::{
     CELL_VOXELS, CELLS_PER_CHUNK, GRAVITY_M_S2, VOXEL_SIZE_M64, VOXEL_UM, W_PER_FILL, W_PER_HU,
 };
 use cw_sim_hydro::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 use cw_voxel::{ChunkSlot, VoxelWorld};
-use std::collections::BTreeMap;
+use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Discharge coefficient of a sharp-edged opening (Munson et al., Fundamentals of Fluid
 /// Mechanics: 0.6 to 0.64).
 pub const DISCHARGE_COEFFICIENT: f64 = 0.6;
+/// Fill steps (1/255 voxel, 0.4 mm) by which a face voxel may differ from the grid level before
+/// water moves: the river surface ripples, and without a dead band every face would move a
+/// step or two every tick and keep the chunks awake and re-uploaded forever.
+const DEADBAND_STEPS: u32 = 16;
+/// Weight of the newest sample in the smoothed water level of a cell (time constant 4 ticks =
+/// 0.2 s): ripples of the river do not move the water in a cave, a flood does.
+const LEVEL_SMOOTHING: f64 = 0.25;
+/// Ticks between two looks at a cell that has no water on either side (a dormant cell). Natural
+/// terrain has thousands of undercuts (cliff notches) next to dry ground; only cells that are
+/// wet, or whose notch holds water, are followed every tick.
+const POLL_INTERVAL_TICKS: u64 = 20;
 /// Faces kept per chunk column (a bound for pathological terrain).
 const MAX_FACES_PER_COLUMN: usize = 4096;
 
@@ -83,29 +96,16 @@ pub(crate) fn column_in_window(w: &WindowInfo, cc: (i32, i32)) -> bool {
         && z0 + CELLS_PER_CHUNK <= w.origin_cell.1 + w.cells
 }
 
-/// Finds the faces of the chunk column `cc`: cave voxels (below the ground of their column) next
-/// to a column whose ground is lower. `None` when the column or a neighbour cannot be resolved.
-pub(crate) fn faces_of_column(
+/// Finds the faces of a chunk column: cave voxels (below the ground of their column) next to a
+/// column whose ground is lower. `own` is the ground of the column, `nb` those of the columns at
+/// -x, +x, -z, +z (`None`: outside the window).
+fn compute_faces(
     world: &VoxelWorld,
     props: &Props,
-    grounds: &mut GroundCache,
-    window: &WindowInfo,
     cc: (i32, i32),
-    tick: u64,
-) -> Option<Vec<Face>> {
-    let own = grounds.get(world, props, cc, tick)?;
-    let nb_cc = [
-        (cc.0 - 1, cc.1),
-        (cc.0 + 1, cc.1),
-        (cc.0, cc.1 - 1),
-        (cc.0, cc.1 + 1),
-    ];
-    let mut nb: [Option<std::sync::Arc<GroundMap>>; 4] = [None, None, None, None];
-    for (k, &n) in nb_cc.iter().enumerate() {
-        if column_in_window(window, n) {
-            nb[k] = grounds.get(world, props, n, tick);
-        }
-    }
+    own: &GroundMap,
+    nb: &[Option<Arc<GroundMap>>; 4],
+) -> Vec<Face> {
     let mut faces = Vec::new();
     let (x0, z0) = (cc.0 * CHUNK_SIZE, cc.1 * CHUNK_SIZE);
     let s = CHUNK_SIZE as usize;
@@ -144,12 +144,12 @@ pub(crate) fn faces_of_column(
                 );
                 push_open_voxels(world, props, x, z, g2, g1, cell, &mut faces);
                 if faces.len() >= MAX_FACES_PER_COLUMN {
-                    return Some(faces);
+                    return faces;
                 }
             }
         }
     }
-    Some(faces)
+    faces
 }
 
 /// Pushes a face for every open voxel `(x, y, z)` with `y0 <= y < y1`.
@@ -199,6 +199,25 @@ fn push_open_voxels(
     }
 }
 
+/// Water surface in um over a cell whose 16 columns have the ground heights `ground_um` when the
+/// cell holds `depth_hu` um of depth (16 `depth_hu` of column depth): the water fills the
+/// columns from the lowest up, so a cell that straddles a cliff edge has the level of its
+/// wet part, not that of the mean ground.
+pub(crate) fn water_level_um(ground_um: &[i64; 16], depth_hu: i64) -> i64 {
+    let mut g = *ground_um;
+    g.sort_unstable();
+    let total = depth_hu * 16;
+    let mut acc = 0i64;
+    for k in 0..16 {
+        acc += g[k];
+        let level = (total + acc).div_euclid(k as i64 + 1);
+        if k == 15 || level <= g[k + 1] {
+            return level;
+        }
+    }
+    g[15]
+}
+
 /// Fill steps a face may move in one tick for a head difference of `dh_um` micrometres.
 fn rate_steps(dh_um: i64, tick_dt_s: f64) -> u32 {
     if dh_um <= 0 {
@@ -218,6 +237,26 @@ pub struct Interface {
     faces: BTreeMap<(i32, i32), Vec<Face>>,
     accounts: BTreeMap<(i32, i32), Account>,
     stats: InterfaceStats,
+    /// What the faces of a column were computed from.
+    cache: FxHashMap<(i32, i32), FaceEntry>,
+    /// Face voxels per grid cell (rebuilt when the faces change).
+    by_cell: BTreeMap<(i32, i32), Vec<IVec3>>,
+    by_cell_dirty: bool,
+    /// Ground height in um of the 16 columns of every cell that has faces.
+    cell_grounds: BTreeMap<(i32, i32), [i64; 16]>,
+    /// Smoothed water level in um of the cells that were wet in their last look.
+    smoothed_level: BTreeMap<(i32, i32), i64>,
+    /// Cells that are wet, hold water in their face voxels or have an account: reported every
+    /// tick. The others are polled every [`POLL_INTERVAL_TICKS`] ticks.
+    active_cells: BTreeSet<(i32, i32)>,
+}
+
+/// The inputs of a column's faces, to tell whether they are still valid.
+struct FaceEntry {
+    own: Arc<GroundMap>,
+    nb: [Option<Arc<GroundMap>>; 4],
+    stamps: Vec<(ChunkPos, u64)>,
+    last_used: u64,
 }
 
 /// A planned inflow of a face.
@@ -230,6 +269,7 @@ struct Inflow {
 impl Interface {
     /// Replaces (or removes, when empty) the faces of a chunk column.
     pub(crate) fn set_faces(&mut self, cc: (i32, i32), faces: Vec<Face>) {
+        self.by_cell_dirty = true;
         if faces.is_empty() {
             self.faces.remove(&cc);
         } else {
@@ -239,7 +279,121 @@ impl Interface {
 
     /// Forgets the faces of a chunk column.
     pub(crate) fn forget(&mut self, cc: (i32, i32)) {
+        self.by_cell_dirty = true;
         self.faces.remove(&cc);
+        self.cache.remove(&cc);
+    }
+
+    /// Brings the faces of chunk column `cc` up to date: they are computed again only when the
+    /// ground maps they were computed from, or a chunk in the height range they span, changed.
+    pub(crate) fn refresh_column(
+        &mut self,
+        world: &VoxelWorld,
+        props: &Props,
+        grounds: &mut GroundCache,
+        window: &WindowInfo,
+        cc: (i32, i32),
+        tick: u64,
+    ) {
+        let Some(own) = grounds.get(world, props, cc, tick) else {
+            self.forget(cc);
+            return;
+        };
+        let nb_cc = [
+            (cc.0 - 1, cc.1),
+            (cc.0 + 1, cc.1),
+            (cc.0, cc.1 - 1),
+            (cc.0, cc.1 + 1),
+        ];
+        let mut nb: [Option<Arc<GroundMap>>; 4] = [None, None, None, None];
+        for (k, &n) in nb_cc.iter().enumerate() {
+            if column_in_window(window, n) {
+                nb[k] = grounds.get(world, props, n, tick);
+            }
+        }
+        if let Some(e) = self.cache.get_mut(&cc) {
+            e.last_used = tick;
+            let same_maps = Arc::ptr_eq(&e.own, &own)
+                && e.nb.iter().zip(&nb).all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                });
+            if same_maps && e.stamps.iter().all(|&(cp, s)| chunk_stamp(world, cp) == s) {
+                return;
+            }
+        }
+        let faces = compute_faces(world, props, cc, &own, &nb);
+        // The faces depend on the voxels between the lowest neighbouring ground and the highest
+        // own ground.
+        let lowest = own
+            .y
+            .iter()
+            .chain(nb.iter().flatten().flat_map(|m| m.y.iter()))
+            .copied()
+            .min()
+            .unwrap_or(0);
+        let highest = own.y.iter().copied().max().unwrap_or(0);
+        let stamps: Vec<(ChunkPos, u64)> = (lowest.div_euclid(CHUNK_SIZE)
+            ..=highest.div_euclid(CHUNK_SIZE))
+            .map(|cy| {
+                let cp = ChunkPos::new(cc.0, cy, cc.1);
+                (cp, chunk_stamp(world, cp))
+            })
+            .collect();
+        // The 16 ground heights of every cell with a face (a cell lies inside one chunk column).
+        let own_cc = cc;
+        for cell in faces.iter().map(|f| f.cell).collect::<BTreeSet<_>>() {
+            let cell_cc = (
+                cell.0.div_euclid(CELLS_PER_CHUNK),
+                cell.1.div_euclid(CELLS_PER_CHUNK),
+            );
+            let map = if cell_cc == own_cc {
+                Some(&own)
+            } else {
+                nb_cc
+                    .iter()
+                    .position(|&n| n == cell_cc)
+                    .and_then(|k| nb[k].as_ref())
+            };
+            let Some(map) = map else { continue };
+            let mut g = [0i64; 16];
+            for j in 0..CELL_VOXELS {
+                for i in 0..CELL_VOXELS {
+                    let lx = (cell.0 * CELL_VOXELS + i).rem_euclid(CHUNK_SIZE) as usize;
+                    let lz = (cell.1 * CELL_VOXELS + j).rem_euclid(CHUNK_SIZE) as usize;
+                    g[(j * CELL_VOXELS + i) as usize] =
+                        i64::from(map.y[lz * CHUNK_SIZE as usize + lx]) * i64::from(VOXEL_UM);
+                }
+            }
+            self.cell_grounds.insert(cell, g);
+        }
+        self.cache.insert(
+            cc,
+            FaceEntry {
+                own,
+                nb,
+                stamps,
+                last_used: tick,
+            },
+        );
+        self.set_faces(cc, faces);
+    }
+
+    /// Records that this crate changed liquid voxels of `cp` (see `GroundCache::guard`).
+    pub(crate) fn guard(&mut self, world: &VoxelWorld, cp: ChunkPos, before: u64) {
+        if let Some(e) = self.cache.get_mut(&(cp.0.x, cp.0.z)) {
+            let now = chunk_stamp(world, cp);
+            for s in e.stamps.iter_mut().filter(|s| s.0 == cp && s.1 == before) {
+                s.1 = now;
+            }
+        }
+    }
+
+    /// Drops cache entries unused for `max_age` ticks.
+    pub(crate) fn evict(&mut self, tick: u64, max_age: u64) {
+        self.cache
+            .retain(|_, e| tick.saturating_sub(e.last_used) <= max_age);
     }
 
     /// Chunk columns that have faces.
@@ -305,10 +459,20 @@ impl Interface {
         world: &VoxelWorld,
         props: &Props,
         port: &CouplingPort,
+        tick: u64,
         tick_dt_s: f64,
         edits: &mut Vec<(IVec3, cw_voxel::Voxel)>,
     ) {
         self.handle_results(port.take_results());
+        if self.by_cell_dirty {
+            self.by_cell.clear();
+            for faces in self.faces.values() {
+                for f in faces {
+                    self.by_cell.entry(f.cell).or_default().push(f.pos);
+                }
+            }
+            self.by_cell_dirty = false;
+        }
         let (_, states) = port.states();
         let lookup = |cell: (i32, i32)| -> Option<CellState> {
             states
@@ -327,10 +491,34 @@ impl Interface {
                 .unwrap_or_else(|| world.get(VoxelPos(p)))
         };
         let mut inflows: Vec<Inflow> = Vec::new();
-        for faces in self.faces.values() {
-            for face in faces {
-                let Some(state) = lookup(face.cell) else {
-                    continue;
+        let mut wet_cells: BTreeSet<(i32, i32)> = BTreeSet::new();
+        for state in states.iter() {
+            let Some(positions) = self.by_cell.get(&state.cell) else {
+                continue;
+            };
+            if state.depth_hu > 0 {
+                wet_cells.insert(state.cell);
+            }
+            // The level of the cell's water over its 16 columns, smoothed over a few ticks.
+            let raw_level_um = match self.cell_grounds.get(&state.cell) {
+                Some(g) => water_level_um(g, state.depth_hu),
+                None => i64::from(state.ground_um) + state.depth_hu,
+            };
+            let cell_level_um = if state.depth_hu > 0 {
+                let e = self
+                    .smoothed_level
+                    .entry(state.cell)
+                    .or_insert(raw_level_um);
+                *e += ((raw_level_um - *e) as f64 * LEVEL_SMOOTHING).round() as i64;
+                *e
+            } else {
+                self.smoothed_level.remove(&state.cell);
+                raw_level_um
+            };
+            for &pos in positions {
+                let face = Face {
+                    pos,
+                    cell: state.cell,
                 };
                 if streamed && !world.is_loaded(VoxelPos(face.pos).chunk()) {
                     continue;
@@ -341,24 +529,27 @@ impl Interface {
                     continue;
                 }
                 let f = if class == LIQUID { fill_of(v) } else { 0 };
+                if f > 0 {
+                    wet_cells.insert(state.cell);
+                }
                 let y0 = i64::from(face.pos.y) * i64::from(VOXEL_UM);
                 let level_v = y0 + i64::from(f) * i64::from(VOXEL_UM) / i64::from(FULL);
                 let (t, level_g) = if state.depth_hu > 0 {
-                    let level_g = i64::from(state.ground_um) + state.depth_hu;
+                    let level_g = cell_level_um;
                     let t = ((level_g - y0) * i64::from(FULL) / i64::from(VOXEL_UM))
                         .clamp(0, i64::from(FULL)) as u32;
                     (t, level_g)
                 } else {
                     (0, y0)
                 };
-                if t > f {
+                if t > f + DEADBAND_STEPS {
                     let steps = rate_steps(level_g - level_v, tick_dt_s).min(t - f);
                     inflows.push(Inflow {
                         pos: face.pos,
                         cell: face.cell,
                         steps,
                     });
-                } else if t < f {
+                } else if f > t + DEADBAND_STEPS {
                     let steps = rate_steps(level_v - level_g, tick_dt_s).min(f - t);
                     let new_fill = f - steps;
                     let nv = if new_fill == 0 {
@@ -428,13 +619,19 @@ impl Interface {
         self.accounts
             .retain(|_, a| a.pool_w > 0 || a.take_outstanding_hu > 0 || a.add_in_flight_hu > 0);
         port.submit(requests);
-        let mut watch: Vec<(i32, i32)> = self
-            .faces
-            .values()
-            .flat_map(|f| f.iter().map(|f| f.cell))
-            .collect();
-        watch.sort_unstable();
-        watch.dedup();
+        // Cells to report next tick: the active ones every tick, the dormant ones in turn.
+        wet_cells.extend(self.accounts.keys().copied());
+        self.active_cells = wet_cells;
+        let mut watch: Vec<(i32, i32)> = Vec::new();
+        for &cell in self.by_cell.keys() {
+            let h = (cell.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ (cell.1 as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+            if self.active_cells.contains(&cell)
+                || (tick + (h >> 40)).is_multiple_of(POLL_INTERVAL_TICKS)
+            {
+                watch.push(cell);
+            }
+        }
         port.set_watch(watch);
     }
 
@@ -468,5 +665,39 @@ impl Interface {
             lost_w += a.pool_w;
         }
         (requests, lost_w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn water_fills_the_low_columns_first() {
+        // Flat ground: the level is the ground plus the depth.
+        let flat = [5_000_000i64; 16];
+        assert_eq!(water_level_um(&flat, 1234), 5_001_234);
+        // Half of the cell is a cliff top 3 m higher: 1 mm of cell depth is 2 mm over the low
+        // half, the level is that of the low part, not of the mean ground.
+        let mut g = [0i64; 16];
+        for v in g.iter_mut().skip(8) {
+            *v = 3_000_000;
+        }
+        assert_eq!(water_level_um(&g, 1000), 2000);
+        // Enough water to cover the high half as well.
+        let deep = water_level_um(&g, 3_000_000);
+        assert!(deep > 3_000_000, "{deep}");
+        // The volume is exact when everything is submerged: sum (L - g) = 16 depth.
+        let total: i64 = g.iter().map(|&x| (deep - x).max(0)).sum();
+        assert!((total - 16 * 3_000_000).abs() < 16);
+    }
+
+    #[test]
+    fn a_face_moves_at_least_one_step_and_more_for_a_higher_head() {
+        let a = rate_steps(1_000, 0.05);
+        let b = rate_steps(100_000, 0.05);
+        assert!(a >= 1);
+        assert!(b > a);
+        assert_eq!(rate_steps(0, 0.05), 0);
     }
 }
