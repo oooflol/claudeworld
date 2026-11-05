@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 const SHADER: &str = include_str!("../../../assets/shaders/hydro.wgsl");
 
+/// Most cells one [`HydroGpu::read_cells`] call returns.
+pub const MAX_READ_CELLS: usize = 4096;
 /// Threads per workgroup side of the 2D kernels.
 const GROUP_DIM: u32 = 16;
 /// Lanes per workgroup in the partial-sum buffers.
@@ -311,6 +313,8 @@ pub struct HydroGpu {
     timer: Option<Timer>,
     readback: wgpu::Buffer,
     gather_staging: wgpu::Buffer,
+    /// Staging for [`HydroGpu::read_cells`].
+    cell_staging: wgpu::Buffer,
     minimap_staging: wgpu::Buffer,
     minimap_state: Arc<AtomicU8>,
     minimap_dim: u32,
@@ -599,6 +603,7 @@ impl HydroGpu {
         let readback_words = 2 * workgroups as usize * LANES + 4 * n as usize + 24;
         let readback = staging(&device, "hydro readback", (readback_words * 4) as u64);
         let gather_staging = staging(&device, "hydro gather staging", n2 * 8);
+        let cell_staging = staging(&device, "hydro cell staging", MAX_READ_CELLS as u64 * 8);
         let minimap_staging = staging(
             &device,
             "hydro minimap staging",
@@ -624,6 +629,7 @@ impl HydroGpu {
             timer,
             readback,
             gather_staging,
+            cell_staging,
             minimap_staging,
             minimap_state: Arc::new(AtomicU8::new(MM_IDLE)),
             minimap_dim,
@@ -781,6 +787,51 @@ impl HydroGpu {
                 .collect()
         };
         self.gather_staging.unmap();
+        Ok(out)
+    }
+
+    /// Reads `(ground um, water depth HU)` of the cells in grid `slots` (at most
+    /// [`MAX_READ_CELLS`]; more are ignored). Blocks until the copy is done; call it while no
+    /// tick is in flight so the values are the state after the last finished tick.
+    pub fn read_cells(&mut self, slots: &[u32]) -> Result<Vec<(i32, i32)>, HydroError> {
+        let slots = &slots[..slots.len().min(MAX_READ_CELLS)];
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hydro read cells"),
+            });
+        for (k, &slot) in slots.iter().enumerate() {
+            enc.copy_buffer_to_buffer(
+                &self.buf.gd,
+                u64::from(slot) * 8,
+                &self.cell_staging,
+                k as u64 * 8,
+                8,
+            );
+        }
+        self.last_submission = Some(self.queue.submit([enc.finish()]));
+        let bytes = (slots.len() * 8) as u64;
+        let slice = self.cell_staging.slice(0..bytes);
+        let state = Arc::new(AtomicU8::new(MM_MAPPING));
+        let s2 = state.clone();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            s2.store(
+                if r.is_ok() { MM_READY } else { MM_IDLE },
+                Ordering::Release,
+            );
+        });
+        self.wait_for(&state)?;
+        let out = {
+            let data = slice.get_mapped_range();
+            let words: &[u32] = bytemuck::cast_slice(&data);
+            (0..slots.len())
+                .map(|k| (words[2 * k] as i32, words[2 * k + 1] as i32))
+                .collect()
+        };
+        self.cell_staging.unmap();
         Ok(out)
     }
 

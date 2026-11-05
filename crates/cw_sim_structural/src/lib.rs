@@ -25,6 +25,7 @@
 //! registry.
 
 mod connectivity;
+mod displace;
 mod load;
 mod terrain;
 mod view;
@@ -516,16 +517,40 @@ impl Structural {
             self.stats.revoxelise_blocked += 1;
             return;
         };
-        let mut previous: Vec<Voxel> = Vec::with_capacity(plan.cells.len());
-        for (i, (c, v)) in plan.cells.iter().enumerate() {
+        // Liquid in the cells the debris takes is pushed aside, not deleted.
+        let placed: Vec<VoxelPos> = plan.cells.iter().map(|(c, _)| *c).collect();
+        let Some(water) = displace::plan_displacement(ctx.world, props, &placed) else {
+            self.stats.revoxelise_blocked += 1;
+            return;
+        };
+        let displaced_fill: u64 = placed
+            .iter()
+            .map(|c| ctx.world.get(*c))
+            .filter(|v| props.is_liquid(*v))
+            .map(|v| {
+                if v.aux() == 0 {
+                    255
+                } else {
+                    u64::from(v.aux())
+                }
+            })
+            .sum();
+        let mut previous: Vec<Voxel> = Vec::with_capacity(water.len() + plan.cells.len());
+        let writes: Vec<(VoxelPos, Voxel)> = water
+            .iter()
+            .copied()
+            .chain(plan.cells.iter().copied())
+            .collect();
+        for (i, (c, v)) in writes.iter().enumerate() {
             previous.push(ctx.world.get(*c));
             if !ctx.world.set(*c, *v) {
-                for ((q, _), old) in plan.cells[..i].iter().zip(&previous) {
+                for ((q, _), old) in writes[..i].iter().zip(&previous) {
                     ctx.world.set(*q, *old);
                 }
                 return;
             }
         }
+        self.stats.displaced_fill_total += displaced_fill;
         for (_, v) in &plan.cells {
             *self.ledger.entry(v.material().0).or_insert(0) -= 1;
         }

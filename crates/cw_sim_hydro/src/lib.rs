@@ -7,6 +7,7 @@
 
 pub mod columns;
 pub mod config;
+pub mod coupling;
 pub mod gpu;
 mod hydro;
 pub mod inflow;
@@ -15,6 +16,7 @@ pub mod units;
 pub mod weather;
 
 pub use config::{ConfigError, HydroConfig, WeatherConfig};
+pub use coupling::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 pub use gpu::{
     CellUpdate, GridBuffers, GridSnapshot, GridTotals, HydroError, HydroGpu, PendingTick,
     SourceCounters, TickInput, TickOutput, snapshot_grid,

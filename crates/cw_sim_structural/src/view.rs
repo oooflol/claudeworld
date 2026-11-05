@@ -81,6 +81,8 @@ pub struct StructuralStats {
     pub capped: u64,
     /// Re-voxelisation attempts that found no room (retried every tick).
     pub revoxelise_blocked: u64,
+    /// Fill steps (1/255 of a voxel) of liquid pushed aside by re-voxelised debris.
+    pub displaced_fill_total: u64,
     /// Voxels removed from moving bodies by digging.
     pub dug_voxels_total: u64,
     /// Digs that cut a body into several.
