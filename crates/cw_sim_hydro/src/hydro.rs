@@ -5,6 +5,7 @@ use crate::columns::{
     CELLS_PER_COLUMN, ColumnProfile, MaterialTables, pour_cell, remove_runs, scan_column,
 };
 use crate::config::HydroConfig;
+use crate::coupling::{CellState, CouplingPort, ExchangeResult, WindowInfo};
 use crate::gpu::{
     CellUpdate, GridBuffers, GridSnapshot, HydroError, HydroGpu, PendingTick, TickInput,
     TickOutput, snapshot_grid,
@@ -315,6 +316,10 @@ pub struct Ledger {
     pub entered_soil_hu: u64,
     /// Water added to existing cells (newly exposed voxel water, inflow).
     pub added_hu: u64,
+    /// Water added to cells on request of the voxel water simulation ([`CouplingPort`]).
+    pub exchange_in_hu: u64,
+    /// Water taken from cells on request of the voxel water simulation.
+    pub exchange_out_hu: u64,
     /// Surface water that left through `INIT` records (cells leaving the window).
     pub exited_surface_hu: u64,
     /// Soil water that left through `INIT` records.
@@ -346,6 +351,8 @@ struct TickRecord {
     entered_surface_hu: u64,
     entered_soil_hu: u64,
     added_hu: u64,
+    exchange_in_hu: u64,
+    exchange_out_hu: u64,
     inflow_hu: u64,
     gathered: usize,
     exits: Vec<ExitCell>,
@@ -498,6 +505,8 @@ pub struct Hydro {
     /// Generation of the store as last published to the handle.
     published_store_generation: u64,
     in_flight: Option<InFlight>,
+    /// Mailbox to the voxel water simulation, if any.
+    coupling: Option<CouplingPort>,
     /// Fastest wave signal of the cells that moved in the last tick (mm/s).
     last_wave_mm_s: u32,
     last_max_speed_mm_s: u32,
@@ -557,6 +566,7 @@ impl Hydro {
             soil_store: BTreeMap::new(),
             published_store_generation: u64::MAX,
             in_flight: None,
+            coupling: None,
             last_wave_mm_s: 0,
             last_max_speed_mm_s: 0,
             last_output: TickOutput::default(),
@@ -569,6 +579,12 @@ impl Hydro {
             prof: Prof::default(),
         };
         Ok((hydro, HydroHandle { shared }))
+    }
+
+    /// Connects the voxel water simulation (`cw_sim_fluid3d`): the hydro reports the watched
+    /// cells and applies the exchange requests at the start of every tick.
+    pub fn set_coupling(&mut self, port: CouplingPort) {
+        self.coupling = Some(port);
     }
 
     /// Sets where the rivers are (call before the first tick).
@@ -797,9 +813,15 @@ impl Hydro {
             + record.entered_surface_hu
             + record.entered_soil_hu
             + record.added_hu
+            + record.exchange_in_hu
             + c.rain_hu)
             .checked_sub(
-                exited_surface + exited_soil + c.evaporated_hu + c.drained_hu + c.boundary_out_hu,
+                exited_surface
+                    + exited_soil
+                    + c.evaporated_hu
+                    + c.drained_hu
+                    + c.boundary_out_hu
+                    + record.exchange_out_hu,
             );
         if expected != Some(total) {
             self.violation(format!(
@@ -832,6 +854,8 @@ impl Hydro {
         l.entered_surface_hu += record.entered_surface_hu;
         l.entered_soil_hu += record.entered_soil_hu;
         l.added_hu += record.added_hu;
+        l.exchange_in_hu += record.exchange_in_hu;
+        l.exchange_out_hu += record.exchange_out_hu;
         l.exited_surface_hu += exited_surface;
         l.exited_soil_hu += exited_soil;
         l.total_hu = total;
@@ -1654,6 +1678,7 @@ impl Subsystem for Hydro {
             }
         }
 
+        self.exchange_with_voxels(t, &mut updates, &exits, &mut record);
         self.prof.mark(4);
         // Upload (gather first, scatter second) and remember who left.
         let list: Vec<CellUpdate> = updates.values().copied().collect();
@@ -1777,6 +1802,133 @@ impl Subsystem for Hydro {
 }
 
 impl Hydro {
+    /// Whether the window cell is over a chunk column that is ready.
+    fn cell_ready(&self, cell: (i32, i32)) -> bool {
+        self.columns
+            .get(&(
+                cell.0.div_euclid(CELLS_PER_CHUNK),
+                cell.1.div_euclid(CELLS_PER_CHUNK),
+            ))
+            .is_some_and(|c| c.ready)
+    }
+
+    /// Applies the exchange requests of the voxel water simulation and publishes the states of
+    /// the watched cells. Runs after the tick's cell records are built and before they are
+    /// uploaded; the GPU is idle (the previous tick was collected), so one small readback gives
+    /// the exact depths. Requests for cells outside the window, over unready columns or being
+    /// rewritten by this tick's records are rejected (applied 0).
+    fn exchange_with_voxels(
+        &mut self,
+        tick: u64,
+        updates: &mut BTreeMap<u32, CellUpdate>,
+        exits: &BTreeMap<u32, (i32, i32)>,
+        record: &mut TickRecord,
+    ) {
+        let Some(port) = self.coupling.clone() else {
+            return;
+        };
+        let (watch, requests) = port.drain_for_tick();
+        let window = self.origin.map(|(ox, oz)| WindowInfo {
+            origin_cell: (ox, oz),
+            cells: self.n,
+        });
+        let mut results: Vec<ExchangeResult> = Vec::with_capacity(requests.len());
+        let eligible = |h: &Self, cell: (i32, i32)| -> Option<u32> {
+            let w = window?;
+            if !w.contains(cell) || !h.cell_ready(cell) {
+                return None;
+            }
+            let slot = h.slot(cell.0, cell.1);
+            if exits.contains_key(&slot) {
+                return None;
+            }
+            match updates.get(&slot) {
+                Some(u)
+                    if u.mode & CellUpdate::INIT != 0
+                        || u.flags & CellUpdate::FLAG_BLOCKED != 0 =>
+                {
+                    None
+                }
+                _ => Some(slot),
+            }
+        };
+        // Cells to read: the watched ones and those with requests, in a fixed order.
+        let mut cells: Vec<(i32, i32)> = watch;
+        cells.extend(requests.iter().map(|r| r.cell));
+        cells.sort_unstable();
+        cells.dedup();
+        let cells: Vec<((i32, i32), u32)> = cells
+            .into_iter()
+            .filter_map(|c| eligible(self, c).map(|s| (c, s)))
+            .take(crate::gpu::MAX_READ_CELLS)
+            .collect();
+        let slots: Vec<u32> = cells.iter().map(|&(_, s)| s).collect();
+        let read = match self.gpu.read_cells(&slots) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("hydro cell readback failed: {e}");
+                for r in requests {
+                    results.push(ExchangeResult {
+                        cell: r.cell,
+                        requested_hu: r.delta_hu,
+                        applied_hu: 0,
+                    });
+                }
+                port.publish(tick, window, Vec::new(), results);
+                return;
+            }
+        };
+        // Depth the cell will have once this tick's records are applied.
+        let mut depth: BTreeMap<(i32, i32), (u32, i64)> = BTreeMap::new();
+        for (&(cell, slot), &(_, d)) in cells.iter().zip(&read) {
+            let pending = updates.get(&slot).map_or(0, |u| i64::from(u.add_depth_hu));
+            depth.insert(cell, (slot, i64::from(d) + pending));
+        }
+        for r in requests {
+            let applied = match depth.get_mut(&r.cell) {
+                None => 0,
+                Some((slot, d)) => {
+                    let applied = if r.delta_hu >= 0 {
+                        r.delta_hu
+                    } else {
+                        -(-r.delta_hu).min((*d).max(0))
+                    };
+                    if applied != 0 {
+                        *d += applied;
+                        let u = updates.entry(*slot).or_insert_with(|| CellUpdate {
+                            slot: *slot,
+                            ..CellUpdate::default()
+                        });
+                        u.add_depth_hu += applied as i32;
+                        if applied > 0 {
+                            record.exchange_in_hu += applied as u64;
+                        } else {
+                            record.exchange_out_hu += (-applied) as u64;
+                        }
+                    }
+                    applied
+                }
+            };
+            results.push(ExchangeResult {
+                cell: r.cell,
+                requested_hu: r.delta_hu,
+                applied_hu: applied,
+            });
+        }
+        let states: Vec<CellState> = cells
+            .iter()
+            .filter_map(|&(cell, slot)| {
+                let (_, d) = *depth.get(&cell)?;
+                Some(CellState {
+                    cell,
+                    ground_um: self.ground_um[slot as usize],
+                    depth_hu: d,
+                })
+            })
+            .collect();
+        port.publish(tick, window, states, results);
+    }
+
     /// Whether the chunk column of `slot` is ready (not blocked). Slots are unique per cell of
     /// the window, so the owning cell is found from the origin.
     fn slot_ready(&self, slot: u32) -> bool {

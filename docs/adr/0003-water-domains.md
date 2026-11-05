@@ -65,6 +65,14 @@ Per cell: soil store capacity `n x Z` (porosity times the granular depth above r
 
 `total = surface + soil + store` changes only by rain, boundary inflow, evaporation, groundwater drainage, boundary outflow, soil baseline at entry and the voxel exchange of promotion / demotion; all terms are exact integers and the identity is checked every tick in tests.
 
+### Voxel water and the coupling (task D)
+
+`cw_sim_fluid3d` simulates liquid voxels (fill 1..=255 in `aux`) with a cellular automaton (fall, then share with the horizontal neighbours that hold at least two fill steps less; a lighter liquid below a denser one swaps places). Moves transfer fill between two cells, so fill is conserved exactly; checkerboard phases run in parallel and are applied in chunk order (thread-count independent); settled chunks sleep. No hydrostatic pressure (communicating vessels stay at different levels), no viscosity.
+
+Domains are decided per voxel column by its **ground** (first solid or granular voxel from the top, the same definition the hydro scan uses). Inside the window the part above the ground belongs to the grid and is a wall for the automaton; cave voxels below it belong to the automaton. Outside the window loaded water stays as generated. Voxel water that becomes sky-exposed (a roof dug away) is promoted by the hydro's own rescan.
+
+At a **face** (a cave voxel next to a sky column) the voxel is moved towards the surface of the neighbouring grid cell with an orifice discharge (`Cd 0.6`, Torricelli) inside a dead band of 8 fill steps (the river surface ripples). `cw_sim_hydro::CouplingPort` carries the exchange: the voxel side watches cells and posts `Exchange` requests (add / take HU); the hydro applies them at the start of its next tick from the exact depth of the cell (the GPU is idle after the previous tick was collected, one small readback), takes at most what the cell holds, and reports what it did. Each interface cell has an account in W; every W is in a voxel, an account, a request in flight, or the grid, so conservation is exact across the interface. The voxel side runs before the hydro in the tick order.
+
 ## Alternatives rejected
 
 - **Heightfield only (no voxel water)**: caves and tanks would need a second system anyway, and nothing could be poured or trapped.

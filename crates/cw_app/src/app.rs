@@ -5,6 +5,7 @@ use crate::bench::{self, BENCH_FRAMES, BenchStats, FramePhases, WARMUP_FRAMES};
 use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
+use crate::sim_fluid3d::{self, FluidTool};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
 use crate::sim_host::SimHost;
 use crate::sim_hydro::{self, HydroTool};
@@ -161,6 +162,8 @@ struct Game {
     collapse_demo: Option<CollapseDemo>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
+    /// The voxel water and its scripted cave.
+    fluid: Option<FluidTool>,
     /// Scratch for the structural subsystem's boxes.
     body_boxes: Vec<cw_sim_structural::BodyBox>,
 }
@@ -359,6 +362,11 @@ pub fn run(opts: Options) -> Result<()> {
     if let Some(g) = app.game.as_mut()
         && let Some(hydro) = g.hydro.as_ref()
     {
+        // The voxel water hands its interface water back first (it runs before the hydro).
+        if let Some(fluid) = g.fluid.as_ref() {
+            fluid.flush();
+            g.sim.run_ticks(1, &mut g.world, &g.registry);
+        }
         hydro.handle.flush_and_stop();
         g.sim.run_ticks(1, &mut g.world, &g.registry);
         if let Err(e) = hydro.save_store() {
@@ -418,6 +426,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == COLLAPSE_DIG_KEY
             || key == sim_granular::DEMO_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
+            || sim_fluid3d::KEYS.contains(&key.as_str())
         {
             continue;
         }
@@ -537,7 +546,10 @@ impl Game {
         );
         let brush = Brush::new(&registry);
         let mut sim = SimHost::new(setup.config.seed);
-        let hydro = match sim_hydro::create(
+        // The voxel water runs before the hydro (see `cw_sim_fluid3d`) and talks to it through a
+        // coupling port.
+        let port = cw_sim_hydro::CouplingPort::new();
+        let hydro_created = sim_hydro::create(
             gpu.device.clone(),
             gpu.queue.clone(),
             setup.config.seed,
@@ -546,8 +558,21 @@ impl Game {
             &opts.overrides,
             (camera.position_m.x, camera.position_m.z),
             stream_cfg_radius_m,
-        )? {
+        )?;
+        let fluid_created = sim_fluid3d::create(
+            hydro_created.as_ref().map(|_| port.clone()),
+            &opts.overrides,
+        );
+        let fluid = match fluid_created {
             Some((subsystem, tool)) => {
+                sim.add_subsystem(Box::new(subsystem));
+                Some(tool)
+            }
+            None => None,
+        };
+        let hydro = match hydro_created {
+            Some((mut subsystem, tool)) => {
+                subsystem.set_coupling(port.clone());
                 sim.add_subsystem(Box::new(subsystem));
                 Some(tool)
             }
@@ -579,6 +604,7 @@ impl Game {
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             hydro,
+            fluid,
             body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
@@ -666,6 +692,7 @@ impl Game {
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             hydro: None,
+            fluid: None,
             body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
@@ -1102,6 +1129,18 @@ impl App {
                 ready,
             );
         }
+        if let Some(fluid) = game.fluid.as_mut() {
+            let ready = game
+                .session
+                .as_ref()
+                .is_none_or(|s| s.idle_frames >= SETTLE_FRAMES);
+            fluid.frame(
+                &mut game.world,
+                &mut game.sim,
+                ready,
+                game.hydro.as_ref().map(|h| &h.handle),
+            );
+        }
         sim_structural::append_boxes(
             game.sim.structural(),
             game.sim.alpha(),
@@ -1256,6 +1295,9 @@ impl App {
                     game.sim.ui(ui);
                     if let Some(hydro) = game.hydro.as_mut() {
                         hydro.ui(ui);
+                    }
+                    if let Some(fluid) = game.fluid.as_ref() {
+                        fluid.ui(ui);
                     }
                     game.granular.ui(
                         ui,
@@ -1515,6 +1557,7 @@ impl App {
             .collapse_demo
             .as_ref()
             .is_none_or(CollapseDemo::shot_ready);
+        let demo_ready = demo_ready && game.fluid.as_ref().is_none_or(FluidTool::shot_ready);
         let screenshot_ready = demo_ready
             && match (self.bench.as_ref(), game.session.as_ref()) {
                 // World benchmark: a frame of the flight (counted from the start of the flight).

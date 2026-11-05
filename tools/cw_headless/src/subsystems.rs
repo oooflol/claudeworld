@@ -3,7 +3,7 @@
 use cw_sim::Subsystem;
 
 /// Names accepted by [`build`], for the usage text.
-pub const NAMES: &[&str] = &["granular", "structural", "hydro"];
+pub const NAMES: &[&str] = &["granular", "structural", "hydro", "fluid3d"];
 
 /// Creates the subsystem called `name` with its default tick-rate divisor, `None` if unknown.
 ///
@@ -15,6 +15,14 @@ pub fn build(name: &str) -> Option<(Box<dyn Subsystem>, u32)> {
     }
     if name == "structural" {
         return Some((Box::new(cw_sim_structural::Structural::new().0), 1));
+    }
+    if name == "fluid3d" {
+        // Without a hydro grid every liquid voxel is simulated. With `hydro`, list `fluid3d`
+        // first: `main` connects the two.
+        return Some((
+            Box::new(cw_sim_fluid3d::Fluid3d::new(cw_sim_fluid3d::Fluid3dConfig::default()).0),
+            1,
+        ));
     }
     None
 }

@@ -21,6 +21,7 @@ pub(crate) enum Class {
 /// Material properties flattened into tables indexed by material id.
 pub(crate) struct Props {
     class: Vec<Class>,
+    liquid: Vec<bool>,
     tensile_pa: Vec<f32>,
     compressive_pa: Vec<f32>,
     density_kg_m3: Vec<f32>,
@@ -35,6 +36,7 @@ impl Props {
             .unwrap_or(1);
         let mut p = Props {
             class: vec![Class::Empty; n],
+            liquid: vec![false; n],
             tensile_pa: vec![0.0; n],
             compressive_pa: vec![0.0; n],
             density_kg_m3: vec![0.0; n],
@@ -46,6 +48,7 @@ impl Props {
                 Phase::Granular => Class::Granular,
                 Phase::Liquid | Phase::Gas => Class::Empty,
             };
+            p.liquid[i] = m.phase == Phase::Liquid;
             p.tensile_pa[i] = m.strength.map_or(0.0, |s| s.tensile_pa);
             p.compressive_pa[i] = m.strength.map_or(0.0, |s| s.compressive_pa);
             p.density_kg_m3[i] = m.density_kg_m3;
@@ -59,6 +62,15 @@ impl Props {
             .get(v.material().index())
             .copied()
             .unwrap_or(Class::Empty)
+    }
+
+    /// Whether the voxel's material is a liquid.
+    #[inline]
+    pub(crate) fn is_liquid(&self, v: Voxel) -> bool {
+        self.liquid
+            .get(v.material().index())
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Tensile strength of the voxel's material in pascals (0 for non-solids).
