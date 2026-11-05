@@ -6,6 +6,7 @@ mod camera;
 mod dyn_demo;
 mod editing;
 mod png;
+mod sim_erosion;
 mod sim_granular;
 mod sim_host;
 mod sim_hydro;

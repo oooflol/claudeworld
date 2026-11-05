@@ -246,6 +246,8 @@ pub fn create(
     let default_cells = ((2.0 * (loaded_radius_m - MARGIN_M) / 0.4) as u32 / 8 * 8)
         .clamp(64, HydroConfig::default().window_cells);
     cfg.window_cells = override_value(overrides, CELLS_KEY).map_or(default_cells, |c| c as u32);
+    cfg.erosion =
+        override_value(overrides, crate::sim_erosion::EROSION_KEY).is_none_or(|v| v > 0.5);
     let (mut hydro, handle) =
         Hydro::new(device, queue, cfg, seed).context("cannot create the hydro")?;
     hydro.set_inflow_source(Arc::new(PlanInflow::new(plan)));

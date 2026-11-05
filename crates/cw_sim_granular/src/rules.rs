@@ -31,6 +31,9 @@ pub const SLIP_MAX_DEPTH_CELLS: i32 = 10;
 pub const SLOPE_STENCIL_CELLS: i32 = 2;
 /// Vertical search range (voxels) when looking for the surface in a neighbouring column.
 const SURFACE_SEARCH_CELLS: i32 = 8;
+/// Smallest fraction of the layer under the water table for which the slip test runs (soil at
+/// field capacity, within the rounding of the saturation, is not tested).
+pub const MIN_WATER_FRACTION: f64 = 0.02;
 /// Slope (tangent) below which no shallow slip is evaluated (about 3 degrees).
 pub const SLIP_MIN_TAN_BETA: f64 = 0.05;
 /// Length in metres of the slab that slips, the run over which it accelerates to its initial
@@ -260,7 +263,7 @@ pub fn find_slip(
     saturation: f32,
 ) -> Option<Wedge> {
     let m = saturated_depth_fraction(saturation);
-    if m <= 0.0 {
+    if m < MIN_WATER_FRACTION {
         return None;
     }
     let k = SLOPE_STENCIL_CELLS;

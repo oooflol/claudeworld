@@ -60,7 +60,8 @@ struct Params {
 @group(0) @binding(11) var<storage, read_write> outv: array<vec4<i32>>;
 @group(0) @binding(13) var<storage, read_write> tile_state: array<atomic<u32>>;
 @group(0) @binding(16) var<storage, read_write> sedv: array<vec4<u32>>;
-// Sediment that left through the border: per channel, the low and high 16 bits of the sum.
+// Sediment that crossed the border: per channel, the low and high 16 bits of the sum of what
+// left (words 0..16) and of what was fed in at the margin of the window (words 16..32).
 @group(0) @binding(17) var<storage, read_write> border: array<atomic<u32>>;
 // Whole voxels of bed change per cell, one nibble per channel (tile-major: tile * 256 + cell in
 // the tile).
@@ -88,6 +89,11 @@ const ERODE_MIN_DEPTH_UM: i32 = 10000;
 const C_MAX: f32 = 0.1;
 // Meyer-Peter and Mueller (1948) coefficient and exponent of q_s = 8 (theta - theta_c)^1.5 ...
 const MPM_COEFF: f32 = 8.0;
+// Cells at the border of the window in which the bed is left alone and the water entering
+// carries the equilibrium load of the cell: a river that enters with clear water would otherwise
+// scour a pit at the border (clear-water scour), which is an artefact of the window, not of the
+// river. The load fed in is counted (`border` words 16..32).
+const MARGIN_CELLS: i32 = 2;
 
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
@@ -251,7 +257,8 @@ fn sed_advect(
 // Deposition: a channel with settling velocity w_s loses the fraction w_s dt / h of its
 // suspended sediment to the bed per tick (all of it below SETTLE_DEPTH_UM).
 // Erosion: the surface material of the cell (the channel in bits 8..11 of the cell flags,
-// plus one) is picked up at the rate of the equilibrium transport,
+// plus one) is picked up at the rate of the equilibrium transport (not in the margin cells of
+// the window border, which are fed the equilibrium load where water flows in),
 //   theta = tau / ((rho_s - rho) g d),  tau = rho g n^2 |q|^2 / h^(7/3),
 //   q_s*  = 8 (theta - theta_c)^1.5 sqrt((s - 1) g d^3)   (Meyer-Peter and Mueller 1948),
 //   C*    = min(q_s* / |q|, C_MAX),
@@ -316,6 +323,10 @@ fn sed_erode(
             qz = 0.5 * qz;
             let qmag = sqrt(qx * qx + qz * qz);
             let chs = (sp.w >> 8u) & 15u;
+            let margin = lx < MARGIN_CELLS || lz < MARGIN_CELLS
+                || lx >= n - MARGIN_CELLS || lz >= n - MARGIN_CELLS;
+            let inward = (lx < MARGIN_CELLS && qx > 0.0) || (lx >= n - MARGIN_CELLS && qx < 0.0)
+                || (lz < MARGIN_CELLS && qz > 0.0) || (lz >= n - MARGIN_CELLS && qz < 0.0);
             for (var c = 0u; c < 8u; c = c + 1u) {
                 if (c >= P.sed_ch) { break; }
                 let t0 = tab[c * 2u];
@@ -329,8 +340,19 @@ fn sed_erode(
                     s = s_b[c - 4u];
                     pend = p_b[c - 4u];
                 }
+                var cstar = 0.0;
+                if (chs == c + 1u && t1.z > 0.0 && h_um >= ERODE_MIN_DEPTH_UM && qmag > 0.0) {
+                    let theta = P.manning_n * P.manning_n * qmag * qmag
+                        / (t0.y * t0.x * pow(h, 7.0 / 3.0));
+                    if (theta > t0.w) {
+                        let qs = MPM_COEFF * pow(theta - t0.w, 1.5) * t1.y;
+                        cstar = min(qs / qmag, C_MAX);
+                    }
+                }
+                // Cells that are fed the equilibrium load neither erode nor deposit it.
+                let feeding = cstar > 0.0 && margin && inward;
                 var dep = 0u;
-                if (s > 0u && t1.z > 0.0) {
+                if (s > 0u && t1.z > 0.0 && (!feeding || settle_all)) {
                     if (settle_all) {
                         dep = s;
                     } else {
@@ -339,17 +361,22 @@ fn sed_erode(
                     }
                 }
                 var ero = 0u;
-                if (chs == c + 1u && t1.z > 0.0 && h_um >= ERODE_MIN_DEPTH_UM && qmag > 0.0) {
-                    let theta = P.manning_n * P.manning_n * qmag * qmag
-                        / (t0.y * t0.x * pow(h, 7.0 / 3.0));
-                    if (theta > t0.w) {
-                        let qs = MPM_COEFF * pow(theta - t0.w, 1.5) * t1.y;
-                        let cstar = min(qs / qmag, C_MAX);
-                        let expected = t0.z * P.tick_dt * 1.0e6 * cstar / t1.x;
-                        ero = dither(expected, hash3(i, P.tick, P.seed ^ (0x20u + c)));
+                if (cstar > 0.0 && !margin) {
+                    let expected = t0.z * P.tick_dt * 1.0e6 * cstar / t1.x;
+                    ero = dither(expected, hash3(i, P.tick, P.seed ^ (0x20u + c)));
+                }
+                var fed = 0u;
+                if (feeding) {
+                    // Bulk volume per area of the suspended load at the equilibrium
+                    // concentration of solids.
+                    let eq = u32(cstar * f32(h_um) / t1.x);
+                    if (eq > s) {
+                        fed = eq - s;
+                        atomicAdd(&border[16u + c * 2u], fed & 0xFFFFu);
+                        atomicAdd(&border[16u + c * 2u + 1u], fed >> 16u);
                     }
                 }
-                s = s - dep + ero;
+                s = s - dep + ero + fed;
                 pend = pend + i32(dep) - i32(ero);
                 dground = dground + i32(dep) - i32(ero);
                 if (c < 4u) { s_a[c] = s; p_a[c] = pend; } else { s_b[c - 4u] = s; p_b[c - 4u] = pend; }

@@ -25,3 +25,25 @@ Surface hydrology (PLAN section 5, subsystem 3; ADR 0003): GPU shallow water on 
 **Depends on:** `cw_core`, `cw_data`, `cw_sim`, `cw_voxel`, `wgpu`, `bytemuck`, `rayon`, `rustc-hash`, `serde`, `thiserror`, `tracing` (dev: `cw_gpu`, `cw_worldgen`).
 
 **Tests**: `tests/shallow_water.rs` (Ritter, lake at rest, ledger with rain / infiltration / border, determinism, ignored benchmark `bench_window_cost`), `tests/world.rs` (round trip, cave water untouched, trench drains a pond, scrolling returns all water, 10 000 tick ledger, determinism).
+
+## M4 task C: erosion
+
+Sediment transport on the grid, voxel bed edits and the soil moisture mirror (ADR 0003, "Sediment").
+
+**Public API added**
+- `HydroConfig::erosion` (default on): allocates the sediment state (about 100 bytes per cell, windows up to 1024 cells) at the first tick.
+- `sediment` (`SedimentParams`, `Channel`): one channel per granular material (at most 8, validated), derived from the data: grain density from bulk density and porosity, settling velocity (Soulsby 1997), critical Shields parameter (Soulsby and Whitehouse 1997). Materials lighter than water (snow) are inactive.
+- `HydroHandle::sediment() -> SedimentLedger` (per channel: voxels removed / added, voxels owed, sediment that left or was fed in at the border, taken away by cells that left the window, debts given up, grid totals after `request_sediment_totals()`), `sediment_gpu_timing()`, `moisture_source() -> Arc<dyn cw_sim::SoilMoisture>`, `moisture_grid()`.
+- `HydroGpu::enable_sediment`, `snapshot_sediment`, `request_moisture`, `read_sediment_exits`; `CellUpdate::FLUX` (set face discharges, for tests); `TickOutput::{sediment, moisture, sediment_ms}`.
+- `columns::apply_bed_debt`, `CellScan::surface`, `ColumnProfile::{ground_y, top_material}`.
+
+**Model** (`assets/shaders/hydro_sediment.wgsl`)
+- State per cell and channel in BU (1 um of bulk bed over one cell = 1.6e-7 m3 = the unit of water depth and ground height, a voxel is 6250 BU): suspended sediment `S` (u32, two ping-pong halves) and the pending bed change `P` (i32). The ground height of the grid is the voxel mean plus the voxels still owed plus `sum P`: the bed moves smoothly, voxels follow.
+- Advection: a cell that sends `a` of its `D` HU of water through a face sends the fraction `a / D` of every channel (sequential minimum, computed once per sender in workgroup memory), between the pipe pass and the apply pass of every substep. Tiles sleep when they hold no moving water and no sediment.
+- Exchange once per tick: shear `tau = rho g n^2 |q|^2 / h^(7/3)`, Shields parameter with the surface material of the cell, Meyer-Peter and Mueller equilibrium transport, `C* = min(q_s / |q|, 0.1)`; the surface material is eroded at `w_s C*` (adaptation length `u h / w_s`) and every channel deposits the fraction `w_s dt / h` of its suspended load (all of it under 1 mm of water). Rounded to whole BU with the hash dither. Nothing erodes under 1 cm of water. Cohesion is not part of the threshold; rock does not erode (documented limit).
+- The two outer cells of the window border neither erode nor deposit where water flows in; they feed the equilibrium load of the river (counted as `border_in`), otherwise a clear-water inflow would scour a pit at the border.
+- Bed edits: cells that reach whole voxels of `P` emit a commit word (nibble per channel) read back with the tick; the CPU keeps the voxels owed per cell and channel and settles them every `BED_ROUND_TICKS` = 20 ticks in a budgeted queue of chunk columns (6 per tick of the interval plus a tenth of the backlog). A removal takes the highest of the 16 columns whose ground voxel is of the material (lowest index of equal ones), a deposit lands on the lowest column as a remolded voxel. Debts that cannot be settled after 40 rounds are given up and counted.
+- Exact conservation per channel: `S + P + 6250 (owed + added - removed) + left - fed + exited + given up = 0`, checked in `tests/erosion.rs` against the voxel counts of the world.
+- Moisture mirror: every 10 ticks the saturation of all cells is read back (fixed latency, like everything) and published as `MoistureGrid`; granular matter reads it through `cw_sim::SoilMoisture`. Cells whose saturation changed by 0.1 while wetter than field capacity wake the chunk at their ground.
+
+**Limits**: the sediment state is not saved (a clean exit settles the voxel debts, suspended sediment of a closing window is counted as left); no bedrock erosion, no bank erosion except through bed lowering and the granular failure; clay and silt erode slowly through their settling velocity, not through cohesion.

@@ -675,6 +675,7 @@ dependencies = [
  "cw_sim_structural",
  "cw_voxel",
  "cw_worldgen",
+ "png",
  "rayon",
  "tracing",
  "tracing-subscriber",

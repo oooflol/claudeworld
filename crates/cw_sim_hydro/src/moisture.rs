@@ -77,6 +77,10 @@ impl SoilMoisture for MoistureField {
             .unwrap_or_else(PoisonError::into_inner)
             .saturation_at_voxel(voxel_x, voxel_z)
     }
+
+    fn frozen(&self) -> Option<Arc<dyn SoilMoisture>> {
+        Some(self.grid())
+    }
 }
 
 #[cfg(test)]

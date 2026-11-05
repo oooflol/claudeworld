@@ -5,6 +5,7 @@ use crate::bench::{self, BENCH_FRAMES, BenchStats, FramePhases, WARMUP_FRAMES};
 use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
+use crate::sim_erosion::{self, Trench};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
 use crate::sim_host::SimHost;
 use crate::sim_hydro::{self, HydroTool};
@@ -159,6 +160,8 @@ struct Game {
     dyn_boxes: Vec<DynamicBox>,
     /// `--set collapse_demo=N`: the scripted cliff collapse.
     collapse_demo: Option<CollapseDemo>,
+    /// `--set trench_at=N`: the scripted trench of the diversion demo.
+    trench: Option<Trench>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// Scratch for the structural subsystem's boxes.
@@ -418,6 +421,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == COLLAPSE_DIG_KEY
             || key == sim_granular::DEMO_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
+            || sim_erosion::KEYS.contains(&key.as_str())
         {
             continue;
         }
@@ -549,6 +553,9 @@ impl Game {
         )? {
             Some((subsystem, tool)) => {
                 sim.add_subsystem(Box::new(subsystem));
+                // Granular matter reads the soil moisture of the hydro window (wet slopes).
+                sim.granular()
+                    .set_soil_moisture(tool.handle.moisture_source());
                 Some(tool)
             }
             None => None,
@@ -578,6 +585,7 @@ impl Game {
             sim,
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
+            trench: Trench::from_overrides(&opts.overrides),
             hydro,
             body_boxes: Vec::new(),
             dyn_demo: None,
@@ -665,6 +673,7 @@ impl Game {
             sim,
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
+            trench: Trench::from_overrides(&opts.overrides),
             hydro: None,
             body_boxes: Vec::new(),
             dyn_demo: None,
@@ -1088,6 +1097,13 @@ impl App {
         }
         game.granular
             .append_boxes(game.sim.since_tick_s() as f32, &mut game.dyn_boxes);
+        if let Some(trench) = game.trench.as_mut() {
+            let ready = game
+                .session
+                .as_ref()
+                .is_none_or(|s| s.idle_frames >= SETTLE_FRAMES);
+            trench.update(&mut game.world, &mut game.sim, ready);
+        }
         if let Some(demo) = game.collapse_demo.as_mut() {
             let ready = game
                 .session
@@ -1256,6 +1272,7 @@ impl App {
                     game.sim.ui(ui);
                     if let Some(hydro) = game.hydro.as_mut() {
                         hydro.ui(ui);
+                        sim_erosion::ui(&hydro.handle, ui);
                     }
                     game.granular.ui(
                         ui,

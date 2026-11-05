@@ -21,6 +21,9 @@ const SEDIMENT_SHADER: &str = include_str!("../../../assets/shaders/hydro_sedime
 const TIMESTAMP_QUERIES: u32 = 14;
 /// Bytes of the resolved timestamps (queries are 8 bytes each, padded to 128).
 const TIMESTAMP_BYTES: u64 = 128;
+/// Bytes of the sediment border counters: low and high 16 bits of what left and of what was fed
+/// in, per channel.
+const BORDER_BYTES: u64 = (MAX_CHANNELS * 16) as u64;
 
 /// Threads per workgroup side of the 2D kernels.
 const GROUP_DIM: u32 = 16;
@@ -227,6 +230,9 @@ impl BedCommit {
 pub struct SedimentTick {
     /// Suspended sediment that left through the window border, per channel, in BU.
     pub border_out_bu: [u64; MAX_CHANNELS],
+    /// Suspended sediment fed in at the margin of the window where water flows in (the
+    /// equilibrium load of the river), per channel, in BU.
+    pub border_in_bu: [u64; MAX_CHANNELS],
     /// Cells that reached whole voxels of bed change, in tile order (deterministic).
     pub commits: Vec<BedCommit>,
 }
@@ -980,7 +986,7 @@ impl HydroGpu {
         self.queue.write_buffer(&self.buf.edge_acc, 0, &zeros);
         if let Some(sed) = &self.sed {
             self.queue
-                .write_buffer(&sed.border, 0, &[0u8; MAX_CHANNELS * 8]);
+                .write_buffer(&sed.border, 0, &[0u8; BORDER_BYTES as usize]);
             let flip = GpuParams {
                 sed_cur: 1 - sed.cur,
                 ..params
@@ -1125,19 +1131,19 @@ impl HydroGpu {
         if let Some(sed) = &mut self.sed {
             // Border outflow, per tile counts of commit words, commit words.
             let tiles2 = u64::from(g) * u64::from(g);
-            enc.copy_buffer_to_buffer(&sed.border, 0, &sed.staging, 0, (MAX_CHANNELS * 8) as u64);
+            enc.copy_buffer_to_buffer(&sed.border, 0, &sed.staging, 0, BORDER_BYTES);
             enc.copy_buffer_to_buffer(
                 &self.buf.tile_state,
                 tiles2 * 4,
                 &sed.staging,
-                (MAX_CHANNELS * 8) as u64,
+                BORDER_BYTES,
                 tiles2 * 4,
             );
             enc.copy_buffer_to_buffer(
                 &sed.commit,
                 0,
                 &sed.staging,
-                (MAX_CHANNELS * 8) as u64 + tiles2 * 4,
+                BORDER_BYTES + tiles2 * 4,
                 tiles2 * 256 * 4,
             );
             if std::mem::take(&mut sed.want_moisture) {
@@ -1303,11 +1309,16 @@ impl HydroGpu {
                 let data = sed.staging.slice(..).get_mapped_range();
                 let words: &[u32] = bytemuck::cast_slice(&data);
                 let mut border_out_bu = [0u64; MAX_CHANNELS];
-                for (c, b) in border_out_bu.iter_mut().enumerate() {
-                    *b = u64::from(words[2 * c]) + (u64::from(words[2 * c + 1]) << 16);
+                let mut border_in_bu = [0u64; MAX_CHANNELS];
+                for c in 0..MAX_CHANNELS {
+                    let lane = |k: usize| u64::from(words[k]);
+                    border_out_bu[c] = lane(2 * c) + (lane(2 * c + 1) << 16);
+                    border_in_bu[c] =
+                        lane(2 * MAX_CHANNELS + 2 * c) + (lane(2 * MAX_CHANNELS + 2 * c + 1) << 16);
                 }
-                let counts = &words[2 * MAX_CHANNELS..2 * MAX_CHANNELS + tiles2];
-                let commit = &words[2 * MAX_CHANNELS + tiles2..];
+                let base = 4 * MAX_CHANNELS;
+                let counts = &words[base..base + tiles2];
+                let commit = &words[base + tiles2..];
                 let mut commits = Vec::new();
                 for (t, &count) in counts.iter().enumerate() {
                     if count == 0 {
@@ -1329,6 +1340,7 @@ impl HydroGpu {
                 }
                 out.sediment = Some(SedimentTick {
                     border_out_bu,
+                    border_in_bu,
                     commits,
                 });
             }
@@ -1373,7 +1385,7 @@ impl HydroGpu {
         );
         self.queue
             .write_buffer(&tab, 0, bytemuck::cast_slice(&params.gpu_table()));
-        let border = storage(device, "hydro sediment border", (MAX_CHANNELS * 8) as u64);
+        let border = storage(device, "hydro sediment border", BORDER_BYTES);
         let commit = storage(device, "hydro bed commits", workgroups * 256 * 4);
         let exit = storage(device, "hydro sediment exits", (MAX_CHANNELS * 16) as u64);
         let exit_staging = staging(
@@ -1384,7 +1396,7 @@ impl HydroGpu {
         let stage = staging(
             device,
             "hydro sediment staging",
-            (MAX_CHANNELS as u64 * 8) + workgroups * 4 + workgroups * 256 * 4,
+            BORDER_BYTES + workgroups * 4 + workgroups * 256 * 4,
         );
         let sat8 = storage(device, "hydro moisture", n2);
         let sat_staging = staging(device, "hydro moisture staging", n2);
@@ -1421,6 +1433,7 @@ impl HydroGpu {
                     (4, &b.soilp),
                     (13, &b.tile_state),
                     (16, &sed),
+                    (17, &border),
                     (18, &commit),
                     (19, &tab),
                 ],

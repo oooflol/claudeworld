@@ -38,6 +38,11 @@ struct Bare {
     tick: u32,
     /// Sediment of the sand channel that left through the border so far, in BU.
     border_out: u64,
+    /// Sediment fed in at the margin so far, in BU.
+    border_in: u64,
+    /// Voxels of the sand channel that cells have committed so far (the CPU would owe them to
+    /// the world), as BU.
+    committed_bu: i64,
     _keep: cw_gpu::HeadlessGpu,
 }
 
@@ -70,6 +75,8 @@ impl Bare {
             sand,
             tick: 0,
             border_out: 0,
+            border_in: 0,
+            committed_bu: 0,
             _keep: gpu,
         })
     }
@@ -93,6 +100,12 @@ impl Bare {
         let out = self.gpu.finish(pending).expect("tick results");
         if let Some(sed) = &out.sediment {
             self.border_out += sed.border_out_bu[self.sand];
+            self.border_in += sed.border_in_bu[self.sand];
+            self.committed_bu += sed
+                .commits
+                .iter()
+                .map(|c| i64::from(c.voxels(self.sand)) * 6250)
+                .sum::<i64>();
         }
         out
     }
@@ -186,7 +199,8 @@ fn suspended_sediment_settles_when_the_bed_stops_eroding() {
     let peak = susp[flow.sand];
     assert!(peak > 0 && pend[flow.sand] < 0);
     assert_eq!(
-        peak as i64 + pend[flow.sand] + flow.border_out as i64,
+        peak as i64 + pend[flow.sand] + flow.committed_bu + flow.border_out as i64
+            - flow.border_in as i64,
         0,
         "suspended plus pending plus what left is conserved by erosion"
     );
@@ -214,7 +228,8 @@ fn suspended_sediment_settles_when_the_bed_stops_eroding() {
         "most sediment has settled: {left} of {peak}"
     );
     assert_eq!(
-        left as i64 + pend[flow.sand] + flow.border_out as i64,
+        left as i64 + pend[flow.sand] + flow.committed_bu + flow.border_out as i64
+            - flow.border_in as i64,
         0,
         "nothing was created or lost"
     );
@@ -355,6 +370,7 @@ fn every_sediment_material_is_conserved_through_the_voxels() {
                 * (i128::from(l.debt_voxels[c]) + i128::from(l.added_voxels[c])
                     - i128::from(l.removed_voxels[c]))
             + i128::from(l.border_out_bu[c])
+            - i128::from(l.border_in_bu[c])
             + i128::from(l.exited_suspended_bu[c])
             + i128::from(l.exited_pending_bu[c])
             + i128::from(l.abandoned_bu[c])
@@ -547,4 +563,43 @@ fn channel_parameters_come_from_the_data() {
         .channel_of(reg.id_of("snow").expect("snow"))
         .expect("channel")];
     assert!(!snow.active, "snow floats");
+}
+
+/// The soil moisture of the window is published to other subsystems: it is the saturation of
+/// the soil store of every cell (within the few ticks of the fixed latency), inside the window
+/// only.
+#[test]
+fn soil_moisture_is_published_for_the_window() {
+    let Some(mut s) = scene() else {
+        return;
+    };
+    let source = s.hydro.moisture_source();
+    assert_eq!(
+        source.saturation_at_voxel(200, 100),
+        None,
+        "nothing before the window exists"
+    );
+    s.hydro.set_rain_override_mm_h(Some(150.0));
+    s.run(300);
+    let grid = s.hydro.moisture_grid();
+    assert_eq!(grid.cells, 64);
+    let snap = s.hydro.snapshot().expect("snapshot");
+    let mut compared = 0;
+    for slot in 0..64 * 64usize {
+        let cap = snap.soil_params[slot][0];
+        if cap == 0 {
+            continue;
+        }
+        let now = f64::from(snap.soil_w_hu[slot]) / f64::from(cap) * 255.0;
+        let published = f64::from(grid.saturation[slot]);
+        assert!(
+            (now - published).abs() < 6.0,
+            "slot {slot}: soil {now:.1}, published {published}"
+        );
+        compared += 1;
+    }
+    assert!(compared > 2000, "{compared} cells compared");
+    // A cell inside the window answers, one outside does not.
+    assert!(source.saturation_at_voxel(150, 150).is_some());
+    assert!(source.saturation_at_voxel(0, 0).is_none());
 }

@@ -22,6 +22,7 @@ cw_sim_structural.workspace = true
 cw_voxel.workspace = true
 cw_worldgen.workspace = true
 rayon.workspace = true
+png.workspace = true
 wgpu.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

@@ -4,7 +4,8 @@
 
 use crate::props::{Class, FIELD_CAPACITY_SATURATION, Props, REMOLDED_STATE_BIT, Reader};
 use crate::rules::{
-    DIRS, VoxelStrength, Wedge, find_slip, find_wedge, slide_target, unstable_dirs,
+    DIRS, MIN_WATER_FRACTION, VoxelStrength, Wedge, find_slip, find_wedge, slide_target,
+    unstable_dirs,
 };
 use cw_core::consts::{BRICK_SIZE, CHUNK_SIZE, CHUNK_VOLUME};
 use cw_core::coords::{ChunkPos, VoxelPos, chunk_brick_coords};
@@ -250,7 +251,7 @@ fn scan_exposed(
     };
     // Wet slopes: a shallow slip with pore pressure, before the dry-soil rules.
     let saturation = moisture_at(moisture, p);
-    if saturation > FIELD_CAPACITY_SATURATION
+    if saturation > FIELD_CAPACITY_SATURATION + 0.5 * MIN_WATER_FRACTION as f32
         && let Some(w) = find_slip(class_at, strength_at, p, saturation)
     {
         out.wedges.push(w);

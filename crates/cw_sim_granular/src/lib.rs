@@ -620,12 +620,15 @@ impl Subsystem for Granular {
         let t1 = Instant::now();
         let chunks: Vec<ChunkPos> = ctx.active_chunks().to_vec();
         let p_move = (slide_speed_m_s() * ctx.dt_s / f64::from(VOXEL_SIZE_M)).min(1.0) as f32;
+        // The field of this tick: a lock-free copy if the source offers one (the scan reads it
+        // for every exposed voxel from all threads).
         let moisture: Option<Arc<dyn SoilMoisture>> = self
             .shared
             .moisture
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .clone()
+            .map(|m| m.frozen().unwrap_or(m));
         let results: Vec<ChunkProposals> = {
             let shared_ctx: &SimContext<'_> = ctx;
             let field = moisture.as_deref();

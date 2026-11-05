@@ -54,8 +54,15 @@ pub const MOISTURE_INTERVAL_TICKS: u64 = 10;
 /// Change of the saturation (of 255) of a cell above which the voxels at its ground are woken
 /// for the granular simulation (when the soil is wetter than field capacity).
 const SATURATION_WAKE_DELTA: u8 = 26;
-/// Chunk columns whose bed debts are settled per tick, plus a tenth of the backlog (a count,
-/// not wall time, so results do not depend on timing).
+/// Ticks between the rounds in which the voxel debts of the bed are settled. An edit wakes its
+/// chunk and the 26 around it for the granular simulation (5 quiet ticks each); settling the
+/// debts once a second instead of whenever a cell reaches a voxel keeps those chunks asleep
+/// most of the time (a river reach would otherwise hold hundreds of chunks awake all the time).
+/// The GPU ground height is continuous, so water and the renderer see no delay.
+pub const BED_ROUND_TICKS: u64 = 20;
+/// Chunk columns whose bed debts are settled per tick of the round interval (so
+/// `BED_BASE_COLUMNS * BED_ROUND_TICKS` per round), plus a tenth of the backlog (a count, not
+/// wall time, so results do not depend on timing).
 const BED_BASE_COLUMNS: usize = 6;
 /// Attempts after which a debt of voxels that cannot be removed (no column of the cell has the
 /// material on top) is given up; the voxels stay and the bed returns to them.
@@ -379,8 +386,8 @@ pub struct Ledger {
 /// [`HydroGpu::snapshot_sediment`]), `D` the voxels still owed to the world (`debt_voxels`) and
 /// the counters below, every channel obeys the exact identity
 ///
-/// `S + P + 6250 (D + added - removed) + border_out + exited_suspended + exited_pending +
-/// abandoned = 0`
+/// `S + P + 6250 (D + added - removed) + border_out - border_in + exited_suspended +
+/// exited_pending + abandoned = 0`
 ///
 /// (nothing is created or lost; what leaves the window is counted).
 #[derive(Clone, Debug, Default)]
@@ -395,6 +402,9 @@ pub struct SedimentLedger {
     pub debt_voxels: [i64; MAX_CHANNELS],
     /// Suspended sediment that left through the window border, in BU.
     pub border_out_bu: [u64; MAX_CHANNELS],
+    /// Suspended sediment fed in at the border margin where water flows in (the equilibrium
+    /// load of the river), in BU.
+    pub border_in_bu: [u64; MAX_CHANNELS],
     /// Suspended sediment of cells that left the window, in BU.
     pub exited_suspended_bu: [u64; MAX_CHANNELS],
     /// Pending bed change of cells that left the window, in BU (signed).
@@ -1044,6 +1054,9 @@ impl Hydro {
             for (c, &b) in sed.border_out_bu.iter().enumerate() {
                 bed.ledger.border_out_bu[c] += b;
             }
+            for (c, &b) in sed.border_in_bu.iter().enumerate() {
+                bed.ledger.border_in_bu[c] += b;
+            }
             if let Some((ox, oz)) = record.origin {
                 for commit in &sed.commits {
                     let cell = (ox + commit.local.0 as i32, oz + commit.local.1 as i32);
@@ -1132,7 +1145,7 @@ impl Hydro {
         let budget = if all {
             usize::MAX
         } else {
-            BED_BASE_COLUMNS + bed.queue.len() / 10
+            BED_BASE_COLUMNS * BED_ROUND_TICKS as usize + bed.queue.len() / 10
         };
         let params = bed.params.clone();
         let started = Instant::now();
@@ -2053,7 +2066,9 @@ impl Subsystem for Hydro {
             self.rescan(ctx.world, &dirty, &mut updates, &mut record);
             self.prof.mark(3);
             self.process_demotions(ctx.world, false);
-            self.process_bed_edits(ctx.world, false);
+            if t.is_multiple_of(BED_ROUND_TICKS) {
+                self.process_bed_edits(ctx.world, false);
+            }
             self.prof.mark(9);
         }
         let awake: Vec<ChunkPos> = ctx.active_chunks().to_vec();

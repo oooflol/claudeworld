@@ -11,6 +11,13 @@ pub trait SoilMoisture: Send + Sync {
     /// coordinates), `None` where the field has no data (outside the hydro window, over
     /// unloaded chunks). Callers treat `None` as dry.
     fn saturation_at_voxel(&self, voxel_x: i32, voxel_z: i32) -> Option<f32>;
+
+    /// An immutable copy of the field as it is now, cheap to query from many threads (no
+    /// locks): fields that are replaced between ticks return the current version here, and
+    /// readers take it once per tick. The default is no copy (the field itself is queried).
+    fn frozen(&self) -> Option<std::sync::Arc<dyn SoilMoisture>> {
+        None
+    }
 }
 
 /// A field with the same saturation everywhere (tests, scripted scenes).
