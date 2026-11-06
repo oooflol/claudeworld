@@ -51,6 +51,8 @@ const DEMOTE_BASE_COLUMNS: usize = 6;
 const MINIMAP_INTERVAL_TICKS: u64 = 4;
 /// Ticks between reads of the soil moisture of the window (2 per second at 20 Hz).
 pub const MOISTURE_INTERVAL_TICKS: u64 = 10;
+/// Chunks woken per tick for moisture changes (the rest waits in the queue).
+const WAKES_PER_TICK: usize = 8;
 /// Change of the saturation (of 255) of a cell above which the voxels at its ground are woken
 /// for the granular simulation (when the soil is wetter than field capacity).
 const SATURATION_WAKE_DELTA: u8 = 26;
@@ -1929,7 +1931,13 @@ impl Subsystem for Hydro {
             lock(&self.shared).sediment = l;
         }
         if let Some(bed) = self.bed.as_mut() {
-            for c in std::mem::take(&mut bed.wake) {
+            // A storm changes the moisture of thousands of cells at once; the chunks are woken
+            // a few per tick (in chunk order, deterministic) so the granular simulation is not
+            // handed the whole window in one go.
+            for _ in 0..WAKES_PER_TICK {
+                let Some(c) = bed.wake.pop_first() else {
+                    break;
+                };
                 ctx.wake(c);
             }
         }

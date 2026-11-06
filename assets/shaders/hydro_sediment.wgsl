@@ -94,6 +94,11 @@ const MPM_COEFF: f32 = 8.0;
 // scour a pit at the border (clear-water scour), which is an artefact of the window, not of the
 // river. The load fed in is counted (`border` words 16..32).
 const MARGIN_CELLS: i32 = 2;
+// Erosion never digs a cell deeper below its lowest neighbour than the repose slope allows over
+// one cell: tan(33 deg) * 0.4 m = 0.26 m (the angle of repose of wet sand under water is 30 to
+// 35 degrees). Without it a fast flow bores a well one cell wide and the water falls into it at
+// 20 m/s; in nature the walls of such a hole avalanche as fast as it deepens.
+const REPOSE_DROP_UM: i32 = 260000;
 
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
@@ -265,6 +270,8 @@ fn sed_advect(
 // so that it balances the deposition at C = C*: w_s C* dt (solids) per area, divided by
 // (1 - porosity) for bulk bed volume. The adaptation length of this relaxation is u h / w_s.
 // Both are rounded to whole BU with the hash dither (unbiased, exact bookkeeping).
+// Cells are updated on alternate ticks in a checkerboard (with twice the time step), so that
+// the repose limit reads neighbours that are not being written in the same pass.
 
 fn commit_word(p: ptr<function, vec4<i32>>, base: u32) -> u32 {
     var word = 0u;
@@ -301,7 +308,9 @@ fn sed_erode(
         let i = slot_i(lx, lz);
         let sp = soilp[i];
         var commits = 0u;
-        if ((sp.w & FLAG_BLOCKED) == 0u) {
+        let turn = ((lx + lz + i32(P.tick)) & 1) == 0;
+        if ((sp.w & FLAG_BLOCKED) == 0u && turn) {
+            let dt = 2.0 * P.tick_dt;
             let cur = P.sed_cur * n2v();
             let pb = 2u * n2v();
             var s_a = sedv[cur + i * 2u];
@@ -323,6 +332,15 @@ fn sed_erode(
             qz = 0.5 * qz;
             let qmag = sqrt(qx * qx + qz * qz);
             let chs = (sp.w >> 8u) & 15u;
+            // How far the ground may still drop: down to the repose slope from the lowest
+            // neighbour (the neighbours are not written in this pass, see above).
+            var low = 2147483647;
+            if (lx > 0) { low = min(low, gd[slot_i(lx - 1, lz)].x); }
+            if (lz > 0) { low = min(low, gd[slot_i(lx, lz - 1)].x); }
+            if (lx + 1 < n) { low = min(low, gd[slot_i(lx + 1, lz)].x); }
+            if (lz + 1 < n) { low = min(low, gd[slot_i(lx, lz + 1)].x); }
+            var room = 2147483647;
+            if (low != 2147483647) { room = g.x - (low - REPOSE_DROP_UM); }
             let margin = lx < MARGIN_CELLS || lz < MARGIN_CELLS
                 || lx >= n - MARGIN_CELLS || lz >= n - MARGIN_CELLS;
             let inward = (lx < MARGIN_CELLS && qx > 0.0) || (lx >= n - MARGIN_CELLS && qx < 0.0)
@@ -356,14 +374,15 @@ fn sed_erode(
                     if (settle_all) {
                         dep = s;
                     } else {
-                        let frac = min(t0.z * P.tick_dt / h, 1.0);
+                        let frac = min(t0.z * dt / h, 1.0);
                         dep = min(dither(f32(s) * frac, hash3(i, P.tick, P.seed ^ (0x10u + c))), s);
                     }
                 }
                 var ero = 0u;
                 if (cstar > 0.0 && !margin) {
-                    let expected = t0.z * P.tick_dt * 1.0e6 * cstar / t1.x;
+                    let expected = t0.z * dt * 1.0e6 * cstar / t1.x;
                     ero = dither(expected, hash3(i, P.tick, P.seed ^ (0x20u + c)));
+                    ero = min(ero, u32(max(room, 0)));
                 }
                 var fed = 0u;
                 if (feeding) {
@@ -466,7 +485,9 @@ fn sed_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------------------------------------
 // Soil moisture for the CPU mirror: saturation 0..255 per cell, four cells (consecutive slots)
-// per word.
+// per word. Ground under more than 1 cm of surface water is reported at most at field capacity:
+// submerged slopes are hydrostatic (buoyancy acts on driving and resisting forces alike), the
+// seepage-parallel pore pressure of the infinite-slope test does not apply to them.
 
 @compute @workgroup_size(64)
 fn sat_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -481,6 +502,7 @@ fn sat_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
             var v = 0u;
             if (cap > 0u) {
                 v = u32(clamp(f32(soilw[i]) / f32(cap), 0.0, 1.0) * 255.0 + 0.5);
+                if (gd[i].y > 10000) { v = min(v, 127u); }
             }
             packed = packed | (v << (j * 8u));
         }

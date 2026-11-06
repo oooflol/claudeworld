@@ -226,9 +226,16 @@ struct SlideCoin<'a> {
 
 /// Saturation of the soil under the voxel `p` (dry where the field has no data or there is none).
 fn moisture_at(moisture: Option<&dyn SoilMoisture>, p: IVec3) -> f32 {
-    moisture
+    let s = moisture
         .and_then(|m| m.saturation_at_voxel(p.x, p.z))
-        .unwrap_or(0.0)
+        .unwrap_or(0.0);
+    // Soil at field capacity or drier counts as dry: generated terrain is verified stable with
+    // the dry strength (task E), and the world starts at field capacity.
+    if s <= FIELD_CAPACITY_SATURATION + 0.02 {
+        0.0
+    } else {
+        s
+    }
 }
 
 /// Slope and face tests for a supported granular voxel; does nothing unless the cell above is gas.
@@ -251,7 +258,10 @@ fn scan_exposed(
     };
     // Wet slopes: a shallow slip with pore pressure, before the dry-soil rules.
     let saturation = moisture_at(moisture, p);
-    if saturation > FIELD_CAPACITY_SATURATION + 0.5 * MIN_WATER_FRACTION as f32
+    // Only intact cohesive soil slips this way: debris that already moved (remolded) is governed
+    // by the angle of repose, and re-testing it every tick while it stays wet would never end.
+    if g.is_cohesive(v.state())
+        && saturation > FIELD_CAPACITY_SATURATION + 0.5 * MIN_WATER_FRACTION as f32
         && let Some(w) = find_slip(class_at, strength_at, p, saturation)
     {
         out.wedges.push(w);

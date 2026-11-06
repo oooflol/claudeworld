@@ -1472,6 +1472,7 @@ impl HydroGpu {
             &sat_pipe,
             &[
                 (0, &self.params_tick),
+                (1, &b.gd),
                 (3, &b.soilw),
                 (4, &b.soilp),
                 (20, &sat8),

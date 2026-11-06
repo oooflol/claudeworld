@@ -554,8 +554,10 @@ impl Game {
             Some((subsystem, tool)) => {
                 sim.add_subsystem(Box::new(subsystem));
                 // Granular matter reads the soil moisture of the hydro window (wet slopes).
-                sim.granular()
-                    .set_soil_moisture(tool.handle.moisture_source());
+                if std::env::var("CW_NO_MOISTURE").is_err() {
+                    sim.granular()
+                        .set_soil_moisture(tool.handle.moisture_source());
+                }
                 Some(tool)
             }
             None => None,

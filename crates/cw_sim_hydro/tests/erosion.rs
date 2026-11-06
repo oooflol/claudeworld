@@ -592,6 +592,11 @@ fn soil_moisture_is_published_for_the_window() {
         }
         let now = f64::from(snap.soil_w_hu[slot]) / f64::from(cap) * 255.0;
         let published = f64::from(grid.saturation[slot]);
+        if snap.depth_hu[slot] > 1_000 {
+            // Under surface water the mirror reports at most field capacity (the water may
+            // have arrived or left within the latency, so these cells are not compared).
+            continue;
+        }
         assert!(
             (now - published).abs() < 6.0,
             "slot {slot}: soil {now:.1}, published {published}"
@@ -602,4 +607,89 @@ fn soil_moisture_is_published_for_the_window() {
     // A cell inside the window answers, one outside does not.
     assert!(source.saturation_at_voxel(150, 150).is_some());
     assert!(source.saturation_at_voxel(0, 0).is_none());
+}
+
+/// Cost of the sediment kernels at the full window (960 x 960 cells), interleaved pairs of
+/// runs with and without sediment (`cargo test --release -p cw_sim_hydro --test erosion
+/// bench_sediment_cost -- --ignored --nocapture`). The first rows of the window hold 0.3 m of
+/// water over a sand bed flowing at 0.5 m^2/s (a flood over that fraction of the window).
+#[test]
+#[ignore = "benchmark"]
+fn bench_sediment_cost() {
+    const BN: u32 = 960;
+    let Some(gpu) = headless() else {
+        return;
+    };
+    let reg = registry();
+    let params = SedimentParams::new(&reg).expect("params");
+    let sand = params
+        .channel_of(reg.id_of("sand").expect("sand"))
+        .expect("channel");
+    let run = |with_sediment: bool, wet_fraction: f64, substeps: u32| -> (f64, f64) {
+        let mut hg = HydroGpu::new(gpu.device.clone(), gpu.queue.clone(), BN);
+        if with_sediment {
+            hg.enable_sediment(&params).expect("sediment");
+        }
+        let wet_rows = (f64::from(BN) * wet_fraction) as u32;
+        let updates: Vec<CellUpdate> = (0..BN * BN)
+            .map(|slot| {
+                let wet = slot / BN < wet_rows;
+                CellUpdate {
+                    slot,
+                    mode: CellUpdate::INIT | CellUpdate::STATIC | CellUpdate::FLUX,
+                    ground_um: 0,
+                    depth_hu: if wet { 300_000 } else { 0 },
+                    flags: ((sand as u32) + 1) << cw_sim_hydro::sediment::SURFACE_CHANNEL_SHIFT,
+                    pad: [if wet { 0.5f32 } else { 0.0 }.to_bits(), 0],
+                    ..CellUpdate::default()
+                }
+            })
+            .collect();
+        hg.apply_updates(&updates);
+        let (mut total, mut sed_ms, mut n) = (0.0f64, 0.0f64, 0u32);
+        for tick in 0..60u32 {
+            let pending = hg.step(&TickInput {
+                tick,
+                seed: 5,
+                origin: (0, 0),
+                substeps,
+                tick_dt_s: 0.05,
+                rain_um: 0.0,
+                evap_um: 0.0,
+                manning_n: 0.035,
+                min_flow_depth_um: 100,
+                minimap_mode: None,
+                all_tiles_active: tick == 0,
+                wave_depth_cap_m: 3.0,
+            });
+            let out = hg.finish(pending).expect("tick");
+            if tick >= 20 {
+                total += f64::from(out.gpu_ms.unwrap_or(0.0));
+                if let Some([a, e]) = out.sediment_ms {
+                    sed_ms += f64::from(a) * f64::from(substeps) + f64::from(e);
+                }
+                n += 1;
+            }
+        }
+        (total / f64::from(n), sed_ms / f64::from(n))
+    };
+    for (label, frac) in [("10 % wet", 0.1), ("50 % wet", 0.5), ("all wet", 1.0)] {
+        let mut diffs = Vec::new();
+        let mut sed_only = Vec::new();
+        for _ in 0..4 {
+            let a = run(true, frac, 2);
+            let b = run(false, frac, 2);
+            diffs.push(a.0 - b.0);
+            sed_only.push(a.1);
+        }
+        diffs.sort_by(f64::total_cmp);
+        sed_only.sort_by(f64::total_cmp);
+        println!(
+            "{label}: sediment adds {:.2} ms per tick (median of 4 interleaved pair differences; range {:.2} to {:.2}); kernel timestamps {:.2} ms",
+            (diffs[1] + diffs[2]) / 2.0,
+            diffs[0],
+            diffs[3],
+            (sed_only[1] + sed_only[2]) / 2.0
+        );
+    }
 }
