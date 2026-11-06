@@ -7,6 +7,7 @@
 //! first solid (cave ponds) is voxel water and left alone.
 
 use crate::HydroError;
+use crate::sediment::{MAX_CHANNELS, SedimentParams};
 use crate::units::{
     CELL_VOXELS, CELLS_PER_CHUNK, FULL_FILL, VOXEL_UM, W_PER_FILL, W_PER_HU, fill_of_aux,
 };
@@ -120,6 +121,8 @@ struct Column {
     liquid_top: i32,
     /// Exclusive top of the currently open liquid run, -1 if none.
     run_top: i32,
+    /// Material index of the ground voxel if it is granular, 0 otherwise.
+    top: u16,
     soil_voxels: i32,
     /// Porosity-weighted soil depth in um.
     pore_um: f64,
@@ -157,6 +160,9 @@ pub struct CellScan {
     pub ks_um_s: f32,
     /// Mean conductivity below the soil store in um/s.
     pub kb_um_s: f32,
+    /// Material of the ground voxel of the highest of the 16 columns (the lowest index of equal
+    /// ones) if it is granular: the material the water erodes. `None` for rock.
+    pub surface: Option<MaterialId>,
 }
 
 /// Scans the chunk column `(ccx, ccz)`. `soil_cap_voxels` caps the soil store depth.
@@ -344,6 +350,11 @@ pub fn scan_column(
                                 if col.liquid_top == 0 {
                                     col.liquid_top = col.ground_y;
                                 }
+                                col.top = if class == Class::Granular {
+                                    v.material().index() as u16
+                                } else {
+                                    0
+                                };
                                 col.ks_um_s = tables.k_um_s[v.material().index()];
                                 lowest_ground_chunk = lowest_ground_chunk.min(cy);
                                 if class == Class::Granular && soil_cap_voxels > 0 {
@@ -418,11 +429,15 @@ impl ColumnProfile {
         let mut pore = 0.0f64;
         let mut ks = 0.0f64;
         let mut kb = 0.0f64;
+        let mut highest = (i32::MIN, 0u16);
         for j in 0..CELL_VOXELS {
             for i in 0..CELL_VOXELS {
                 let lx = cx * CELL_VOXELS + i;
                 let lz = cz * CELL_VOXELS + j;
                 let c = &self.cols[(lz * CHUNK_SIZE + lx) as usize];
+                if c.ground_y > highest.0 {
+                    highest = (c.ground_y, c.top);
+                }
                 ground += i64::from(c.ground_y);
                 fill += u64::from(c.fill_sum);
                 pore += c.pore_um;
@@ -437,8 +452,147 @@ impl ColumnProfile {
             soil_cap_hu: (pore / COLUMNS_PER_CELL).round() as u32,
             ks_um_s: (ks / COLUMNS_PER_CELL) as f32,
             kb_um_s: (kb / COLUMNS_PER_CELL) as f32,
+            surface: if highest.1 == 0 {
+                None
+            } else {
+                MaterialId::from_index(usize::from(highest.1))
+            },
         }
     }
+
+    /// Height of the ground of voxel column `(lx, lz)` of this chunk column (`0..32` each): the
+    /// index of the first free voxel above it.
+    pub fn ground_y(&self, lx: i32, lz: i32) -> i32 {
+        self.cols[(lz * CHUNK_SIZE + lx) as usize].ground_y
+    }
+
+    /// Material of the ground voxel of column `(lx, lz)` if it is granular.
+    pub fn top_material(&self, lx: i32, lz: i32) -> Option<MaterialId> {
+        match self.cols[(lz * CHUNK_SIZE + lx) as usize].top {
+            0 => None,
+            t => MaterialId::from_index(usize::from(t)),
+        }
+    }
+}
+
+/// Bit 0 of `Voxel::state` marks granular voxels that were moved by a simulation (remolded:
+/// no cohesion). Keep equal to `cw_sim_granular::props::REMOLDED_STATE_BIT` (checked by a
+/// test).
+pub const REMOLDED_STATE_BIT: u8 = 1;
+
+/// Applies the voxel debts of one cell: per channel, a positive number of voxels of the channel's
+/// material to deposit, or a negative number to remove, using the fresh scan of its chunk column
+/// (which is updated as voxels change). Returns what was actually applied, same sign convention.
+///
+/// Column choice is deterministic: a removal takes the **highest** of the 16 columns whose
+/// ground voxel is of the wanted material (the lowest index of equal ones); a deposit lands on
+/// the **lowest** column (the lowest index of equal ones) whose cell above the ground is free
+/// gas, as a remolded voxel. Edits into unloaded chunks fail and stop the loop (the debt stays).
+pub fn apply_bed_debt(
+    world: &mut VoxelWorld,
+    tables: &MaterialTables,
+    sediment: &SedimentParams,
+    profile: &mut ColumnProfile,
+    cell_x: i32,
+    cell_z: i32,
+    debt: &[i32; MAX_CHANNELS],
+) -> [i32; MAX_CHANNELS] {
+    let mut applied = [0i32; MAX_CHANNELS];
+    if !profile.ready {
+        return applied;
+    }
+    let lcx = cell_x.rem_euclid(CELLS_PER_CHUNK);
+    let lcz = cell_z.rem_euclid(CELLS_PER_CHUNK);
+    let mut cols = [0usize; 16];
+    for j in 0..CELL_VOXELS {
+        for i in 0..CELL_VOXELS {
+            let lx = lcx * CELL_VOXELS + i;
+            let lz = lcz * CELL_VOXELS + j;
+            cols[(j * CELL_VOXELS + i) as usize] = (lz * CHUNK_SIZE + lx) as usize;
+        }
+    }
+    let xz = |k: usize| -> (i32, i32) {
+        (
+            profile.ccx * CHUNK_SIZE + (k as i32 % CHUNK_SIZE),
+            profile.ccz * CHUNK_SIZE + (k as i32 / CHUNK_SIZE),
+        )
+    };
+    for channel in 0..sediment.len() {
+        let want = debt[channel];
+        let Some(material) = sediment.material(channel) else {
+            continue;
+        };
+        let mat_index = material.index() as u16;
+        for _ in 0..want.unsigned_abs() {
+            if want < 0 {
+                // Highest column whose ground voxel is this material.
+                let mut best: Option<usize> = None;
+                for &k in &cols {
+                    let c = &profile.cols[k];
+                    if c.top == mat_index
+                        && best.is_none_or(|b| c.ground_y > profile.cols[b].ground_y)
+                    {
+                        best = Some(k);
+                    }
+                }
+                let Some(k) = best else {
+                    break;
+                };
+                let (x, z) = xz(k);
+                let y = profile.cols[k].ground_y - 1;
+                if !world.set(VoxelPos::new(x, y, z), Voxel::AIR) {
+                    break;
+                }
+                applied[channel] -= 1;
+                // The new ground: the first solid or granular voxel below.
+                let floor = world.bounds().min.0.y;
+                let mut yy = y - 1;
+                let mut top = 0u16;
+                while yy >= floor {
+                    let v = world.get(VoxelPos::new(x, yy, z));
+                    match tables.class_of(v) {
+                        Class::Gas | Class::Liquid => yy -= 1,
+                        Class::Granular => {
+                            top = v.material().index() as u16;
+                            break;
+                        }
+                        Class::Solid => break,
+                    }
+                }
+                let c = &mut profile.cols[k];
+                c.ground_y = yy.max(floor - 1) + 1;
+                c.top = top;
+            } else {
+                // Lowest column with free gas above the ground.
+                let mut best: Option<usize> = None;
+                for &k in &cols {
+                    let c = &profile.cols[k];
+                    if best.is_some_and(|b| c.ground_y >= profile.cols[b].ground_y) {
+                        continue;
+                    }
+                    let (x, z) = xz(k);
+                    let above = world.get(VoxelPos::new(x, c.ground_y, z));
+                    if tables.class_of(above) == Class::Gas {
+                        best = Some(k);
+                    }
+                }
+                let Some(k) = best else {
+                    break;
+                };
+                let (x, z) = xz(k);
+                let y = profile.cols[k].ground_y;
+                let voxel = Voxel::from_material(material).with_state(REMOLDED_STATE_BIT);
+                if !world.set(VoxelPos::new(x, y, z), voxel) {
+                    break;
+                }
+                applied[channel] += 1;
+                let c = &mut profile.cols[k];
+                c.ground_y = y + 1;
+                c.top = mat_index;
+            }
+        }
+    }
+    applied
 }
 
 /// How much of a cell's water [`pour_cell`] could place.

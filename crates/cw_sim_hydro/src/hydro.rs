@@ -2,23 +2,26 @@
 //! water, the per-tick GPU step and the ledger.
 
 use crate::columns::{
-    CELLS_PER_COLUMN, ColumnProfile, MaterialTables, pour_cell, remove_runs, scan_column,
+    CELLS_PER_COLUMN, ColumnProfile, MaterialTables, apply_bed_debt, pour_cell, remove_runs,
+    scan_column,
 };
 use crate::config::HydroConfig;
 use crate::coupling::{CellState, CouplingPort, ExchangeResult, WindowInfo};
 use crate::gpu::{
-    CellUpdate, GridBuffers, GridSnapshot, HydroError, HydroGpu, PendingTick, TickInput,
-    TickOutput, snapshot_grid,
+    CellUpdate, GridBuffers, GridSnapshot, HydroError, HydroGpu, PendingTick, SedimentExit,
+    TickInput, TickOutput, snapshot_grid,
 };
 use crate::inflow::{
     Edge, InflowCell, InflowSource, InflowState, NoInflow, RainHistory, RiverCrossing,
 };
+use crate::moisture::{MoistureField, MoistureGrid};
 use crate::persist::{HydroState, SOIL_UNKNOWN, SoilColumn};
+use crate::sediment::{MAX_CHANNELS, SURFACE_CHANNEL_SHIFT, SedimentParams};
 use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, cell_of_m};
 use crate::weather::Weather;
 use cw_core::coords::ChunkPos;
 use cw_core::time::TICK_DT_S;
-use cw_sim::{InvariantReport, SimContext, Subsystem};
+use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem};
 use cw_voxel::VoxelWorld;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -47,6 +50,28 @@ const MAX_RESCANS_PER_TICK: usize = 48;
 const DEMOTE_BASE_COLUMNS: usize = 6;
 /// Ticks between minimap renders when a view asks for one.
 const MINIMAP_INTERVAL_TICKS: u64 = 4;
+/// Ticks between reads of the soil moisture of the window (2 per second at 20 Hz).
+pub const MOISTURE_INTERVAL_TICKS: u64 = 10;
+/// Chunks woken per tick for moisture changes (the rest waits in the queue).
+const WAKES_PER_TICK: usize = 8;
+/// Change of the saturation (of 255) of a cell above which the voxels at its ground are woken
+/// for the granular simulation (when the soil is wetter than field capacity).
+const SATURATION_WAKE_DELTA: u8 = 26;
+/// Ticks between the rounds in which the voxel debts of the bed are settled. An edit wakes its
+/// chunk and the 26 around it for the granular simulation (5 quiet ticks each); settling the
+/// debts once a second instead of whenever a cell reaches a voxel keeps those chunks asleep
+/// most of the time (a river reach would otherwise hold hundreds of chunks awake all the time).
+/// The GPU ground height is continuous, so water and the renderer see no delay.
+pub const BED_ROUND_TICKS: u64 = 20;
+/// Chunk columns whose bed debts are settled per tick of the round interval (so
+/// `BED_BASE_COLUMNS * BED_ROUND_TICKS` per round), plus a tenth of the backlog (a count, not
+/// wall time, so results do not depend on timing).
+const BED_BASE_COLUMNS: usize = 6;
+/// Attempts after which a debt of voxels that cannot be removed (no column of the cell has the
+/// material on top) is given up; the voxels stay and the bed returns to them.
+const BED_RETRY_LIMIT: u32 = 40;
+/// Bulk volume of a voxel in BU (1 um of bed over a cell, 1.6e-7 m^3).
+pub const VOXEL_BU: i64 = 6250;
 /// Largest violation list kept.
 const MAX_VIOLATIONS: usize = 16;
 
@@ -152,6 +177,9 @@ struct Shared {
     store: Vec<StoreEntry>,
     rain_override_mm_h: Option<f64>,
     ledger: Ledger,
+    sediment: SedimentLedger,
+    sediment_totals_requested: bool,
+    sediment_ms: Vec<f32>,
     gpu_ms: Vec<f32>,
     cpu_ms: Vec<f32>,
 }
@@ -197,6 +225,7 @@ fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 #[derive(Clone)]
 pub struct HydroHandle {
     shared: Arc<Mutex<Shared>>,
+    moisture: Arc<MoistureField>,
 }
 
 impl HydroHandle {
@@ -287,6 +316,35 @@ impl HydroHandle {
         lock(&self.shared).ledger.clone()
     }
 
+    /// The cumulative sediment balance as of the last tick.
+    pub fn sediment(&self) -> SedimentLedger {
+        lock(&self.shared).sediment.clone()
+    }
+
+    /// GPU time of the sediment kernels in ms per tick (first advection times the substeps,
+    /// plus the erosion pass; timestamp queries) over the last 20 000 ticks.
+    pub fn sediment_gpu_timing(&self) -> TimingSummary {
+        TimingSummary::of(&lock(&self.shared).sediment_ms)
+    }
+
+    /// Asks for the sediment totals of the grid at the next tick (see
+    /// [`SedimentLedger::grid_suspended_bu`]); they appear in [`HydroHandle::sediment`] after
+    /// that tick.
+    pub fn request_sediment_totals(&self) {
+        lock(&self.shared).sediment_totals_requested = true;
+    }
+
+    /// The soil moisture of the window for other subsystems (see [`cw_sim::SoilMoisture`]):
+    /// connect it with `GranularHandle::set_soil_moisture`.
+    pub fn moisture_source(&self) -> Arc<dyn SoilMoisture> {
+        self.moisture.clone()
+    }
+
+    /// The latest moisture grid (saturation per cell of the window).
+    pub fn moisture_grid(&self) -> Arc<MoistureGrid> {
+        self.moisture.grid()
+    }
+
     /// Water held outside the grid (remainders, water over unloaded chunks), as published at
     /// the end of the last tick; this is what goes into the save next to the voxels.
     pub fn store(&self) -> Vec<StoreEntry> {
@@ -330,6 +388,95 @@ pub struct Ledger {
     pub violations: Vec<String>,
 }
 
+/// Cumulative sediment balance per channel, in BU (1 um of bulk bed over a cell, 1.6e-7 m^3; a
+/// voxel is 6250 BU). With `S` and `P` the suspended and pending sediment in the grid (a
+/// [`HydroGpu::snapshot_sediment`]), `D` the voxels still owed to the world (`debt_voxels`) and
+/// the counters below, every channel obeys the exact identity
+///
+/// `S + P + 6250 (D + added - removed) + border_out - border_in + exited_suspended +
+/// exited_pending + abandoned = 0`
+///
+/// (nothing is created or lost; what leaves the window is counted).
+#[derive(Clone, Debug, Default)]
+pub struct SedimentLedger {
+    /// Channels in use.
+    pub channels: usize,
+    /// Voxels removed from the world per channel (erosion).
+    pub removed_voxels: [u64; MAX_CHANNELS],
+    /// Voxels added to the world per channel (deposition).
+    pub added_voxels: [u64; MAX_CHANNELS],
+    /// Voxels still owed to the world per channel (positive: to add, negative: to remove).
+    pub debt_voxels: [i64; MAX_CHANNELS],
+    /// Suspended sediment that left through the window border, in BU.
+    pub border_out_bu: [u64; MAX_CHANNELS],
+    /// Suspended sediment fed in at the border margin where water flows in (the equilibrium
+    /// load of the river), in BU.
+    pub border_in_bu: [u64; MAX_CHANNELS],
+    /// Suspended sediment of cells that left the window, in BU.
+    pub exited_suspended_bu: [u64; MAX_CHANNELS],
+    /// Pending bed change of cells that left the window, in BU (signed).
+    pub exited_pending_bu: [i64; MAX_CHANNELS],
+    /// Voxel debts that were given up, in BU (signed like the debt).
+    pub abandoned_bu: [i64; MAX_CHANNELS],
+    /// Debts waiting to be settled (cells).
+    pub debt_cells: usize,
+    /// Suspended sediment in the grid per channel in BU, as of the last
+    /// [`HydroHandle::request_sediment_totals`] (otherwise 0).
+    pub grid_suspended_bu: [u64; MAX_CHANNELS],
+    /// Pending bed change in the grid per channel in BU (signed), as of the same snapshot.
+    pub grid_pending_bu: [i64; MAX_CHANNELS],
+}
+
+/// The bed edits that follow the erosion: debts of whole voxels per cell and channel, settled by
+/// a budgeted queue of chunk columns.
+struct BedState {
+    params: Arc<SedimentParams>,
+    /// Voxels owed per cell (absolute cell coordinates) and channel; positive = deposit.
+    debt: BTreeMap<(i32, i32), [i32; MAX_CHANNELS]>,
+    /// Chunk columns with debts, FIFO, with the number of attempts that settled nothing.
+    queue: VecDeque<((i32, i32), u32)>,
+    queued: BTreeSet<(i32, i32)>,
+    ledger: SedimentLedger,
+    /// Chunks to wake for the granular simulation (moisture changes).
+    wake: BTreeSet<ChunkPos>,
+    /// Saturation of the last published moisture grid (slot order) and its origin slot.
+    last_saturation: Vec<u8>,
+    last_origin_slot: (u32, u32),
+}
+
+impl BedState {
+    /// Cells of chunk column `cc` that owe voxels, in cell order.
+    fn column_debts(&self, cc: (i32, i32)) -> Vec<((i32, i32), [i32; MAX_CHANNELS])> {
+        let x0 = cc.0 * CELLS_PER_CHUNK;
+        self.debt
+            .range((x0, i32::MIN)..=(x0 + CELLS_PER_CHUNK - 1, i32::MAX))
+            .filter(|entry| entry.0.1.div_euclid(CELLS_PER_CHUNK) == cc.1)
+            .map(|(&c, &d)| (c, d))
+            .collect()
+    }
+
+    fn debt_um(&self, cell: (i32, i32)) -> i32 {
+        self.debt.get(&cell).map_or(0, |d| {
+            d.iter().map(|&v| i64::from(v)).sum::<i64>() as i32 * VOXEL_BU as i32
+        })
+    }
+
+    fn add_debt(&mut self, cell: (i32, i32), channel: usize, voxels: i32) {
+        let e = self.debt.entry(cell).or_insert([0; MAX_CHANNELS]);
+        e[channel] += voxels;
+        if e.iter().all(|&v| v == 0) {
+            self.debt.remove(&cell);
+        }
+        let cc = (
+            cell.0.div_euclid(CELLS_PER_CHUNK),
+            cell.1.div_euclid(CELLS_PER_CHUNK),
+        );
+        if self.debt.contains_key(&cell) && self.queued.insert(cc) {
+            self.queue.push_back((cc, 0));
+        }
+    }
+}
+
 struct ColumnState {
     ready: bool,
     ever_ready: bool,
@@ -348,6 +495,10 @@ struct ExitCell {
 #[derive(Default)]
 struct TickRecord {
     tick: u64,
+    /// Origin of the window when the tick was submitted.
+    origin: Option<(i32, i32)>,
+    /// `INIT` records of the update list.
+    init_records: usize,
     entered_surface_hu: u64,
     entered_soil_hu: u64,
     added_hu: u64,
@@ -519,6 +670,8 @@ pub struct Hydro {
     summary_gpu_ms_max: f32,
     summary_cpu_ms_max: f64,
     prof: Prof,
+    bed: Option<BedState>,
+    moisture: Arc<MoistureField>,
 }
 
 impl Hydro {
@@ -577,8 +730,14 @@ impl Hydro {
             summary_gpu_ms_max: 0.0,
             summary_cpu_ms_max: 0.0,
             prof: Prof::default(),
+            bed: None,
+            moisture: Arc::new(MoistureField::default()),
         };
-        Ok((hydro, HydroHandle { shared }))
+        let handle = HydroHandle {
+            shared,
+            moisture: hydro.moisture.clone(),
+        };
+        Ok((hydro, handle))
     }
 
     /// Connects the voxel water simulation (`cw_sim_fluid3d`): the hydro reports the watched
@@ -682,6 +841,42 @@ impl Hydro {
         &self.ledger
     }
 
+    /// The cumulative sediment balance (all zero when erosion is off or not started).
+    pub fn sediment_ledger(&self) -> SedimentLedger {
+        self.bed
+            .as_ref()
+            .map(|b| {
+                let mut l = b.ledger.clone();
+                l.debt_cells = b.debt.len();
+                for d in b.debt.values() {
+                    for (c, &v) in d.iter().enumerate() {
+                        l.debt_voxels[c] += i64::from(v);
+                    }
+                }
+                l
+            })
+            .unwrap_or_default()
+    }
+
+    /// A blocking copy of the sediment state of the grid (suspended and pending bed per cell
+    /// and channel); empty when erosion is off.
+    pub fn sediment_snapshot(&self) -> Result<crate::gpu::SedimentSnapshot, HydroError> {
+        self.gpu.snapshot_sediment()
+    }
+
+    /// Voxel debts per cell (absolute cell coordinates) and channel, for tests.
+    pub fn bed_debts(&self) -> Vec<((i32, i32), [i32; MAX_CHANNELS])> {
+        self.bed
+            .as_ref()
+            .map(|b| b.debt.iter().map(|(&c, &d)| (c, d)).collect())
+            .unwrap_or_default()
+    }
+
+    /// The sediment channels (granular materials), once the first tick has run.
+    pub fn sediment_params(&self) -> Option<Arc<SedimentParams>> {
+        self.bed.as_ref().map(|b| b.params.clone())
+    }
+
     /// Water held outside the grid in W.
     pub fn store_total_w(&self) -> u64 {
         self.store.total_w()
@@ -744,9 +939,15 @@ impl Hydro {
         .then(|| self.store.iter().map(|(&(x, z), &w)| (x, z, w)).collect());
         self.published_store_generation = self.store.generation();
         let ledger = self.ledger.clone();
+        let sediment = self.sediment_ledger();
         let mut s = lock(&self.shared);
         s.stats = stats;
         s.view = view;
+        let totals = (s.sediment.grid_suspended_bu, s.sediment.grid_pending_bu);
+        s.sediment = sediment;
+        if s.sediment.grid_suspended_bu == [0; MAX_CHANNELS] {
+            (s.sediment.grid_suspended_bu, s.sediment.grid_pending_bu) = totals;
+        }
         if let Some(store) = store {
             s.store = store;
         }
@@ -773,6 +974,7 @@ impl Hydro {
                 return;
             }
         };
+        self.collect_sediment(&out, &record);
         // Cells that left the window in that tick.
         let mut exited_surface = 0u64;
         let mut exited_soil = 0u64;
@@ -805,6 +1007,7 @@ impl Hydro {
                 }
                 Err(e) => tracing::error!("hydro gather failed: {e}"),
             }
+            self.collect_sediment_exits(record.init_records);
         }
         // Ledger identity of the applied tick.
         let c = out.counters;
@@ -865,6 +1068,198 @@ impl Hydro {
             self.summary_gpu_ms_max = self.summary_gpu_ms_max.max(ms);
         }
         self.last_output = out;
+    }
+
+    /// Applies the sediment results of a tick: border outflow, the whole voxels of bed change
+    /// the cells reached (they become debts of the world), and the soil moisture mirror.
+    fn collect_sediment(&mut self, out: &TickOutput, record: &TickRecord) {
+        let Some(bed) = self.bed.as_mut() else {
+            return;
+        };
+        if let Some(sed) = &out.sediment {
+            for (c, &b) in sed.border_out_bu.iter().enumerate() {
+                bed.ledger.border_out_bu[c] += b;
+            }
+            for (c, &b) in sed.border_in_bu.iter().enumerate() {
+                bed.ledger.border_in_bu[c] += b;
+            }
+            if let Some((ox, oz)) = record.origin {
+                for commit in &sed.commits {
+                    let cell = (ox + commit.local.0 as i32, oz + commit.local.1 as i32);
+                    for c in 0..bed.params.len() {
+                        let v = commit.voxels(c);
+                        if v != 0 {
+                            bed.add_debt(cell, c, v);
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some(sat), Some((ox, oz))) = (&out.moisture, record.origin) {
+            let n = self.n as u32;
+            let slot = (ox.rem_euclid(self.n) as u32, oz.rem_euclid(self.n) as u32);
+            // Wake the voxels at the ground of cells whose saturation changed a lot while the
+            // soil is wetter than field capacity (pore pressure matters there).
+            if bed.last_saturation.len() == sat.len() && bed.last_origin_slot == slot {
+                let wet = (255.0 * 0.5) as u8;
+                for (i, (&new, &old)) in sat.iter().zip(&bed.last_saturation).enumerate() {
+                    if new.abs_diff(old) >= SATURATION_WAKE_DELTA && new.max(old) > wet {
+                        let (sx, sz) = (i as u32 % n, i as u32 / n);
+                        let lx = (sx + n - slot.0) % n;
+                        let lz = (sz + n - slot.1) % n;
+                        let (cx, cz) = (ox + lx as i32, oz + lz as i32);
+                        let y_vox = self.ground_um[i].div_euclid(crate::units::VOXEL_UM);
+                        bed.wake.insert(ChunkPos::new(
+                            cx.div_euclid(CELLS_PER_CHUNK),
+                            y_vox.div_euclid(cw_core::consts::CHUNK_SIZE),
+                            cz.div_euclid(CELLS_PER_CHUNK),
+                        ));
+                    }
+                }
+            }
+            bed.last_saturation.clone_from(sat);
+            bed.last_origin_slot = slot;
+            self.moisture.publish(MoistureGrid {
+                origin_cell: (ox, oz),
+                origin_slot: slot,
+                cells: n,
+                saturation: sat.clone(),
+                tick: record.tick,
+            });
+        }
+    }
+
+    /// Reads what the cells of the last update batch carried away (suspended sediment and pending
+    /// bed of cells that left the window).
+    fn collect_sediment_exits(&mut self, init_records: usize) {
+        if self.bed.is_none() {
+            return;
+        }
+        match self.gpu.read_sediment_exits(init_records) {
+            Ok(exits) => {
+                if let Some(bed) = self.bed.as_mut() {
+                    let l = &mut bed.ledger;
+                    for (c, e) in exits.iter().enumerate() {
+                        let SedimentExit {
+                            suspended_bu,
+                            pending_bu,
+                        } = *e;
+                        l.exited_suspended_bu[c] += suspended_bu;
+                        l.exited_pending_bu[c] += pending_bu;
+                    }
+                }
+            }
+            Err(e) => tracing::error!("hydro sediment exits: {e}"),
+        }
+    }
+
+    /// Settles the voxel debts of queued chunk columns: removes and adds voxels of the sediment
+    /// channels in the world. At most `BED_BASE_COLUMNS` plus a tenth of the backlog per call
+    /// (all with `all`); the budget depends only on the queue, never on timing. Columns that
+    /// are not loaded wait; debts that can never be settled are given up after
+    /// `BED_RETRY_LIMIT` attempts.
+    fn process_bed_edits(&mut self, world: &mut VoxelWorld, all: bool) {
+        let Some(tables) = self.tables.clone() else {
+            return;
+        };
+        let Some(bed) = self.bed.as_mut() else {
+            return;
+        };
+        if bed.queue.is_empty() {
+            return;
+        }
+        let budget = if all {
+            usize::MAX
+        } else {
+            BED_BASE_COLUMNS * BED_ROUND_TICKS as usize + bed.queue.len() / 10
+        };
+        let params = bed.params.clone();
+        let started = Instant::now();
+        let first_len = bed.queue.len();
+        let mut taken = 0usize;
+        let mut settled_voxels = 0u64;
+        while taken < budget && taken < first_len {
+            let Some((cc, tries)) = bed.queue.pop_front() else {
+                break;
+            };
+            bed.queued.remove(&cc);
+            taken += 1;
+            let cells = bed.column_debts(cc);
+            if cells.is_empty() {
+                continue;
+            }
+            let mut profile = scan_column(world, &tables, cc.0, cc.1, 0);
+            let mut progress = false;
+            if profile.ready {
+                for (cell, debt) in &cells {
+                    let applied =
+                        apply_bed_debt(world, &tables, &params, &mut profile, cell.0, cell.1, debt);
+                    for c in 0..params.len() {
+                        let a = applied[c];
+                        if a == 0 {
+                            continue;
+                        }
+                        progress = true;
+                        settled_voxels += u64::from(a.unsigned_abs());
+                        if a > 0 {
+                            bed.ledger.added_voxels[c] += u64::from(a.unsigned_abs());
+                        } else {
+                            bed.ledger.removed_voxels[c] += u64::from(a.unsigned_abs());
+                        }
+                        // Debt goes down by what was applied (both signs).
+                        if let Some(e) = bed.debt.get_mut(cell) {
+                            e[c] -= a;
+                        }
+                    }
+                    if bed
+                        .debt
+                        .get(cell)
+                        .is_some_and(|e| e.iter().all(|&v| v == 0))
+                    {
+                        bed.debt.remove(cell);
+                    }
+                }
+            }
+            // Anything left in this chunk column waits for the next round.
+            let left = !bed.column_debts(cc).is_empty();
+            if left && !all {
+                // A column that is not loaded waits without counting against the limit.
+                let tries = if progress || !profile.ready {
+                    0
+                } else {
+                    tries + 1
+                };
+                if tries >= BED_RETRY_LIMIT {
+                    // Give up: voxels that cannot be removed stay, the bed returns to them.
+                    let keys: Vec<(i32, i32)> =
+                        bed.column_debts(cc).into_iter().map(|(c, _)| c).collect();
+                    for k in keys {
+                        if let Some(d) = bed.debt.remove(&k) {
+                            for (c, &v) in d.iter().enumerate() {
+                                bed.ledger.abandoned_bu[c] += i64::from(v) * VOXEL_BU;
+                            }
+                        }
+                        // The ground of the cell follows the voxels again at its next rescan.
+                        let cellcol = (
+                            k.0.div_euclid(CELLS_PER_CHUNK),
+                            k.1.div_euclid(CELLS_PER_CHUNK),
+                        );
+                        self.dirty_backlog.insert(cellcol);
+                    }
+                } else if bed.queued.insert(cc) {
+                    bed.queue.push_back((cc, tries));
+                }
+            }
+        }
+        if settled_voxels > 0 {
+            tracing::debug!(
+                columns = taken,
+                voxels = settled_voxels,
+                backlog = bed.queue.len(),
+                ms = started.elapsed().as_secs_f64() * 1.0e3,
+                "hydro bed edits"
+            );
+        }
     }
 
     /// Writes the water of queued chunk columns (cells that left the window) into the world.
@@ -993,18 +1388,39 @@ impl Hydro {
     fn static_record(
         &self,
         slot: u32,
+        cell: (i32, i32),
         scan: &crate::columns::CellScan,
         blocked: bool,
     ) -> CellUpdate {
         CellUpdate {
             slot,
             mode: CellUpdate::STATIC,
-            ground_um: scan.ground_um,
+            ground_um: self.ground_of(cell, scan),
             soil_cap_hu: scan.soil_cap_hu,
             ks_bits: scan.ks_um_s.to_bits(),
             kb_bits: scan.kb_um_s.to_bits(),
-            flags: if blocked { CellUpdate::FLAG_BLOCKED } else { 0 },
+            flags: self.cell_flags(scan, blocked),
             ..CellUpdate::default()
+        }
+    }
+
+    /// Ground height of a cell: the voxel mean plus the voxels still owed to the world (the
+    /// pending bed of the GPU is added by the kernel).
+    fn ground_of(&self, cell: (i32, i32), scan: &crate::columns::CellScan) -> i32 {
+        scan.ground_um + self.bed.as_ref().map_or(0, |b| b.debt_um(cell))
+    }
+
+    /// The flags of a cell: blocked, and the sediment channel of the surface material plus one.
+    fn cell_flags(&self, scan: &crate::columns::CellScan, blocked: bool) -> u32 {
+        if blocked {
+            return CellUpdate::FLAG_BLOCKED;
+        }
+        match (&self.bed, scan.surface) {
+            (Some(b), Some(m)) => b
+                .params
+                .channel_of(m)
+                .map_or(0, |c| (c as u32 + 1) << SURFACE_CHANNEL_SHIFT),
+            _ => 0,
         }
     }
 
@@ -1121,7 +1537,8 @@ impl Hydro {
                 if fresh {
                     continue;
                 }
-                let mut u = self.static_record(slot, &crate::columns::CellScan::default(), true);
+                let mut u =
+                    self.static_record(slot, (cx, cz), &crate::columns::CellScan::default(), true);
                 u.mode |= CellUpdate::INIT;
                 updates.insert(slot, u);
             }
@@ -1143,7 +1560,7 @@ impl Hydro {
                 let slot = self.slot(cx, cz);
                 let scan = profile.cell(lx, lz);
                 let blocked = !profile.ready;
-                let mut u = self.static_record(slot, &scan, blocked);
+                let mut u = self.static_record(slot, (cx, cz), &scan, blocked);
                 u.mode |= CellUpdate::INIT;
                 if !blocked {
                     let voxel_w = if stale { 0 } else { scan.water_w };
@@ -1158,7 +1575,7 @@ impl Hydro {
                     record.entered_surface_hu += depth;
                     record.entered_soil_hu += u64::from(u.soil_w_hu);
                 }
-                self.ground_um[slot as usize] = scan.ground_um;
+                self.ground_um[slot as usize] = u.ground_um;
                 updates.insert(slot, u);
             }
             self.remove_water(world, profile);
@@ -1235,7 +1652,7 @@ impl Hydro {
                         // Chunks went away: freeze the cell.
                         let mut u = updates
                             .remove(&slot)
-                            .unwrap_or_else(|| self.static_record(slot, &scan, true));
+                            .unwrap_or_else(|| self.static_record(slot, (cx, cz), &scan, true));
                         u.mode |= CellUpdate::STATIC;
                         u.ground_um = self.ground_um[slot as usize];
                         u.flags = CellUpdate::FLAG_BLOCKED;
@@ -1245,13 +1662,13 @@ impl Hydro {
                 }
                 let mut u = updates
                     .remove(&slot)
-                    .unwrap_or_else(|| self.static_record(slot, &scan, false));
+                    .unwrap_or_else(|| self.static_record(slot, (cx, cz), &scan, false));
                 u.mode |= CellUpdate::STATIC;
-                u.ground_um = scan.ground_um;
+                u.ground_um = self.ground_of((cx, cz), &scan);
                 u.soil_cap_hu = scan.soil_cap_hu;
                 u.ks_bits = scan.ks_um_s.to_bits();
                 u.kb_bits = scan.kb_um_s.to_bits();
-                u.flags = 0;
+                u.flags = self.cell_flags(&scan, false);
                 if !ever_ready {
                     u.mode |= CellUpdate::INIT;
                     u.soil_w_hu = self.entry_soil((cx, cz), scan.soil_cap_hu);
@@ -1273,7 +1690,7 @@ impl Hydro {
                         record.added_hu += depth;
                     }
                 }
-                self.ground_um[slot as usize] = scan.ground_um;
+                self.ground_um[slot as usize] = u.ground_um;
                 updates.insert(slot, u);
             }
             self.remove_water(world, profile);
@@ -1396,6 +1813,7 @@ impl Hydro {
             return;
         }
         self.process_demotions(world, true);
+        self.process_bed_edits(world, true);
         let snap = match self.gpu.snapshot() {
             Ok(s) => s,
             Err(e) => {
@@ -1446,6 +1864,7 @@ impl Hydro {
             .collect();
         self.gpu.set_origin(self.origin_slot());
         self.gpu.apply_updates(&zero);
+        self.collect_sediment_exits(zero.len());
         self.columns.clear();
         self.dirty_backlog.clear();
         self.origin = None;
@@ -1478,6 +1897,28 @@ impl Subsystem for Hydro {
                     return;
                 }
             }
+            if self.cfg.erosion {
+                match SedimentParams::new(ctx.registry)
+                    .and_then(|p| self.gpu.enable_sediment(&p).map(|()| p))
+                {
+                    Ok(params) => {
+                        self.bed = Some(BedState {
+                            ledger: SedimentLedger {
+                                channels: params.len(),
+                                ..SedimentLedger::default()
+                            },
+                            params: Arc::new(params),
+                            debt: BTreeMap::new(),
+                            queue: VecDeque::new(),
+                            queued: BTreeSet::new(),
+                            wake: BTreeSet::new(),
+                            last_saturation: Vec::new(),
+                            last_origin_slot: (0, 0),
+                        });
+                    }
+                    Err(e) => tracing::error!("hydro erosion disabled: {e}"),
+                }
+            }
         }
         let (focus, storm, minimap_mode, flush, rain_override) = {
             let mut s = lock(&self.shared);
@@ -1502,6 +1943,28 @@ impl Subsystem for Hydro {
         }
         self.prof.start();
         self.collect_previous();
+        if std::mem::take(&mut lock(&self.shared).sediment_totals_requested)
+            && let Ok(snap) = self.gpu.snapshot_sediment()
+        {
+            let (s_tot, p_tot) = snap.totals();
+            if let Some(bed) = self.bed.as_mut() {
+                bed.ledger.grid_suspended_bu = s_tot;
+                bed.ledger.grid_pending_bu = p_tot;
+            }
+            let l = self.sediment_ledger();
+            lock(&self.shared).sediment = l;
+        }
+        if let Some(bed) = self.bed.as_mut() {
+            // A storm changes the moisture of thousands of cells at once; the chunks are woken
+            // a few per tick (in chunk order, deterministic) so the granular simulation is not
+            // handed the whole window in one go.
+            for _ in 0..WAKES_PER_TICK {
+                let Some(c) = bed.wake.pop_first() else {
+                    break;
+                };
+                ctx.wake(c);
+            }
+        }
         let interval = self.cfg.checkpoint_interval_ticks;
         let requested = std::mem::take(&mut lock(&self.shared).checkpoint_requested);
         if requested || (interval > 0 && t > 0 && t.is_multiple_of(interval)) {
@@ -1635,6 +2098,9 @@ impl Subsystem for Hydro {
             self.rescan(ctx.world, &dirty, &mut updates, &mut record);
             self.prof.mark(3);
             self.process_demotions(ctx.world, false);
+            if t.is_multiple_of(BED_ROUND_TICKS) {
+                self.process_bed_edits(ctx.world, false);
+            }
             self.prof.mark(9);
         }
         let awake: Vec<ChunkPos> = ctx.active_chunks().to_vec();
@@ -1689,6 +2155,10 @@ impl Subsystem for Hydro {
                 }
             }
             record.gathered = list.len();
+            record.init_records = list
+                .iter()
+                .filter(|u| u.mode & CellUpdate::INIT != 0)
+                .count();
             self.gpu.set_origin(self.origin_slot());
             self.gpu.apply_updates(&list);
         }
@@ -1709,6 +2179,10 @@ impl Subsystem for Hydro {
                     pass_ms = ?self.last_output.pass_ms,
                     "hydro tick"
                 );
+            }
+            record.origin = self.origin;
+            if self.bed.is_some() && t.is_multiple_of(MOISTURE_INTERVAL_TICKS) {
+                self.gpu.request_moisture();
             }
             let evap_um = self.cfg.evaporation_mm_per_day * 1.0e3 / 86_400.0 * TICK_DT_S;
             let want_minimap = minimap_mode.filter(|_| t.is_multiple_of(MINIMAP_INTERVAL_TICKS));
@@ -1760,6 +2234,12 @@ impl Subsystem for Hydro {
             }
             s.gpu_ms.push(ms);
         }
+        if let Some([advect, erode]) = self.last_output.sediment_ms {
+            if s.sediment_ms.len() >= 20_000 {
+                s.sediment_ms.remove(0);
+            }
+            s.sediment_ms.push(advect * self.substeps as f32 + erode);
+        }
     }
 
     fn invariants(&self, _world: &VoxelWorld) -> InvariantReport {
@@ -1771,6 +2251,15 @@ impl Subsystem for Hydro {
     fn state_hash(&self) -> u64 {
         let grid = self.gpu.snapshot().map_or(0, |s| s.hash());
         let mut h = grid ^ 0x9E37_79B9_7F4A_7C15;
+        if let Some(bed) = &self.bed {
+            h = h.rotate_left(11) ^ self.gpu.snapshot_sediment().map_or(0, |s| s.hash());
+            for (&(x, z), d) in &bed.debt {
+                h = h.rotate_left(5) ^ (x as u64) ^ ((z as u64) << 24);
+                for &v in d {
+                    h = h.rotate_left(3) ^ (v as u64);
+                }
+            }
+        }
         for (&(x, z), &w) in self.store.iter() {
             h = h.rotate_left(7) ^ (x as u64) ^ ((z as u64) << 20) ^ w.wrapping_mul(31);
         }

@@ -59,6 +59,8 @@ pub struct HydroConfig {
     pub checkpoint_interval_ticks: u64,
     /// Weather settings.
     pub weather: WeatherConfig,
+    /// Sediment transport, erosion and deposition (about 100 bytes of GPU memory per cell).
+    pub erosion: bool,
 }
 
 impl Default for HydroConfig {
@@ -75,6 +77,7 @@ impl Default for HydroConfig {
             entry_saturation: ENTRY_SATURATION,
             checkpoint_interval_ticks: 1200,
             weather: WeatherConfig::default(),
+            erosion: true,
         }
     }
 }
@@ -136,6 +139,9 @@ impl HydroConfig {
             || self.window_cells > 4096
         {
             return bad("window_cells must be a multiple of 8 within 16..=4096");
+        }
+        if self.erosion && self.window_cells > 1024 {
+            return bad("windows above 1024 cells need erosion off (storage buffer limit)");
         }
         if !(self.manning_n_s_m13.is_finite() && self.manning_n_s_m13 >= 0.0) {
             return bad("manning_n_s_m13 must be non-negative");

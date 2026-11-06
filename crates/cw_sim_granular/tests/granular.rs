@@ -401,3 +401,86 @@ fn the_state_hash_is_independent_of_the_thread_count_and_repeatable() {
     assert_eq!(one, combined_hash(3), "3 threads");
     assert_eq!(one, combined_hash(8), "8 threads");
 }
+
+/// A planar slope of intact `name` soil rising at `slope` (tangent) along +x over 120 voxels,
+/// 60 voxels wide, on the granite floor.
+fn slope_scene(name: &str, slope: f64, moisture: f32) -> Scene {
+    let mut s = Scene::new(7);
+    s.handle
+        .set_soil_moisture(std::sync::Arc::new(cw_sim::ConstantMoisture(moisture)));
+    for x in -60..60 {
+        let h = (f64::from(x + 60) * slope).round().max(1.0) as i32;
+        s.fill((x, 0, -30), (x + 1, h, 30), name);
+    }
+    s
+}
+
+/// Voxels in the whole world volume plus grains in flight, per material (a saturated slope
+/// sends debris far, possibly off the floor).
+fn wide_matter(s: &Scene) -> BTreeMap<MaterialId, u64> {
+    let mut m = BTreeMap::new();
+    let b = s.world.bounds();
+    for x in b.min.0.x..b.max.0.x {
+        for z in b.min.0.z..b.max.0.z {
+            for y in b.min.0.y..b.max.0.y {
+                let v = s.world.get(VoxelPos::new(x, y, z));
+                if !v.is_air() {
+                    *m.entry(v.material()).or_insert(0u64) += 1;
+                }
+            }
+        }
+    }
+    for g in s.handle.grains().iter() {
+        *m.entry(g.material).or_insert(0) += 1;
+    }
+    m
+}
+
+/// Column heights of the middle of the slope (the cut ends and sides of the test block are
+/// free faces that fail on their own).
+fn middle(heights: Vec<((i32, i32), i32)>) -> Vec<((i32, i32), i32)> {
+    heights
+        .into_iter()
+        .filter(|&((x, z), _)| (-50..0).contains(&x) && (-4..4).contains(&z))
+        .collect()
+}
+
+#[test]
+fn a_wet_slope_fails_where_the_dry_one_stands() {
+    // Loam at 30 degrees: below its angle of repose (36), FS 1.7 dry. Saturated, the pore
+    // pressure and the loss of capillary cohesion drive the infinite-slope FS below 1.
+    let slope = 30.0_f64.to_radians().tan();
+    let mut dry = slope_scene("loam", slope, 0.0);
+    let before = middle(dry.heights());
+    dry.run(200);
+    let after = middle(dry.heights());
+    let moved: Vec<_> = before
+        .iter()
+        .zip(&after)
+        .filter(|(a, b)| a != b)
+        .take(10)
+        .collect();
+    assert!(moved.is_empty(), "the dry slope moved: {moved:?}");
+
+    let mut wet = slope_scene("loam", slope, 1.0);
+    let before = middle(wet.heights());
+    let matter = wide_matter(&wet);
+    wet.run(200);
+
+    assert_ne!(
+        middle(wet.heights()),
+        before,
+        "the saturated slope did not move"
+    );
+    assert_eq!(wide_matter(&wet), matter, "matter is conserved");
+
+    // Between the two: damp soil (field capacity, no pore pressure) stands.
+    let mut damp = slope_scene("loam", slope, 0.5);
+    let before = middle(damp.heights());
+    damp.run(200);
+    assert_eq!(
+        middle(damp.heights()),
+        before,
+        "the damp slope must not move"
+    );
+}

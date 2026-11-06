@@ -9,11 +9,21 @@
 //! - [`HydroGpu::snapshot`]: a blocking full copy of the state (tests, hashing, debugging).
 
 use crate::config::ConfigError;
+use crate::sediment::{MAX_CHANNELS, SedimentParams};
 use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const SHADER: &str = include_str!("../../../assets/shaders/hydro.wgsl");
+const SEDIMENT_SHADER: &str = include_str!("../../../assets/shaders/hydro_sediment.wgsl");
+/// Timestamp queries: five pass pairs of the water kernels, then the first advection of
+/// sediment and the erosion pass.
+const TIMESTAMP_QUERIES: u32 = 14;
+/// Bytes of the resolved timestamps (queries are 8 bytes each, padded to 128).
+const TIMESTAMP_BYTES: u64 = 128;
+/// Bytes of the sediment border counters: low and high 16 bits of what left and of what was fed
+/// in, per channel.
+const BORDER_BYTES: u64 = (MAX_CHANNELS * 16) as u64;
 
 /// Most cells one [`HydroGpu::read_cells`] call returns.
 pub const MAX_READ_CELLS: usize = 4096;
@@ -61,7 +71,7 @@ pub struct CellUpdate {
     pub flags: u32,
     /// Water added to the depth in HU, always applied (inflow, promotion of new water).
     pub add_depth_hu: i32,
-    /// Padding.
+    /// With `FLUX`: `f32` bits of `qx` and `qz` in m^2/s; otherwise padding.
     pub pad: [u32; 2],
 }
 
@@ -70,13 +80,15 @@ impl CellUpdate {
     pub const INIT: u32 = 1;
     /// Set ground, soil parameters and flags.
     pub const STATIC: u32 = 2;
+    /// Set the face discharges `qx`, `qz` to the `f32` bits in `pad` (tests, scripted scenes).
+    pub const FLUX: u32 = 4;
     /// Flag bit: the cell is inactive (its chunks are not loaded).
     pub const FLAG_BLOCKED: u32 = 1;
 }
 
 const _: () = assert!(std::mem::size_of::<CellUpdate>() == UPDATE_WORDS * 4);
 
-/// Uniform block shared by all kernels (80 bytes, layout shared with the shader).
+/// Uniform block shared by all kernels (112 bytes, layout shared with the shaders).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct GpuParams {
@@ -102,7 +114,10 @@ struct GpuParams {
     force_active: u32,
     wave_cap_m: f32,
     tiles: u32,
-    pad: [u32; 2],
+    sed_on: u32,
+    sed_ch: u32,
+    sed_cur: u32,
+    pad: [u32; 3],
 }
 
 /// Inputs of one tick.
@@ -185,6 +200,88 @@ pub struct TickOutput {
     /// GPU time in milliseconds of: sources, activity, the first substep's pipe pass (proposals
     /// and limit), its apply pass, the statistics pass, and 0 (needs timestamp queries).
     pub pass_ms: Option<[f32; 6]>,
+    /// GPU time in milliseconds of the first advection of sediment and of the erosion pass
+    /// (needs timestamp queries and sediment).
+    pub sediment_ms: Option<[f32; 2]>,
+    /// Sediment results of the tick (with sediment enabled).
+    pub sediment: Option<SedimentTick>,
+    /// Soil saturation 0..=255 per slot, if [`HydroGpu::request_moisture`] was called before
+    /// the tick.
+    pub moisture: Option<Vec<u8>>,
+}
+
+/// Whole voxels of bed change that a cell reached in a tick (see `hydro_sediment.wgsl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BedCommit {
+    /// Local cell coordinates in the window.
+    pub local: (u32, u32),
+    /// One signed nibble per channel: positive = voxels to deposit, negative = to remove.
+    pub nibbles: u32,
+}
+
+impl BedCommit {
+    /// Voxels of channel `channel` to add (positive) or remove (negative).
+    pub fn voxels(&self, channel: usize) -> i32 {
+        let v = ((self.nibbles >> (4 * channel)) & 15) as i32;
+        if v >= 8 { v - 16 } else { v }
+    }
+}
+
+/// Sediment results of one tick.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SedimentTick {
+    /// Suspended sediment that left through the window border, per channel, in BU.
+    pub border_out_bu: [u64; MAX_CHANNELS],
+    /// Suspended sediment fed in at the margin of the window where water flows in (the
+    /// equilibrium load of the river), per channel, in BU.
+    pub border_in_bu: [u64; MAX_CHANNELS],
+    /// Cells that reached whole voxels of bed change, in tile order (deterministic).
+    pub commits: Vec<BedCommit>,
+}
+
+/// Sediment and pending bed that a batch of `INIT` records overwrote, per channel, in BU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SedimentExit {
+    /// Suspended sediment.
+    pub suspended_bu: u64,
+    /// Pending bed change (positive = deposited, negative = eroded).
+    pub pending_bu: i64,
+}
+
+/// A copy of the sediment state of the grid, per slot and channel.
+#[derive(Clone, Debug, Default)]
+pub struct SedimentSnapshot {
+    /// Suspended sediment in BU, `slot * 8 + channel`.
+    pub suspended_bu: Vec<u32>,
+    /// Pending bed change in BU, `slot * 8 + channel`.
+    pub pending_bu: Vec<i32>,
+}
+
+impl SedimentSnapshot {
+    /// Totals per channel: suspended and pending.
+    pub fn totals(&self) -> ([u64; MAX_CHANNELS], [i64; MAX_CHANNELS]) {
+        let mut s = [0u64; MAX_CHANNELS];
+        let mut p = [0i64; MAX_CHANNELS];
+        for (i, &v) in self.suspended_bu.iter().enumerate() {
+            s[i % MAX_CHANNELS] += u64::from(v);
+        }
+        for (i, &v) in self.pending_bu.iter().enumerate() {
+            p[i % MAX_CHANNELS] += i64::from(v);
+        }
+        (s, p)
+    }
+
+    /// FNV-style hash of the state.
+    pub fn hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for (&a, &b) in self.suspended_bu.iter().zip(&self.pending_bu) {
+            for v in [a, b as u32] {
+                h ^= u64::from(v);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
 }
 
 /// A full copy of the grid state.
@@ -286,6 +383,39 @@ struct Timer {
     period_ns: f32,
 }
 
+/// Buffers, pipelines and bind groups of the sediment kernels (created by
+/// [`HydroGpu::enable_sediment`]).
+struct Sediment {
+    channels: u32,
+    /// Both halves of S and the pending bed (see `hydro_sediment.wgsl`).
+    sed: wgpu::Buffer,
+    _tab: wgpu::Buffer,
+    border: wgpu::Buffer,
+    commit: wgpu::Buffer,
+    exit: wgpu::Buffer,
+    exit_staging: wgpu::Buffer,
+    staging: wgpu::Buffer,
+    /// Same as `params_tick` but with the other half of S as the one that holds the truth.
+    params_flip: wgpu::Buffer,
+    advect: [wgpu::BindGroup; 2],
+    erode: [wgpu::BindGroup; 2],
+    gather: wgpu::BindGroup,
+    scatter: wgpu::BindGroup,
+    advect_pipe: wgpu::ComputePipeline,
+    erode_pipe: wgpu::ComputePipeline,
+    gather_pipe: wgpu::ComputePipeline,
+    scatter_pipe: wgpu::ComputePipeline,
+    sat_pipe: wgpu::ComputePipeline,
+    sat_bind: wgpu::BindGroup,
+    sat8: wgpu::Buffer,
+    sat_staging: wgpu::Buffer,
+    sat_state: Arc<AtomicU8>,
+    /// Half of `sed` that holds the truth between ticks.
+    cur: u32,
+    /// Set by `request_moisture`, consumed by the next `step`.
+    want_moisture: bool,
+}
+
 const MM_IDLE: u8 = 0;
 const MM_MAPPING: u8 = 1;
 const MM_READY: u8 = 2;
@@ -295,6 +425,8 @@ const MM_READY: u8 = 2;
 pub struct PendingTick {
     mapped: Arc<AtomicU8>,
     has_timer: bool,
+    sed: Option<Arc<AtomicU8>>,
+    moisture: Option<Arc<AtomicU8>>,
 }
 
 /// The hydro grid on the GPU.
@@ -323,6 +455,7 @@ pub struct HydroGpu {
     origin: (u32, u32),
     /// Maximum records of one update batch.
     update_capacity: usize,
+    sed: Option<Sediment>,
 }
 
 fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -432,7 +565,8 @@ impl HydroGpu {
             ),
             outv: storage(&device, "hydro limited outflow", n2 * 16),
             prop: storage(&device, "hydro proposed fluxes", n2 * 16),
-            tile_state: storage(&device, "hydro tile state", workgroups * 4),
+            // second half: commit counts of the sediment pass per tile
+            tile_state: storage(&device, "hydro tile state", workgroups * 8),
             cflags: storage(&device, "hydro cell flags", n2 * 4),
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -590,17 +724,18 @@ impl HydroGpu {
                 query_set: device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("hydro timestamps"),
                     ty: wgpu::QueryType::Timestamp,
-                    count: 12,
+                    count: TIMESTAMP_QUERIES,
                 }),
                 resolve: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("hydro timestamp resolve"),
-                    size: 96,
+                    size: TIMESTAMP_BYTES,
                     usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 }),
                 period_ns: queue.get_timestamp_period(),
             });
-        let readback_words = 2 * workgroups as usize * LANES + 4 * n as usize + 24;
+        let readback_words =
+            2 * workgroups as usize * LANES + 4 * n as usize + (TIMESTAMP_BYTES / 4) as usize;
         let readback = staging(&device, "hydro readback", (readback_words * 4) as u64);
         let gather_staging = staging(&device, "hydro gather staging", n2 * 8);
         let cell_staging = staging(&device, "hydro cell staging", MAX_READ_CELLS as u64 * 8);
@@ -636,6 +771,7 @@ impl HydroGpu {
             gathered_cursor: 0,
             origin: (0, 0),
             update_capacity,
+            sed: None,
         }
     }
 
@@ -694,7 +830,10 @@ impl HydroGpu {
             force_active: u32::from(t.all_tiles_active),
             wave_cap_m: t.wave_depth_cap_m,
             tiles: self.groups,
-            pad: [0; 2],
+            sed_on: u32::from(self.sed.is_some()),
+            sed_ch: self.sed.as_ref().map_or(0, |s| s.channels),
+            sed_cur: self.sed.as_ref().map_or(0, |s| s.cur),
+            pad: [0; 3],
         }
     }
 
@@ -709,6 +848,12 @@ impl HydroGpu {
     /// must have distinct slots. Submitted immediately, ahead of the tick's compute.
     pub fn apply_updates(&mut self, updates: &[CellUpdate]) {
         self.gathered_cursor = 0;
+        if let Some(sed) = &self.sed {
+            self.queue
+                .write_buffer(&sed.exit, 0, &[0u8; MAX_CHANNELS * 16]);
+        }
+        let batches = updates.chunks(self.update_capacity).count();
+        let mut batch_index = 0;
         for batch in updates.chunks(self.update_capacity) {
             let mut p = GpuParams {
                 n: self.n,
@@ -717,6 +862,9 @@ impl HydroGpu {
                 tiles: self.groups,
                 n_updates: batch.len() as u32,
                 gather_base: self.gathered_cursor as u32,
+                sed_on: u32::from(self.sed.is_some()),
+                sed_ch: self.sed.as_ref().map_or(0, |s| s.channels),
+                sed_cur: self.sed.as_ref().map_or(0, |s| s.cur),
                 ..GpuParams::default()
             };
             p.minimap_dim = self.minimap_dim;
@@ -738,6 +886,11 @@ impl HydroGpu {
                 pass.set_pipeline(&self.pipes.gather);
                 pass.set_bind_group(0, &self.binds.gather, &[]);
                 pass.dispatch_workgroups(groups, 1, 1);
+                if let Some(sed) = &self.sed {
+                    pass.set_pipeline(&sed.gather_pipe);
+                    pass.set_bind_group(0, &sed.gather, &[]);
+                    pass.dispatch_workgroups(groups, 1, 1);
+                }
             }
             let bytes = (batch.len() * 8) as u64;
             let offset = (self.gathered_cursor * 8) as u64;
@@ -756,6 +909,26 @@ impl HydroGpu {
                 pass.set_pipeline(&self.pipes.scatter);
                 pass.set_bind_group(0, &self.binds.scatter, &[]);
                 pass.dispatch_workgroups(groups, 1, 1);
+            }
+            if let Some(sed) = &self.sed {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hydro sediment scatter"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&sed.scatter_pipe);
+                pass.set_bind_group(0, &sed.scatter, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+                drop(pass);
+                batch_index += 1;
+                if batch_index == batches {
+                    enc.copy_buffer_to_buffer(
+                        &sed.exit,
+                        0,
+                        &sed.exit_staging,
+                        0,
+                        (MAX_CHANNELS * 16) as u64,
+                    );
+                }
             }
             self.last_submission = Some(self.queue.submit([enc.finish()]));
             self.gathered_cursor += batch.len();
@@ -862,6 +1035,16 @@ impl HydroGpu {
             .write_buffer(&self.params_tick, 0, bytemuck::bytes_of(&params));
         let zeros = vec![0u8; self.n as usize * 16];
         self.queue.write_buffer(&self.buf.edge_acc, 0, &zeros);
+        if let Some(sed) = &self.sed {
+            self.queue
+                .write_buffer(&sed.border, 0, &[0u8; BORDER_BYTES as usize]);
+            let flip = GpuParams {
+                sed_cur: 1 - sed.cur,
+                ..params
+            };
+            self.queue
+                .write_buffer(&sed.params_flip, 0, bytemuck::bytes_of(&flip));
+        }
 
         let timer = self.timer.as_ref();
         // Timestamps: pass pairs (sources, activity, first flux / limit / apply, stats).
@@ -907,6 +1090,15 @@ impl HydroGpu {
             pass.set_bind_group(0, &self.binds.pipe, &[]);
             pass.dispatch_workgroups(g, g, 1);
             drop(pass);
+            if let Some(sed) = &self.sed {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hydro sediment advect"),
+                    timestamp_writes: if first { ts(5) } else { None },
+                });
+                pass.set_pipeline(&sed.advect_pipe);
+                pass.set_bind_group(0, &sed.advect[(substep & 1) as usize], &[]);
+                pass.dispatch_workgroups(g, g, 1);
+            }
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hydro apply"),
                 timestamp_writes: if first { ts(3) } else { None },
@@ -914,6 +1106,17 @@ impl HydroGpu {
             pass.set_pipeline(&self.pipes.apply);
             pass.set_bind_group(0, &self.binds.apply, &[]);
             pass.dispatch_workgroups(g, g, 1);
+        }
+        if let Some(sed) = &mut self.sed {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro sediment erode"),
+                timestamp_writes: ts(6),
+            });
+            pass.set_pipeline(&sed.erode_pipe);
+            pass.set_bind_group(0, &sed.erode[(substeps & 1) as usize], &[]);
+            pass.dispatch_workgroups(g, g, 1);
+            drop(pass);
+            sed.cur ^= substeps & 1;
         }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -965,16 +1168,79 @@ impl HydroGpu {
             u64::from(self.n) * 16,
         );
         if let Some(tm) = timer {
-            enc.resolve_query_set(&tm.query_set, 0..12, &tm.resolve, 0);
+            enc.resolve_query_set(&tm.query_set, 0..TIMESTAMP_QUERIES, &tm.resolve, 0);
             enc.copy_buffer_to_buffer(
                 &tm.resolve,
                 0,
                 &self.readback,
                 2 * wg_bytes + u64::from(self.n) * 16,
-                96,
+                TIMESTAMP_BYTES,
             );
         }
+        let mut moisture = None;
+        let mut sed_state = None;
+        if let Some(sed) = &mut self.sed {
+            // Border outflow, per tile counts of commit words, commit words.
+            let tiles2 = u64::from(g) * u64::from(g);
+            enc.copy_buffer_to_buffer(&sed.border, 0, &sed.staging, 0, BORDER_BYTES);
+            enc.copy_buffer_to_buffer(
+                &self.buf.tile_state,
+                tiles2 * 4,
+                &sed.staging,
+                BORDER_BYTES,
+                tiles2 * 4,
+            );
+            enc.copy_buffer_to_buffer(
+                &sed.commit,
+                0,
+                &sed.staging,
+                BORDER_BYTES + tiles2 * 4,
+                tiles2 * 256 * 4,
+            );
+            if std::mem::take(&mut sed.want_moisture) {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hydro moisture"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&sed.sat_pipe);
+                pass.set_bind_group(0, &sed.sat_bind, &[]);
+                pass.dispatch_workgroups((self.n * self.n / 4).div_ceil(64), 1, 1);
+                drop(pass);
+                enc.copy_buffer_to_buffer(
+                    &sed.sat8,
+                    0,
+                    &sed.sat_staging,
+                    0,
+                    u64::from(self.n) * u64::from(self.n),
+                );
+                sed.sat_state.store(MM_MAPPING, Ordering::Release);
+                moisture = Some(sed.sat_state.clone());
+            }
+            sed_state = Some(Arc::new(AtomicU8::new(MM_MAPPING)));
+        }
         self.last_submission = Some(self.queue.submit([enc.finish()]));
+        if let (Some(sed), Some(state)) = (&self.sed, &sed_state) {
+            let st = state.clone();
+            sed.staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |r| {
+                    st.store(
+                        if r.is_ok() { MM_READY } else { MM_IDLE },
+                        Ordering::Release,
+                    );
+                });
+            if let Some(m) = &moisture {
+                let st = m.clone();
+                sed.sat_staging
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |r| {
+                        st.store(
+                            if r.is_ok() { MM_READY } else { MM_IDLE },
+                            Ordering::Release,
+                        );
+                    });
+            }
+        }
 
         let mapped = Arc::new(AtomicU8::new(MM_MAPPING));
         let m2 = mapped.clone();
@@ -1000,6 +1266,8 @@ impl HydroGpu {
         PendingTick {
             mapped,
             has_timer: timer.is_some(),
+            sed: sed_state,
+            moisture,
         }
     }
 
@@ -1055,6 +1323,7 @@ impl HydroGpu {
                 boundary_out_hu,
             };
             let mut pass_ms = None;
+            let mut sediment_ms = None;
             let gpu_ms = match (&self.timer, pending.has_timer) {
                 (Some(tm), true) => {
                     let ts = edge + 4 * self.n as usize;
@@ -1065,6 +1334,9 @@ impl HydroGpu {
                         stamp(b).saturating_sub(stamp(a)) as f32 * tm.period_ns * 1.0e-6
                     };
                     pass_ms = Some([ms(2, 3), ms(0, 1), ms(4, 5), ms(6, 7), ms(8, 9), 0.0]);
+                    if self.sed.is_some() {
+                        sediment_ms = Some([ms(10, 11), ms(12, 13)]);
+                    }
                     Some(ms(0, 9))
                 }
                 _ => None,
@@ -1074,10 +1346,321 @@ impl HydroGpu {
                 counters,
                 gpu_ms,
                 pass_ms,
+                sediment_ms,
+                sediment: None,
+                moisture: None,
             }
         };
         self.readback.unmap();
+        let mut out = out;
+        if let (Some(state), Some(sed)) = (&pending.sed, &self.sed) {
+            self.wait_for(state)?;
+            let tiles2 = (self.groups * self.groups) as usize;
+            {
+                let data = sed.staging.slice(..).get_mapped_range();
+                let words: &[u32] = bytemuck::cast_slice(&data);
+                let mut border_out_bu = [0u64; MAX_CHANNELS];
+                let mut border_in_bu = [0u64; MAX_CHANNELS];
+                for c in 0..MAX_CHANNELS {
+                    let lane = |k: usize| u64::from(words[k]);
+                    border_out_bu[c] = lane(2 * c) + (lane(2 * c + 1) << 16);
+                    border_in_bu[c] =
+                        lane(2 * MAX_CHANNELS + 2 * c) + (lane(2 * MAX_CHANNELS + 2 * c + 1) << 16);
+                }
+                let base = 4 * MAX_CHANNELS;
+                let counts = &words[base..base + tiles2];
+                let commit = &words[base + tiles2..];
+                let mut commits = Vec::new();
+                for (t, &count) in counts.iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
+                    let (tx, tz) = (t as u32 % self.groups, t as u32 / self.groups);
+                    for k in 0..256usize {
+                        let word = commit[t * 256 + k];
+                        if word != 0 {
+                            commits.push(BedCommit {
+                                local: (
+                                    tx * GROUP_DIM + (k % 16) as u32,
+                                    tz * GROUP_DIM + (k / 16) as u32,
+                                ),
+                                nibbles: word,
+                            });
+                        }
+                    }
+                }
+                out.sediment = Some(SedimentTick {
+                    border_out_bu,
+                    border_in_bu,
+                    commits,
+                });
+            }
+            sed.staging.unmap();
+        }
+        if let (Some(state), Some(sed)) = (&pending.moisture, &self.sed) {
+            self.wait_for(state)?;
+            {
+                let data = sed.sat_staging.slice(..).get_mapped_range();
+                let n2 = (self.n as usize) * (self.n as usize);
+                out.moisture = Some(data[..n2].to_vec());
+            }
+            sed.sat_staging.unmap();
+        }
         Ok(out)
+    }
+
+    /// Allocates the sediment state (about 100 bytes per cell) and creates its kernels. Call
+    /// before the first update or tick. Window sizes up to 1024 cells fit the buffer binding
+    /// limit.
+    pub fn enable_sediment(&mut self, params: &SedimentParams) -> Result<(), HydroError> {
+        let n2 = u64::from(self.n) * u64::from(self.n);
+        let sed_bytes = n2 * 8 * 4 * 3;
+        if sed_bytes > self.device.limits().max_storage_buffer_binding_size {
+            return Err(HydroError::Readback(format!(
+                "the sediment state of {} cells ({} MB) exceeds the storage buffer limit",
+                self.n,
+                sed_bytes >> 20
+            )));
+        }
+        let workgroups = u64::from(self.groups) * u64::from(self.groups);
+        let device = &self.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hydro sediment"),
+            source: wgpu::ShaderSource::Wgsl(SEDIMENT_SHADER.into()),
+        });
+        let sed = storage(device, "hydro sediment", sed_bytes);
+        let tab = storage(
+            device,
+            "hydro sediment table",
+            (2 * MAX_CHANNELS * 16) as u64,
+        );
+        self.queue
+            .write_buffer(&tab, 0, bytemuck::cast_slice(&params.gpu_table()));
+        let border = storage(device, "hydro sediment border", BORDER_BYTES);
+        let commit = storage(device, "hydro bed commits", workgroups * 256 * 4);
+        let exit = storage(device, "hydro sediment exits", (MAX_CHANNELS * 16) as u64);
+        let exit_staging = staging(
+            device,
+            "hydro sediment exit staging",
+            (MAX_CHANNELS * 16) as u64,
+        );
+        let stage = staging(
+            device,
+            "hydro sediment staging",
+            BORDER_BYTES + workgroups * 4 + workgroups * 256 * 4,
+        );
+        let sat8 = storage(device, "hydro moisture", n2);
+        let sat_staging = staging(device, "hydro moisture staging", n2);
+        let params_flip = uniform(device, "hydro params (flip)");
+        let b = &self.buf;
+        let pipe = |entry: &str| pipeline(device, &module, entry);
+        let advect_pipe = pipe("sed_advect");
+        let erode_pipe = pipe("sed_erode");
+        let gather_pipe = pipe("sed_gather");
+        let scatter_pipe = pipe("sed_scatter");
+        let sat_pipe = pipe("sat_pack");
+        let advect_entries = |p: &wgpu::Buffer| -> wgpu::BindGroup {
+            bind(
+                device,
+                &advect_pipe,
+                &[
+                    (0, p),
+                    (1, &b.gd),
+                    (11, &b.outv),
+                    (13, &b.tile_state),
+                    (16, &sed),
+                    (17, &border),
+                ],
+            )
+        };
+        let erode_entries = |p: &wgpu::Buffer| -> wgpu::BindGroup {
+            bind(
+                device,
+                &erode_pipe,
+                &[
+                    (0, p),
+                    (1, &b.gd),
+                    (2, &b.flux),
+                    (4, &b.soilp),
+                    (13, &b.tile_state),
+                    (16, &sed),
+                    (17, &border),
+                    (18, &commit),
+                    (19, &tab),
+                ],
+            )
+        };
+        let advect = [
+            advect_entries(&self.params_tick),
+            advect_entries(&params_flip),
+        ];
+        let erode = [
+            erode_entries(&self.params_tick),
+            erode_entries(&params_flip),
+        ];
+        let gather = bind(
+            device,
+            &gather_pipe,
+            &[
+                (0, &self.params_upd),
+                (16, &sed),
+                (21, &exit),
+                (22, &b.updates),
+            ],
+        );
+        let scatter = bind(
+            device,
+            &scatter_pipe,
+            &[
+                (0, &self.params_upd),
+                (1, &b.gd),
+                (16, &sed),
+                (22, &b.updates),
+            ],
+        );
+        let sat_bind = bind(
+            device,
+            &sat_pipe,
+            &[
+                (0, &self.params_tick),
+                (1, &b.gd),
+                (3, &b.soilw),
+                (4, &b.soilp),
+                (20, &sat8),
+            ],
+        );
+        self.sed = Some(Sediment {
+            channels: params.len() as u32,
+            sed,
+            _tab: tab,
+            border,
+            commit,
+            exit,
+            exit_staging,
+            staging: stage,
+            params_flip,
+            advect,
+            erode,
+            gather,
+            scatter,
+            advect_pipe,
+            erode_pipe,
+            gather_pipe,
+            scatter_pipe,
+            sat_pipe,
+            sat_bind,
+            sat8,
+            sat_staging,
+            sat_state: Arc::new(AtomicU8::new(MM_IDLE)),
+            cur: 0,
+            want_moisture: false,
+        });
+        tracing::info!(
+            channels = params.len(),
+            "hydro sediment enabled ({} MB)",
+            sed_bytes >> 20
+        );
+        Ok(())
+    }
+
+    /// Whether the sediment state exists.
+    pub fn sediment_enabled(&self) -> bool {
+        self.sed.is_some()
+    }
+
+    /// Asks for the soil saturation of every cell with the next tick (see
+    /// [`TickOutput::moisture`]).
+    pub fn request_moisture(&mut self) {
+        if let Some(sed) = &mut self.sed {
+            sed.want_moisture = true;
+        }
+    }
+
+    /// The sediment and pending bed that the `INIT` records of the last
+    /// [`HydroGpu::apply_updates`] overwrote, per channel. Blocks until the copy is done; `init`
+    /// is the number of `INIT` records of that call (the pending bed is summed with a bias).
+    pub fn read_sediment_exits(
+        &mut self,
+        init: usize,
+    ) -> Result<[SedimentExit; MAX_CHANNELS], HydroError> {
+        let mut out = [SedimentExit::default(); MAX_CHANNELS];
+        let Some(sed) = &self.sed else {
+            return Ok(out);
+        };
+        if init == 0 {
+            return Ok(out);
+        }
+        let slice = sed.exit_staging.slice(..);
+        let state = Arc::new(AtomicU8::new(MM_MAPPING));
+        let s2 = state.clone();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            s2.store(
+                if r.is_ok() { MM_READY } else { MM_IDLE },
+                Ordering::Release,
+            );
+        });
+        self.wait_for(&state)?;
+        {
+            let data = slice.get_mapped_range();
+            let words: &[u32] = bytemuck::cast_slice(&data);
+            for (c, e) in out.iter_mut().enumerate() {
+                let lane = |k: usize| u64::from(words[c * 4 + k]);
+                e.suspended_bu = lane(0) + (lane(1) << 16);
+                let biased = lane(2) + (lane(3) << 16);
+                e.pending_bu = biased as i64 - (init as i64) * (1i64 << 31);
+            }
+        }
+        if let Some(sed) = &self.sed {
+            sed.exit_staging.unmap();
+        }
+        Ok(out)
+    }
+
+    /// A blocking copy of the sediment state (current half of S and the pending bed).
+    pub fn snapshot_sediment(&self) -> Result<SedimentSnapshot, HydroError> {
+        let Some(sed) = &self.sed else {
+            return Ok(SedimentSnapshot::default());
+        };
+        let n2 = (self.n as usize) * (self.n as usize);
+        let half = (n2 * 8 * 4) as u64;
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hydro sediment snapshot"),
+            });
+        let stage = staging(&self.device, "hydro sediment snapshot staging", 2 * half);
+        enc.copy_buffer_to_buffer(&sed.sed, u64::from(sed.cur) * half, &stage, 0, half);
+        enc.copy_buffer_to_buffer(&sed.sed, 2 * half, &stage, half, half);
+        self.queue.submit([enc.finish()]);
+        let slice = stage.slice(..);
+        let state = Arc::new(AtomicU8::new(MM_MAPPING));
+        let s2 = state.clone();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            s2.store(
+                if r.is_ok() { MM_READY } else { MM_IDLE },
+                Ordering::Release,
+            );
+        });
+        while state.load(Ordering::Acquire) == MM_MAPPING {
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| HydroError::Readback(format!("{e:?}")))?;
+        }
+        if state.load(Ordering::Acquire) != MM_READY {
+            return Err(HydroError::Readback("buffer mapping failed".into()));
+        }
+        let data = slice.get_mapped_range();
+        let words: &[u32] = bytemuck::cast_slice(&data);
+        let snap = SedimentSnapshot {
+            suspended_bu: words[..n2 * 8].to_vec(),
+            pending_bu: words[n2 * 8..2 * n2 * 8]
+                .iter()
+                .map(|&w| w as i32)
+                .collect(),
+        };
+        drop(data);
+        stage.unmap();
+        Ok(snap)
     }
 
     /// The minimap of a recent tick as packed `0xAABBGGRR` pixels (`minimap_dim` squared), if one

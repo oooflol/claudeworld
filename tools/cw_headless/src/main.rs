@@ -2,6 +2,7 @@
 //! scripted edit list, runs N ticks of the registered subsystems and prints per-tick timing and
 //! the final state hash. Used by the milestone tasks for tests and benchmarks.
 
+mod erosion;
 mod script;
 mod subsystems;
 
@@ -23,6 +24,11 @@ cw_headless [options]
   --threads N            rayon worker threads (default: all)
   --rain-mm-h R          constant rain for the hydro subsystem (default: the weather)
   --hydro-cells N        hydro window size in cells (default 160)
+  --erosion-years N      fast-forward N storm-years of hydro + erosion + granular over a synthetic
+                         alluvial valley (ignores the options above), print the sediment balance;
+                         with --storms-per-year K (4), --storm-mm-h R (80), --storm-minutes M (20),
+                         --recession-minutes M (5), --valley-size M (128 m), --png PREFIX (height
+                         maps before / after / diff)
   --print-every N        print a line every N ticks (default 10, 0 = only the summary)
   --help                 this text",
         if subsystems::NAMES.is_empty() {
@@ -43,6 +49,7 @@ struct Options {
     print_every: u64,
     rain_mm_h: Option<f64>,
     hydro_cells: u32,
+    erosion: Option<erosion::Options>,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
@@ -56,6 +63,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
         print_every: 10,
         rain_mm_h: None,
         hydro_cells: 160,
+        erosion: None,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -88,6 +96,42 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--hydro-cells" => {
                 o.hydro_cells = value("--hydro-cells")?.parse().context("--hydro-cells")?
             }
+            "--erosion-years" => {
+                let e = o.erosion.get_or_insert_with(erosion::Options::default);
+                e.years = value("--erosion-years")?
+                    .parse()
+                    .context("--erosion-years")?;
+            }
+            "--storms-per-year" => {
+                let e = o.erosion.get_or_insert_with(erosion::Options::default);
+                e.storms_per_year = value("--storms-per-year")?
+                    .parse()
+                    .context("--storms-per-year")?;
+            }
+            "--storm-mm-h" => {
+                let e = o.erosion.get_or_insert_with(erosion::Options::default);
+                e.storm_peak_mm_h = value("--storm-mm-h")?.parse().context("--storm-mm-h")?;
+            }
+            "--storm-minutes" => {
+                let e = o.erosion.get_or_insert_with(erosion::Options::default);
+                e.storm_minutes = value("--storm-minutes")?
+                    .parse()
+                    .context("--storm-minutes")?;
+            }
+            "--recession-minutes" => {
+                let e = o.erosion.get_or_insert_with(erosion::Options::default);
+                e.recession_minutes = value("--recession-minutes")?
+                    .parse()
+                    .context("--recession-minutes")?;
+            }
+            "--valley-size" => {
+                let e = o.erosion.get_or_insert_with(erosion::Options::default);
+                e.size_m = value("--valley-size")?.parse().context("--valley-size")?;
+            }
+            "--png" => {
+                let e = o.erosion.get_or_insert_with(erosion::Options::default);
+                e.png_prefix = Some(value("--png")?.into());
+            }
             "--print-every" => {
                 o.print_every = value("--print-every")?.parse().context("--print-every")?;
             }
@@ -111,6 +155,11 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn run(o: &Options) -> Result<()> {
     let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
+    if let Some(e) = &o.erosion {
+        let mut e = e.clone();
+        e.seed = o.seed;
+        return erosion::run(&e, &registry);
+    }
     let gen_start = Instant::now();
     let mut world = cw_worldgen::generate(&registry, o.seed, o.size_m)
         .context("cannot generate the test scene")?;

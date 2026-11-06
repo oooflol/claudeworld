@@ -11,18 +11,24 @@ pub mod coupling;
 pub mod gpu;
 mod hydro;
 pub mod inflow;
+pub mod moisture;
 pub mod persist;
+pub mod sediment;
 pub mod units;
 pub mod weather;
 
 pub use config::{ConfigError, HydroConfig, WeatherConfig};
 pub use coupling::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 pub use gpu::{
-    CellUpdate, GridBuffers, GridSnapshot, GridTotals, HydroError, HydroGpu, PendingTick,
-    SourceCounters, TickInput, TickOutput, snapshot_grid,
+    BedCommit, CellUpdate, GridBuffers, GridSnapshot, GridTotals, HydroError, HydroGpu,
+    PendingTick, SedimentExit, SedimentSnapshot, SedimentTick, SourceCounters, TickInput,
+    TickOutput, snapshot_grid,
 };
 pub use hydro::{
-    GridView, Hydro, HydroHandle, HydroStats, Ledger, Minimap, StoreEntry, TimingSummary,
+    GridView, Hydro, HydroHandle, HydroStats, Ledger, MOISTURE_INTERVAL_TICKS, Minimap,
+    SedimentLedger, StoreEntry, TimingSummary,
 };
 pub use inflow::{Edge, InflowSource, NoInflow, RiverCrossing};
+pub use moisture::{MoistureField, MoistureGrid};
+pub use sediment::{Channel, MAX_CHANNELS, SedimentParams};
 pub use weather::{Storm, Weather};

@@ -60,7 +60,7 @@ use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Vec3};
 use cw_core::ids::MaterialId;
-use cw_sim::{InvariantReport, SimContext, SimEvent, Subsystem};
+use cw_sim::{InvariantReport, SimContext, SimEvent, SoilMoisture, Subsystem};
 use cw_voxel::{Voxel, VoxelWorld};
 use grain::{Grain, Outcome, step_grain};
 use props::{Class, GRAVITY_M_S2, Props, REMOLDED_STATE_BIT, Reader};
@@ -145,6 +145,7 @@ struct Shared {
     stats: Mutex<GranularStats>,
     grains: Mutex<Arc<Vec<GrainView>>>,
     snapshots: AtomicBool,
+    moisture: Mutex<Option<Arc<dyn SoilMoisture>>>,
 }
 
 /// A cheap, thread-safe view of a [`Granular`] subsystem that has been handed to the `Sim`:
@@ -162,6 +163,18 @@ impl GranularHandle {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Connects a soil moisture field (the hydro window): cohesion then follows the saturation
+    /// of the soil (dry, damp at field capacity, saturated) and wet slopes are tested for
+    /// shallow slips with pore pressure ([`rules::find_slip`]). Without a field all soil is dry.
+    /// May be called at any time; the field is read from the next tick on.
+    pub fn set_soil_moisture(&self, field: Arc<dyn SoilMoisture>) {
+        *self
+            .shared
+            .moisture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(field);
     }
 
     /// The grains in flight at the end of the last tick. The first call enables publishing
@@ -232,6 +245,7 @@ impl Granular {
                 stats: Mutex::new(GranularStats::default()),
                 grains: Mutex::new(Arc::new(Vec::new())),
                 snapshots: AtomicBool::new(false),
+                moisture: Mutex::new(None),
             }),
         }
     }
@@ -606,13 +620,31 @@ impl Subsystem for Granular {
         let t1 = Instant::now();
         let chunks: Vec<ChunkPos> = ctx.active_chunks().to_vec();
         let p_move = (slide_speed_m_s() * ctx.dt_s / f64::from(VOXEL_SIZE_M)).min(1.0) as f32;
+        // The field of this tick: a lock-free copy if the source offers one (the scan reads it
+        // for every exposed voxel from all threads).
+        let moisture: Option<Arc<dyn SoilMoisture>> = self
+            .shared
+            .moisture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .map(|m| m.frozen().unwrap_or(m));
         let results: Vec<ChunkProposals> = {
             let shared_ctx: &SimContext<'_> = ctx;
+            let field = moisture.as_deref();
             chunks
                 .par_iter()
                 .map_init(Scratch::default, |scratch, &c| {
                     let mut rng = shared_ctx.chunk_rng(c);
-                    scan_chunk(shared_ctx.world, &props, c, scratch, &mut rng, p_move)
+                    scan_chunk(
+                        shared_ctx.world,
+                        &props,
+                        c,
+                        scratch,
+                        &mut rng,
+                        p_move,
+                        field,
+                    )
                 })
                 .collect()
         };

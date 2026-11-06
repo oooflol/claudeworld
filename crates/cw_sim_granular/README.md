@@ -21,3 +21,11 @@ Granular matter (PLAN section 5, subsystem 1): sand, gravel, soils and snow sett
 **Depends on:** `cw_core`, `cw_data`, `cw_sim`, `cw_voxel`, `rayon`.
 
 **Tests:** pile angle of sand and gravel against the data, cohesion cut (loam, silt, topsoil) below and above `H_c`, per-tick conservation of voxels plus grains for pour, fall and slide, collapse takes seconds, determinism across 1, 3 and 8 threads, grain physics (free fall, no tunnelling, friction stop), Culmann/Rankine consistency.
+
+## M4 task C: wet slopes
+
+With a moisture field (`GranularHandle::set_soil_moisture`, normally the hydro window's) cohesion follows the saturation `s`: linear from the dry value to the damp value `cohesion_wet_pa` at field capacity (`s = 0.5`), then down to `cohesion_saturated_pa` at `s = 1`; the unit weight includes the water of the pores (`gamma_dry + s n gamma_w`). Soil wetter than field capacity is tested for a **shallow slip** (`rules::find_slip`): the infinite-slope factor of safety with pore pressure
+
+`FS = [c + (gamma - m gamma_w) z cos^2(beta) tan(phi)] / (gamma z sin(beta) cos(beta))`
+
+on the layer under an exposed voxel (at most 1 m, depth averages as for wedges), the slope from central differences over 4 voxels and `m = (s - 0.5) / 0.5` (the part of the layer under the water table; zero up to field capacity, so damp soil has suction instead of pore pressure). If `FS < 1` the layer detaches along the steepest axis direction with the speed it gains over 1 m against the friction the pore pressure leaves. Chunks whose moisture changes a lot are woken by the hydro. Without a field every soil is dry and nothing changes.

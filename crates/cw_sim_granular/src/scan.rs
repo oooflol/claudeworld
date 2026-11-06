@@ -2,12 +2,16 @@
 //! cohesive faces in one chunk, from a read-only world. Results are proposals; they are applied
 //! serially in chunk order (see `lib.rs`).
 
-use crate::props::{Class, Props, REMOLDED_STATE_BIT, Reader};
-use crate::rules::{DIRS, VoxelStrength, Wedge, find_wedge, slide_target, unstable_dirs};
+use crate::props::{Class, FIELD_CAPACITY_SATURATION, Props, REMOLDED_STATE_BIT, Reader};
+use crate::rules::{
+    DIRS, MIN_WATER_FRACTION, VoxelStrength, Wedge, find_slip, find_wedge, slide_target,
+    unstable_dirs,
+};
 use cw_core::consts::{BRICK_SIZE, CHUNK_SIZE, CHUNK_VOLUME};
 use cw_core::coords::{ChunkPos, VoxelPos, chunk_brick_coords};
 use cw_core::glam::IVec3;
 use cw_core::rng::Pcg32;
+use cw_sim::SoilMoisture;
 use cw_voxel::{Brick, BrickArray, ChunkSlot, Voxel, VoxelWorld};
 
 /// What a scan wants done in one chunk.
@@ -102,7 +106,9 @@ fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, s: &mut Scratch) -> bo
 }
 
 /// Scans one chunk. `rng` is the chunk's stream for this tick; every random draw is made in
-/// scan order, so results are a pure function of the world, the tick and the chunk.
+/// scan order, so results are a pure function of the world, the tick, the chunk and the
+/// moisture field. `moisture` makes cohesion depend on the saturation of the soil and enables
+/// the shallow slip test of wet slopes (without it all soil is dry).
 pub fn scan_chunk(
     world: &VoxelWorld,
     props: &Props,
@@ -110,6 +116,7 @@ pub fn scan_chunk(
     scratch: &mut Scratch,
     rng: &mut Pcg32,
     slide_probability: f32,
+    moisture: Option<&dyn SoilMoisture>,
 ) -> ChunkProposals {
     let mut out = ChunkProposals::default();
     if !load(world, props, pos, scratch) {
@@ -134,14 +141,17 @@ pub fn scan_chunk(
         } else {
             world.get(VoxelPos(p))
         };
-        props.granular(v.material()).map(|g| VoxelStrength {
-            cohesion_pa: if v.state() & REMOLDED_STATE_BIT == 0 {
-                g.cohesion_pa
-            } else {
-                0.0
-            },
-            unit_weight_n_m3: g.unit_weight_n_m3() as f32,
-            repose_rad: g.repose_rad,
+        props.granular(v.material()).map(|g| {
+            let saturation = moisture_at(moisture, p);
+            VoxelStrength {
+                cohesion_pa: if v.state() & REMOLDED_STATE_BIT == 0 {
+                    g.cohesion_at(saturation)
+                } else {
+                    0.0
+                },
+                unit_weight_n_m3: g.wet_unit_weight_n_m3(saturation) as f32,
+                repose_rad: g.repose_rad,
+            }
         })
     };
     let state_below_chunk = |p: IVec3| -> Below {
@@ -194,6 +204,7 @@ pub fn scan_chunk(
                                     props,
                                     p,
                                     v,
+                                    moisture,
                                     &mut coin,
                                     &mut out,
                                 );
@@ -213,13 +224,29 @@ struct SlideCoin<'a> {
     probability: f32,
 }
 
+/// Saturation of the soil under the voxel `p` (dry where the field has no data or there is none).
+fn moisture_at(moisture: Option<&dyn SoilMoisture>, p: IVec3) -> f32 {
+    let s = moisture
+        .and_then(|m| m.saturation_at_voxel(p.x, p.z))
+        .unwrap_or(0.0);
+    // Soil at field capacity or drier counts as dry: generated terrain is verified stable with
+    // the dry strength (task E), and the world starts at field capacity.
+    if s <= FIELD_CAPACITY_SATURATION + 0.02 {
+        0.0
+    } else {
+        s
+    }
+}
+
 /// Slope and face tests for a supported granular voxel; does nothing unless the cell above is gas.
+#[allow(clippy::too_many_arguments)]
 fn scan_exposed(
     class_at: &impl Fn(IVec3) -> Class,
     strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
     props: &Props,
     p: IVec3,
     v: Voxel,
+    moisture: Option<&dyn SoilMoisture>,
     coin: &mut SlideCoin<'_>,
     out: &mut ChunkProposals,
 ) {
@@ -229,6 +256,18 @@ fn scan_exposed(
     let Some(g) = props.granular(v.material()) else {
         return;
     };
+    // Wet slopes: a shallow slip with pore pressure, before the dry-soil rules.
+    let saturation = moisture_at(moisture, p);
+    // Only intact cohesive soil slips this way: debris that already moved (remolded) is governed
+    // by the angle of repose, and re-testing it every tick while it stays wet would never end.
+    if g.is_cohesive(v.state())
+        && saturation > FIELD_CAPACITY_SATURATION + 0.5 * MIN_WATER_FRACTION as f32
+        && let Some(w) = find_slip(class_at, strength_at, p, saturation)
+    {
+        out.wedges.push(w);
+        out.busy = true;
+        return;
+    }
     let mask = unstable_dirs(class_at, p, g);
     if mask == 0 {
         return;

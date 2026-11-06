@@ -22,6 +22,14 @@ pub const REMOLDED_STATE_BIT: u8 = 1;
 /// Neighbourhood reach of the slope test, in voxels.
 pub const REACH_CELLS: usize = 10;
 
+/// Relative saturation of the soil store at field capacity: about half of the pore space
+/// (Rawls et al. 1982). Below it the water is held by suction (the cohesion grows from the dry
+/// to the damp value); above it a water table builds up and pore pressure appears.
+pub const FIELD_CAPACITY_SATURATION: f32 = 0.5;
+
+/// Unit weight of water in N/m3 (1000 kg/m3 at the gravity used here).
+pub const WATER_UNIT_WEIGHT_N_M3: f64 = 1000.0 * GRAVITY_M_S2;
+
 /// How a cell behaves for the granular simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -77,6 +85,12 @@ pub struct GranularProps {
     pub friction: f32,
     /// Cohesion of intact material in pascals (dry value).
     pub cohesion_pa: f32,
+    /// Cohesion at field capacity in pascals (the `cohesion_wet_pa` of the data).
+    pub cohesion_wet_pa: f32,
+    /// Effective cohesion when saturated in pascals.
+    pub cohesion_saturated_pa: f32,
+    /// Porosity (pore volume over bulk volume).
+    pub porosity: f32,
     /// Bulk density in kg/m3.
     pub density_kg_m3: f32,
     /// Discrete slope thresholds.
@@ -87,6 +101,30 @@ impl GranularProps {
     /// Unit weight in N/m3.
     pub fn unit_weight_n_m3(&self) -> f64 {
         f64::from(self.density_kg_m3) * GRAVITY_M_S2
+    }
+
+    /// Cohesion of intact material at relative saturation `saturation` (0 dry, 1 saturated):
+    /// linear from the dry value to the damp value at field capacity
+    /// ([`FIELD_CAPACITY_SATURATION`]), then linear down to the saturated value (the capillary
+    /// suction is lost as the pores fill).
+    pub fn cohesion_at(&self, saturation: f32) -> f32 {
+        let s = saturation.clamp(0.0, 1.0);
+        let fc = FIELD_CAPACITY_SATURATION;
+        if s <= fc {
+            self.cohesion_pa + (self.cohesion_wet_pa - self.cohesion_pa) * (s / fc)
+        } else {
+            self.cohesion_wet_pa
+                + (self.cohesion_saturated_pa - self.cohesion_wet_pa) * ((s - fc) / (1.0 - fc))
+        }
+    }
+
+    /// Unit weight in N/m3 with the water the pores hold at relative saturation `saturation`:
+    /// `gamma_dry + s n gamma_w`.
+    pub fn wet_unit_weight_n_m3(&self, saturation: f32) -> f64 {
+        self.unit_weight_n_m3()
+            + f64::from(saturation.clamp(0.0, 1.0))
+                * f64::from(self.porosity)
+                * WATER_UNIT_WEIGHT_N_M3
     }
 
     /// Whether a voxel of this material with the given state bits holds a steep face by cohesion.
@@ -130,6 +168,9 @@ impl Props {
                     repose_rad,
                     friction,
                     cohesion_pa: g.cohesion_dry_pa,
+                    cohesion_wet_pa: g.cohesion_wet_pa,
+                    cohesion_saturated_pa: g.cohesion_saturated_pa,
+                    porosity: g.porosity,
                     density_kg_m3: m.density_kg_m3,
                     rule: SlopeRule::new(friction),
                 });
@@ -255,6 +296,39 @@ pub fn culmann_critical_height_m(
     4.0 * cohesion_pa / unit_weight_n_m3 * beta_rad.sin() * repose_rad.cos() / denom
 }
 
+/// Fraction of the soil depth that is below the water table at relative saturation
+/// `saturation`: zero up to field capacity, one when saturated (the `m` of
+/// [`infinite_slope_factor_of_safety`]).
+pub fn saturated_depth_fraction(saturation: f32) -> f64 {
+    let fc = f64::from(FIELD_CAPACITY_SATURATION);
+    ((f64::from(saturation) - fc) / (1.0 - fc)).clamp(0.0, 1.0)
+}
+
+/// Factor of safety of an infinite slope of inclination `beta_rad` against a shallow failure
+/// along a plane at vertical depth `depth_m`, with seepage parallel to the slope (Lambe and
+/// Whitman, *Soil Mechanics*, ch. 23; Das, *Principles of Geotechnical Engineering*):
+///
+/// `FS = [c + (gamma - m gamma_w) z cos^2(beta) tan(phi)] / (gamma z sin(beta) cos(beta))`
+///
+/// `c` effective cohesion, `gamma` total unit weight, `m` the fraction of the depth below the
+/// water table (0 dry, 1 saturated to the surface; pore pressure `m gamma_w z cos^2 beta`),
+/// `phi` friction angle. Returns infinity on flat ground.
+pub fn infinite_slope_factor_of_safety(
+    cohesion_pa: f64,
+    unit_weight_n_m3: f64,
+    water_fraction: f64,
+    depth_m: f64,
+    beta_rad: f64,
+    phi_rad: f64,
+) -> f64 {
+    let driving = unit_weight_n_m3 * depth_m * beta_rad.sin() * beta_rad.cos();
+    if driving <= 0.0 {
+        return f64::INFINITY;
+    }
+    let effective = unit_weight_n_m3 - water_fraction * WATER_UNIT_WEIGHT_N_M3;
+    (cohesion_pa + effective * depth_m * beta_rad.cos().powi(2) * phi_rad.tan()) / driving
+}
+
 /// Rankine critical height of a vertical cut in a `c`-`phi` soil:
 /// `H_c = 4 c / gamma * tan(45 deg + phi / 2)` (metres).
 pub fn rankine_vertical_cut_height_m(
@@ -268,6 +342,32 @@ pub fn rankine_vertical_cut_height_m(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infinite_slope_matches_the_closed_forms() {
+        let phi = 34.0_f64.to_radians();
+        // Dry cohesionless: FS = tan(phi) / tan(beta), independent of depth.
+        for beta_deg in [10.0_f64, 20.0, 30.0] {
+            let beta = beta_deg.to_radians();
+            let fs = infinite_slope_factor_of_safety(0.0, 15_000.0, 0.0, 1.3, beta, phi);
+            assert!((fs - phi.tan() / beta.tan()).abs() < 1e-12, "{beta_deg}");
+        }
+        // Saturated cohesionless sand: FS = (1 - gamma_w / gamma) tan(phi) / tan(beta).
+        let beta = 20.0_f64.to_radians();
+        let fs = infinite_slope_factor_of_safety(0.0, 19_000.0, 1.0, 1.0, beta, phi);
+        let expected = (1.0 - WATER_UNIT_WEIGHT_N_M3 / 19_000.0) * phi.tan() / beta.tan();
+        assert!((fs - expected).abs() < 1e-12);
+        assert!(fs < 1.0 && phi.tan() / beta.tan() > 1.0);
+        assert!(infinite_slope_factor_of_safety(1.0, 15_000.0, 0.0, 1.0, 0.0, phi).is_infinite());
+    }
+
+    #[test]
+    fn saturated_fraction_starts_at_field_capacity() {
+        assert_eq!(saturated_depth_fraction(0.0), 0.0);
+        assert_eq!(saturated_depth_fraction(FIELD_CAPACITY_SATURATION), 0.0);
+        assert!((saturated_depth_fraction(0.75) - 0.5).abs() < 1e-12);
+        assert_eq!(saturated_depth_fraction(1.0), 1.0);
+    }
 
     #[test]
     fn culmann_reduces_to_rankine_for_a_vertical_cut() {

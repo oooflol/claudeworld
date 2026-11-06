@@ -22,6 +22,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 cw_gpu.workspace = true
+cw_sim_granular.workspace = true
 cw_worldgen.workspace = true
 ron.workspace = true
 

@@ -19,3 +19,7 @@ cargo run --release -p cw_headless -- --ticks 200 --script dig.txt --subsystems 
 ## M4 task A
 
 `--subsystems hydro` creates a headless GPU context (`cw_gpu::HeadlessGpu`) and runs the hydro subsystem on the scene (window `--hydro-cells`, default 160, centred on the scene; `--rain-mm-h R`); the summary prints the ledger result and GPU / CPU times.
+
+## M4 task C
+
+`--erosion-years N` runs the fast-forward of the erosion tests instead of the options above: a synthetic alluvial valley (meandering sand channel in a loam floodplain over gravel and granite, `--valley-size M`, default 128 m, with a river entering at the west border) under hydro with erosion and granular matter. A year is `--storms-per-year K` (4) design storms of `--storm-mm-h` (80) over `--storm-minutes` (20), each followed by `--recession-minutes` (5); the dry weeks between storms are not simulated. The report has the voxels removed and added per sediment material, the exact conservation check against the voxel census of the world, the surface change (lowered, raised, volumes), granular failures, tick times and the hydro / sediment GPU times; `--png PREFIX` writes `PREFIX_before.png`, `_after.png` (relief maps) and `_diff.png` (erosion red, deposition blue). `EROSION_PROGRESS=1` prints a line every 1000 ticks.

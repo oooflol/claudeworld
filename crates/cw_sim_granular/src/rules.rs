@@ -1,7 +1,10 @@
 //! The settling rules as pure functions of a cell classifier: the discrete angle-of-repose slope
 //! test (B1) and the Culmann wedge of a failing cohesive face (B3).
 
-use crate::props::{Class, GRAVITY_M_S2, GranularProps, REACH_CELLS, culmann_critical_height_m};
+use crate::props::{
+    Class, GRAVITY_M_S2, GranularProps, REACH_CELLS, WATER_UNIT_WEIGHT_N_M3,
+    culmann_critical_height_m, infinite_slope_factor_of_safety, saturated_depth_fraction,
+};
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::glam::IVec3;
 
@@ -19,6 +22,23 @@ pub const DIRS: [(i32, i32); 8] = [
 ];
 
 const UP: IVec3 = IVec3::Y;
+
+/// Thickest layer (voxels) that a shallow slip of a wet slope takes along: 1 m, the typical
+/// depth of soil slips (Sidle and Ochiai 2006).
+pub const SLIP_MAX_DEPTH_CELLS: i32 = 10;
+/// Half width (voxels) of the stencil that measures the local slope for the infinite-slope test:
+/// central differences over 4 voxels (0.4 m) average the voxel noise of the surface.
+pub const SLOPE_STENCIL_CELLS: i32 = 2;
+/// Vertical search range (voxels) when looking for the surface in a neighbouring column.
+const SURFACE_SEARCH_CELLS: i32 = 8;
+/// Smallest fraction of the layer under the water table for which the slip test runs (soil at
+/// field capacity, within the rounding of the saturation, is not tested).
+pub const MIN_WATER_FRACTION: f64 = 0.02;
+/// Slope (tangent) below which no shallow slip is evaluated (about 3 degrees).
+pub const SLIP_MIN_TAN_BETA: f64 = 0.05;
+/// Length in metres of the slab that slips, the run over which it accelerates to its initial
+/// speed.
+pub const SLIP_RUN_M: f64 = 1.0;
 
 /// Furthest horizontal reach (voxels) of a Culmann face evaluation.
 pub const WEDGE_REACH_CELLS: i32 = 32;
@@ -207,6 +227,100 @@ pub fn find_wedge(
     None
 }
 
+/// Height in voxels of the surface of the column `(x, z)`: one above the highest non-gas cell
+/// found within [`SURFACE_SEARCH_CELLS`] of `y_ref` that has gas above it, `None` if the column
+/// is gas or non-gas over that whole range.
+fn surface_height(class_at: &impl Fn(IVec3) -> Class, x: i32, z: i32, y_ref: i32) -> Option<i32> {
+    let mut y = y_ref + SURFACE_SEARCH_CELLS;
+    if class_at(IVec3::new(x, y, z)) != Class::Gas {
+        return None;
+    }
+    while y > y_ref - SURFACE_SEARCH_CELLS {
+        if class_at(IVec3::new(x, y - 1, z)) != Class::Gas {
+            return Some(y);
+        }
+        y -= 1;
+    }
+    None
+}
+
+/// Shallow slip of a wet slope: the infinite-slope factor of safety with pore pressure
+/// ([`infinite_slope_factor_of_safety`]) of the granular layer under the exposed voxel `p`
+/// (at most [`SLIP_MAX_DEPTH_CELLS`] voxels thick), on the local slope measured with central
+/// differences over [`SLOPE_STENCIL_CELLS`] voxels. `saturation` is the relative saturation of
+/// the soil store under the column; the fraction of the layer under the water table is
+/// [`saturated_depth_fraction`], the cohesion and unit weight come from `strength_at` (which
+/// knows the moisture and whether the voxel is intact). The layer fails when `FS < 1`; the
+/// slab then starts to move down the slope with the speed it gains over [`SLIP_RUN_M`] against
+/// the friction that the pore pressure leaves, `sqrt(2 g L (sin beta - mu_eff cos beta))` with
+/// `mu_eff = (1 - m gamma_w / gamma) tan(phi)` (positive exactly when `FS < 1` without
+/// cohesion). Depth, slope and layer averages as in [`find_wedge`]; returns the voxels of the
+/// layer as a wedge moving along the axis direction of steepest descent.
+pub fn find_slip(
+    class_at: &impl Fn(IVec3) -> Class,
+    strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
+    p: IVec3,
+    saturation: f32,
+) -> Option<Wedge> {
+    let m = saturated_depth_fraction(saturation);
+    if m < MIN_WATER_FRACTION {
+        return None;
+    }
+    let k = SLOPE_STENCIL_CELLS;
+    let h = |dx: i32, dz: i32| surface_height(class_at, p.x + dx, p.z + dz, p.y + 1);
+    let (h_e, h_w, h_s, h_n) = (h(k, 0)?, h(-k, 0)?, h(0, k)?, h(0, -k)?);
+    let gx = f64::from(h_e - h_w) / f64::from(2 * k);
+    let gz = f64::from(h_s - h_n) / f64::from(2 * k);
+    let tan_beta = gx.hypot(gz);
+    if tan_beta < SLIP_MIN_TAN_BETA {
+        return None;
+    }
+    let beta = tan_beta.atan();
+    let mut layer = Vec::new();
+    let (mut c_sum, mut w_sum, mut phi_sum) = (0.0, 0.0, 0.0);
+    for i in 0..SLIP_MAX_DEPTH_CELLS {
+        let q = p - UP * i;
+        if class_at(q) != Class::Granular {
+            break;
+        }
+        let Some(s) = strength_at(q) else {
+            break;
+        };
+        c_sum += f64::from(s.cohesion_pa);
+        w_sum += f64::from(s.unit_weight_n_m3);
+        phi_sum += f64::from(s.repose_rad);
+        layer.push(q);
+    }
+    if layer.is_empty() {
+        return None;
+    }
+    let n = layer.len() as f64;
+    let (cohesion, gamma, phi) = (c_sum / n, w_sum / n, phi_sum / n);
+    let depth_m = n * f64::from(VOXEL_SIZE_M);
+    let fs = infinite_slope_factor_of_safety(cohesion, gamma, m, depth_m, beta, phi);
+    if fs >= 1.0 {
+        return None;
+    }
+    let mu_eff = (1.0 - m * WATER_UNIT_WEIGHT_N_M3 / gamma).max(0.0) * phi.tan();
+    let accel = (beta.sin() - mu_eff * beta.cos()).max(0.0);
+    let speed = ((2.0 * GRAVITY_M_S2 * SLIP_RUN_M * accel).sqrt() * beta.cos()) as f32;
+    let dir = if gx.abs() >= gz.abs() {
+        (if gx > 0.0 { -1 } else { 1 }, 0)
+    } else {
+        (0, if gz > 0.0 { -1 } else { 1 })
+    };
+    Some(Wedge {
+        dir,
+        cells: layer
+            .into_iter()
+            .map(|pos| WedgeCell {
+                pos,
+                speed_m_s: speed,
+            })
+            .collect(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +334,9 @@ mod tests {
             repose_rad,
             friction,
             cohesion_pa,
+            cohesion_wet_pa: cohesion_pa,
+            cohesion_saturated_pa: cohesion_pa,
+            porosity: 0.4,
             density_kg_m3: density,
             rule: SlopeRule::new(friction),
         }
