@@ -59,6 +59,9 @@ const START_HEIGHT_ABOVE_GROUND_M: f64 = 18.0;
 const SYNC_BUDGET: Duration = Duration::from_millis(4);
 /// Frames with nothing left to stream or upload before a world screenshot is taken.
 const SETTLE_FRAMES: u32 = 30;
+/// Frames past the requested one after which a world screenshot no longer waits for the edits of
+/// the simulation to stop (a storm with erosion keeps chunks dirty); streaming must still be done.
+const SETTLE_TIMEOUT_FRAMES: u32 = 300;
 /// Frames averaged for the GPU timings logged next to a screenshot.
 const SCREENSHOT_TIMING_FRAMES: usize = 60;
 /// Frames with nothing left to stream before the world benchmark flight starts.
@@ -1584,7 +1587,10 @@ impl App {
                 // Persistent world: wait until everything has streamed in and been uploaded.
                 (None, Some(s)) => {
                     self.frames_presented + 1 >= want_frames
-                        && s.idle_frames >= SETTLE_FRAMES
+                        && (s.idle_frames >= SETTLE_FRAMES
+                            || (s.streamer.is_idle()
+                                && self.frames_presented + 1
+                                    >= want_frames + SETTLE_TIMEOUT_FRAMES))
                         && game.frames_since_dig.is_none_or(|n| n >= SETTLE_FRAMES)
                         && !game.debug_dig_pending
                 }
