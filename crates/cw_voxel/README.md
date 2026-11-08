@@ -43,4 +43,6 @@ Sparse voxel storage: the hottest data structure in the project. Depends only on
 
 - `VoxelWorld::take_edited_chunks()`: a third tracker (besides dirty and modified): chunks changed by an edit API since the last call, sorted. It is the wake signal of `cw_sim` and is independent of the renderer and save trackers.
 
+- `VoxelWorld::take_edit_log()`: like `take_edited_chunks()` (which now derives from it), with a `ChunkEdit` per chunk: `changed` (`EditBox`, inclusive chunk-local bounding box of every changed voxel) and `material_changed` (box of the voxels whose material changed, `None` when only state/aux/temperature bits did). `EditBox::neighbour_offsets(reach_voxels)` lists the chunk offsets within `reach_voxels` of the box (0 = only the chunk itself, 32 = all 27).
+
 - `VoxelWorld::edits_need_loaded()`: getter for the streamed-world flag.
