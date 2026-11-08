@@ -108,8 +108,12 @@ pub fn chunk_brick_coords(index: usize) -> UVec3 {
     linear_coords(index, CHUNK_BRICKS)
 }
 
+// Chunk and brick sizes are powers of two: floor division is an arithmetic shift and the local
+// offset a mask (these run on every voxel lookup of the simulation).
+const _: () = assert!(CHUNK_SIZE.count_ones() == 1 && CHUNK_BRICKS.count_ones() == 1);
+
 fn local(v: IVec3, size: i32) -> UVec3 {
-    v.rem_euclid(IVec3::splat(size)).as_uvec3()
+    (v & IVec3::splat(size - 1)).as_uvec3()
 }
 
 impl VoxelPos {
@@ -120,7 +124,7 @@ impl VoxelPos {
 
     /// The chunk containing this voxel.
     pub fn chunk(self) -> ChunkPos {
-        ChunkPos(self.0.div_euclid(IVec3::splat(CHUNK_SIZE)))
+        ChunkPos(self.0 >> CHUNK_SIZE.trailing_zeros())
     }
 
     /// The region containing this voxel.
@@ -152,7 +156,7 @@ impl VoxelPos {
 impl BrickPos {
     /// The chunk containing this brick.
     pub fn chunk(self) -> ChunkPos {
-        ChunkPos(self.0.div_euclid(IVec3::splat(CHUNK_BRICKS)))
+        ChunkPos(self.0 >> CHUNK_BRICKS.trailing_zeros())
     }
 
     /// The region containing this brick.

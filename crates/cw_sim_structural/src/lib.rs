@@ -41,7 +41,7 @@ use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Vec3};
 use cw_physics::{BodyId, GRAVITY_M_S2, Impact, MAX_BODY_VOXELS, PhysicsWorld};
-use cw_sim::{InvariantReport, SimContext, SimEvent, Subsystem, VoxelBox};
+use cw_sim::{InvariantReport, SimContext, SimEvent, Subsystem, VoxelBox, WakePolicy};
 use cw_voxel::{Voxel, VoxelWorld};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -609,6 +609,14 @@ impl Structural {
 impl Subsystem for Structural {
     fn name(&self) -> &str {
         "structural"
+    }
+
+    fn wake_policy(&self) -> WakePolicy {
+        WakePolicy {
+            reach_voxels: 0,
+            own_reach_voxels: 0,
+            on_value_changes: false,
+        }
     }
 
     fn tick(&mut self, ctx: &mut SimContext<'_>) {

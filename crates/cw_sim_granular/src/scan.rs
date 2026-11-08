@@ -9,7 +9,7 @@ use crate::rules::{
 };
 use cw_core::consts::{BRICK_SIZE, CHUNK_SIZE, CHUNK_VOLUME};
 use cw_core::coords::{ChunkPos, VoxelPos, chunk_brick_coords};
-use cw_core::glam::IVec3;
+use cw_core::glam::{IVec3, UVec3};
 use cw_core::rng::Pcg32;
 use cw_sim::SoilMoisture;
 use cw_voxel::{Brick, BrickArray, ChunkSlot, Voxel, VoxelWorld};
@@ -34,6 +34,8 @@ pub struct ChunkProposals {
 pub struct Scratch {
     vox: Vec<Voxel>,
     cls: Vec<Class>,
+    /// Per brick: its voxel when the brick holds a single value.
+    uniform: [Option<Voxel>; BRICKS_PER_CHUNK],
 }
 
 impl Default for Scratch {
@@ -41,8 +43,21 @@ impl Default for Scratch {
         Self {
             vox: vec![Voxel::AIR; CHUNK_VOLUME],
             cls: vec![Class::Gas; CHUNK_VOLUME],
+            uniform: [None; BRICKS_PER_CHUNK],
         }
     }
+}
+
+/// Bricks along one axis of a chunk.
+const BRICKS_PER_AXIS: i32 = CHUNK_SIZE / BRICK_SIZE;
+/// Bricks per chunk.
+const BRICKS_PER_CHUNK: usize = (BRICKS_PER_AXIS * BRICKS_PER_AXIS * BRICKS_PER_AXIS) as usize;
+
+/// Index of the brick containing the chunk-local cell (same order as the chunk's bricks).
+#[inline]
+fn brick_index(x: i32, y: i32, z: i32) -> usize {
+    ((x / BRICK_SIZE) + BRICKS_PER_AXIS * ((y / BRICK_SIZE) + BRICKS_PER_AXIS * (z / BRICK_SIZE)))
+        as usize
 }
 
 #[inline]
@@ -73,6 +88,7 @@ fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, s: &mut Scratch) -> bo
             }
             s.vox.fill(*v);
             s.cls.fill(Class::Granular);
+            s.uniform.fill(Some(*v));
             true
         }
         Some(ChunkSlot::Mixed(c)) => {
@@ -87,6 +103,20 @@ fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, s: &mut Scratch) -> bo
             let mut tmp: BrickArray = [Voxel::AIR; 512];
             for (bi, brick) in c.bricks() {
                 let b = chunk_brick_coords(bi).as_ivec3() * BRICK_SIZE;
+                if let Brick::Uniform(v) = brick {
+                    // A single value: fill rows, no per-voxel lookups.
+                    s.uniform[bi] = Some(*v);
+                    let class = props.class_of(*v);
+                    for z in 0..BRICK_SIZE {
+                        for y in 0..BRICK_SIZE {
+                            let dst = idx(b.x, b.y + y, b.z + z);
+                            s.vox[dst..dst + BRICK_SIZE as usize].fill(*v);
+                            s.cls[dst..dst + BRICK_SIZE as usize].fill(class);
+                        }
+                    }
+                    continue;
+                }
+                s.uniform[bi] = None;
                 brick.write_to(&mut tmp);
                 for z in 0..BRICK_SIZE {
                     for y in 0..BRICK_SIZE {
@@ -154,21 +184,6 @@ pub fn scan_chunk(
             }
         })
     };
-    let state_below_chunk = |p: IVec3| -> Below {
-        // Walk down through granular matter to see whether the column is supported.
-        let mut q = p;
-        for _ in 0..CHUNK_SIZE * 2 {
-            match class_at(q) {
-                Class::Gas => return Below::Falling,
-                Class::Solid => return Below::Support,
-                Class::Liquid => {
-                    return Below::Liquid(props.density_of(world.get(VoxelPos(q)).material()));
-                }
-                Class::Granular => q.y -= 1,
-            }
-        }
-        Below::Support
-    };
 
     let mut coin = SlideCoin {
         rng,
@@ -176,8 +191,30 @@ pub fn scan_chunk(
     };
     for z in 0..CHUNK_SIZE {
         for x in 0..CHUNK_SIZE {
-            let mut below = state_below_chunk(origin + IVec3::new(x, -1, z));
-            for y in 0..CHUNK_SIZE {
+            let mut below = support_below(world, props, pos, x, z);
+            let mut y = 0;
+            while y < CHUNK_SIZE {
+                if y % BRICK_SIZE == 0
+                    && let Some(v) = scratch.uniform[brick_index(x, y, z)]
+                {
+                    // A uniform brick that is not granular holds nothing to scan: only what
+                    // lies below the next brick layer matters.
+                    let class = props.class_of(v);
+                    if class != Class::Granular {
+                        below = match class {
+                            Class::Gas => Below::Falling,
+                            Class::Liquid => Below::Liquid(props.density_of(v.material())),
+                            _ => Below::Support,
+                        };
+                        y += BRICK_SIZE;
+                        continue;
+                    }
+                    if below == Below::Support {
+                        // Supported granular brick: every cell but the top layer has granular
+                        // matter above it, so nothing there is exposed.
+                        y += BRICK_SIZE - 1;
+                    }
+                }
                 let i = idx(x, y, z);
                 match cls[i] {
                     Class::Gas => below = Below::Falling,
@@ -198,6 +235,12 @@ pub fn scan_chunk(
                             }
                             _ => {
                                 below = Below::Support;
+                                // Covered by granular or other matter: not exposed.
+                                if y + 1 < CHUNK_SIZE && cls[i + CHUNK_SIZE as usize] != Class::Gas
+                                {
+                                    y += 1;
+                                    continue;
+                                }
                                 scan_exposed(
                                     &class_at,
                                     &strength_at,
@@ -212,10 +255,79 @@ pub fn scan_chunk(
                         }
                     }
                 }
+                y += 1;
             }
         }
     }
     out
+}
+
+/// What supports the grains of the column `(x, z)` (chunk-local) of chunk `pos`, looking at the
+/// cells below the chunk: walks down through granular matter for at most two chunks. Same
+/// result as classifying every cell with [`Reader::class`] (outside the bounds is solid,
+/// unloaded chunks are solid when edits need loaded chunks and gas otherwise), but with one
+/// chunk lookup per level and whole uniform bricks at a time.
+fn support_below(world: &VoxelWorld, props: &Props, pos: ChunkPos, x: i32, z: i32) -> Below {
+    let bounds = world.bounds();
+    let origin = pos.origin().0;
+    let classify = |v: Voxel| match props.class_of(v) {
+        Class::Gas => Some(Below::Falling),
+        Class::Solid => Some(Below::Support),
+        Class::Liquid => Some(Below::Liquid(props.density_of(v.material()))),
+        Class::Granular => None,
+    };
+    for level in 1..=2 {
+        let cp = ChunkPos::new(pos.0.x, pos.0.y - level, pos.0.z);
+        // World y of the top cell of this chunk, and of its bottom cell.
+        let top_y = origin.y - CHUNK_SIZE * (level - 1) - 1;
+        let bottom_y = top_y - (CHUNK_SIZE - 1);
+        if !bounds.contains(VoxelPos(IVec3::new(origin.x + x, top_y, origin.z + z))) {
+            return Below::Support;
+        }
+        let chunk = match world.slot(cp) {
+            None if world.edits_need_loaded() => return Below::Support,
+            None => return Below::Falling,
+            Some(ChunkSlot::Uniform(v)) => {
+                match classify(*v) {
+                    Some(b) => return b,
+                    // Granular all the way down: solid ground below the bounds ends it.
+                    None if bottom_y < bounds.min.0.y => return Below::Support,
+                    None => continue,
+                }
+            }
+            Some(ChunkSlot::Mixed(c)) => c,
+        };
+        let mut ly = CHUNK_SIZE - 1;
+        while ly >= 0 {
+            let y = bottom_y + ly;
+            if y < bounds.min.0.y {
+                return Below::Support;
+            }
+            let brick = chunk.brick_at(brick_index(x, ly, z));
+            if ly % BRICK_SIZE == BRICK_SIZE - 1
+                && let Brick::Uniform(v) = brick
+            {
+                match classify(*v) {
+                    Some(b) => return b,
+                    None if y - (BRICK_SIZE - 1) >= bounds.min.0.y => {
+                        ly -= BRICK_SIZE;
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            let v = brick.get(UVec3::new(
+                (x % BRICK_SIZE) as u32,
+                (ly % BRICK_SIZE) as u32,
+                (z % BRICK_SIZE) as u32,
+            ));
+            match classify(v) {
+                Some(b) => return b,
+                None => ly -= 1,
+            }
+        }
+    }
+    Below::Support
 }
 
 /// The random stream and the per-tick probability that an unstable voxel moves.

@@ -66,6 +66,38 @@ impl SimHost {
         }
     }
 
+    /// Every 100 ticks, logs (at debug level) the activity of the simulation: awake chunks, the
+    /// granular scan and where the chunk wakes come from.
+    fn probe(&self) {
+        let t = self.sim.tick_index().0;
+        if !t.is_multiple_of(100) || !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
+        let s = self.sim.stats();
+        let g = self.granular.stats();
+        tracing::debug!(
+            tick = t,
+            active = s.active_chunks,
+            tick_ms = s.last_tick_ms,
+            scanned = g.scanned_chunks,
+            busy = g.busy_chunks,
+            scan_ms = g.scan_ms,
+            wedge_total = g.wedge_failures_total,
+            moved = g.moved_voxels,
+            "sim activity"
+        );
+        for w in &s.wake_sources {
+            tracing::debug!(
+                source = %w.name,
+                edited_chunks = w.chunks,
+                material_chunks = w.material_chunks,
+                direct_wakes = w.direct_wakes,
+                wake_targets = w.wake_targets,
+                "wake source"
+            );
+        }
+    }
+
     /// Registers another subsystem after the built-in ones (hydro).
     pub fn add_subsystem(&mut self, subsystem: Box<dyn cw_sim::Subsystem>) {
         self.sim.add_subsystem(subsystem, 1);
@@ -139,6 +171,7 @@ impl SimHost {
                     break;
                 }
                 self.sim.tick(world, registry);
+                self.probe();
                 self.accumulator_s -= TICK_DT_S;
                 ticks += 1;
                 self.worst_tick_ms = self.worst_tick_ms.max(self.sim.stats().last_tick_ms);

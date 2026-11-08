@@ -60,7 +60,7 @@ use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Vec3};
 use cw_core::ids::MaterialId;
-use cw_sim::{InvariantReport, SimContext, SimEvent, SoilMoisture, Subsystem};
+use cw_sim::{InvariantReport, SimContext, SimEvent, SoilMoisture, Subsystem, WakePolicy};
 use cw_voxel::{Voxel, VoxelWorld};
 use grain::{Grain, Outcome, step_grain};
 use props::{Class, GRAVITY_M_S2, Props, REMOLDED_STATE_BIT, Reader};
@@ -74,6 +74,14 @@ use std::time::Instant;
 
 /// Ticks without anything unstable after which a chunk reports itself settled.
 pub const QUIET_TICKS: u8 = 5;
+/// How far across a chunk border an edit by another subsystem or the player wakes the
+/// neighbouring chunk: the slope rules read up to [`props::REACH_CELLS`] voxels away and a
+/// cohesive face up to [`rules::WEDGE_REACH_CELLS`] (32); 16 covers every face whose run is up to
+/// half of that, longer ones are re-examined when their chunk wakes for another reason.
+pub const WAKE_REACH_VOXELS: i32 = 16;
+/// The same for edits made by this subsystem (matter moving downhill, which cannot make a
+/// neighbour's face taller): the reach of the slope rules plus the slope stencil.
+pub const OWN_WAKE_REACH_VOXELS: i32 = props::REACH_CELLS as i32 + rules::SLOPE_STENCIL_CELLS;
 /// Voxels a landing grain may roll down the surface in one tick.
 pub const ROLL_STEPS: usize = 3;
 /// Cells searched upwards for a free deposit cell when the landing cell is occupied.
@@ -545,6 +553,16 @@ fn mix(h: u64, x: u64) -> u64 {
 impl Subsystem for Granular {
     fn name(&self) -> &str {
         "granular"
+    }
+
+    fn wake_policy(&self) -> WakePolicy {
+        WakePolicy {
+            reach_voxels: WAKE_REACH_VOXELS,
+            own_reach_voxels: OWN_WAKE_REACH_VOXELS,
+            // The rules read materials only (state bits are written by this subsystem, fill
+            // levels of liquids do not matter to grains).
+            on_value_changes: false,
+        }
     }
 
     fn tick(&mut self, ctx: &mut SimContext<'_>) {

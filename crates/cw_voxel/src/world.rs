@@ -5,10 +5,11 @@ use crate::chunk::Chunk;
 use crate::voxel::Voxel;
 use cw_core::consts::{BRICK_SIZE, BRICK_VOLUME, CHUNK_BRICK_VOLUME, CHUNK_BRICKS, CHUNK_SIZE};
 use cw_core::coords::{
-    BrickPos, ChunkPos, VoxelPos, brick_voxel_index, chunk_brick_coords, chunk_brick_index,
+    BrickPos, ChunkPos, VoxelPos, brick_voxel_coords, brick_voxel_index, chunk_brick_coords,
+    chunk_brick_index,
 };
 use cw_core::glam::{IVec3, UVec3, Vec3};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -129,6 +130,104 @@ pub enum UnloadedPolicy {
     Hit,
 }
 
+/// Bounding box, in chunk-local voxel coordinates (inclusive), of the voxels one edit log entry
+/// covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditBox {
+    /// Smallest changed local coordinate on each axis.
+    pub min: [u8; 3],
+    /// Largest changed local coordinate on each axis.
+    pub max: [u8; 3],
+}
+
+impl EditBox {
+    /// The whole chunk.
+    pub const FULL: EditBox = EditBox {
+        min: [0; 3],
+        max: [CHUNK_SIZE as u8 - 1; 3],
+    };
+
+    /// The box of a single voxel.
+    #[inline]
+    pub fn voxel(local: UVec3) -> Self {
+        let l = [local.x as u8, local.y as u8, local.z as u8];
+        Self { min: l, max: l }
+    }
+
+    /// The box `lo..=hi` (chunk-local, inclusive).
+    #[inline]
+    pub fn span(lo: UVec3, hi: UVec3) -> Self {
+        Self {
+            min: [lo.x as u8, lo.y as u8, lo.z as u8],
+            max: [hi.x as u8, hi.y as u8, hi.z as u8],
+        }
+    }
+
+    /// The smallest box containing both.
+    #[inline]
+    pub fn union(self, o: Self) -> Self {
+        Self {
+            min: [
+                self.min[0].min(o.min[0]),
+                self.min[1].min(o.min[1]),
+                self.min[2].min(o.min[2]),
+            ],
+            max: [
+                self.max[0].max(o.max[0]),
+                self.max[1].max(o.max[1]),
+                self.max[2].max(o.max[2]),
+            ],
+        }
+    }
+
+    /// The chunk offsets (each axis -1, 0 or 1; `(0, 0, 0)` first) whose voxels lie within
+    /// `reach_voxels` of a voxel of this box: the chunks a subsystem that reads up to
+    /// `reach_voxels` across chunk borders must look at again after this edit. A reach of 0
+    /// gives only the chunk itself; a reach of [`CHUNK_SIZE`] or more gives all 27.
+    pub fn neighbour_offsets(&self, reach_voxels: i32) -> Vec<IVec3> {
+        let axis = |a: usize| {
+            let lo = i32::from(self.min[a]) < reach_voxels;
+            let hi = i32::from(self.max[a]) >= CHUNK_SIZE - reach_voxels;
+            [Some(0), lo.then_some(-1), hi.then_some(1)]
+        };
+        let (ax, ay, az) = (axis(0), axis(1), axis(2));
+        let mut v = Vec::with_capacity(27);
+        for dz in az.into_iter().flatten() {
+            for dy in ay.into_iter().flatten() {
+                for dx in ax.into_iter().flatten() {
+                    v.push(IVec3::new(dx, dy, dz));
+                }
+            }
+        }
+        v
+    }
+}
+
+/// What the edit APIs did to one chunk since the last [`VoxelWorld::take_edit_log`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkEdit {
+    /// Bounding box of every voxel whose value changed (any field).
+    pub changed: EditBox,
+    /// Bounding box of the voxels whose *material* changed, `None` when only state, aux or
+    /// temperature bits changed (for example fill levels of water).
+    pub material_changed: Option<EditBox>,
+}
+
+impl ChunkEdit {
+    fn record(&mut self, changed: EditBox, material: Option<EditBox>) {
+        self.changed = self.changed.union(changed);
+        self.material_changed = match (self.material_changed, material) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    /// Merges another entry of the same chunk into this one.
+    pub fn merge(&mut self, other: &ChunkEdit) {
+        self.record(other.changed, other.material_changed);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Pending {
     mask: u64,
@@ -155,7 +254,7 @@ pub struct VoxelWorld {
     pending: BTreeMap<ChunkPos, Pending>,
     modified: BTreeSet<ChunkPos>,
     /// Chunks changed by the edit APIs since the last `take_edited_chunks` (simulation wake log).
-    edited: FxHashSet<ChunkPos>,
+    edited: FxHashMap<ChunkPos, ChunkEdit>,
     edits_need_loaded: bool,
 }
 
@@ -176,7 +275,7 @@ impl VoxelWorld {
             dirty_chunks: Vec::new(),
             pending: BTreeMap::new(),
             modified: BTreeSet::new(),
-            edited: FxHashSet::default(),
+            edited: FxHashMap::default(),
             edits_need_loaded: false,
         }
     }
@@ -291,9 +390,27 @@ impl VoxelWorld {
     /// signal of the simulation (independent of the save and renderer trackers). Edits that
     /// do not change a value are not logged.
     pub fn take_edited_chunks(&mut self) -> Vec<ChunkPos> {
-        let mut v: Vec<ChunkPos> = self.edited.drain().collect();
-        v.sort_unstable();
+        self.take_edit_log().into_iter().map(|(c, _)| c).collect()
+    }
+
+    /// Like [`VoxelWorld::take_edited_chunks`], with what changed in each chunk (bounding boxes
+    /// of the changed voxels, see [`ChunkEdit`]). Sorted by chunk; clears the log.
+    pub fn take_edit_log(&mut self) -> Vec<(ChunkPos, ChunkEdit)> {
+        let mut v: Vec<(ChunkPos, ChunkEdit)> = self.edited.drain().collect();
+        v.sort_unstable_by_key(|(c, _)| *c);
         v
+    }
+
+    /// Adds an entry to the wake log.
+    #[inline]
+    fn log_edit(&mut self, cp: ChunkPos, changed: EditBox, material: Option<EditBox>) {
+        self.edited
+            .entry(cp)
+            .and_modify(|e| e.record(changed, material))
+            .or_insert(ChunkEdit {
+                changed,
+                material_changed: material,
+            });
     }
 
     /// Whether the chunk was changed by an edit and not yet saved.
@@ -402,12 +519,14 @@ impl VoxelWorld {
             return false;
         };
         let was_clean = chunk.dirty() == 0;
+        let old = chunk.get(local);
         let changed = chunk.set(local, v);
         let now = chunk.dirty();
         Self::note_dirty(&mut self.dirty_chunks, cp, was_clean, now);
         if changed {
             self.modified.insert(cp);
-            self.edited.insert(cp);
+            let b = EditBox::voxel(local);
+            self.log_edit(cp, b, (old.material() != v.material()).then_some(b));
         }
         true
     }
@@ -453,11 +572,29 @@ impl VoxelWorld {
             return false;
         };
         let was_clean = chunk.dirty() == 0;
+        let mut old_vox: BrickArray = [Voxel::AIR; BRICK_VOLUME];
+        let mut new_vox: BrickArray = [Voxel::AIR; BRICK_VOLUME];
+        chunk.brick_at(index).write_to(&mut old_vox);
+        brick.write_to(&mut new_vox);
         chunk.set_brick(index, brick);
         let (now, chunk_air) = (chunk.dirty(), all_air && chunk.is_all_air());
         Self::note_dirty(&mut self.dirty_chunks, cp, was_clean, now);
         self.modified.insert(cp);
-        self.edited.insert(cp);
+        let origin = pos.local_in_chunk() * BRICK_SIZE as u32;
+        let (mut any, mut mat): (Option<EditBox>, Option<EditBox>) = (None, None);
+        for (i, (o, n)) in old_vox.iter().zip(&new_vox).enumerate() {
+            if o == n {
+                continue;
+            }
+            let b = EditBox::voxel(origin + brick_voxel_coords(i));
+            any = Some(any.map_or(b, |a| a.union(b)));
+            if o.material() != n.material() {
+                mat = Some(mat.map_or(b, |a| a.union(b)));
+            }
+        }
+        if let Some(any) = any {
+            self.log_edit(cp, any, mat);
+        }
         if chunk_air {
             self.demote_to_air(cp);
         }
@@ -530,7 +667,9 @@ impl VoxelWorld {
                     Self::note_dirty(&mut self.dirty_chunks, cp, was_clean, now);
                     if changed_any {
                         self.modified.insert(cp);
-                        self.edited.insert(cp);
+                        // Cheap and conservative: the box counts as a material change.
+                        let b = EditBox::span(l_lo.as_uvec3(), (l_hi - 1).as_uvec3());
+                        self.log_edit(cp, b, Some(b));
                     }
                     if chunk_air {
                         self.demote_to_air(cp);
@@ -570,6 +709,7 @@ impl VoxelWorld {
         let mut changed_total = 0;
         let mut touched: Vec<ChunkPos> = Vec::new();
         let mut edits: Vec<(u16, Voxel)> = Vec::with_capacity(BRICK_VOLUME);
+        let mut materials: Vec<bool> = Vec::with_capacity(BRICK_VOLUME);
         for bz in b_lo.z..=b_hi.z {
             for by in b_lo.y..=b_hi.y {
                 for bx in b_lo.x..=b_hi.x {
@@ -581,6 +721,7 @@ impl VoxelWorld {
                     let v_lo = lo.max(origin) - origin;
                     let v_hi = hi.min(origin + IVec3::splat(BRICK_SIZE)) - origin;
                     edits.clear();
+                    materials.clear();
                     {
                         let brick = self.brick(bp);
                         for z in v_lo.z..v_hi.z {
@@ -597,6 +738,7 @@ impl VoxelWorld {
                                     let new = f(pos, old);
                                     if new != old {
                                         edits.push((index as u16, new));
+                                        materials.push(new.material() != old.material());
                                     }
                                 }
                             }
@@ -622,7 +764,18 @@ impl VoxelWorld {
                     let now = chunk.dirty();
                     Self::note_dirty(&mut self.dirty_chunks, cp, was_clean, now);
                     self.modified.insert(cp);
-                    self.edited.insert(cp);
+                    let b_origin = bp.local_in_chunk() * BRICK_SIZE as u32;
+                    let (mut any, mut mat): (Option<EditBox>, Option<EditBox>) = (None, None);
+                    for (&(i, _), &m) in edits.iter().zip(&materials) {
+                        let b = EditBox::voxel(b_origin + brick_voxel_coords(usize::from(i)));
+                        any = Some(any.map_or(b, |a| a.union(b)));
+                        if m {
+                            mat = Some(mat.map_or(b, |a| a.union(b)));
+                        }
+                    }
+                    if let Some(any) = any {
+                        self.log_edit(cp, any, mat);
+                    }
                     touched.push(cp);
                 }
             }
