@@ -29,8 +29,8 @@ mod partition;
 mod sim;
 
 pub use active::ActiveSet;
-pub use context::{InvariantReport, SimContext, Subsystem, SubsystemId};
+pub use context::{InvariantReport, SimContext, Subsystem, SubsystemId, WakePolicy};
 pub use events::{SimEvent, VoxelBox};
 pub use moisture::{ConstantMoisture, SoilMoisture};
 pub use partition::{CHECKERBOARD_MAX_REACH_VOXELS, checkerboard_phases};
-pub use sim::{Sim, SimStats, SubsystemStats};
+pub use sim::{Sim, SimStats, SubsystemStats, WakeSourceStats};

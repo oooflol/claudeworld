@@ -34,7 +34,7 @@ use crate::props::LIQUID;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::IVec3;
 use cw_core::time::TICK_DT_S;
-use cw_sim::{InvariantReport, SimContext, Subsystem, checkerboard_phases};
+use cw_sim::{InvariantReport, SimContext, Subsystem, WakePolicy, checkerboard_phases};
 use cw_sim_hydro::{CouplingPort, WindowInfo};
 use cw_voxel::{Brick, ChunkSlot, Voxel, VoxelWorld};
 use rayon::prelude::*;
@@ -308,6 +308,15 @@ impl Fluid3d {
 impl Subsystem for Fluid3d {
     fn name(&self) -> &str {
         "fluid3d"
+    }
+
+    fn wake_policy(&self) -> WakePolicy {
+        // The automaton reads a one-voxel halo; fill-level changes of neighbours matter.
+        WakePolicy {
+            reach_voxels: 1,
+            own_reach_voxels: 1,
+            on_value_changes: true,
+        }
     }
 
     fn tick(&mut self, ctx: &mut SimContext<'_>) {

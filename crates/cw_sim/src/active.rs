@@ -12,16 +12,33 @@ use std::collections::BTreeMap;
 /// [`ActiveSet::settle`] when it has nothing left to do there, and the chunk goes to sleep
 /// when all bits are clear. A subsystem that never settles keeps its chunks awake forever.
 /// Subsystems may keep finer wake state of their own on top of this.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ActiveSet {
     chunks: BTreeMap<ChunkPos, u64>,
     all_mask: u64,
+    /// Calls of [`ActiveSet::wake_from`] per subsystem (statistics).
+    direct_wakes: [u64; 64],
+}
+
+impl Default for ActiveSet {
+    fn default() -> Self {
+        Self {
+            chunks: BTreeMap::new(),
+            all_mask: 0,
+            direct_wakes: [0; 64],
+        }
+    }
 }
 
 impl ActiveSet {
     /// An empty set with no subsystems (nothing can be woken until one is registered).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Direct wakes requested by `subsystem` so far.
+    pub(crate) fn direct_wakes(&self, subsystem: SubsystemId) -> u64 {
+        self.direct_wakes[usize::from(subsystem.0) & 63]
     }
 
     /// Registers a subsystem bit. Called by [`crate::Sim::add_subsystem`].
@@ -33,6 +50,20 @@ impl ActiveSet {
     pub fn wake(&mut self, pos: ChunkPos) {
         if self.all_mask != 0 {
             self.chunks.insert(pos, self.all_mask);
+        }
+    }
+
+    /// Wakes one chunk on behalf of `subsystem` (counted in the wake statistics).
+    pub(crate) fn wake_from(&mut self, subsystem: SubsystemId, pos: ChunkPos) {
+        self.direct_wakes[usize::from(subsystem.0) & 63] += 1;
+        self.wake(pos);
+    }
+
+    /// Wakes `pos` for the subsystems in `mask` (one bit per [`SubsystemId`]) only.
+    pub(crate) fn wake_mask(&mut self, pos: ChunkPos, mask: u64) {
+        let mask = mask & self.all_mask;
+        if mask != 0 {
+            *self.chunks.entry(pos).or_insert(0) |= mask;
         }
     }
 

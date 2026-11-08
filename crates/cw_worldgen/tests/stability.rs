@@ -592,3 +592,76 @@ fn report_structural() {
     }
     println!("TOTAL detachments {total}");
 }
+
+/// Order-sensitive hash of everything a scan proposes (a regression guard for scan rewrites).
+fn proposals_hash(p: &cw_sim_granular::scan::ChunkProposals) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut put = |x: u64| {
+        h ^= x;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let v3 = |v: IVec3| (v.x as u32 as u64) << 40 ^ (v.y as u32 as u64) << 20 ^ v.z as u32 as u64;
+    for (q, v) in &p.falls {
+        put(v3(*q));
+        put(u64::from(v.raw()));
+    }
+    put(1);
+    for (q, v) in &p.sinks {
+        put(v3(*q));
+        put(u64::from(v.raw()));
+    }
+    put(2);
+    for (q, v, t) in &p.slides {
+        put(v3(*q));
+        put(u64::from(v.raw()));
+        put(v3(*t));
+    }
+    put(3);
+    for w in &p.wedges {
+        put(w.cells.len() as u64);
+        for c in &w.cells {
+            put(v3(c.pos));
+        }
+    }
+    put(u64::from(p.busy));
+    h
+}
+
+/// Scans every chunk of a few terrain patches (as a quiet, awake world does every tick) and
+/// prints the time per chunk and a hash of all proposals. Used to check scan rewrites: the
+/// hash must not change, the time should.
+#[test]
+#[ignore = "measurement"]
+fn report_scan_cost() {
+    use cw_sim_granular::props::Props;
+    use cw_sim_granular::scan::{Scratch, scan_chunk};
+    let f = fixture();
+    let props = Props::new(&f.registry);
+    let mut scratch = Scratch::default();
+    let mut total_hash = 0u64;
+    let mut chunks_scanned = 0usize;
+    let mut elapsed = std::time::Duration::ZERO;
+    for s in sites(2, 2) {
+        let (world, loaded) = load_patch(s);
+        for round in 0..std::env::var("CW_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5u64)
+        {
+            let t = std::time::Instant::now();
+            for &c in &loaded {
+                let mut rng = cw_core::rng::Pcg32::from_seed(round * 1000 + c.0.x as u64);
+                let r = scan_chunk(&world, &props, c, &mut scratch, &mut rng, 0.7, None);
+                if round == 0 {
+                    total_hash = total_hash.rotate_left(7) ^ proposals_hash(&r);
+                }
+            }
+            elapsed += t.elapsed();
+            chunks_scanned += loaded.len();
+        }
+    }
+    println!(
+        "scan: {chunks_scanned} chunk scans, {:.1} us per chunk, proposals hash {total_hash:016x}",
+        elapsed.as_secs_f64() * 1e6 / chunks_scanned as f64
+    );
+}

@@ -12,6 +12,32 @@ use cw_voxel::VoxelWorld;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SubsystemId(pub u8);
 
+/// How voxel edits wake chunks for one subsystem (see [`Subsystem::wake_policy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakePolicy {
+    /// How far (in voxels) across a chunk border the subsystem's work on a chunk depends on
+    /// voxels of its neighbours. An edit wakes the neighbouring chunks that lie within this
+    /// distance of an edited voxel: 0 wakes only the edited chunk, `CHUNK_SIZE` (32) or more
+    /// wakes all 26 neighbours of an edit at any position.
+    pub reach_voxels: i32,
+    /// Same, for edits made by the subsystem itself. A subsystem whose edits can only influence
+    /// its own decisions nearby (matter moving downhill, say) may declare less than for edits
+    /// of other subsystems and of the player.
+    pub own_reach_voxels: i32,
+    /// Whether edits that leave the material unchanged (only state, aux or temperature bits)
+    /// wake the subsystem. When `false`, such edits wake nothing for it.
+    pub on_value_changes: bool,
+}
+
+impl WakePolicy {
+    /// The conservative default: every edit wakes the chunk and all 26 neighbours.
+    pub const ALL: WakePolicy = WakePolicy {
+        reach_voxels: cw_core::consts::CHUNK_SIZE,
+        own_reach_voxels: cw_core::consts::CHUNK_SIZE,
+        on_value_changes: true,
+    };
+}
+
 /// What a subsystem found wrong when checking its conservation and consistency rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InvariantReport {
@@ -40,6 +66,12 @@ pub trait Subsystem {
 
     /// Advances the subsystem by one of its ticks (`ctx.dt_s` seconds).
     fn tick(&mut self, ctx: &mut SimContext<'_>);
+
+    /// Which edits wake chunks for this subsystem. Default: [`WakePolicy::ALL`]. Read once, when
+    /// the subsystem is registered.
+    fn wake_policy(&self) -> WakePolicy {
+        WakePolicy::ALL
+    }
 
     /// Checks conservation and consistency (mass per material, no lost particles, ...).
     /// Called by tests and the debug UI, never on the hot path.
@@ -100,7 +132,7 @@ impl SimContext<'_> {
 
     /// Wakes `chunk` for every subsystem (takes effect from the next tick).
     pub fn wake(&mut self, chunk: ChunkPos) {
-        self.active.wake(chunk);
+        self.active.wake_from(self.subsystem, chunk);
     }
 
     /// The events emitted during the previous tick and by the application since, in order.

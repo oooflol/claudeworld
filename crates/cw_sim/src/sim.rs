@@ -1,11 +1,13 @@
 //! The scheduler: owns subsystems, the active set and the event queue, and runs ticks.
 
 use crate::active::ActiveSet;
-use crate::context::{InvariantReport, SimContext, Subsystem, SubsystemId};
+use crate::context::{InvariantReport, SimContext, Subsystem, SubsystemId, WakePolicy};
 use crate::events::SimEvent;
+use cw_core::coords::ChunkPos;
 use cw_core::time::{SimTick, TICK_DT_S};
 use cw_data::MaterialRegistry;
-use cw_voxel::VoxelWorld;
+use cw_voxel::{ChunkEdit, VoxelWorld};
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 /// Maximum number of subsystems (one bit each in the active set).
@@ -28,6 +30,44 @@ fn name_hash(name: &str) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// Adds the wakes that one edit log entry causes to `pending` (bits of the subsystems to wake
+/// per chunk), following each subsystem's [`WakePolicy`]. Returns the number of distinct chunks
+/// woken. `source` is 0 for the application, else the subsystem index plus one.
+fn wake_edit(
+    pending: &mut BTreeMap<ChunkPos, u64>,
+    entries: &[Entry],
+    source: usize,
+    chunk: ChunkPos,
+    edit: &ChunkEdit,
+) -> u64 {
+    let mut touched: Vec<ChunkPos> = Vec::new();
+    for entry in entries {
+        let p = &entry.policy;
+        let region = if p.on_value_changes {
+            Some(edit.changed)
+        } else {
+            edit.material_changed
+        };
+        let Some(region) = region else {
+            continue;
+        };
+        let own = usize::from(entry.id.0) + 1 == source;
+        let reach = if own {
+            p.own_reach_voxels
+        } else {
+            p.reach_voxels
+        };
+        for o in region.neighbour_offsets(reach) {
+            let c = ChunkPos::new(chunk.0.x + o.x, chunk.0.y + o.y, chunk.0.z + o.z);
+            *pending.entry(c).or_insert(0) |= 1 << entry.id.0;
+            touched.push(c);
+        }
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    touched.len() as u64
 }
 
 /// Timing of one subsystem, in milliseconds.
@@ -60,6 +100,26 @@ pub struct SimStats {
     pub events_out: usize,
     /// Per-subsystem timings in registration order.
     pub subsystems: Vec<SubsystemStats>,
+    /// Edit-log statistics per source: the application's own edits (name `external`) first,
+    /// then one per subsystem in registration order.
+    pub wake_sources: Vec<WakeSourceStats>,
+}
+
+/// Edit-log statistics of one source of voxel edits (a subsystem, or `external` for edits made
+/// between ticks by the application), cumulative.
+#[derive(Clone, Debug, Default)]
+pub struct WakeSourceStats {
+    /// The source's name.
+    pub name: String,
+    /// Chunk entries in the edit log (a chunk edited in several ticks counts once per tick).
+    pub chunks: u64,
+    /// Of those, chunks where a material changed (the rest only changed state/aux/temperature).
+    pub material_chunks: u64,
+    /// Chunks woken for at least one subsystem by those entries (summed per entry, so a chunk
+    /// woken by several entries counts several times).
+    pub wake_targets: u64,
+    /// Chunks the subsystem woke directly (`SimContext::wake`; not edits).
+    pub direct_wakes: u64,
 }
 
 struct Entry {
@@ -67,6 +127,7 @@ struct Entry {
     id: SubsystemId,
     name_hash: u64,
     rate_divisor: u64,
+    policy: WakePolicy,
 }
 
 /// The simulation scheduler. One per world; the application calls [`Sim::tick`] at
@@ -81,6 +142,8 @@ pub struct Sim {
     /// Events collected for the next tick.
     pending: Vec<SimEvent>,
     stats: SimStats,
+    /// Edit log entries drained from the world since the last tick start, merged per chunk.
+    pending_wakes: BTreeMap<ChunkPos, u64>,
 }
 
 impl Sim {
@@ -93,7 +156,14 @@ impl Sim {
             active: ActiveSet::new(),
             inbox: Vec::new(),
             pending: Vec::new(),
-            stats: SimStats::default(),
+            stats: SimStats {
+                wake_sources: vec![WakeSourceStats {
+                    name: "external".to_owned(),
+                    ..WakeSourceStats::default()
+                }],
+                ..SimStats::default()
+            },
+            pending_wakes: BTreeMap::new(),
         }
     }
 
@@ -114,12 +184,17 @@ impl Sim {
         );
         let id = SubsystemId(self.entries.len() as u8);
         self.active.register(id);
+        self.stats.wake_sources.push(WakeSourceStats {
+            name: subsystem.name().to_owned(),
+            ..WakeSourceStats::default()
+        });
         self.stats.subsystems.push(SubsystemStats {
             name: subsystem.name().to_owned(),
             ..SubsystemStats::default()
         });
         self.entries.push(Entry {
             name_hash: name_hash(subsystem.name()),
+            policy: subsystem.wake_policy(),
             subsystem,
             id,
             rate_divisor: u64::from(rate_divisor.max(1)),
@@ -164,8 +239,9 @@ impl Sim {
     pub fn tick(&mut self, world: &mut VoxelWorld, registry: &MaterialRegistry) {
         let start = Instant::now();
 
-        for chunk in world.take_edited_chunks() {
-            self.active.wake_around(chunk);
+        self.drain_edit_log(world, 0);
+        for (chunk, mask) in std::mem::take(&mut self.pending_wakes) {
+            self.active.wake_mask(chunk, mask);
         }
         let mut chunks = self.active.sorted();
         chunks.retain(|&c| {
@@ -180,7 +256,8 @@ impl Sim {
         let events_in = self.inbox.len();
         let mut subsystem_ms = 0.0;
 
-        for entry in &mut self.entries {
+        for index in 0..self.entries.len() {
+            let entry = &mut self.entries[index];
             if !self.tick.0.is_multiple_of(entry.rate_divisor) {
                 continue;
             }
@@ -201,7 +278,13 @@ impl Sim {
             entry.subsystem.tick(&mut ctx);
             let ms = t0.elapsed().as_secs_f64() * 1e3;
             subsystem_ms += ms;
-            if let Some(s) = self.stats.subsystems.get_mut(usize::from(entry.id.0)) {
+            let id = entry.id;
+            let source = usize::from(id.0) + 1;
+            if let Some(st) = self.stats.wake_sources.get_mut(source) {
+                st.direct_wakes = self.active.direct_wakes(id);
+            }
+            self.drain_edit_log(world, source);
+            if let Some(s) = self.stats.subsystems.get_mut(usize::from(id.0)) {
                 s.last_ms = ms;
                 s.avg_ms = if s.avg_ms == 0.0 {
                     ms
@@ -220,6 +303,24 @@ impl Sim {
         self.stats.active_chunks = chunks.len();
         self.stats.events_in = events_in;
         self.stats.events_out = self.pending.len();
+    }
+
+    /// Moves the world's edit log into the pending wakes, attributed to `source` (0 = the
+    /// application, then subsystems in registration order).
+    fn drain_edit_log(&mut self, world: &mut VoxelWorld, source: usize) {
+        let log = world.take_edit_log();
+        if log.is_empty() {
+            return;
+        }
+        let mut stats = self.stats.wake_sources.get_mut(source);
+        for (chunk, edit) in log {
+            let targets = wake_edit(&mut self.pending_wakes, &self.entries, source, chunk, &edit);
+            if let Some(st) = stats.as_deref_mut() {
+                st.chunks += 1;
+                st.material_chunks += u64::from(edit.material_changed.is_some());
+                st.wake_targets += targets;
+            }
+        }
     }
 
     /// Hash of the whole simulation state: voxel contents, tick counter, activity and every

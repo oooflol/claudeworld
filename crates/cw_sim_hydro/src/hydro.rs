@@ -21,7 +21,7 @@ use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, 
 use crate::weather::Weather;
 use cw_core::coords::ChunkPos;
 use cw_core::time::TICK_DT_S;
-use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem};
+use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy};
 use cw_voxel::VoxelWorld;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -1876,6 +1876,14 @@ impl Hydro {
 impl Subsystem for Hydro {
     fn name(&self) -> &str {
         "hydro"
+    }
+
+    fn wake_policy(&self) -> WakePolicy {
+        WakePolicy {
+            reach_voxels: 0,
+            own_reach_voxels: 0,
+            on_value_changes: true,
+        }
     }
 
     fn tick(&mut self, ctx: &mut SimContext<'_>) {

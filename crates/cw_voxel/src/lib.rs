@@ -16,5 +16,6 @@ pub use raycast::{RayHit, raycast, raycast_with};
 pub use source::ChunkSource;
 pub use voxel::Voxel;
 pub use world::{
-    BrickRef, ChunkDelta, ChunkSlot, UnloadedPolicy, VoxelBounds, VoxelWorld, WorldStats,
+    BrickRef, ChunkDelta, ChunkEdit, ChunkSlot, EditBox, UnloadedPolicy, VoxelBounds, VoxelWorld,
+    WorldStats,
 };
