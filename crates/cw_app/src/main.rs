@@ -6,6 +6,7 @@ mod camera;
 mod dyn_demo;
 mod editing;
 mod png;
+mod power;
 mod sim_erosion;
 mod sim_fluid3d;
 mod sim_granular;
@@ -162,6 +163,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
 fn main() -> Result<()> {
     init_tracing();
     let opts = parse_args(std::env::args().skip(1))?;
+    let _full_speed = power::keep_full_speed();
     app::run(opts)
 }
 

@@ -41,6 +41,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 ron = "0.12.3"
 rustc-hash = "2.1.3"
 libc = "0.2.191"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString"] }
 rayon = "1.12.0"
 crossbeam-channel = "0.5.15"
 bytemuck = { version = "1.25.2", features = ["derive"] }

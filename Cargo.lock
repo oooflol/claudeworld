@@ -622,6 +622,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "libc",
+ "objc2-foundation 0.3.2",
  "pollster",
  "ron",
  "tracing",

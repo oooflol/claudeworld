@@ -43,3 +43,6 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 
 - `sim_hydro.rs` registers `cw_sim_hydro` (persistent worlds only), derives the river inflow from the plan (`PlanInflow`: channel cells flowing into the window, discharge, catchment area), shows the "Hydro" debug section (stats, minimap, storm button), saves the stored water to `hydro_store.ron` on exit after flushing the window into the voxels. `weather.ron` in the save directory overrides the `WeatherConfig`.
 - The window is the loaded radius minus 8 m (920 cells for the default 192 m). `--hydro-png PATH` (with `--screenshot`) writes the minimap; `--set` keys `storm_at=F`, `storm_mm_h`, `storm_s`, `rain_mm_h`, `hydro_map=0..3`, `hydro_off=1`, `hydro_cells`, `sim_speed`.
+
+## Background speed
+`power::keep_full_speed` opts out of macOS App Nap for the life of the process. Without it the simulation drops to the efficiency cores shortly after the window leaves the front, and scans take over 10× longer. Idle system sleep stays allowed.
