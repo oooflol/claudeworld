@@ -488,26 +488,38 @@ fn sed_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------------------------------------
 // Soil moisture for the CPU mirror: saturation 0..255 per cell, four cells (consecutive slots)
-// per word. Ground under more than 1 cm of surface water is reported at most at field capacity:
-// submerged slopes are hydrostatic (buoyancy acts on driving and resisting forces alike), the
-// seepage-parallel pore pressure of the infinite-slope test does not apply to them.
+// per word, the true saturation of the soil store (no cap under water: the strength of soaked
+// soil is lost whether or not water stands over it). After those `ceil(n^2 / 4)` words follow the
+// elevation of the surface water in um per slot (i32 bits, 0x80000000 where the cell is not
+// submerged: blocked, or no more than 1 cm of water). The consumers decide what submergence
+// means for strength.
+
+const SUBMERGED_UM: i32 = 10000;
+const NO_SURFACE_WATER: u32 = 0x80000000u;
 
 @compute @workgroup_size(64)
 fn sat_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = gid.x;
     let total = P.n * P.n;
     if (w * 4u >= total) { return; }
+    let wo = (total + 3u) / 4u;
     var packed = 0u;
     for (var j = 0u; j < 4u; j = j + 1u) {
         let i = w * 4u + j;
         if (i < total) {
-            let cap = soilp[i].x;
+            let sp = soilp[i];
+            let cap = sp.x;
             var v = 0u;
             if (cap > 0u) {
                 v = u32(clamp(f32(soilw[i]) / f32(cap), 0.0, 1.0) * 255.0 + 0.5);
-                if (gd[i].y > 10000) { v = min(v, 127u); }
             }
             packed = packed | (v << (j * 8u));
+            let g = gd[i];
+            var surf = NO_SURFACE_WATER;
+            if ((sp.w & FLAG_BLOCKED) == 0u && g.y > SUBMERGED_UM) {
+                surf = bitcast<u32>(g.x + g.y);
+            }
+            sat8[wo + i] = surf;
         }
     }
     sat8[w] = packed;

@@ -127,6 +127,12 @@ impl GranularProps {
                 * WATER_UNIT_WEIGHT_N_M3
     }
 
+    /// Buoyant unit weight in N/m3 of the soil below the water surface (pores full, water pushes
+    /// up with `gamma_w`): `gamma_dry + (n - 1) gamma_w`.
+    pub fn buoyant_unit_weight_n_m3(&self) -> f64 {
+        self.wet_unit_weight_n_m3(1.0) - WATER_UNIT_WEIGHT_N_M3
+    }
+
     /// Whether a voxel of this material with the given state bits holds a steep face by cohesion.
     pub fn is_cohesive(&self, state: u8) -> bool {
         self.cohesion_pa > 0.0 && state & REMOLDED_STATE_BIT == 0

@@ -30,6 +30,9 @@ pub const MAX_CHANNELS: usize = 8;
 pub const WATER_DENSITY_KG_M3: f64 = 1000.0;
 /// Kinematic viscosity of water at 20 degrees C in m2/s.
 pub const KINEMATIC_VISCOSITY_M2_S: f64 = 1.0e-6;
+/// First bit of the cell flags that hold the depth of the soil store in mm (16 bits; the lateral
+/// seepage derives the water table of a cell from it).
+pub const SOIL_DEPTH_SHIFT: u32 = 16;
 /// Bits of the cell flags that hold the surface channel plus one (0 = no erodible surface).
 pub const SURFACE_CHANNEL_SHIFT: u32 = 8;
 

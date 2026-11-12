@@ -12,6 +12,15 @@ pub trait SoilMoisture: Send + Sync {
     /// unloaded chunks). Callers treat `None` as dry.
     fn saturation_at_voxel(&self, voxel_x: i32, voxel_z: i32) -> Option<f32>;
 
+    /// Elevation of the surface water over the voxel column `(voxel_x, voxel_z)` in voxel
+    /// heights (the same unit as the voxel y coordinate: the top face of voxel `y` is at `y + 1`),
+    /// `None` where the column is not submerged. A column counts as submerged when the water
+    /// stands more than a tenth of a voxel (1 cm) deep over its ground; shallower films are
+    /// rain and runoff, not standing water. The default is no surface water.
+    fn water_surface_at_voxel(&self, _voxel_x: i32, _voxel_z: i32) -> Option<f32> {
+        None
+    }
+
     /// An immutable copy of the field as it is now, cheap to query from many threads (no
     /// locks): fields that are replaced between ticks return the current version here, and
     /// readers take it once per tick. The default is no copy (the field itself is queried).

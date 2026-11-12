@@ -592,11 +592,7 @@ fn soil_moisture_is_published_for_the_window() {
         }
         let now = f64::from(snap.soil_w_hu[slot]) / f64::from(cap) * 255.0;
         let published = f64::from(grid.saturation[slot]);
-        if snap.depth_hu[slot] > 1_000 {
-            // Under surface water the mirror reports at most field capacity (the water may
-            // have arrived or left within the latency, so these cells are not compared).
-            continue;
-        }
+        // The mirror reports the true saturation, under surface water too.
         assert!(
             (now - published).abs() < 6.0,
             "slot {slot}: soil {now:.1}, published {published}"
@@ -604,6 +600,34 @@ fn soil_moisture_is_published_for_the_window() {
         compared += 1;
     }
     assert!(compared > 2000, "{compared} cells compared");
+    // The elevation of the surface water of the submerged cells (more than 1 cm deep).
+    assert_eq!(grid.water_surface_um.len(), 64 * 64);
+    let (mut submerged, mut close) = (0, 0);
+    for slot in 0..64 * 64usize {
+        let published = grid.water_surface_um[slot];
+        let depth = snap.depth_hu[slot];
+        if depth > 50_000 && published != cw_sim_hydro::moisture::NO_SURFACE_WATER {
+            submerged += 1;
+            // the grid is up to 11 ticks old and 150 mm/h of rain raise the water by 2 mm per tick
+            let now = snap.ground_um[slot] + depth;
+            if (published - now).abs() < 60_000 {
+                close += 1;
+            }
+        }
+        if depth < 5_000 && published != cw_sim_hydro::moisture::NO_SURFACE_WATER {
+            // shallower than half a centimetre now: it was submerged a moment ago at most
+            assert!(
+                (published - snap.ground_um[slot]).abs() < 100_000,
+                "slot {slot}"
+            );
+        }
+    }
+    assert!(submerged > 20, "{submerged} submerged cells");
+    assert!(close * 10 >= submerged * 6, "{close} of {submerged} close");
+    // and the voxel-column lookup of the trait agrees
+    let any = (0..64 * 64usize)
+        .find(|&i| grid.water_surface_um[i] != cw_sim_hydro::moisture::NO_SURFACE_WATER);
+    assert!(any.is_some());
     // A cell inside the window answers, one outside does not.
     assert!(source.saturation_at_voxel(150, 150).is_some());
     assert!(source.saturation_at_voxel(0, 0).is_none());

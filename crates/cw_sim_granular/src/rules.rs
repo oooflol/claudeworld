@@ -130,6 +130,11 @@ pub struct VoxelStrength {
     pub unit_weight_n_m3: f32,
     /// Friction angle proxy (angle of repose) in radians.
     pub repose_rad: f32,
+    /// Cohesion in pascals when the voxel lies below the surface water (saturated; zero for
+    /// remolded soil).
+    pub submerged_cohesion_pa: f32,
+    /// Buoyant unit weight in N/m3 when the voxel lies below the surface water.
+    pub buoyant_unit_weight_n_m3: f32,
 }
 
 /// Evaluates the cut face seen from the crest voxel `p` towards the axis direction `dir`
@@ -149,15 +154,30 @@ pub struct VoxelStrength {
 /// friction `tan(phi)`: `v = sqrt(2 g L (sin theta - tan(phi) cos theta))` (`theta > phi`
 /// always holds, so the radicand is positive). Only granular voxels are released; rigid cells
 /// inside the wedge stay.
+///
+/// **Water at the toe.** `water_surface_at` gives the elevation of the surface water over a
+/// column (voxel heights, `None` when dry). When water stands over the toe column at elevation
+/// `W`, the layers of the crest column whose centre lies below `W` are in the water: they use
+/// the saturated cohesion and the buoyant unit weight `gamma - gamma_w` instead of their own
+/// moisture values. The water pressure on the face and on the failure plane below `W` is
+/// hydrostatic, so its resultant on the part of the wedge below `W` is the buoyancy
+/// `gamma_w V` (Archimedes) and nothing else: the buoyant weight of the submerged layers
+/// contains the thrust on the face and the pore pressure on the plane together, and the
+/// critical height needs no separate thrust term. When the water drops, `W` falls with it, the
+/// same layers go back to their own (saturated, soaked) strength and full weight, and the face
+/// can fail: the rapid drawdown case needs no special rule.
 pub fn find_wedge(
     class_at: &impl Fn(IVec3) -> Class,
     strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
+    water_surface_at: &impl Fn(IVec3) -> Option<f32>,
     p: IVec3,
     dir: (i32, i32),
 ) -> Option<Wedge> {
     let step = IVec3::new(dir.0, 0, dir.1);
-    // Prefix sums of the strength parameters down the crest column.
+    // Prefix sums of the strength parameters down the crest column: with the layers' own
+    // moisture, and as if every layer were submerged.
     let mut sums: Vec<[f64; 3]> = vec![[0.0; 3]];
+    let mut sub_sums: Vec<[f64; 3]> = vec![[0.0; 3]];
     while (sums.len() as i32) <= MAX_FACE_DROP_CELLS {
         let depth = sums.len() as i32 - 1;
         if class_at(p - UP * depth) != Class::Granular {
@@ -170,6 +190,12 @@ pub fn find_wedge(
         sums.push([
             last[0] + f64::from(s.cohesion_pa),
             last[1] + f64::from(s.unit_weight_n_m3),
+            last[2] + f64::from(s.repose_rad),
+        ]);
+        let last = sub_sums[sub_sums.len() - 1];
+        sub_sums.push([
+            last[0] + f64::from(s.submerged_cohesion_pa),
+            last[1] + f64::from(s.buoyant_unit_weight_n_m3),
             last[2] + f64::from(s.repose_rad),
         ]);
     }
@@ -186,11 +212,18 @@ pub fn find_wedge(
         let height_m = rise * f64::from(VOXEL_SIZE_M);
         let beta = (rise / f64::from(k)).atan();
         let n = rise as usize;
-        let [c_sum, w_sum, phi_sum] = sums[n.min(sums.len() - 1)];
-        let (cohesion, gamma, phi) = (c_sum / n as f64, w_sum / n as f64, phi_sum / n as f64);
+        let n = n.min(sums.len() - 1);
+        // The friction angle does not depend on the water.
+        let phi = sums[n][2] / n as f64;
         if beta <= phi {
             continue;
         }
+        // Layers above the water keep their own strength, the rest is submerged.
+        let dry_layers = water_surface_at(q).map_or(n, |w| {
+            ((f64::from(p.y) + 0.5 - f64::from(w)).floor() as i64 + 1).clamp(0, n as i64) as usize
+        });
+        let mix = |i: usize| sums[dry_layers][i] + sub_sums[n][i] - sub_sums[dry_layers][i];
+        let (cohesion, gamma) = (mix(0) / n as f64, mix(1) / n as f64);
         let h_c = culmann_critical_height_m(cohesion, gamma, phi, beta);
         if height_m <= h_c {
             continue;
@@ -352,6 +385,8 @@ mod tests {
                 cohesion_pa,
                 unit_weight_n_m3: density * 9.81,
                 repose_rad: phi_deg.to_radians(),
+                submerged_cohesion_pa: cohesion_pa,
+                buoyant_unit_weight_n_m3: density * 9.81 - 9810.0,
             })
         }
     }
@@ -441,9 +476,9 @@ mod tests {
             cells
         };
         let low = world(block(14));
-        assert!(find_wedge(&low, &st, IVec3::new(0, 13, 0), (1, 0)).is_none());
+        assert!(find_wedge(&low, &st, &|_| None, IVec3::new(0, 13, 0), (1, 0)).is_none());
         let high = world(block(25));
-        let wedge = find_wedge(&high, &st, IVec3::new(0, 24, 0), (1, 0));
+        let wedge = find_wedge(&high, &st, &|_| None, IVec3::new(0, 24, 0), (1, 0));
         let wedge = wedge.expect("a 2.5 m cut fails");
         assert!(wedge.cells.len() > 50);
         assert!(

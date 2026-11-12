@@ -208,6 +208,9 @@ pub struct TickOutput {
     /// Soil saturation 0..=255 per slot, if [`HydroGpu::request_moisture`] was called before
     /// the tick.
     pub moisture: Option<Vec<u8>>,
+    /// Elevation of the surface water in um per slot with [`crate::moisture::NO_SURFACE_WATER`]
+    /// for cells that are not submerged, delivered with `moisture`.
+    pub water_surface_um: Option<Vec<i32>>,
 }
 
 /// Whole voxels of bed change that a cell reached in a tick (see `hydro_sediment.wgsl`).
@@ -353,12 +356,15 @@ struct Buffers {
     prop: wgpu::Buffer,
     tile_state: wgpu::Buffer,
     cflags: wgpu::Buffer,
+    seepv: wgpu::Buffer,
 }
 
 struct Pipelines {
     gather: wgpu::ComputePipeline,
     scatter: wgpu::ComputePipeline,
     sources: wgpu::ComputePipeline,
+    seep_prop: wgpu::ComputePipeline,
+    seep_apply: wgpu::ComputePipeline,
     pipe: wgpu::ComputePipeline,
     apply: wgpu::ComputePipeline,
     stats: wgpu::ComputePipeline,
@@ -370,6 +376,8 @@ struct Binds {
     gather: wgpu::BindGroup,
     scatter: wgpu::BindGroup,
     sources: wgpu::BindGroup,
+    seep_prop: wgpu::BindGroup,
+    seep_apply: wgpu::BindGroup,
     pipe: wgpu::BindGroup,
     apply: wgpu::BindGroup,
     stats: wgpu::BindGroup,
@@ -408,6 +416,8 @@ struct Sediment {
     sat_pipe: wgpu::ComputePipeline,
     sat_bind: wgpu::BindGroup,
     sat8: wgpu::Buffer,
+    /// Bytes of `sat8` that are copied out.
+    sat_bytes: u64,
     sat_staging: wgpu::Buffer,
     sat_state: Arc<AtomicU8>,
     /// Half of `sed` that holds the truth between ticks.
@@ -568,6 +578,7 @@ impl HydroGpu {
             // second half: commit counts of the sediment pass per tile
             tile_state: storage(&device, "hydro tile state", workgroups * 8),
             cflags: storage(&device, "hydro cell flags", n2 * 4),
+            seepv: storage(&device, "hydro lateral seepage", n2 * 16),
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hydro"),
@@ -577,6 +588,8 @@ impl HydroGpu {
             gather: pipeline(&device, &module, "gather"),
             scatter: pipeline(&device, &module, "scatter"),
             sources: pipeline(&device, &module, "sources"),
+            seep_prop: pipeline(&device, &module, "seep_prop"),
+            seep_apply: pipeline(&device, &module, "seep_apply"),
             pipe: pipeline(&device, &module, "pipe_pass"),
             apply: pipeline(&device, &module, "apply_pass"),
             stats: pipeline(&device, &module, "stats"),
@@ -621,6 +634,30 @@ impl HydroGpu {
                     (4, &buf.soilp),
                     (7, &buf.partials_src),
                     (13, &buf.tile_state),
+                ],
+            ),
+            seep_prop: bind(
+                &device,
+                &pipes.seep_prop,
+                &[
+                    (0, &params_tick),
+                    (1, &buf.gd),
+                    (3, &buf.soilw),
+                    (4, &buf.soilp),
+                    (13, &buf.tile_state),
+                    (14, &buf.cflags),
+                    (15, &buf.seepv),
+                ],
+            ),
+            seep_apply: bind(
+                &device,
+                &pipes.seep_apply,
+                &[
+                    (0, &params_tick),
+                    (1, &buf.gd),
+                    (3, &buf.soilw),
+                    (13, &buf.tile_state),
+                    (15, &buf.seepv),
                 ],
             ),
             pipe: bind(
@@ -748,7 +785,7 @@ impl HydroGpu {
             cells = n,
             timestamps = timer.is_some(),
             "hydro grid created ({} MB)",
-            (n2 * (8 + 16 + 4 + 16 + 4 + 16 + 16 + 8)) / (1 << 20)
+            (n2 * (8 + 16 + 4 + 16 + 4 + 16 + 16 + 8 + 16)) / (1 << 20)
         );
         Self {
             last_submission: None,
@@ -1080,6 +1117,23 @@ impl HydroGpu {
             pass.set_bind_group(0, &self.binds.sources, &[]);
             pass.dispatch_workgroups(g, g, 1);
         }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro lateral seepage"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.seep_prop);
+            pass.set_bind_group(0, &self.binds.seep_prop, &[]);
+            pass.dispatch_workgroups(g, g, 1);
+            drop(pass);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro lateral seepage apply"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.seep_apply);
+            pass.set_bind_group(0, &self.binds.seep_apply, &[]);
+            pass.dispatch_workgroups(g, g, 1);
+        }
         for substep in 0..substeps {
             let first = substep == 0;
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1206,13 +1260,7 @@ impl HydroGpu {
                 pass.set_bind_group(0, &sed.sat_bind, &[]);
                 pass.dispatch_workgroups((self.n * self.n / 4).div_ceil(64), 1, 1);
                 drop(pass);
-                enc.copy_buffer_to_buffer(
-                    &sed.sat8,
-                    0,
-                    &sed.sat_staging,
-                    0,
-                    u64::from(self.n) * u64::from(self.n),
-                );
+                enc.copy_buffer_to_buffer(&sed.sat8, 0, &sed.sat_staging, 0, sed.sat_bytes);
                 sed.sat_state.store(MM_MAPPING, Ordering::Release);
                 moisture = Some(sed.sat_state.clone());
             }
@@ -1349,6 +1397,7 @@ impl HydroGpu {
                 sediment_ms,
                 sediment: None,
                 moisture: None,
+                water_surface_um: None,
             }
         };
         self.readback.unmap();
@@ -1403,6 +1452,9 @@ impl HydroGpu {
                 let data = sed.sat_staging.slice(..).get_mapped_range();
                 let n2 = (self.n as usize) * (self.n as usize);
                 out.moisture = Some(data[..n2].to_vec());
+                let wo = 4 * n2.div_ceil(4);
+                let words: &[u32] = bytemuck::cast_slice(&data[wo..wo + 4 * n2]);
+                out.water_surface_um = Some(words.iter().map(|&w| w as i32).collect());
             }
             sed.sat_staging.unmap();
         }
@@ -1449,8 +1501,10 @@ impl HydroGpu {
             "hydro sediment staging",
             BORDER_BYTES + workgroups * 4 + workgroups * 256 * 4,
         );
-        let sat8 = storage(device, "hydro moisture", n2);
-        let sat_staging = staging(device, "hydro moisture staging", n2);
+        // Saturation bytes (padded to words), then one i32 water surface per slot.
+        let sat_bytes = 4 * n2.div_ceil(4) + 4 * n2;
+        let sat8 = storage(device, "hydro moisture", sat_bytes);
+        let sat_staging = staging(device, "hydro moisture staging", sat_bytes);
         let params_flip = uniform(device, "hydro params (flip)");
         let b = &self.buf;
         let pipe = |entry: &str| pipeline(device, &module, entry);
@@ -1550,6 +1604,7 @@ impl HydroGpu {
             sat_pipe,
             sat_bind,
             sat8,
+            sat_bytes,
             sat_staging,
             sat_state: Arc::new(AtomicU8::new(MM_IDLE)),
             cur: 0,

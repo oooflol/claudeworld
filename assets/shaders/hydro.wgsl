@@ -78,6 +78,9 @@ struct Params {
 @group(0) @binding(13) var<storage, read_write> tile_state: array<atomic<u32>>;
 // cell flags (bit 0 = blocked), a copy of soilp.w
 @group(0) @binding(14) var<storage, read_write> cflags: array<u32>;
+// volumes (HU) of surface water that each cell sends into the soil of its west, east, north and
+// south neighbour in the lateral seepage of this tick
+@group(0) @binding(15) var<storage, read_write> seepv: array<vec4<i32>>;
 
 // Hydraulic gradient of the water table below the soil store (regional gradients are
 // 0.001 to 0.05, Freeze & Cherry 1979, chapter 6).
@@ -283,6 +286,112 @@ fn sources(
     red[b + 9u] = 0u;
     reduce_lanes(tid, 0u);
     write_partials(tid, t);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lateral seepage: a cell with standing water (more than SUBMERGED_UM deep) feeds the soil store
+// of each of its four neighbours that is not itself submerged, at the Darcy rate
+//   Q = K_s (eta_w - h_s) / l * (t l) = K_s (eta_w - h_s) t
+// with the surface water elevation eta_w of the wet cell, the water table h_s of the soil store
+// of the receiver (store bottom + saturation * store depth), the cell width l (flow length and
+// face width cancel) and t the thickness of the store that lies below the water surface. The
+// pull form keeps it exact without atomics: `seep_prop` computes, per wet cell, the volumes it
+// sends to each neighbour (limited to what the cell holds and to a quarter of the free capacity
+// of the receiver) and writes them to `seepv`; `seep_apply` then takes them out of the sender
+// and puts them into the receiver, each cell writing only itself. Water moves from the surface
+// total to the soil total, so the ledger needs no term.
+
+// Standing water: deeper than this (um, a tenth of a voxel; keep in sync with
+// `SUBMERGED_DEPTH_UM` in units.rs).
+const SUBMERGED_UM: i32 = 10000;
+
+// Expected HU per tick that water at elevation `eta_um` (um) sends into the soil of slot `ir`
+// (x), and the most the receiver accepts from one neighbour (y); zero if it takes none.
+fn seep_expected(eta_um: i32, ir: u32) -> vec2<f32> {
+    let sp = soilp[ir];
+    let cap = sp.x;
+    if ((sp.w & FLAG_BLOCKED) != 0u || cap == 0u) { return vec2<f32>(0.0, 0.0); }
+    let g = gd[ir];
+    let sw = soilw[ir];
+    let zs = f32((sp.w >> 16u) & 0xFFFFu) * 1000.0;
+    if (g.y > SUBMERGED_UM || sw >= cap || zs <= 0.0) { return vec2<f32>(0.0, 0.0); }
+    let rel = eta_um - g.x;
+    // head of the water above the water table of the store
+    let dh = f32(rel) + zs - zs * f32(sw) / f32(cap);
+    // thickness of the store under the water surface
+    let t = clamp(f32(min(rel, 0)) + zs, 0.0, zs);
+    if (dh <= 0.0 || t <= 0.0) { return vec2<f32>(0.0, 0.0); }
+    let ks = bitcast<f32>(sp.y);
+    let free = f32((cap - sw) / 4u);
+    return vec2<f32>(ks * dh * t * 1.0e-18 * P.tick_dt / P.hu_m3, free);
+}
+
+@compute @workgroup_size(16, 16)
+fn seep_prop(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let t = wid.y * P.tiles + wid.x;
+    let st = tile_word(tid, t);
+    if ((st & 2u) == 0u) { return; }
+    let n = i32(P.n);
+    let lx = i32(wid.x * TILE + lid.x);
+    let lz = i32(wid.y * TILE + lid.y);
+    if (lx >= n || lz >= n) { return; }
+    let i = slot_i(lx, lz);
+    var out = vec4<i32>(0, 0, 0, 0);
+    let g = gd[i];
+    if ((cflags[i] & FLAG_BLOCKED) == 0u && g.y > SUBMERGED_UM) {
+        let eta = g.x + g.y;
+        var rest = g.y;
+        for (var d = 0u; d < 4u; d = d + 1u) {
+            var nx = lx;
+            var nz = lz;
+            if (d == 0u) { nx = lx - 1; }
+            if (d == 1u) { nx = lx + 1; }
+            if (d == 2u) { nz = lz - 1; }
+            if (d == 3u) { nz = lz + 1; }
+            if (nx < 0 || nz < 0 || nx >= n || nz >= n) { continue; }
+            let e = seep_expected(eta, slot_i(nx, nz));
+            if (e.x > 0.0) {
+                let v = min(min(dither(e.x, hash3(i, P.tick, P.seed ^ (0x30u + d))), u32(e.y)), u32(rest));
+                rest = rest - i32(v);
+                out[d] = i32(v);
+            }
+        }
+    }
+    seepv[i] = out;
+}
+
+fn seep_live(lx: i32, lz: i32) -> bool {
+    let t = u32(lz) / TILE * P.tiles + u32(lx) / TILE;
+    return (atomicLoad(&tile_state[t]) & 2u) != 0u;
+}
+
+@compute @workgroup_size(16, 16)
+fn seep_apply(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let t = wid.y * P.tiles + wid.x;
+    let st = tile_word(tid, t);
+    if ((st & 2u) == 0u) { return; }
+    let n = i32(P.n);
+    let lx = i32(wid.x * TILE + lid.x);
+    let lz = i32(wid.y * TILE + lid.y);
+    if (lx >= n || lz >= n) { return; }
+    let i = slot_i(lx, lz);
+    let o = seepv[i];
+    var gain = 0;
+    if (lx > 0 && seep_live(lx - 1, lz)) { gain = gain + seepv[slot_i(lx - 1, lz)].y; }
+    if (lx + 1 < n && seep_live(lx + 1, lz)) { gain = gain + seepv[slot_i(lx + 1, lz)].x; }
+    if (lz > 0 && seep_live(lx, lz - 1)) { gain = gain + seepv[slot_i(lx, lz - 1)].w; }
+    if (lz + 1 < n && seep_live(lx, lz + 1)) { gain = gain + seepv[slot_i(lx, lz + 1)].z; }
+    let sent = o.x + o.y + o.z + o.w;
+    if (sent != 0) { gd[i].y = gd[i].y - sent; }
+    if (gain != 0) { soilw[i] = soilw[i] + u32(gain); }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -156,6 +156,9 @@ pub struct CellScan {
     pub water_w: u64,
     /// Soil store capacity in HU (porosity times granular depth, capped).
     pub soil_cap_hu: u32,
+    /// Mean depth of the soil store in um (granular depth, capped); the capacity over it is the
+    /// mean porosity.
+    pub soil_depth_um: u32,
     /// Mean surface conductivity in um/s.
     pub ks_um_s: f32,
     /// Mean conductivity below the soil store in um/s.
@@ -427,6 +430,7 @@ impl ColumnProfile {
         let mut ground = 0i64;
         let mut fill = 0u64;
         let mut pore = 0.0f64;
+        let mut depth = 0i64;
         let mut ks = 0.0f64;
         let mut kb = 0.0f64;
         let mut highest = (i32::MIN, 0u16);
@@ -441,6 +445,7 @@ impl ColumnProfile {
                 ground += i64::from(c.ground_y);
                 fill += u64::from(c.fill_sum);
                 pore += c.pore_um;
+                depth += i64::from(c.soil_voxels);
                 ks += f64::from(c.ks_um_s);
                 kb += f64::from(c.kb_um_s);
             }
@@ -450,6 +455,7 @@ impl ColumnProfile {
             ground_um: (ground * i64::from(VOXEL_UM) / COLUMNS_PER_CELL as i64) as i32,
             water_w: fill * W_PER_FILL,
             soil_cap_hu: (pore / COLUMNS_PER_CELL).round() as u32,
+            soil_depth_um: (depth * i64::from(VOXEL_UM) / COLUMNS_PER_CELL as i64) as u32,
             ks_um_s: (ks / COLUMNS_PER_CELL) as f32,
             kb_um_s: (kb / COLUMNS_PER_CELL) as f32,
             surface: if highest.1 == 0 {
