@@ -2,6 +2,7 @@
 //! scripted edit list, runs N ticks of the registered subsystems and prints per-tick timing and
 //! the final state hash. Used by the milestone tasks for tests and benchmarks.
 
+mod bank;
 mod erosion;
 mod script;
 mod subsystems;
@@ -29,6 +30,11 @@ cw_headless [options]
                          with --storms-per-year K (4), --storm-mm-h R (80), --storm-minutes M (20),
                          --recession-minutes M (5), --valley-size M (128 m), --png PREFIX (height
                          maps before / after / diff)
+  --bank-scenario        the bank regression scenario of M4 task F (2 h of bankfull flood and 30 min
+                         of recession over a bending channel cut into loam banks), prints bank
+                         retreat, wedge failures, thalweg shift and the conservation check;
+                         --bank-quick runs the short variant, --png PREFIX writes height maps and
+                         cross sections
   --print-every N        print a line every N ticks (default 10, 0 = only the summary)
   --help                 this text",
         if subsystems::NAMES.is_empty() {
@@ -50,6 +56,8 @@ struct Options {
     rain_mm_h: Option<f64>,
     hydro_cells: u32,
     erosion: Option<erosion::Options>,
+    bank: Option<bank::Options>,
+    png: Option<std::path::PathBuf>,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
@@ -64,6 +72,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
         rain_mm_h: None,
         hydro_cells: 160,
         erosion: None,
+        bank: None,
+        png: None,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -128,10 +138,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                 let e = o.erosion.get_or_insert_with(erosion::Options::default);
                 e.size_m = value("--valley-size")?.parse().context("--valley-size")?;
             }
-            "--png" => {
-                let e = o.erosion.get_or_insert_with(erosion::Options::default);
-                e.png_prefix = Some(value("--png")?.into());
-            }
+            "--png" => o.png = Some(value("--png")?.into()),
+            "--bank-scenario" => o.bank = Some(o.bank.take().unwrap_or_else(bank::Options::full)),
+            "--bank-quick" => o.bank = Some(bank::Options::quick()),
             "--print-every" => {
                 o.print_every = value("--print-every")?.parse().context("--print-every")?;
             }
@@ -155,9 +164,18 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn run(o: &Options) -> Result<()> {
     let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
+    if let Some(b) = &o.bank {
+        let mut b = b.clone();
+        b.seed = o.seed;
+        b.png_prefix = o.png.clone();
+        let report = bank::run(&b, &registry)?;
+        bank::print(&report);
+        return Ok(());
+    }
     if let Some(e) = &o.erosion {
         let mut e = e.clone();
         e.seed = o.seed;
+        e.png_prefix = o.png.clone();
         return erosion::run(&e, &registry);
     }
     let gen_start = Instant::now();

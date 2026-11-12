@@ -4,8 +4,13 @@
 //! The GPU packs the saturation of every cell into bytes every [`crate::MOISTURE_INTERVAL_TICKS`]
 //! ticks; the result of tick `t` is read and published at the start of tick `t + 1` (like all
 //! readbacks), so what a subsystem sees never depends on timing.
+//!
+//! The saturation is the true saturation of the soil store, whether or not water stands over
+//! it. Next to it the grid carries the elevation of the surface water of the cells that are
+//! submerged (depth over [`crate::units::SUBMERGED_DEPTH_UM`]); consumers decide what
+//! submergence means for strength (buoyancy, the thrust of the water on a face).
 
-use crate::units::CELL_VOXELS;
+use crate::units::{CELL_VOXELS, VOXEL_UM};
 use cw_sim::SoilMoisture;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -20,13 +25,18 @@ pub struct MoistureGrid {
     pub cells: u32,
     /// Saturation per slot (`z * cells + x`), 255 = all pores full.
     pub saturation: Vec<u8>,
+    /// Elevation in um of the surface water per slot, [`NO_SURFACE_WATER`] where the cell is not
+    /// submerged. Empty when the grid carries no water data.
+    pub water_surface_um: Vec<i32>,
     /// Tick of the data.
     pub tick: u64,
 }
 
+/// The value of [`MoistureGrid::water_surface_um`] for a cell that is not submerged.
+pub const NO_SURFACE_WATER: i32 = i32::MIN;
+
 impl MoistureGrid {
-    /// Saturation of the cell with absolute coordinates `(cx, cz)`, `None` outside the window.
-    pub fn saturation_at_cell(&self, cx: i32, cz: i32) -> Option<f32> {
+    fn slot_of_cell(&self, cx: i32, cz: i32) -> Option<usize> {
         let n = self.cells as i32;
         let (lx, lz) = (cx - self.origin_cell.0, cz - self.origin_cell.1);
         if n == 0 || lx < 0 || lz < 0 || lx >= n || lz >= n {
@@ -34,9 +44,23 @@ impl MoistureGrid {
         }
         let sx = (lx + self.origin_slot.0 as i32) % n;
         let sz = (lz + self.origin_slot.1 as i32) % n;
-        self.saturation
-            .get((sz * n + sx) as usize)
-            .map(|&v| f32::from(v) / 255.0)
+        Some((sz * n + sx) as usize)
+    }
+
+    /// Elevation of the surface water in um over the cell `(cx, cz)`, `None` when the cell is
+    /// outside the window or not submerged.
+    pub fn water_surface_at_cell_um(&self, cx: i32, cz: i32) -> Option<i32> {
+        let i = self.slot_of_cell(cx, cz)?;
+        self.water_surface_um
+            .get(i)
+            .copied()
+            .filter(|&w| w != NO_SURFACE_WATER)
+    }
+
+    /// Saturation of the cell with absolute coordinates `(cx, cz)`, `None` outside the window.
+    pub fn saturation_at_cell(&self, cx: i32, cz: i32) -> Option<f32> {
+        let i = self.slot_of_cell(cx, cz)?;
+        self.saturation.get(i).map(|&v| f32::from(v) / 255.0)
     }
 }
 
@@ -46,6 +70,14 @@ impl SoilMoisture for MoistureGrid {
             voxel_x.div_euclid(CELL_VOXELS),
             voxel_z.div_euclid(CELL_VOXELS),
         )
+    }
+
+    fn water_surface_at_voxel(&self, voxel_x: i32, voxel_z: i32) -> Option<f32> {
+        self.water_surface_at_cell_um(
+            voxel_x.div_euclid(CELL_VOXELS),
+            voxel_z.div_euclid(CELL_VOXELS),
+        )
+        .map(|um| um as f32 / VOXEL_UM as f32)
     }
 }
 
@@ -78,6 +110,13 @@ impl SoilMoisture for MoistureField {
             .saturation_at_voxel(voxel_x, voxel_z)
     }
 
+    fn water_surface_at_voxel(&self, voxel_x: i32, voxel_z: i32) -> Option<f32> {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .water_surface_at_voxel(voxel_x, voxel_z)
+    }
+
     fn frozen(&self) -> Option<Arc<dyn SoilMoisture>> {
         Some(self.grid())
     }
@@ -97,6 +136,7 @@ mod tests {
             origin_slot: (3, 5),
             cells: n,
             saturation,
+            water_surface_um: Vec::new(),
             tick: 0,
         };
         // local (0, 0) -> slot (3, 5) -> index 5 * 8 + 3 = 43

@@ -164,7 +164,9 @@ fn focus_pond(s: &Scene) {
 /// (full voxels and the partial top layer) when the window is flushed.
 #[test]
 fn promotion_demotion_round_trip() {
-    let Some(mut s) = scene(config(), 4, None) else {
+    // Bare granite plateau: a pond beside soil would seep into it (lateral seepage, see
+    // `seepage.rs`), which moves water out of the voxels and the store.
+    let Some(mut s) = scene(config(), 0, None) else {
         return;
     };
     // A flat-bottomed pond 8 m x 4 m, 0.7 m deep plus a layer of fill 100.

@@ -181,9 +181,17 @@ pub fn scan_chunk(
                 },
                 unit_weight_n_m3: g.wet_unit_weight_n_m3(saturation) as f32,
                 repose_rad: g.repose_rad,
+                submerged_cohesion_pa: if v.state() & REMOLDED_STATE_BIT == 0 {
+                    g.cohesion_at(1.0)
+                } else {
+                    0.0
+                },
+                buoyant_unit_weight_n_m3: g.buoyant_unit_weight_n_m3() as f32,
             }
         })
     };
+    let water_surface_at =
+        |p: IVec3| -> Option<f32> { moisture.and_then(|m| m.water_surface_at_voxel(p.x, p.z)) };
 
     let mut coin = SlideCoin {
         rng,
@@ -244,6 +252,7 @@ pub fn scan_chunk(
                                 scan_exposed(
                                     &class_at,
                                     &strength_at,
+                                    &water_surface_at,
                                     props,
                                     p,
                                     v,
@@ -355,6 +364,7 @@ fn moisture_at(moisture: Option<&dyn SoilMoisture>, p: IVec3) -> f32 {
 fn scan_exposed(
     class_at: &impl Fn(IVec3) -> Class,
     strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
+    water_surface_at: &impl Fn(IVec3) -> Option<f32>,
     props: &Props,
     p: IVec3,
     v: Voxel,
@@ -368,11 +378,16 @@ fn scan_exposed(
     let Some(g) = props.granular(v.material()) else {
         return;
     };
-    // Wet slopes: a shallow slip with pore pressure, before the dry-soil rules.
+    // Wet slopes: a shallow slip with pore pressure, before the dry-soil rules. A slope under
+    // the surface water is hydrostatic (the buoyancy acts on the driving and the resisting
+    // weight alike, there is no seepage force): it has no pore pressure slip, only the
+    // friction rules and the face test with the saturated strength and the buoyant weight.
+    let submerged = water_surface_at(p).is_some_and(|w| w >= p.y as f32 + 1.0);
     let saturation = moisture_at(moisture, p);
     // Only intact cohesive soil slips this way: debris that already moved (remolded) is governed
     // by the angle of repose, and re-testing it every tick while it stays wet would never end.
     if g.is_cohesive(v.state())
+        && !submerged
         && saturation > FIELD_CAPACITY_SATURATION + 0.5 * MIN_WATER_FRACTION as f32
         && let Some(w) = find_slip(class_at, strength_at, p, saturation)
     {
@@ -389,7 +404,7 @@ fn scan_exposed(
         // height; only axis-aligned faces are evaluated, a failure removes a whole wedge.
         for (i, &dir) in DIRS.iter().enumerate().take(4) {
             if mask & (1 << i) != 0
-                && let Some(w) = find_wedge(class_at, strength_at, p, dir)
+                && let Some(w) = find_wedge(class_at, strength_at, water_surface_at, p, dir)
             {
                 out.wedges.push(w);
                 out.busy = true;

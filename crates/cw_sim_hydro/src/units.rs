@@ -18,6 +18,10 @@ const _: () = assert!((VOXEL_SIZE_M as f64 - VOXEL_SIZE_M64).abs() < 1.0e-7);
 pub const CELL_SIZE_M: f64 = CELL_VOXELS as f64 * VOXEL_SIZE_M64;
 /// Edge length of a voxel in micrometres.
 pub const VOXEL_UM: i32 = 100_000;
+/// Surface water more than this deep (a tenth of a voxel, 1 cm) over the ground of a cell counts
+/// as standing water: the cell is submerged. Shallower films are rain and runoff. Keep in sync
+/// with `SUBMERGED_UM` in `hydro.wgsl` and `hydro_sediment.wgsl`.
+pub const SUBMERGED_DEPTH_UM: i32 = VOXEL_UM / 10;
 /// Cubic metres in one hydro unit: 1 um of depth over one cell (0.16 m^2).
 pub const HU_M3: f64 = CELL_SIZE_M * CELL_SIZE_M * 1.0e-6;
 /// `W` units (1/255 HU) in one HU.

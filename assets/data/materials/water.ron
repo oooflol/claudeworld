@@ -57,6 +57,7 @@
             porosity: 0.67,
             grain_diameter_m: 1.0e-3,
             cohesion_saturated_pa: 0.0,
+            critical_shear_stress_pa: 0.1, // unused: snow is lighter than water and floats away
         ),
         composition: [("H2O", 1.0)],
         tags: ["snow", "water", "ice"],

@@ -443,10 +443,17 @@ fn bed_edits_choose_columns_deterministically() {
     let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
     let build = || {
         let mut w = VoxelWorld::new(VoxelBounds::new(
-            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(-8, 0, -8),
             VoxelPos::new(64, 64, 64),
         ));
-        w.fill_box(VoxelPos::new(0, 0, 0), VoxelPos::new(64, 20, 64), granite);
+        w.fill_box(VoxelPos::new(-8, 0, -8), VoxelPos::new(64, 20, 64), granite);
+        // A flat sand bed around the cell (no faces: the steps below are within what the
+        // bed erosion itself leaves).
+        w.fill_box(
+            VoxelPos::new(-8, 20, -8),
+            VoxelPos::new(12, 30, 12),
+            Voxel::from_material(sand),
+        );
         // The 16 columns of cell (0, 0): sand of heights 30 + (x + 2 z) % 3, but one loam column.
         for z in 0..4 {
             for x in 0..4 {
@@ -498,15 +505,11 @@ fn bed_edits_choose_columns_deterministically() {
     // Same result twice.
     let (w2, _) = run();
     assert_eq!(w1.content_hash(), w2.content_hash());
-    // The first removal came from a column of the maximal height (32), lowest index first: the
-    // first column in scan order of height 32 is the one that changed.
-    let first_tall = (0..4)
-        .flat_map(|z| (0..4).map(move |x| (x, z)))
-        .find(|&(x, z)| height(&before, x, z) == 32 && (x, z) != (1, 1))
-        .expect("a tallest column");
+    // Removals come from columns of the maximal height (32) first, the start among equals
+    // depends on the cell by a hash (no stripes), the same on every run.
     assert!(
-        lowered.iter().any(|c| (c.0, c.1) == first_tall),
-        "{first_tall:?} not in {lowered:?}"
+        lowered.iter().all(|c| height(&before, c.0, c.1) == 32),
+        "{lowered:?}"
     );
 
     // Deposition lands on the lowest columns, lowest index first.
@@ -516,15 +519,14 @@ fn bed_edits_choose_columns_deterministically() {
     let mut profile = scan_column(&w, &tables, 0, 0, 0);
     let applied = apply_bed_debt(&mut w, &tables, &params, &mut profile, 0, 0, &debt);
     assert_eq!(applied[ch_sand], 2);
-    let first_low = (0..4)
+    // Two voxels landed, each on a column of the lowest height (30).
+    let raised: Vec<(i32, i32)> = (0..4)
         .flat_map(|z| (0..4).map(move |x| (x, z)))
-        .find(|&(x, z)| height(&before, x, z) == 30)
-        .expect("a lowest column");
-    assert_eq!(
-        height(&w, first_low.0, first_low.1),
-        31,
-        "the first lowest column received a voxel"
-    );
+        .filter(|&(x, z)| height(&w, x, z) != height(&before, x, z))
+        .collect();
+    assert_eq!(raised.len(), 2, "{raised:?}");
+    assert!(raised.iter().all(|&(x, z)| height(&before, x, z) == 30));
+    let first_low = raised[0];
     let v = w.get(VoxelPos::new(first_low.0, 30, first_low.1));
     assert_eq!(v.material(), sand);
     assert_eq!(
@@ -592,11 +594,7 @@ fn soil_moisture_is_published_for_the_window() {
         }
         let now = f64::from(snap.soil_w_hu[slot]) / f64::from(cap) * 255.0;
         let published = f64::from(grid.saturation[slot]);
-        if snap.depth_hu[slot] > 1_000 {
-            // Under surface water the mirror reports at most field capacity (the water may
-            // have arrived or left within the latency, so these cells are not compared).
-            continue;
-        }
+        // The mirror reports the true saturation, under surface water too.
         assert!(
             (now - published).abs() < 6.0,
             "slot {slot}: soil {now:.1}, published {published}"
@@ -604,6 +602,34 @@ fn soil_moisture_is_published_for_the_window() {
         compared += 1;
     }
     assert!(compared > 2000, "{compared} cells compared");
+    // The elevation of the surface water of the submerged cells (more than 1 cm deep).
+    assert_eq!(grid.water_surface_um.len(), 64 * 64);
+    let (mut submerged, mut close) = (0, 0);
+    for slot in 0..64 * 64usize {
+        let published = grid.water_surface_um[slot];
+        let depth = snap.depth_hu[slot];
+        if depth > 50_000 && published != cw_sim_hydro::moisture::NO_SURFACE_WATER {
+            submerged += 1;
+            // the grid is up to 11 ticks old and 150 mm/h of rain raise the water by 2 mm per tick
+            let now = snap.ground_um[slot] + depth;
+            if (published - now).abs() < 60_000 {
+                close += 1;
+            }
+        }
+        if depth < 5_000 && published != cw_sim_hydro::moisture::NO_SURFACE_WATER {
+            // shallower than half a centimetre now: it was submerged a moment ago at most
+            assert!(
+                (published - snap.ground_um[slot]).abs() < 100_000,
+                "slot {slot}"
+            );
+        }
+    }
+    assert!(submerged > 20, "{submerged} submerged cells");
+    assert!(close * 10 >= submerged * 6, "{close} of {submerged} close");
+    // and the voxel-column lookup of the trait agrees
+    let any = (0..64 * 64usize)
+        .find(|&i| grid.water_surface_um[i] != cw_sim_hydro::moisture::NO_SURFACE_WATER);
+    assert!(any.is_some());
     // A cell inside the window answers, one outside does not.
     assert!(source.saturation_at_voxel(150, 150).is_some());
     assert!(source.saturation_at_voxel(0, 0).is_none());
@@ -676,14 +702,17 @@ fn bench_sediment_cost() {
     for (label, frac) in [("10 % wet", 0.1), ("50 % wet", 0.5), ("all wet", 1.0)] {
         let mut diffs = Vec::new();
         let mut sed_only = Vec::new();
+        let mut offs = Vec::new();
         for _ in 0..4 {
             let a = run(true, frac, 2);
             let b = run(false, frac, 2);
             diffs.push(a.0 - b.0);
             sed_only.push(a.1);
+            offs.push(b.0);
         }
         diffs.sort_by(f64::total_cmp);
         sed_only.sort_by(f64::total_cmp);
+        offs.sort_by(f64::total_cmp);
         println!(
             "{label}: sediment adds {:.2} ms per tick (median of 4 interleaved pair differences; range {:.2} to {:.2}); kernel timestamps {:.2} ms",
             (diffs[1] + diffs[2]) / 2.0,
@@ -691,5 +720,54 @@ fn bench_sediment_cost() {
             diffs[3],
             (sed_only[1] + sed_only[2]) / 2.0
         );
+        println!(
+            "{label}: tick without sediment {:.2} ms (median of 4)",
+            (offs[1] + offs[2]) / 2.0
+        );
     }
+}
+
+/// A removal in a cell that has a face (a cut bank) takes the voxel at the toe of the face, the
+/// lowest one with free gas beside it, not the top of the column.
+#[test]
+fn bed_edits_take_the_toe_of_a_face() {
+    let reg = registry();
+    let tables = MaterialTables::new(&reg).expect("tables");
+    let params = SedimentParams::new(&reg).expect("params");
+    let loam = reg.id_of("loam").expect("loam");
+    let ch = params.channel_of(loam).expect("channel");
+    let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+    let mut w = VoxelWorld::new(VoxelBounds::new(
+        VoxelPos::new(0, 0, 0),
+        VoxelPos::new(64, 64, 64),
+    ));
+    w.fill_box(VoxelPos::new(0, 0, 0), VoxelPos::new(64, 20, 64), granite);
+    // A slab of loam 12 voxels high over x < 12, the bed of granite beyond it: cell (2, 1)
+    // (voxels x 8..12, z 4..8) holds the east face of the slab.
+    w.fill_box(
+        VoxelPos::new(0, 20, 0),
+        VoxelPos::new(12, 32, 64),
+        Voxel::from_material(loam),
+    );
+    let mut debt = [0i32; MAX_CHANNELS];
+    debt[ch] = -1;
+    let mut profile = scan_column(&w, &tables, 0, 0, 0);
+    let applied = apply_bed_debt(&mut w, &tables, &params, &mut profile, 2, 1, &debt);
+    assert_eq!(applied[ch], -1);
+    // the toe voxel of one of the four columns of the east face is gone; the column above it
+    // still stands (it is unsupported now, the granular simulation drops it)
+    let z = (4..8)
+        .find(|&z| w.get(VoxelPos::new(11, 20, z)).is_air())
+        .expect("a toe voxel was removed");
+    assert!(
+        !w.get(VoxelPos::new(11, 31, z)).is_air(),
+        "the top is intact"
+    );
+    let removed = (8..12)
+        .flat_map(|x| (4..8).flat_map(move |z| (20..32).map(move |y| (x, y, z))))
+        .filter(|&(x, y, z)| w.get(VoxelPos::new(x, y, z)).is_air())
+        .count();
+    assert_eq!(removed, 1, "exactly one voxel");
+    // the profile follows: the column drops by one voxel (what is above it falls)
+    assert_eq!(profile.ground_y(11, z), 31);
 }

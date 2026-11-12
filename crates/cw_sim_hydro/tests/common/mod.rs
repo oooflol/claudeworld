@@ -44,11 +44,25 @@ impl Rig {
         manning: f32,
         cell: impl Fn(u32, u32) -> (i32, i32, Soil),
     ) -> Self {
+        Self::with_flags(gpu, n, manning, |x, z| {
+            let (g, d, s) = cell(x, z);
+            (g, d, s, 0)
+        })
+    }
+
+    /// Like [`Rig::new`] with the cell flags too (bit 0 blocked, bits 16.. soil store depth in
+    /// mm).
+    pub fn with_flags(
+        gpu: HeadlessGpu,
+        n: u32,
+        manning: f32,
+        cell: impl Fn(u32, u32) -> (i32, i32, Soil, u32),
+    ) -> Self {
         let mut hg = HydroGpu::new(gpu.device.clone(), gpu.queue.clone(), n);
         let mut updates = Vec::new();
         for z in 0..n {
             for x in 0..n {
-                let (ground, depth, soil) = cell(x, z);
+                let (ground, depth, soil, flags) = cell(x, z);
                 updates.push(CellUpdate {
                     slot: z * n + x,
                     mode: CellUpdate::INIT | CellUpdate::STATIC,
@@ -58,7 +72,7 @@ impl Rig {
                     soil_cap_hu: soil.cap_hu,
                     ks_bits: soil.ks_um_s.to_bits(),
                     kb_bits: soil.kb_um_s.to_bits(),
-                    flags: 0,
+                    flags,
                     add_depth_hu: 0,
                     pad: [0; 2],
                 });

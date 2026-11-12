@@ -116,6 +116,12 @@ fn hydraulic_data_is_complete_and_in_range() {
         }
         if let Some(g) = &m.granular {
             assert!(g.cohesion_saturated_pa <= g.cohesion_wet_pa, "{}", m.name);
+            // Face erosion threshold: positive; cohesionless grains stay below cohesive soils.
+            assert!(
+                g.critical_shear_stress_pa > 0.0 && g.critical_shear_stress_pa < 100.0,
+                "{}",
+                m.name
+            );
             assert!(
                 g.grain_diameter_m > 1.0e-7 && g.grain_diameter_m < 0.1,
                 "{}",

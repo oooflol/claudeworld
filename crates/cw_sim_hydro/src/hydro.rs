@@ -14,9 +14,9 @@ use crate::gpu::{
 use crate::inflow::{
     Edge, InflowCell, InflowSource, InflowState, NoInflow, RainHistory, RiverCrossing,
 };
-use crate::moisture::{MoistureField, MoistureGrid};
+use crate::moisture::{MoistureField, MoistureGrid, NO_SURFACE_WATER};
 use crate::persist::{HydroState, SOIL_UNKNOWN, SoilColumn};
-use crate::sediment::{MAX_CHANNELS, SURFACE_CHANNEL_SHIFT, SedimentParams};
+use crate::sediment::{MAX_CHANNELS, SOIL_DEPTH_SHIFT, SURFACE_CHANNEL_SHIFT, SedimentParams};
 use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, cell_of_m};
 use crate::weather::Weather;
 use cw_core::coords::ChunkPos;
@@ -57,6 +57,11 @@ const WAKES_PER_TICK: usize = 8;
 /// Change of the saturation (of 255) of a cell above which the voxels at its ground are woken
 /// for the granular simulation (when the soil is wetter than field capacity).
 const SATURATION_WAKE_DELTA: u8 = 26;
+/// A fall of the surface water of at least this many um (half a voxel) between two moisture
+/// reads wakes the granular chunks of the cell (drawdown, see the bank failure rules).
+const DRAWDOWN_WAKE_UM: i32 = 50_000;
+/// Height in voxels above the ground that is woken together with it on drawdown (1.6 m).
+const DRAWDOWN_WAKE_RISE_VOXELS: i32 = 16;
 /// Ticks between the rounds in which the voxel debts of the bed are settled. An edit wakes its
 /// chunk and the 26 around it for the granular simulation (5 quiet ticks each); settling the
 /// debts once a second instead of whenever a cell reaches a voxel keeps those chunks asleep
@@ -442,6 +447,8 @@ struct BedState {
     /// Saturation of the last published moisture grid (slot order) and its origin slot.
     last_saturation: Vec<u8>,
     last_origin_slot: (u32, u32),
+    /// Surface water elevation of the last published moisture grid (slot order).
+    last_surface: Vec<i32>,
 }
 
 impl BedState {
@@ -1117,9 +1124,40 @@ impl Hydro {
                     }
                 }
             }
+            let surface = out.water_surface_um.clone().unwrap_or_default();
+            // Drawdown: where the surface water fell (or left) over soil that is wetter than
+            // field capacity, the face above it loses the thrust and buoyancy of the water; wake
+            // the chunks at the ground and 1.6 m above it (the crest of a bank).
+            if surface.len() == sat.len()
+                && bed.last_surface.len() == sat.len()
+                && bed.last_origin_slot == slot
+            {
+                let wet = (255.0 * 0.5) as u8;
+                for (i, (&new, &old)) in surface.iter().zip(&bed.last_surface).enumerate() {
+                    if old != NO_SURFACE_WATER
+                        && (new == NO_SURFACE_WATER || old - new >= DRAWDOWN_WAKE_UM)
+                        && sat[i] > wet
+                    {
+                        let (sx, sz) = (i as u32 % n, i as u32 / n);
+                        let lx = (sx + n - slot.0) % n;
+                        let lz = (sz + n - slot.1) % n;
+                        let (cx, cz) = (ox + lx as i32, oz + lz as i32);
+                        let y_vox = self.ground_um[i].div_euclid(crate::units::VOXEL_UM);
+                        for dy in [0, DRAWDOWN_WAKE_RISE_VOXELS] {
+                            bed.wake.insert(ChunkPos::new(
+                                cx.div_euclid(CELLS_PER_CHUNK),
+                                (y_vox + dy).div_euclid(cw_core::consts::CHUNK_SIZE),
+                                cz.div_euclid(CELLS_PER_CHUNK),
+                            ));
+                        }
+                    }
+                }
+            }
+            bed.last_surface.clone_from(&surface);
             bed.last_saturation.clone_from(sat);
             bed.last_origin_slot = slot;
             self.moisture.publish(MoistureGrid {
+                water_surface_um: surface,
                 origin_cell: (ox, oz),
                 origin_slot: slot,
                 cells: n,
@@ -1410,18 +1448,20 @@ impl Hydro {
         scan.ground_um + self.bed.as_ref().map_or(0, |b| b.debt_um(cell))
     }
 
-    /// The flags of a cell: blocked, and the sediment channel of the surface material plus one.
+    /// The flags of a cell: blocked, the sediment channel of the surface material plus one
+    /// (bits 8..12) and the depth of the soil store in mm (bits 16..32, for the lateral seepage).
     fn cell_flags(&self, scan: &crate::columns::CellScan, blocked: bool) -> u32 {
         if blocked {
             return CellUpdate::FLAG_BLOCKED;
         }
-        match (&self.bed, scan.surface) {
+        let channel = match (&self.bed, scan.surface) {
             (Some(b), Some(m)) => b
                 .params
                 .channel_of(m)
                 .map_or(0, |c| (c as u32 + 1) << SURFACE_CHANNEL_SHIFT),
             _ => 0,
-        }
+        };
+        channel | ((scan.soil_depth_um / 1000).min(0xFFFF) << SOIL_DEPTH_SHIFT)
     }
 
     /// The chunk column at the centre of the window.
@@ -1922,6 +1962,7 @@ impl Subsystem for Hydro {
                             wake: BTreeSet::new(),
                             last_saturation: Vec::new(),
                             last_origin_slot: (0, 0),
+                            last_surface: Vec::new(),
                         });
                     }
                     Err(e) => tracing::error!("hydro erosion disabled: {e}"),

@@ -251,7 +251,7 @@ fn census(world: &VoxelWorld, registry: &MaterialRegistry, size_m: f32) -> Vec<(
 
 /// Colour relief of a height map: hillshade (sun from the north-west) times a hypsometric
 /// tint, as RGBA8.
-fn relief_png(heights: &[f32], n: usize, path: &Path, lo: f32, hi: f32) -> Result<()> {
+pub(crate) fn relief_png(heights: &[f32], n: usize, path: &Path, lo: f32, hi: f32) -> Result<()> {
     let mut rgba = vec![255u8; n * n * 4];
     let at = |x: usize, z: usize| heights[z.min(n - 1) * n + x.min(n - 1)];
     for z in 0..n {
@@ -277,7 +277,13 @@ fn relief_png(heights: &[f32], n: usize, path: &Path, lo: f32, hi: f32) -> Resul
 }
 
 /// Difference map: erosion in red, deposition in blue, saturating at `range` metres.
-fn diff_png(before: &[f32], after: &[f32], n: usize, path: &Path, range: f32) -> Result<()> {
+pub(crate) fn diff_png(
+    before: &[f32],
+    after: &[f32],
+    n: usize,
+    path: &Path,
+    range: f32,
+) -> Result<()> {
     let mut rgba = vec![255u8; n * n * 4];
     for i in 0..n * n {
         let d = (after[i] - before[i]) / range;

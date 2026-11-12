@@ -70,6 +70,13 @@ pub struct Granular {
     /// Effective cohesion `c'` when fully saturated, in pascals (capillary cohesion lost).
     /// Must not exceed `cohesion_wet_pa`.
     pub cohesion_saturated_pa: f32,
+    /// Critical shear stress `tau_c` in pascals below which flowing water does not detach the
+    /// material from a bank face (the threshold of the excess-shear law `E = k_d (tau - tau_c)`
+    /// with `k_d = 0.2 tau_c^-0.5` cm3/(N s), Hanson and Simon 2001). Cohesionless materials use
+    /// their Shields stress `theta_c (rho_s - rho) g d`; cohesive ones the silt-clay relation of
+    /// Julian and Torres (2006) `0.1 + 0.1779 SC + 0.0028 SC^2 - 2.34e-5 SC^3` (`SC` the percent
+    /// of silt and clay). Strictly positive.
+    pub critical_shear_stress_pa: f32,
 }
 
 /// Hydraulic properties of an intact solid.
@@ -237,6 +244,12 @@ impl Material {
                     return Err(V::BadGranular(format!(
                         "grain_diameter_m must be positive, got {}",
                         g.grain_diameter_m
+                    )));
+                }
+                if !(g.critical_shear_stress_pa.is_finite() && g.critical_shear_stress_pa > 0.0) {
+                    return Err(V::BadGranular(format!(
+                        "critical_shear_stress_pa must be positive, got {}",
+                        g.critical_shear_stress_pa
                     )));
                 }
                 if !(cohesion_ok(g.cohesion_saturated_pa)

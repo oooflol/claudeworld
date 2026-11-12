@@ -15,3 +15,5 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 ## M4 task A
 
 - Hydraulic data (all sourced in the RON comments): `Granular` gains `hydraulic_conductivity_m_s` (saturated `K_s`), `porosity`, `grain_diameter_m` (d50, for Shields) and `cohesion_saturated_pa` (`<= cohesion_wet_pa`); solids get a `hydraulic` group (`Hydraulic { hydraulic_conductivity_m_s, porosity }`, required for solids, forbidden otherwise). `Material::hydraulic_conductivity_m_s()` / `porosity()` give the value for either phase. Validation: `MissingHydraulic`, `UnexpectedHydraulic`, `BadHydraulic`, plus the new granular checks under `BadGranular`.
+
+**M4 task F addition:** `Granular::critical_shear_stress_pa` (`tau_c`, strictly positive, `BadGranular` otherwise): the threshold of the erosion of bank faces by flowing water, `E = k_d (tau - tau_c)` with `k_d = 0.2 tau_c^-0.5` cm3/(N s) (Hanson and Simon 2001). Sand and gravel carry their Shields stress `theta_c (rho_s - rho) g d`, the cohesive soils the silt-clay relation of Julian and Torres (2006) with the percent of silt and clay noted per material in `soils.ron`.
