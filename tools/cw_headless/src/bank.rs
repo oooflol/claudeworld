@@ -280,8 +280,8 @@ pub struct Report {
     pub bend_retreat_m: f64,
     /// Largest retreat of the inner bank face at the stations of the bend, in metres.
     pub inner_retreat_m: f64,
-    /// Mean lowering of the floodplain more than 3 m from the original banks, in metres
-    /// (positive = lowered).
+    /// Mean lowering of the floodplain more than 3 m from the original banks, in metres; raised
+    /// cells count as 0 so that deposits cannot cancel a stripped area.
     pub floodplain_lowering_m: f64,
     /// Largest retreat of a bank top edge anywhere, in metres.
     pub max_retreat_m: f64,
@@ -311,6 +311,8 @@ pub struct Report {
 /// that loses half a voxel everywhere is.
 #[cfg(test)]
 const FLOODPLAIN_LOWERING_LIMIT_M: f64 = 0.05;
+/// Lowering of a floodplain column, in metres, above which it counts as stripped in the report.
+const STRIPPED_DROP_M: f64 = 0.2;
 /// Cell size of the hydro grid in metres.
 const CELL_M: f64 = 0.4;
 
@@ -482,21 +484,28 @@ pub fn run(o: &Options, registry: &MaterialRegistry) -> Result<Report> {
     }
     // The floodplain away from the banks: mean lowering, so that a stripped plain cannot pass
     // for a retreating bank.
-    let (mut lowered, mut count) = (0.0f64, 0u64);
+    // Only lowering counts: deposits elsewhere on the plain must not cancel a stripped area.
+    let (mut lowered, mut count, mut stripped) = (0.0f64, 0u64, 0u64);
     for z in 0..n {
-        for x in (50..n - 50).step_by(1) {
+        for x in 50..n - 50 {
             let xm = (f64::from(x) + 0.5) / VPM;
             let zm = (f64::from(z) + 0.5) / VPM;
             if (zm - centre_z_m(o, xm)).abs() > HALF_WIDTH_M + 3.0 {
                 let i = (z * n + x) as usize;
-                lowered += f64::from(before_map[i] - after_map[i]);
+                let drop_m = f64::from(before_map[i] - after_map[i]).max(0.0);
+                lowered += drop_m;
                 count += 1;
+                if drop_m > STRIPPED_DROP_M {
+                    stripped += 1;
+                }
             }
         }
     }
     let floodplain_lowering = lowered / count.max(1) as f64;
+    let stripped_m2 = stripped as f64 / (VPM * VPM);
     lines.push(format!(
-        "floodplain (more than 3 m from the banks) lowered by {floodplain_lowering:.3} m on average"
+        "floodplain (more than 3 m from the banks) lowered by {floodplain_lowering:.3} m on average \
+         (lowering only), {stripped_m2:.0} m2 lowered by more than {STRIPPED_DROP_M} m"
     ));
     let mut sorted = tick_ms.clone();
     sorted.sort_by(f64::total_cmp);
