@@ -505,15 +505,11 @@ fn bed_edits_choose_columns_deterministically() {
     // Same result twice.
     let (w2, _) = run();
     assert_eq!(w1.content_hash(), w2.content_hash());
-    // The first removal came from a column of the maximal height (32), lowest index first: the
-    // first column in scan order of height 32 is the one that changed.
-    let first_tall = (0..4)
-        .flat_map(|z| (0..4).map(move |x| (x, z)))
-        .find(|&(x, z)| height(&before, x, z) == 32 && (x, z) != (1, 1))
-        .expect("a tallest column");
+    // Removals come from columns of the maximal height (32) first, the start among equals
+    // depends on the cell by a hash (no stripes), the same on every run.
     assert!(
-        lowered.iter().any(|c| (c.0, c.1) == first_tall),
-        "{first_tall:?} not in {lowered:?}"
+        lowered.iter().all(|c| height(&before, c.0, c.1) == 32),
+        "{lowered:?}"
     );
 
     // Deposition lands on the lowest columns, lowest index first.
@@ -523,15 +519,14 @@ fn bed_edits_choose_columns_deterministically() {
     let mut profile = scan_column(&w, &tables, 0, 0, 0);
     let applied = apply_bed_debt(&mut w, &tables, &params, &mut profile, 0, 0, &debt);
     assert_eq!(applied[ch_sand], 2);
-    let first_low = (0..4)
+    // Two voxels landed, each on a column of the lowest height (30).
+    let raised: Vec<(i32, i32)> = (0..4)
         .flat_map(|z| (0..4).map(move |x| (x, z)))
-        .find(|&(x, z)| height(&before, x, z) == 30)
-        .expect("a lowest column");
-    assert_eq!(
-        height(&w, first_low.0, first_low.1),
-        31,
-        "the first lowest column received a voxel"
-    );
+        .filter(|&(x, z)| height(&w, x, z) != height(&before, x, z))
+        .collect();
+    assert_eq!(raised.len(), 2, "{raised:?}");
+    assert!(raised.iter().all(|&(x, z)| height(&before, x, z) == 30));
+    let first_low = raised[0];
     let v = w.get(VoxelPos::new(first_low.0, 30, first_low.1));
     assert_eq!(v.material(), sand);
     assert_eq!(
@@ -759,14 +754,13 @@ fn bed_edits_take_the_toe_of_a_face() {
     let mut profile = scan_column(&w, &tables, 0, 0, 0);
     let applied = apply_bed_debt(&mut w, &tables, &params, &mut profile, 2, 1, &debt);
     assert_eq!(applied[ch], -1);
-    // the toe voxel of the east face is gone; the column above it still stands (it is
-    // unsupported now, the granular simulation drops it) and the top is untouched
+    // the toe voxel of one of the four columns of the east face is gone; the column above it
+    // still stands (it is unsupported now, the granular simulation drops it)
+    let z = (4..8)
+        .find(|&z| w.get(VoxelPos::new(11, 20, z)).is_air())
+        .expect("a toe voxel was removed");
     assert!(
-        w.get(VoxelPos::new(11, 20, 4)).is_air(),
-        "the toe voxel was removed"
-    );
-    assert!(
-        !w.get(VoxelPos::new(11, 31, 4)).is_air(),
+        !w.get(VoxelPos::new(11, 31, z)).is_air(),
         "the top is intact"
     );
     let removed = (8..12)
@@ -775,5 +769,5 @@ fn bed_edits_take_the_toe_of_a_face() {
         .count();
     assert_eq!(removed, 1, "exactly one voxel");
     // the profile follows: the column drops by one voxel (what is above it falls)
-    assert_eq!(profile.ground_y(11, 4), 31);
+    assert_eq!(profile.ground_y(11, z), 31);
 }

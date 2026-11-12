@@ -15,10 +15,10 @@
 //! * transport (Meyer-Peter and Mueller 1948) `q_s = 8 (theta - theta_c)^1.5 sqrt((s - 1) g d^3)`
 //!   per unit width, used by the kernel as the equilibrium transport.
 //!
-//! The bed cohesion of clay, silt and loam is **not** part of the entrainment threshold of the
-//! *bed*: those grain sizes erode slowly only because their settling velocity (and so the exchange
-//! rate with the bed) is small. It enters the erosion of bank *faces* through the critical shear
-//! stress `tau_c` of the material (`cw_data::Granular::critical_shear_stress_pa`):
+//! Cohesion of clay, silt and loam enters through the critical shear stress `tau_c` of the
+//! material (`cw_data::Granular::critical_shear_stress_pa`) in both paths: the entrainment
+//! threshold of the bed is `theta = max(theta_c, tau_c / ((rho_s - rho) g d))` (`theta_entrain`),
+//! and bank faces erode at
 //!
 //! * face erosion rate (Partheniades form, Hanson and Simon 2001) `E = k_d (tau - tau_c)` with
 //!   `k_d = 0.2 tau_c^-0.5` cm3/(N s) = `0.2e-6 tau_c^-0.5` m3/(N s), so there is no tuning
@@ -63,6 +63,11 @@ pub struct Channel {
     pub repose_tan: f64,
     /// Critical shear stress of bank faces in Pa.
     pub critical_shear_pa: f64,
+    /// Shields parameter below which the *bed* of this material does not move: the larger of
+    /// the Shields threshold `theta_c` and the one that belongs to the critical shear stress of
+    /// the material, `tau_c / ((rho_s - rho) g d)`, so the face and bed paths agree (cohesive
+    /// soil resists the bed as it resists the face).
+    pub theta_entrain: f64,
     /// Detachment coefficient `k_d = 0.2e-6 tau_c^-0.5` of the face erosion in m3/(N s).
     pub detachment_m3_n_s: f64,
     /// Whether the material takes part (it is heavier than water).
@@ -103,6 +108,14 @@ impl Channel {
             theta_c,
             repose_tan: repose_deg.to_radians().tan(),
             critical_shear_pa,
+            theta_entrain: if active {
+                theta_c.max(
+                    critical_shear_pa
+                        / ((s - 1.0) * WATER_DENSITY_KG_M3 * GRAVITY_M_S2 * diameter_m),
+                )
+            } else {
+                f64::INFINITY
+            },
             detachment_m3_n_s: 0.2e-6 / critical_shear_pa.sqrt(),
             active,
         }
@@ -199,7 +212,7 @@ impl SedimentParams {
         self.channels.get(index).map(|c| c.material)
     }
 
-    /// The table the kernels read: per channel `(d, s - 1, w_s, theta_c)`, then
+    /// The table the kernels read: per channel `(d, s - 1, w_s, theta_entrain)`, then
     /// `(1 - n, sqrt((s - 1) g d^3), active, tan(angle of repose))`, then `(tau_c, k_d, 0, 0)`.
     pub fn gpu_table(&self) -> Vec<[f32; 4]> {
         let mut t = Vec::with_capacity(TABLE_VECS_PER_CHANNEL * MAX_CHANNELS);
@@ -209,7 +222,11 @@ impl SedimentParams {
                 c.diameter_m as f32,
                 sm1 as f32,
                 c.settling_m_s as f32,
-                if c.active { c.theta_c as f32 } else { 1.0e30 },
+                if c.active {
+                    c.theta_entrain as f32
+                } else {
+                    1.0e30
+                },
             ]);
             t.push([
                 (1.0 - c.porosity) as f32,

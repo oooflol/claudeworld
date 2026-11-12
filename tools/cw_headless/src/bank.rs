@@ -38,9 +38,9 @@ const HALF_WIDTH_M: f64 = 2.0;
 const TROUGH_M: f64 = 0.3;
 /// Amplitude of the bend in metres.
 const BEND_AMPLITUDE_M: f64 = 7.0;
-/// Level of the top edge of the bank, as a fraction of the bank height from its toe, used to
-/// find the edge in a profile.
-const EDGE_FRACTION: f64 = 0.85;
+/// Level of the bank face, as a fraction of the bank height from its toe (mid-bank), at which
+/// the position of the face is read from a profile.
+const EDGE_FRACTION: f64 = 0.5;
 
 /// Options of the scenario.
 #[derive(Clone, Debug)]
@@ -275,8 +275,14 @@ pub struct Report {
     pub before: Vec<Station>,
     /// Stations after the run.
     pub after: Vec<Station>,
-    /// Largest retreat of a bank top edge at the stations of the bend, in metres.
+    /// Largest retreat of the face of the outer bank at mid-bank height at the stations of the
+    /// bend, in metres.
     pub bend_retreat_m: f64,
+    /// Largest retreat of the inner bank face at the stations of the bend, in metres.
+    pub inner_retreat_m: f64,
+    /// Mean lowering of the floodplain more than 3 m from the original banks, in metres
+    /// (positive = lowered).
+    pub floodplain_lowering_m: f64,
     /// Largest retreat of a bank top edge anywhere, in metres.
     pub max_retreat_m: f64,
     /// Largest movement of the thalweg at a station in metres.
@@ -300,6 +306,11 @@ pub struct Report {
     pub lines: Vec<String>,
 }
 
+/// Largest mean lowering of the floodplain that the full scenario accepts, in metres: 0.05 m is
+/// half a voxel, rain splash and one voxel of local scour are not stripping, a floodplain
+/// that loses half a voxel everywhere is.
+#[cfg(test)]
+const FLOODPLAIN_LOWERING_LIMIT_M: f64 = 0.05;
 /// Cell size of the hydro grid in metres.
 const CELL_M: f64 = 0.4;
 
@@ -419,33 +430,47 @@ pub fn run(o: &Options, registry: &MaterialRegistry) -> Result<Report> {
         conservation_exact &= ok;
         if ledger.added_voxels[c] + ledger.removed_voxels[c] > 0 || delta != 0 {
             lines.push(format!(
-                "{name:8} removed {:6} added {:6} voxels, identity {identity}, census change {delta} (edits {net}) {}",
+                "{name:8} removed {:6} added {:6} voxels, border in {:.0} out {:.0} voxels, left in suspension {:.0}, identity {identity}, census change {delta} (edits {net}) {}",
                 ledger.removed_voxels[c],
                 ledger.added_voxels[c],
+                ledger.border_in_bu[c] as f64 / 6250.0,
+                ledger.border_out_bu[c] as f64 / 6250.0,
+                ledger.grid_suspended_bu[c] as f64 / 6250.0,
                 if ok { "exact" } else { "MISMATCH" }
             ));
         }
         edits.push((name, ledger.removed_voxels[c], ledger.added_voxels[c]));
     }
 
-    // Stations: three along the reach, in the straight, at the apex of the bend and after it.
+    // Stations: one in the straight, three in the first half of the bend (outer bank on the -z
+    // side) and three in the second (outer bank on the +z side).
     let xs = [
         0.5 * o.straight_m,
+        o.straight_m + 0.15 * o.bend_m,
+        o.straight_m + 0.25 * o.bend_m,
         o.straight_m + 0.35 * o.bend_m,
-        o.straight_m + 0.7 * o.bend_m,
+        o.straight_m + 0.65 * o.bend_m,
+        o.straight_m + 0.75 * o.bend_m,
+        o.straight_m + 0.85 * o.bend_m,
     ];
     let before: Vec<Station> = xs.iter().map(|&x| measure(o, &before_map, n, x)).collect();
     let after: Vec<Station> = xs.iter().map(|&x| measure(o, &after_map, n, x)).collect();
-    let (mut bend_retreat, mut max_retreat, mut thalweg_shift) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut bend_retreat, mut inner_retreat, mut max_retreat, mut thalweg_shift) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for (k, (b, a)) in before.iter().zip(&after).enumerate() {
-        let r = (b.edge_z_m[0] - a.edge_z_m[0]).max(a.edge_z_m[1] - b.edge_z_m[1]);
-        max_retreat = max_retreat.max(r);
+        // retreat of each face: movement away from the channel
+        let side = [b.edge_z_m[0] - a.edge_z_m[0], a.edge_z_m[1] - b.edge_z_m[1]];
+        max_retreat = max_retreat.max(side[0]).max(side[1]);
+        // the bend turns towards +z in its first half (outer bank on the -z side), back in the
+        // second half (outer bank on the +z side)
         if k > 0 {
-            bend_retreat = bend_retreat.max(r);
+            let outer = if k <= 3 { 0 } else { 1 };
+            bend_retreat = bend_retreat.max(side[outer]);
+            inner_retreat = inner_retreat.max(side[1 - outer]);
         }
         thalweg_shift = thalweg_shift.max((a.thalweg_z_m - b.thalweg_z_m).abs());
         lines.push(format!(
-            "station x {:.1} m: edges {:.2} / {:.2} -> {:.2} / {:.2} m, thalweg {:.2} -> {:.2} m",
+            "station x {:.1} m: mid-bank faces {:.2} / {:.2} -> {:.2} / {:.2} m, thalweg {:.2} -> {:.2} m",
             b.x_m,
             b.edge_z_m[0],
             b.edge_z_m[1],
@@ -455,6 +480,24 @@ pub fn run(o: &Options, registry: &MaterialRegistry) -> Result<Report> {
             a.thalweg_z_m
         ));
     }
+    // The floodplain away from the banks: mean lowering, so that a stripped plain cannot pass
+    // for a retreating bank.
+    let (mut lowered, mut count) = (0.0f64, 0u64);
+    for z in 0..n {
+        for x in (50..n - 50).step_by(1) {
+            let xm = (f64::from(x) + 0.5) / VPM;
+            let zm = (f64::from(z) + 0.5) / VPM;
+            if (zm - centre_z_m(o, xm)).abs() > HALF_WIDTH_M + 3.0 {
+                let i = (z * n + x) as usize;
+                lowered += f64::from(before_map[i] - after_map[i]);
+                count += 1;
+            }
+        }
+    }
+    let floodplain_lowering = lowered / count.max(1) as f64;
+    lines.push(format!(
+        "floodplain (more than 3 m from the banks) lowered by {floodplain_lowering:.3} m on average"
+    ));
     let mut sorted = tick_ms.clone();
     sorted.sort_by(f64::total_cmp);
     let pct = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
@@ -511,6 +554,8 @@ pub fn run(o: &Options, registry: &MaterialRegistry) -> Result<Report> {
         before,
         after,
         bend_retreat_m: bend_retreat,
+        inner_retreat_m: inner_retreat,
+        floodplain_lowering_m: floodplain_lowering,
         max_retreat_m: max_retreat,
         thalweg_shift_m: thalweg_shift,
         wedge_failures,
@@ -589,9 +634,11 @@ pub fn print(r: &Report) {
         r.before.len().min(r.after.len())
     );
     println!(
-        "bank retreat: bend {:.2} m, anywhere {:.2} m; wedge failures {}; thalweg moved {:.2} m; conservation {}; world hash {:016x}",
+        "bank retreat: outer face at the bend {:.2} m, inner {:.2} m, anywhere {:.2} m, floodplain lowered {:.3} m; wedge failures {}; thalweg moved {:.2} m; conservation {}; world hash {:016x}",
         r.bend_retreat_m,
+        r.inner_retreat_m,
         r.max_retreat_m,
+        r.floodplain_lowering_m,
         r.wedge_failures,
         r.thalweg_shift_m,
         if r.conservation_exact {
@@ -646,6 +693,11 @@ mod tests {
         let r = run(&Options::full(), &reg).expect("scenario");
         print(&r);
         assert!(r.conservation_exact);
+        assert!(
+            r.floodplain_lowering_m < FLOODPLAIN_LOWERING_LIMIT_M,
+            "the floodplain was stripped: {:.3} m",
+            r.floodplain_lowering_m
+        );
         assert!(
             r.bend_retreat_m >= CELL_M,
             "no bank retreated by a cell: {:.2} m",
