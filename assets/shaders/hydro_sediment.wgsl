@@ -66,7 +66,8 @@ struct Params {
 // Whole voxels of bed change per cell, one nibble per channel (tile-major: tile * 256 + cell in
 // the tile).
 @group(0) @binding(18) var<storage, read_write> commit: array<u32>;
-// Per channel: (d, s - 1, w_s, theta_c) then (1 - porosity, sqrt((s - 1) g d^3), active, 0).
+// Per channel: (d, s - 1, w_s, theta_c) then (1 - porosity, sqrt((s - 1) g d^3), active,
+// tan(angle of repose)).
 @group(0) @binding(19) var<storage, read_write> tab: array<vec4<f32>>;
 @group(0) @binding(20) var<storage, read_write> sat8: array<u32>;
 @group(0) @binding(21) var<storage, read_write> exit_sums: array<atomic<u32>>;
@@ -94,11 +95,11 @@ const MPM_COEFF: f32 = 8.0;
 // scour a pit at the border (clear-water scour), which is an artefact of the window, not of the
 // river. The load fed in is counted (`border` words 16..32).
 const MARGIN_CELLS: i32 = 2;
-// Erosion never digs a cell deeper below its lowest neighbour than the repose slope allows over
-// one cell: tan(33 deg) * 0.4 m = 0.26 m (the angle of repose of wet sand under water is 30 to
-// 35 degrees). Without it a fast flow bores a well one cell wide and the water falls into it at
-// 20 m/s; in nature the walls of such a hole avalanche as fast as it deepens.
-const REPOSE_DROP_UM: i32 = 260000;
+// Erosion never digs a cell deeper below its lowest neighbour than the repose slope of its
+// surface material allows over one cell: tan(angle_of_repose) * cell length (the channel table
+// holds the tangent, `tab[2 c + 1].w`). Without it a fast flow bores a well one cell wide and the
+// water falls into it at 20 m/s; in nature the walls of such a hole avalanche as fast as it
+// deepens.
 
 fn pcg(v: u32) -> u32 {
     let s = v * 747796405u + 2891336453u;
@@ -339,8 +340,6 @@ fn sed_erode(
             if (lz > 0) { low = min(low, gd[slot_i(lx, lz - 1)].x); }
             if (lx + 1 < n) { low = min(low, gd[slot_i(lx + 1, lz)].x); }
             if (lz + 1 < n) { low = min(low, gd[slot_i(lx, lz + 1)].x); }
-            var room = 2147483647;
-            if (low != 2147483647) { room = g.x - (low - REPOSE_DROP_UM); }
             let margin = lx < MARGIN_CELLS || lz < MARGIN_CELLS
                 || lx >= n - MARGIN_CELLS || lz >= n - MARGIN_CELLS;
             let inward = (lx < MARGIN_CELLS && qx > 0.0) || (lx >= n - MARGIN_CELLS && qx < 0.0)
@@ -349,6 +348,10 @@ fn sed_erode(
                 if (c >= P.sed_ch) { break; }
                 let t0 = tab[c * 2u];
                 let t1 = tab[c * 2u + 1u];
+                var room = 2147483647;
+                if (low != 2147483647) {
+                    room = g.x - (low - i32(t1.w * P.cell_len_m * 1.0e6));
+                }
                 var s = 0u;
                 var pend = 0;
                 if (c < 4u) {

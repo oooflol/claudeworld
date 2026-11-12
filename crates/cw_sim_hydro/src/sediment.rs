@@ -48,14 +48,22 @@ pub struct Channel {
     pub settling_m_s: f64,
     /// Critical Shields parameter.
     pub theta_c: f64,
+    /// Tangent of the angle of repose of the material (the largest bed slope erosion digs).
+    pub repose_tan: f64,
     /// Whether the material takes part (it is heavier than water).
     pub active: bool,
 }
 
 impl Channel {
-    /// The channel of a granular material of bulk density `density_kg_m3`, porosity and grain
-    /// diameter `d50`.
-    pub fn new(material: MaterialId, density_kg_m3: f64, porosity: f64, diameter_m: f64) -> Self {
+    /// The channel of a granular material of bulk density `density_kg_m3`, porosity, grain
+    /// diameter `d50` and angle of repose `repose_deg`.
+    pub fn new(
+        material: MaterialId,
+        density_kg_m3: f64,
+        porosity: f64,
+        diameter_m: f64,
+        repose_deg: f64,
+    ) -> Self {
         let grain = density_kg_m3 / (1.0 - porosity);
         let s = grain / WATER_DENSITY_KG_M3;
         let active = s > 1.0 && diameter_m > 0.0;
@@ -76,6 +84,7 @@ impl Channel {
             porosity,
             settling_m_s: settling,
             theta_c,
+            repose_tan: repose_deg.to_radians().tan(),
             active,
         }
     }
@@ -135,6 +144,7 @@ impl SedimentParams {
                 f64::from(m.density_kg_m3),
                 f64::from(g.porosity),
                 f64::from(g.grain_diameter_m),
+                f64::from(g.angle_of_repose_deg),
             ));
             lookup[id.index()] = channels.len() as u8;
         }
@@ -170,7 +180,7 @@ impl SedimentParams {
     }
 
     /// The table the kernels read: per channel `(d, s - 1, w_s, theta_c)` then
-    /// `(1 - n, sqrt((s - 1) g d^3), active, 0)`.
+    /// `(1 - n, sqrt((s - 1) g d^3), active, tan(angle of repose))`.
     pub fn gpu_table(&self) -> Vec<[f32; 4]> {
         let mut t = Vec::with_capacity(2 * MAX_CHANNELS);
         for c in &self.channels {
@@ -185,7 +195,7 @@ impl SedimentParams {
                 (1.0 - c.porosity) as f32,
                 (sm1 * GRAVITY_M_S2 * c.diameter_m.powi(3)).sqrt() as f32,
                 if c.active { 1.0 } else { 0.0 },
-                0.0,
+                c.repose_tan as f32,
             ]);
         }
         t.resize(2 * MAX_CHANNELS, [0.0; 4]);
@@ -221,7 +231,13 @@ mod tests {
     #[test]
     fn settling_and_threshold_match_published_values() {
         // Quartz sand of 0.4 mm: w_s about 5 cm/s (Soulsby 1997 table), theta_c about 0.035.
-        let sand = Channel::new(MaterialId::from_index(1).expect("id"), 1600.0, 0.4, 4.0e-4);
+        let sand = Channel::new(
+            MaterialId::from_index(1).expect("id"),
+            1600.0,
+            0.4,
+            4.0e-4,
+            34.0,
+        );
         assert!(
             (sand.settling_m_s - 0.05).abs() < 0.015,
             "{}",
@@ -229,20 +245,65 @@ mod tests {
         );
         assert!((sand.theta_c - 0.035).abs() < 0.01, "{}", sand.theta_c);
         // Gravel of 1 cm: theta_c tends to 0.055.
-        let gravel = Channel::new(MaterialId::from_index(2).expect("id"), 1700.0, 0.36, 1.0e-2);
+        let gravel = Channel::new(
+            MaterialId::from_index(2).expect("id"),
+            1700.0,
+            0.36,
+            1.0e-2,
+            34.0,
+        );
         assert!((gravel.theta_c - 0.055).abs() < 0.005, "{}", gravel.theta_c);
         assert!(gravel.settling_m_s > 0.3 && gravel.settling_m_s < 0.6);
         // Clay of 1 um settles at the Stokes rate, about 1e-6 m/s.
-        let clay = Channel::new(MaterialId::from_index(3).expect("id"), 1800.0, 0.32, 1.0e-6);
+        let clay = Channel::new(
+            MaterialId::from_index(3).expect("id"),
+            1800.0,
+            0.32,
+            1.0e-6,
+            34.0,
+        );
         assert!(clay.settling_m_s > 1.0e-7 && clay.settling_m_s < 1.0e-5);
         // Snow is lighter than water.
-        let snow = Channel::new(MaterialId::from_index(4).expect("id"), 300.0, 0.67, 1.0e-3);
+        let snow = Channel::new(
+            MaterialId::from_index(4).expect("id"),
+            300.0,
+            0.67,
+            1.0e-3,
+            34.0,
+        );
         assert!(!snow.active);
     }
 
     #[test]
+    fn repose_limit_follows_the_material() {
+        let reg = registry();
+        let p = SedimentParams::new(&reg).expect("params");
+        let table = p.gpu_table();
+        for (i, c) in p.channels().iter().enumerate() {
+            let g = reg
+                .get(c.material)
+                .and_then(|m| m.granular.as_ref())
+                .expect("granular");
+            let expect = f64::from(g.angle_of_repose_deg).to_radians().tan();
+            assert!((f64::from(table[2 * i + 1][3]) - expect).abs() < 1.0e-5);
+        }
+        // gravel stands steeper than sand
+        let tan = |name: &str| {
+            let id = reg.id_of(name).expect("material");
+            p.channels()[p.channel_of(id).expect("channel")].repose_tan
+        };
+        assert!(tan("gravel") > tan("sand"));
+    }
+
+    #[test]
     fn mpm_vanishes_at_the_threshold() {
-        let sand = Channel::new(MaterialId::from_index(1).expect("id"), 1600.0, 0.4, 4.0e-4);
+        let sand = Channel::new(
+            MaterialId::from_index(1).expect("id"),
+            1600.0,
+            0.4,
+            4.0e-4,
+            34.0,
+        );
         assert_eq!(sand.mpm_transport_m2_s(sand.theta_c), 0.0);
         assert!(sand.mpm_transport_m2_s(2.0 * sand.theta_c) > 0.0);
     }
