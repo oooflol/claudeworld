@@ -707,20 +707,27 @@ fn bench_sediment_cost() {
     for (label, frac) in [("10 % wet", 0.1), ("50 % wet", 0.5), ("all wet", 1.0)] {
         let mut diffs = Vec::new();
         let mut sed_only = Vec::new();
+        let mut offs = Vec::new();
         for _ in 0..4 {
             let a = run(true, frac, 2);
             let b = run(false, frac, 2);
             diffs.push(a.0 - b.0);
             sed_only.push(a.1);
+            offs.push(b.0);
         }
         diffs.sort_by(f64::total_cmp);
         sed_only.sort_by(f64::total_cmp);
+        offs.sort_by(f64::total_cmp);
         println!(
             "{label}: sediment adds {:.2} ms per tick (median of 4 interleaved pair differences; range {:.2} to {:.2}); kernel timestamps {:.2} ms",
             (diffs[1] + diffs[2]) / 2.0,
             diffs[0],
             diffs[3],
             (sed_only[1] + sed_only[2]) / 2.0
+        );
+        println!(
+            "{label}: tick without sediment {:.2} ms (median of 4)",
+            (offs[1] + offs[2]) / 2.0
         );
     }
 }

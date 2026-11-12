@@ -144,6 +144,7 @@ fn facedrop_set(slot: u32, v: i32) {
 var<workgroup> wg_word: u32;
 var<workgroup> wg_any: atomic<u32>;
 var<workgroup> wg_count: atomic<u32>;
+var<workgroup> wg_near: u32;
 
 // Reads the state word of the tile of this workgroup uniformly (all invocations must call it).
 fn tile_word(tid: u32, t: u32) -> u32 {
@@ -347,16 +348,16 @@ fn face_expected(lx: i32, lz: i32, d: u32) -> FaceE {
     let in_ = slot_i(nx, nz);
     let gn = gd[in_];
     if (gn.y < ERODE_MIN_DEPTH_UM) { return r; }
+    let ic = slot_i(lx, lz);
+    let gc = gd[ic];
+    if (gn.x >= gc.x) { return r; }
     if (in_margin(lx, lz) || in_margin(nx, nz)) { return r; }
     // the two cells must be in tiles that are active: the pair is evaluated from both sides
     if (((tile_bits(lx, lz) | tile_bits(nx, nz)) & 1u) == 0u) { return r; }
-    let ic = slot_i(lx, lz);
     let sc = soilp[ic];
     if ((sc.w & FLAG_BLOCKED) != 0u || (soilp[in_].w & FLAG_BLOCKED) != 0u) { return r; }
     let chs = (sc.w >> 8u) & 15u;
     if (chs == 0u) { return r; }
-    let gc = gd[ic];
-    if (gn.x >= gc.x) { return r; }
     let t1 = tab[(chs - 1u) * 3u + 1u];
     if (t1.z <= 0.0) { return r; }
     let t2 = tab[(chs - 1u) * 3u + 2u];
@@ -391,17 +392,23 @@ fn sed_face(
     let word = tile_word(tid, t);
     // Runs when this tile or one of its neighbours moves water (a pair is evaluated by the
     // kernels of both its tiles, so both must run whenever one of them moves water).
-    var near = (word & 1u) != 0u;
-    let tx = i32(wid.x);
-    let tz = i32(wid.y);
-    let nt = i32(P.tiles);
-    for (var k = 0; k < 9; k = k + 1) {
-        let ax = tx + k % 3 - 1;
-        let az = tz + k / 3 - 1;
-        if (ax >= 0 && az >= 0 && ax < nt && az < nt) {
-            near = near || (atomicLoad(&tile_state[u32(az) * P.tiles + u32(ax)]) & 1u) != 0u;
+    if (tid == 0u) {
+        var any_moving = (word & 1u) != 0u;
+        let tx = i32(wid.x);
+        let tz = i32(wid.y);
+        let nt = i32(P.tiles);
+        for (var k = 0; k < 9; k = k + 1) {
+            let ax = tx + k % 3 - 1;
+            let az = tz + k / 3 - 1;
+            if (ax >= 0 && az >= 0 && ax < nt && az < nt) {
+                any_moving = any_moving
+                    || (atomicLoad(&tile_state[u32(az) * P.tiles + u32(ax)]) & 1u) != 0u;
+            }
         }
+        wg_near = select(0u, 1u, any_moving);
     }
+    workgroupBarrier();
+    let near = workgroupUniformLoad(&wg_near) != 0u;
     let lx = i32(wid.x * TILE + lid.x);
     let lz = i32(wid.y * TILE + lid.y);
     let n = i32(P.n);
