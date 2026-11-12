@@ -490,8 +490,15 @@ pub const REMOLDED_STATE_BIT: u8 = 1;
 /// material to deposit, or a negative number to remove, using the fresh scan of its chunk column
 /// (which is updated as voxels change). Returns what was actually applied, same sign convention.
 ///
-/// Column choice is deterministic: a removal takes the **highest** of the 16 columns whose
-/// ground voxel is of the wanted material (the lowest index of equal ones); a deposit lands on
+/// Column choice is deterministic. A removal takes, when the cell has a **face** (a column whose
+/// top voxels are of the wanted material and have free gas beside them over a height of more
+/// than the repose step `tan(phi) x 4` voxels that the bed erosion itself can leave, as at a cut
+/// bank), the
+/// lowest voxel of the exposed run of the column with the lowest such voxel (ties: the higher
+/// column, then the lowest index): the toe of the face. The voxels above it are then unsupported
+/// and the granular simulation drops them, which is how an eroded toe undercuts a bank. Without
+/// a face (the flat bed of a river) it takes the **highest** of the 16 columns whose ground
+/// voxel is of the wanted material (the lowest index of equal ones). A deposit lands on
 /// the **lowest** column (the lowest index of equal ones) whose cell above the ground is free
 /// gas, as a remolded voxel. Edits into unloaded chunks fail and stop the loop (the debt stays).
 pub fn apply_bed_debt(
@@ -531,25 +538,40 @@ pub fn apply_bed_debt(
         let mat_index = material.index() as u16;
         for _ in 0..want.unsigned_abs() {
             if want < 0 {
-                // Highest column whose ground voxel is this material.
-                let mut best: Option<usize> = None;
-                for &k in &cols {
-                    let c = &profile.cols[k];
-                    if c.top == mat_index
-                        && best.is_none_or(|b| c.ground_y > profile.cols[b].ground_y)
-                    {
-                        best = Some(k);
+                // A face is higher than the largest step the bed erosion itself leaves (the
+                // repose limit over a cell, in voxels).
+                let min_face = sediment.channels()[channel].repose_tan * f64::from(CELL_VOXELS);
+                let (k, y) = if let Some(toe) =
+                    face_toe(world, tables, profile, &cols, &xz, mat_index, min_face)
+                {
+                    toe
+                } else {
+                    // Highest column whose ground voxel is this material.
+                    let mut best: Option<usize> = None;
+                    for &k in &cols {
+                        let c = &profile.cols[k];
+                        if c.top == mat_index
+                            && best.is_none_or(|b| c.ground_y > profile.cols[b].ground_y)
+                        {
+                            best = Some(k);
+                        }
                     }
-                }
-                let Some(k) = best else {
-                    break;
+                    let Some(k) = best else {
+                        break;
+                    };
+                    (k, profile.cols[k].ground_y - 1)
                 };
                 let (x, z) = xz(k);
-                let y = profile.cols[k].ground_y - 1;
                 if !world.set(VoxelPos::new(x, y, z), Voxel::AIR) {
                     break;
                 }
                 applied[channel] -= 1;
+                if y < profile.cols[k].ground_y - 1 {
+                    // A voxel under the top: what is above it is unsupported and falls by one
+                    // voxel, so the ground of the column drops by one.
+                    profile.cols[k].ground_y -= 1;
+                    continue;
+                }
                 // The new ground: the first solid or granular voxel below.
                 let floor = world.bounds().min.0.y;
                 let mut yy = y - 1;
@@ -599,6 +621,54 @@ pub fn apply_bed_debt(
         }
     }
     applied
+}
+
+/// The toe of a face in the cell, see [`apply_bed_debt`]: `(column index, voxel y)`.
+fn face_toe(
+    world: &VoxelWorld,
+    tables: &MaterialTables,
+    profile: &ColumnProfile,
+    cols: &[usize; 16],
+    xz: &dyn Fn(usize) -> (i32, i32),
+    mat_index: u16,
+    min_face_voxels: f64,
+) -> Option<(usize, i32)> {
+    let granular_of = |x: i32, y: i32, z: i32| {
+        let v = world.get(VoxelPos::new(x, y, z));
+        tables.class_of(v) == Class::Granular && v.material().index() as u16 == mat_index
+    };
+    let free =
+        |x: i32, y: i32, z: i32| tables.class_of(world.get(VoxelPos::new(x, y, z))) == Class::Gas;
+    let open_side = |x: i32, y: i32, z: i32| {
+        free(x - 1, y, z) || free(x + 1, y, z) || free(x, y, z - 1) || free(x, y, z + 1)
+    };
+    let floor = world.bounds().min.0.y;
+    let mut best: Option<(usize, i32)> = None;
+    for &k in cols {
+        let c = &profile.cols[k];
+        if c.top != mat_index {
+            continue;
+        }
+        let (x, z) = xz(k);
+        let mut y = c.ground_y - 1;
+        if !open_side(x, y, z) {
+            continue;
+        }
+        while y > floor && granular_of(x, y - 1, z) && open_side(x, y - 1, z) {
+            y -= 1;
+        }
+        if f64::from(c.ground_y - y) <= min_face_voxels {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((b, by)) => y < by || (y == by && c.ground_y > profile.cols[b].ground_y),
+        };
+        if better {
+            best = Some((k, y));
+        }
+    }
+    best
 }
 
 /// How much of a cell's water [`pour_cell`] could place.

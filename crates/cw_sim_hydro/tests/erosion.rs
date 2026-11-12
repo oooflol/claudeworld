@@ -443,10 +443,17 @@ fn bed_edits_choose_columns_deterministically() {
     let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
     let build = || {
         let mut w = VoxelWorld::new(VoxelBounds::new(
-            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(-8, 0, -8),
             VoxelPos::new(64, 64, 64),
         ));
-        w.fill_box(VoxelPos::new(0, 0, 0), VoxelPos::new(64, 20, 64), granite);
+        w.fill_box(VoxelPos::new(-8, 0, -8), VoxelPos::new(64, 20, 64), granite);
+        // A flat sand bed around the cell (no faces: the steps below are within what the
+        // bed erosion itself leaves).
+        w.fill_box(
+            VoxelPos::new(-8, 20, -8),
+            VoxelPos::new(12, 30, 12),
+            Voxel::from_material(sand),
+        );
         // The 16 columns of cell (0, 0): sand of heights 30 + (x + 2 z) % 3, but one loam column.
         for z in 0..4 {
             for x in 0..4 {
@@ -716,4 +723,50 @@ fn bench_sediment_cost() {
             (sed_only[1] + sed_only[2]) / 2.0
         );
     }
+}
+
+/// A removal in a cell that has a face (a cut bank) takes the voxel at the toe of the face, the
+/// lowest one with free gas beside it, not the top of the column.
+#[test]
+fn bed_edits_take_the_toe_of_a_face() {
+    let reg = registry();
+    let tables = MaterialTables::new(&reg).expect("tables");
+    let params = SedimentParams::new(&reg).expect("params");
+    let loam = reg.id_of("loam").expect("loam");
+    let ch = params.channel_of(loam).expect("channel");
+    let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+    let mut w = VoxelWorld::new(VoxelBounds::new(
+        VoxelPos::new(0, 0, 0),
+        VoxelPos::new(64, 64, 64),
+    ));
+    w.fill_box(VoxelPos::new(0, 0, 0), VoxelPos::new(64, 20, 64), granite);
+    // A slab of loam 12 voxels high over x < 12, the bed of granite beyond it: cell (2, 1)
+    // (voxels x 8..12, z 4..8) holds the east face of the slab.
+    w.fill_box(
+        VoxelPos::new(0, 20, 0),
+        VoxelPos::new(12, 32, 64),
+        Voxel::from_material(loam),
+    );
+    let mut debt = [0i32; MAX_CHANNELS];
+    debt[ch] = -1;
+    let mut profile = scan_column(&w, &tables, 0, 0, 0);
+    let applied = apply_bed_debt(&mut w, &tables, &params, &mut profile, 2, 1, &debt);
+    assert_eq!(applied[ch], -1);
+    // the toe voxel of the east face is gone; the column above it still stands (it is
+    // unsupported now, the granular simulation drops it) and the top is untouched
+    assert!(
+        w.get(VoxelPos::new(11, 20, 4)).is_air(),
+        "the toe voxel was removed"
+    );
+    assert!(
+        !w.get(VoxelPos::new(11, 31, 4)).is_air(),
+        "the top is intact"
+    );
+    let removed = (8..12)
+        .flat_map(|x| (4..8).flat_map(move |z| (20..32).map(move |y| (x, y, z))))
+        .filter(|&(x, y, z)| w.get(VoxelPos::new(x, y, z)).is_air())
+        .count();
+    assert_eq!(removed, 1, "exactly one voxel");
+    // the profile follows: the column drops by one voxel (what is above it falls)
+    assert_eq!(profile.ground_y(11, 4), 31);
 }

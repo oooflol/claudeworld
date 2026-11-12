@@ -407,6 +407,8 @@ struct Sediment {
     params_flip: wgpu::Buffer,
     advect: [wgpu::BindGroup; 2],
     erode: [wgpu::BindGroup; 2],
+    face: [wgpu::BindGroup; 2],
+    face_pipe: wgpu::ComputePipeline,
     gather: wgpu::BindGroup,
     scatter: wgpu::BindGroup,
     advect_pipe: wgpu::ComputePipeline,
@@ -1163,6 +1165,14 @@ impl HydroGpu {
         }
         if let Some(sed) = &mut self.sed {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("hydro sediment face"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&sed.face_pipe);
+            pass.set_bind_group(0, &sed.face[(substeps & 1) as usize], &[]);
+            pass.dispatch_workgroups(g, g, 1);
+            drop(pass);
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hydro sediment erode"),
                 timestamp_writes: ts(6),
             });
@@ -1466,7 +1476,9 @@ impl HydroGpu {
     /// limit.
     pub fn enable_sediment(&mut self, params: &SedimentParams) -> Result<(), HydroError> {
         let n2 = u64::from(self.n) * u64::from(self.n);
-        let sed_bytes = n2 * 8 * 4 * 3;
+        // two halves of S, the pending bed, and one vec4 per cell for the ground that face erosion
+        // has taken (see `facedrop_get` in the shader)
+        let sed_bytes = n2 * 8 * 4 * 3 + n2 * 16;
         if sed_bytes > self.device.limits().max_storage_buffer_binding_size {
             return Err(HydroError::Readback(format!(
                 "the sediment state of {} cells ({} MB) exceeds the storage buffer limit",
@@ -1484,8 +1496,9 @@ impl HydroGpu {
         let tab = storage(
             device,
             "hydro sediment table",
-            (2 * MAX_CHANNELS * 16) as u64,
+            (crate::sediment::TABLE_VECS_PER_CHANNEL * MAX_CHANNELS * 16) as u64,
         );
+
         self.queue
             .write_buffer(&tab, 0, bytemuck::cast_slice(&params.gpu_table()));
         let border = storage(device, "hydro sediment border", BORDER_BYTES);
@@ -1510,6 +1523,7 @@ impl HydroGpu {
         let pipe = |entry: &str| pipeline(device, &module, entry);
         let advect_pipe = pipe("sed_advect");
         let erode_pipe = pipe("sed_erode");
+        let face_pipe = pipe("sed_face");
         let gather_pipe = pipe("sed_gather");
         let scatter_pipe = pipe("sed_scatter");
         let sat_pipe = pipe("sat_pack");
@@ -1544,6 +1558,22 @@ impl HydroGpu {
                 ],
             )
         };
+        let face_entries = |p: &wgpu::Buffer| -> wgpu::BindGroup {
+            bind(
+                device,
+                &face_pipe,
+                &[
+                    (0, p),
+                    (1, &b.gd),
+                    (2, &b.flux),
+                    (4, &b.soilp),
+                    (13, &b.tile_state),
+                    (16, &sed),
+                    (19, &tab),
+                ],
+            )
+        };
+        let face = [face_entries(&self.params_tick), face_entries(&params_flip)];
         let advect = [
             advect_entries(&self.params_tick),
             advect_entries(&params_flip),
@@ -1595,6 +1625,8 @@ impl HydroGpu {
             params_flip,
             advect,
             erode,
+            face,
+            face_pipe,
             gather,
             scatter,
             advect_pipe,

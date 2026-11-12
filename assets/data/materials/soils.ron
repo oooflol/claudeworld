@@ -14,6 +14,10 @@
 // silt 2-63 um, sand 63 um-2 mm, gravel 2-63 mm). cohesion_saturated_pa is the effective cohesion
 // c' of saturated material: capillary (apparent) cohesion vanishes, clay keeps c' ~ 5-20 kPa
 // (Mitchell & Soga 2005), silty soils 0-2 kPa, peat 2-5 kPa.
+// critical_shear_stress_pa is the threshold of bank-face erosion (see cw_data::Granular): the
+// Shields stress of cohesionless sand and gravel (so bed and face agree), the silt-clay relation
+// of Julian and Torres (2006, Hydrol. Process. 20) for cohesive soils with the percent of silt
+// and clay noted per material.
 #![enable(implicit_some)]
 [
     (
@@ -37,6 +41,7 @@
             porosity: 0.32,
             grain_diameter_m: 1.0e-6,
             cohesion_saturated_pa: 10000.0,
+            critical_shear_stress_pa: 22.0, // Julian and Torres 2006 with SC = 95 %
         ),
         composition: [("kaolinite", 0.70), ("SiO2", 0.25), ("Fe2O3", 0.05)],
         tags: ["soil", "clay"],
@@ -62,6 +67,7 @@
             porosity: 0.4,
             grain_diameter_m: 4.0e-4,
             cohesion_saturated_pa: 0.0,
+            critical_shear_stress_pa: 0.21, // Shields: theta_c 0.033 (Soulsby and Whitehouse) x 1.67 rho g d
         ),
         composition: [("SiO2", 0.95), ("Al2O3", 0.02), ("Fe2O3", 0.01), ("KAlSi3O8", 0.02)],
         tags: ["sand", "sediment"],
@@ -87,6 +93,7 @@
             porosity: 0.36,
             grain_diameter_m: 1.0e-2,
             cohesion_saturated_pa: 0.0,
+            critical_shear_stress_pa: 9.0, // Shields: theta_c 0.056 x 1.67 rho g d
         ),
         composition: [("SiO2", 0.65), ("Al2O3", 0.15), ("CaCO3", 0.10), ("Fe2O3", 0.05), ("K2O", 0.05)],
         tags: ["gravel", "sediment"],
@@ -111,6 +118,7 @@
             porosity: 0.47,
             grain_diameter_m: 5.0e-5,
             cohesion_saturated_pa: 1500.0,
+            critical_shear_stress_pa: 12.0, // Julian and Torres 2006 with SC = 45 %
         ),
         composition: [("SiO2", 0.65), ("Al2O3", 0.15), ("Fe2O3", 0.05), ("CaO", 0.04), ("organic_matter", 0.04), ("K2O", 0.03), ("MgO", 0.02), ("H2O", 0.02)],
         tags: ["soil"],
@@ -135,6 +143,7 @@
             porosity: 0.5,
             grain_diameter_m: 1.0e-4,
             cohesion_saturated_pa: 1000.0,
+            critical_shear_stress_pa: 10.0, // Julian and Torres 2006 with SC = 40 %
         ),
         composition: [("SiO2", 0.58), ("Al2O3", 0.12), ("organic_matter", 0.15), ("Fe2O3", 0.04), ("H2O", 0.04), ("CaO", 0.03), ("K2O", 0.02), ("MgO", 0.02)],
         tags: ["soil", "topsoil", "organic"],
@@ -159,6 +168,7 @@
             porosity: 0.43,
             grain_diameter_m: 2.0e-5,
             cohesion_saturated_pa: 500.0,
+            critical_shear_stress_pa: 16.0, // Julian and Torres 2006 with SC = 60 % (silt loam)
         ),
         composition: [("SiO2", 0.75), ("Al2O3", 0.12), ("Fe2O3", 0.04), ("K2O", 0.03), ("CaO", 0.03), ("MgO", 0.02), ("H2O", 0.01)],
         tags: ["soil", "silt", "sediment"],
@@ -183,6 +193,7 @@
             porosity: 0.83,
             grain_diameter_m: 5.0e-4,
             cohesion_saturated_pa: 2000.0,
+            critical_shear_stress_pa: 0.08, // Shields value of its grains; fibres bind it, so a lower bound
         ),
         composition: [("C", 0.55), ("O", 0.33), ("H", 0.06), ("N", 0.02), ("ash", 0.04)],
         tags: ["soil", "organic", "fuel", "peat"],

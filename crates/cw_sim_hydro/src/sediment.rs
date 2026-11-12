@@ -15,9 +15,14 @@
 //! * transport (Meyer-Peter and Mueller 1948) `q_s = 8 (theta - theta_c)^1.5 sqrt((s - 1) g d^3)`
 //!   per unit width, used by the kernel as the equilibrium transport.
 //!
-//! The bed cohesion of clay, silt and loam is **not** part of the entrainment threshold: those
-//! grain sizes erode slowly only because their settling velocity (and so the exchange rate with
-//! the bed) is small.
+//! The bed cohesion of clay, silt and loam is **not** part of the entrainment threshold of the
+//! *bed*: those grain sizes erode slowly only because their settling velocity (and so the exchange
+//! rate with the bed) is small. It enters the erosion of bank *faces* through the critical shear
+//! stress `tau_c` of the material (`cw_data::Granular::critical_shear_stress_pa`):
+//!
+//! * face erosion rate (Partheniades form, Hanson and Simon 2001) `E = k_d (tau - tau_c)` with
+//!   `k_d = 0.2 tau_c^-0.5` cm3/(N s) = `0.2e-6 tau_c^-0.5` m3/(N s), so there is no tuning
+//!   constant.
 
 use crate::HydroError;
 use crate::units::GRAVITY_M_S2;
@@ -36,6 +41,9 @@ pub const SOIL_DEPTH_SHIFT: u32 = 16;
 /// Bits of the cell flags that hold the surface channel plus one (0 = no erodible surface).
 pub const SURFACE_CHANNEL_SHIFT: u32 = 8;
 
+/// `vec4`s per channel in the table of the kernels.
+pub const TABLE_VECS_PER_CHANNEL: usize = 3;
+
 /// Transport parameters of one granular material.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Channel {
@@ -53,19 +61,25 @@ pub struct Channel {
     pub theta_c: f64,
     /// Tangent of the angle of repose of the material (the largest bed slope erosion digs).
     pub repose_tan: f64,
+    /// Critical shear stress of bank faces in Pa.
+    pub critical_shear_pa: f64,
+    /// Detachment coefficient `k_d = 0.2e-6 tau_c^-0.5` of the face erosion in m3/(N s).
+    pub detachment_m3_n_s: f64,
     /// Whether the material takes part (it is heavier than water).
     pub active: bool,
 }
 
 impl Channel {
     /// The channel of a granular material of bulk density `density_kg_m3`, porosity, grain
-    /// diameter `d50` and angle of repose `repose_deg`.
+    /// diameter `d50`, angle of repose `repose_deg` and critical shear stress of faces
+    /// `critical_shear_pa`.
     pub fn new(
         material: MaterialId,
         density_kg_m3: f64,
         porosity: f64,
         diameter_m: f64,
         repose_deg: f64,
+        critical_shear_pa: f64,
     ) -> Self {
         let grain = density_kg_m3 / (1.0 - porosity);
         let s = grain / WATER_DENSITY_KG_M3;
@@ -88,6 +102,8 @@ impl Channel {
             settling_m_s: settling,
             theta_c,
             repose_tan: repose_deg.to_radians().tan(),
+            critical_shear_pa,
+            detachment_m3_n_s: 0.2e-6 / critical_shear_pa.sqrt(),
             active,
         }
     }
@@ -148,6 +164,7 @@ impl SedimentParams {
                 f64::from(g.porosity),
                 f64::from(g.grain_diameter_m),
                 f64::from(g.angle_of_repose_deg),
+                f64::from(g.critical_shear_stress_pa),
             ));
             lookup[id.index()] = channels.len() as u8;
         }
@@ -182,10 +199,10 @@ impl SedimentParams {
         self.channels.get(index).map(|c| c.material)
     }
 
-    /// The table the kernels read: per channel `(d, s - 1, w_s, theta_c)` then
-    /// `(1 - n, sqrt((s - 1) g d^3), active, tan(angle of repose))`.
+    /// The table the kernels read: per channel `(d, s - 1, w_s, theta_c)`, then
+    /// `(1 - n, sqrt((s - 1) g d^3), active, tan(angle of repose))`, then `(tau_c, k_d, 0, 0)`.
     pub fn gpu_table(&self) -> Vec<[f32; 4]> {
-        let mut t = Vec::with_capacity(2 * MAX_CHANNELS);
+        let mut t = Vec::with_capacity(TABLE_VECS_PER_CHANNEL * MAX_CHANNELS);
         for c in &self.channels {
             let sm1 = (c.relative_density - 1.0).max(0.0);
             t.push([
@@ -200,8 +217,14 @@ impl SedimentParams {
                 if c.active { 1.0 } else { 0.0 },
                 c.repose_tan as f32,
             ]);
+            t.push([
+                c.critical_shear_pa as f32,
+                c.detachment_m3_n_s as f32,
+                0.0,
+                0.0,
+            ]);
         }
-        t.resize(2 * MAX_CHANNELS, [0.0; 4]);
+        t.resize(TABLE_VECS_PER_CHANNEL * MAX_CHANNELS, [0.0; 4]);
         t
     }
 }
@@ -240,6 +263,7 @@ mod tests {
             0.4,
             4.0e-4,
             34.0,
+            1.0,
         );
         assert!(
             (sand.settling_m_s - 0.05).abs() < 0.015,
@@ -254,6 +278,7 @@ mod tests {
             0.36,
             1.0e-2,
             34.0,
+            1.0,
         );
         assert!((gravel.theta_c - 0.055).abs() < 0.005, "{}", gravel.theta_c);
         assert!(gravel.settling_m_s > 0.3 && gravel.settling_m_s < 0.6);
@@ -264,6 +289,7 @@ mod tests {
             0.32,
             1.0e-6,
             34.0,
+            1.0,
         );
         assert!(clay.settling_m_s > 1.0e-7 && clay.settling_m_s < 1.0e-5);
         // Snow is lighter than water.
@@ -273,6 +299,7 @@ mod tests {
             0.67,
             1.0e-3,
             34.0,
+            1.0,
         );
         assert!(!snow.active);
     }
@@ -288,7 +315,7 @@ mod tests {
                 .and_then(|m| m.granular.as_ref())
                 .expect("granular");
             let expect = f64::from(g.angle_of_repose_deg).to_radians().tan();
-            assert!((f64::from(table[2 * i + 1][3]) - expect).abs() < 1.0e-5);
+            assert!((f64::from(table[TABLE_VECS_PER_CHANNEL * i + 1][3]) - expect).abs() < 1.0e-5);
         }
         // gravel stands steeper than sand
         let tan = |name: &str| {
@@ -299,6 +326,33 @@ mod tests {
     }
 
     #[test]
+    fn cohesionless_face_stress_agrees_with_the_shields_stress() {
+        // Sand and gravel use the Shields stress of the bed path for their faces too, so that
+        // the two erosion paths agree: tau_c = theta_c (rho_s - rho) g d.
+        let reg = registry();
+        let p = SedimentParams::new(&reg).expect("params");
+        for name in ["sand", "gravel"] {
+            let c = p.channels()[p.channel_of(reg.id_of(name).expect("id")).expect("channel")];
+            let shields = c.theta_c
+                * (c.relative_density - 1.0)
+                * WATER_DENSITY_KG_M3
+                * GRAVITY_M_S2
+                * c.diameter_m;
+            assert!(
+                (c.critical_shear_pa - shields).abs() < 0.05 * shields,
+                "{name}: {} Pa vs Shields {shields} Pa",
+                c.critical_shear_pa
+            );
+            // k_d = 0.2 tau_c^-0.5 cm3/(N s)
+            let kd_cm3 = c.detachment_m3_n_s * 1.0e6;
+            assert!((kd_cm3 - 0.2 / c.critical_shear_pa.sqrt()).abs() < 1.0e-9);
+        }
+        // Cohesive soil resists more than the loose grains of the same size would.
+        let tau = |n: &str| p.channels()[p.channel_of(reg.id_of(n).expect("id")).expect("c")];
+        assert!(tau("loam").critical_shear_pa > 10.0 * tau("sand").critical_shear_pa);
+    }
+
+    #[test]
     fn mpm_vanishes_at_the_threshold() {
         let sand = Channel::new(
             MaterialId::from_index(1).expect("id"),
@@ -306,6 +360,7 @@ mod tests {
             0.4,
             4.0e-4,
             34.0,
+            1.0,
         );
         assert_eq!(sand.mpm_transport_m2_s(sand.theta_c), 0.0);
         assert!(sand.mpm_transport_m2_s(2.0 * sand.theta_c) > 0.0);

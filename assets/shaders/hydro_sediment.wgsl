@@ -66,8 +66,9 @@ struct Params {
 // Whole voxels of bed change per cell, one nibble per channel (tile-major: tile * 256 + cell in
 // the tile).
 @group(0) @binding(18) var<storage, read_write> commit: array<u32>;
-// Per channel: (d, s - 1, w_s, theta_c) then (1 - porosity, sqrt((s - 1) g d^3), active,
-// tan(angle of repose)).
+// Per channel three vec4: (d, s - 1, w_s, theta_c), (1 - porosity, sqrt((s - 1) g d^3), active,
+// tan(angle of repose)) and (tau_c, k_d, 0, 0) with the critical shear stress in Pa and k_d =
+// 0.2 tau_c^-0.5 cm3/(N s) in m3/(N s).
 @group(0) @binding(19) var<storage, read_write> tab: array<vec4<f32>>;
 @group(0) @binding(20) var<storage, read_write> sat8: array<u32>;
 @group(0) @binding(21) var<storage, read_write> exit_sums: array<atomic<u32>>;
@@ -97,7 +98,7 @@ const MPM_COEFF: f32 = 8.0;
 const MARGIN_CELLS: i32 = 2;
 // Erosion never digs a cell deeper below its lowest neighbour than the repose slope of its
 // surface material allows over one cell: tan(angle_of_repose) * cell length (the channel table
-// holds the tangent, `tab[2 c + 1].w`). Without it a fast flow bores a well one cell wide and the
+// holds the tangent, `tab[3 c + 1].w`). Without it a fast flow bores a well one cell wide and the
 // water falls into it at 20 m/s; in nature the walls of such a hole avalanche as fast as it
 // deepens.
 
@@ -127,6 +128,17 @@ fn slot_i(lx: i32, lz: i32) -> u32 {
 
 fn n2v() -> u32 {
     return P.n * P.n * 2u;
+}
+
+// Ground height (um) that face erosion has taken from a cell and `sed_erode` has not yet applied
+// to its ground height (a cell's pending bed already includes it): the x component of one vec4
+// per slot in a fourth region of the sediment buffer (after the two halves of S and P).
+fn facedrop_get(slot: u32) -> i32 {
+    return bitcast<i32>(sedv[3u * n2v() + slot].x);
+}
+
+fn facedrop_set(slot: u32, v: i32) {
+    sedv[3u * n2v() + slot] = vec4<u32>(bitcast<u32>(v), 0u, 0u, 0u);
 }
 
 var<workgroup> wg_word: u32;
@@ -258,6 +270,187 @@ fn sed_advect(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Face erosion (toe erosion of banks), once per tick before `sed_erode`.
+//
+// A soil cell C whose neighbour N holds water (deeper than ERODE_MIN_DEPTH_UM) and lies lower
+// loses material from its own face at the excess-shear rate of Partheniades (1965) in the form of
+// Hanson and Simon (2001),
+//   E = k_d (tau - tau_c)            [m/s retreat of the face],  k_d = 0.2 tau_c^-0.5 cm3/(N s),
+// with tau the Manning bed shear of the wet neighbour (the same formula as for the bed) and
+// tau_c the critical shear stress of the surface material of C (table entry 2 of the channel).
+// The face is the part of the step that is under water, f = min(h_N, ground_C - ground_N), and
+// as wide as the cell, so per tick
+//   e = E f l dt / HU_M3   (BU),
+// rounded with the hash dither (unbiased). The eroded material is C's surface channel: it is
+// taken from the pending bed of C and enters the suspended load of N, in the same tick and in
+// the same amount: both cells compute the amount `face_amount(C, direction)` from the same
+// inputs (ground, depth and flux are not written by this kernel), each writing only its own
+// state, so no atomics are needed and the sum S + P is exactly unchanged. The ground height of C
+// follows through `facedrop`, which `sed_erode` applies on the turn of the cell.
+// Erosion stops when C has been lowered to the ground of N (e <= ground_C - ground_N). The
+// voxels that follow from it are removed from the toe of the face by the CPU (see
+// `apply_bed_debt`); the granular simulation drops what is left unsupported.
+
+const RHO_WATER: f32 = 1000.0;
+
+struct FaceE {
+    // expected BU this tick
+    expected: f32,
+    // most BU that may be taken (um of ground above the neighbour)
+    room: i32,
+    // channel of the eroded material
+    ch: u32,
+};
+
+fn dir_x(d: u32) -> i32 {
+    if (d == 0u) { return -1; }
+    if (d == 1u) { return 1; }
+    return 0;
+}
+
+fn dir_z(d: u32) -> i32 {
+    if (d == 2u) { return -1; }
+    if (d == 3u) { return 1; }
+    return 0;
+}
+
+fn in_margin(lx: i32, lz: i32) -> bool {
+    let n = i32(P.n);
+    return lx < MARGIN_CELLS || lz < MARGIN_CELLS || lx >= n - MARGIN_CELLS || lz >= n - MARGIN_CELLS;
+}
+
+// Magnitude of the discharge per unit width of a cell: mean of the faces on both sides.
+fn cell_q(lx: i32, lz: i32) -> f32 {
+    let f0 = flux[slot_i(lx, lz)];
+    var qx = bitcast<f32>(f0.x);
+    var qz = bitcast<f32>(f0.y);
+    if (lx > 0) { qx = qx + bitcast<f32>(flux[slot_i(lx - 1, lz)].x); }
+    if (lz > 0) { qz = qz + bitcast<f32>(flux[slot_i(lx, lz - 1)].y); }
+    qx = 0.5 * qx;
+    qz = 0.5 * qz;
+    return sqrt(qx * qx + qz * qz);
+}
+
+fn tile_bits(lx: i32, lz: i32) -> u32 {
+    let t = u32(lz) / TILE * P.tiles + u32(lx) / TILE;
+    return atomicLoad(&tile_state[t]);
+}
+
+// What the cell C at (lx, lz) loses towards its neighbour in direction d (0 west, 1 east,
+// 2 north, 3 south).
+fn face_expected(lx: i32, lz: i32, d: u32) -> FaceE {
+    var r = FaceE(0.0, 0, 0u);
+    let n = i32(P.n);
+    let nx = lx + dir_x(d);
+    let nz = lz + dir_z(d);
+    if (nx < 0 || nz < 0 || nx >= n || nz >= n) { return r; }
+    let in_ = slot_i(nx, nz);
+    let gn = gd[in_];
+    if (gn.y < ERODE_MIN_DEPTH_UM) { return r; }
+    if (in_margin(lx, lz) || in_margin(nx, nz)) { return r; }
+    // the two cells must be in tiles that are active: the pair is evaluated from both sides
+    if (((tile_bits(lx, lz) | tile_bits(nx, nz)) & 1u) == 0u) { return r; }
+    let ic = slot_i(lx, lz);
+    let sc = soilp[ic];
+    if ((sc.w & FLAG_BLOCKED) != 0u || (soilp[in_].w & FLAG_BLOCKED) != 0u) { return r; }
+    let chs = (sc.w >> 8u) & 15u;
+    if (chs == 0u) { return r; }
+    let gc = gd[ic];
+    if (gn.x >= gc.x) { return r; }
+    let t1 = tab[(chs - 1u) * 3u + 1u];
+    if (t1.z <= 0.0) { return r; }
+    let t2 = tab[(chs - 1u) * 3u + 2u];
+    let q = cell_q(nx, nz);
+    let h = f32(gn.y) * 1.0e-6;
+    let tau = RHO_WATER * P.gravity * P.manning_n * P.manning_n * q * q / pow(h, 7.0 / 3.0);
+    if (tau <= t2.x) { return r; }
+    let face_um = min(gn.y, gc.x - gn.x);
+    // BU per second: E [m/s] * face height [m] * cell width [m] / m3 per BU
+    let rate = t2.y * (tau - t2.x) * f32(face_um) * 1.0e-6 * P.cell_len_m / P.hu_m3;
+    r.expected = rate * P.tick_dt;
+    r.room = gc.x - gn.x;
+    r.ch = chs - 1u;
+    return r;
+}
+
+// BU taken from the face of the cell at (lx, lz) towards direction d in this tick.
+fn face_amount(lx: i32, lz: i32, d: u32) -> u32 {
+    let e = face_expected(lx, lz, d);
+    if (e.expected <= 0.0) { return 0u; }
+    let h = hash3(slot_i(lx, lz), P.tick, P.seed ^ (0x40u + d));
+    return min(dither(e.expected, h), u32(max(e.room, 0)));
+}
+
+@compute @workgroup_size(16, 16)
+fn sed_face(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let t = wid.y * P.tiles + wid.x;
+    let word = tile_word(tid, t);
+    // Runs when this tile or one of its neighbours moves water (a pair is evaluated by the
+    // kernels of both its tiles, so both must run whenever one of them moves water).
+    var near = (word & 1u) != 0u;
+    let tx = i32(wid.x);
+    let tz = i32(wid.y);
+    let nt = i32(P.tiles);
+    for (var k = 0; k < 9; k = k + 1) {
+        let ax = tx + k % 3 - 1;
+        let az = tz + k / 3 - 1;
+        if (ax >= 0 && az >= 0 && ax < nt && az < nt) {
+            near = near || (atomicLoad(&tile_state[u32(az) * P.tiles + u32(ax)]) & 1u) != 0u;
+        }
+    }
+    let lx = i32(wid.x * TILE + lid.x);
+    let lz = i32(wid.y * TILE + lid.y);
+    let n = i32(P.n);
+    if (near && lx < n && lz < n) {
+        let i = slot_i(lx, lz);
+        let sp = soilp[i];
+        if ((sp.w & FLAG_BLOCKED) == 0u) {
+            let cur = P.sed_cur * n2v();
+            let pb = 2u * n2v();
+            let wet_here = gd[i].y >= ERODE_MIN_DEPTH_UM;
+            var debit = 0u;
+            for (var d = 0u; d < 4u; d = d + 1u) {
+                let nx = lx + dir_x(d);
+                let nz = lz + dir_z(d);
+                if (nx < 0 || nz < 0 || nx >= n || nz >= n) { continue; }
+                // this cell as the soil cell
+                debit = debit + face_amount(lx, lz, d);
+                // this cell as the wet neighbour of the soil cell on the other side
+                if (wet_here) {
+                    let e = face_expected(nx, nz, d ^ 1u);
+                    if (e.expected > 0.0) {
+                        let amt = face_amount(nx, nz, d ^ 1u);
+                        if (amt > 0u) {
+                            let si = cur + i * 2u + (e.ch >> 2u);
+                            var sv = sedv[si];
+                            sv[e.ch & 3u] = sv[e.ch & 3u] + amt;
+                            sedv[si] = sv;
+                            atomicOr(&wg_any, 1u);
+                        }
+                    }
+                }
+            }
+            if (debit > 0u) {
+                let ch = ((sp.w >> 8u) & 15u) - 1u;
+                let pi = pb + i * 2u + (ch >> 2u);
+                var pv = bitcast<vec4<i32>>(sedv[pi]);
+                pv[ch & 3u] = pv[ch & 3u] - i32(debit);
+                sedv[pi] = bitcast<vec4<u32>>(pv);
+                facedrop_set(i, facedrop_get(i) + i32(debit));
+            }
+        }
+    }
+    workgroupBarrier();
+    if (tid == 0u && atomicLoad(&wg_any) != 0u) {
+        atomicOr(&tile_state[t], 8u);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Erosion and deposition once per tick, then the commit of whole voxels.
 //
 // Deposition: a channel with settling velocity w_s loses the fraction w_s dt / h of its
@@ -346,8 +539,8 @@ fn sed_erode(
                 || (lz < MARGIN_CELLS && qz > 0.0) || (lz >= n - MARGIN_CELLS && qz < 0.0);
             for (var c = 0u; c < 8u; c = c + 1u) {
                 if (c >= P.sed_ch) { break; }
-                let t0 = tab[c * 2u];
-                let t1 = tab[c * 2u + 1u];
+                let t0 = tab[c * 3u];
+                let t1 = tab[c * 3u + 1u];
                 var room = 2147483647;
                 if (low != 2147483647) {
                     room = g.x - (low - i32(t1.w * P.cell_len_m * 1.0e6));
@@ -408,6 +601,12 @@ fn sed_erode(
             sedv[cur + i * 2u + 1u] = s_b;
             sedv[pb + i * 2u] = bitcast<vec4<u32>>(p_a);
             sedv[pb + i * 2u + 1u] = bitcast<vec4<u32>>(p_b);
+            // ground lowered by face erosion since the last turn of this cell
+            let fd = facedrop_get(i);
+            if (fd != 0) {
+                dground = dground - fd;
+                facedrop_set(i, 0);
+            }
             if (dground != 0) { gd[i].x = g.x + dground; }
             if (any(s_a != vec4<u32>(0u)) || any(s_b != vec4<u32>(0u))) {
                 atomicOr(&wg_any, 1u);
@@ -464,6 +663,9 @@ fn sed_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pb = 2u * n2v();
     var sum = 0;
     if ((mode & UPD_INIT) != 0u) {
+        // The ground height does not yet contain what face erosion took (the pending bed does).
+        sum = facedrop_get(slot);
+        facedrop_set(slot, 0);
         for (var g = 0u; g < 2u; g = g + 1u) {
             let p = bitcast<vec4<i32>>(sedv[pb + slot * 2u + g]);
             sum = sum + p.x + p.y + p.z + p.w;
@@ -476,7 +678,8 @@ fn sed_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     } else if ((mode & UPD_STATIC) != 0u) {
         // The record carries the voxel ground plus the CPU debts; the pending bed of the GPU is
-        // added here.
+        // added here (it contains what face erosion took, which is then not applied again).
+        facedrop_set(slot, 0);
         var add = 0;
         for (var g = 0u; g < 2u; g = g + 1u) {
             let p = bitcast<vec4<i32>>(sedv[pb + slot * 2u + g]);
