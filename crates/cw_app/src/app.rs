@@ -59,8 +59,9 @@ const START_HEIGHT_ABOVE_GROUND_M: f64 = 18.0;
 const SYNC_BUDGET: Duration = Duration::from_millis(4);
 /// Frames with nothing left to stream or upload before a world screenshot is taken.
 const SETTLE_FRAMES: u32 = 30;
-/// Frames past the requested one after which a world screenshot no longer waits for the edits of
-/// the simulation to stop (a storm with erosion keeps chunks dirty); streaming must still be done.
+/// Frames past the requested one after which a world screenshot (and with streaming done, a
+/// scripted demo) no longer waits for the edits of the simulation to stop (a storm with erosion
+/// keeps chunks dirty); streaming must still be done.
 const SETTLE_TIMEOUT_FRAMES: u32 = 300;
 /// Frames averaged for the GPU timings logged next to a screenshot.
 const SCREENSHOT_TIMING_FRAMES: usize = 60;
@@ -181,6 +182,17 @@ struct Session {
     flight: Flight,
     /// Consecutive frames with nothing left to stream or upload.
     idle_frames: u32,
+    /// Consecutive frames with nothing left to stream (simulation edits may still be pending).
+    loaded_frames: u32,
+}
+
+impl Session {
+    /// Whether scripted demos may start: nothing left to stream or upload for
+    /// [`SETTLE_FRAMES`] frames, or streaming done for [`SETTLE_TIMEOUT_FRAMES`] frames while the
+    /// simulation keeps editing chunks (erosion never lets the world go quiet).
+    fn settled(&self) -> bool {
+        self.idle_frames >= SETTLE_FRAMES || self.loaded_frames >= SETTLE_TIMEOUT_FRAMES
+    }
 }
 
 /// Keyboard and mouse state.
@@ -628,6 +640,7 @@ impl Game {
                 setup,
                 flight,
                 idle_frames: 0,
+                loaded_frames: 0,
             }),
         })
     }
@@ -1130,17 +1143,11 @@ impl App {
         game.granular
             .append_boxes(game.sim.since_tick_s() as f32, &mut game.dyn_boxes);
         if let Some(trench) = game.trench.as_mut() {
-            let ready = game
-                .session
-                .as_ref()
-                .is_none_or(|s| s.idle_frames >= SETTLE_FRAMES);
+            let ready = game.session.as_ref().is_none_or(Session::settled);
             trench.update(&mut game.world, &mut game.sim, ready);
         }
         if let Some(demo) = game.collapse_demo.as_mut() {
-            let ready = game
-                .session
-                .as_ref()
-                .is_none_or(|s| s.idle_frames >= SETTLE_FRAMES);
+            let ready = game.session.as_ref().is_none_or(Session::settled);
             demo.update(
                 &mut game.world,
                 &game.registry,
@@ -1151,10 +1158,7 @@ impl App {
             );
         }
         if let Some(fluid) = game.fluid.as_mut() {
-            let ready = game
-                .session
-                .as_ref()
-                .is_none_or(|s| s.idle_frames >= SETTLE_FRAMES);
+            let ready = game.session.as_ref().is_none_or(Session::settled);
             fluid.frame(
                 &mut game.world,
                 &mut game.sim,
@@ -1178,6 +1182,11 @@ impl App {
                 || game.world.pending_dirty_chunks() > 0
                 || game.renderer.uploader().backlog_len() > 0;
             session.idle_frames = if busy { 0 } else { session.idle_frames + 1 };
+            session.loaded_frames = if session.streamer.is_idle() {
+                session.loaded_frames + 1
+            } else {
+                0
+            };
         }
 
         // Debug UI.
