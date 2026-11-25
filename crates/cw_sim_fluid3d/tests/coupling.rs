@@ -6,10 +6,11 @@
 use cw_core::coords::VoxelPos;
 use cw_data::MaterialRegistry;
 use cw_gpu::{GpuConfig, HeadlessGpu};
+use cw_sim::CouplingPort;
 use cw_sim::Sim;
+use cw_sim::units::{W_PER_FILL, W_PER_HU};
 use cw_sim_fluid3d::{Fluid3d, Fluid3dConfig, Fluid3dHandle};
-use cw_sim_hydro::units::{W_PER_FILL, W_PER_HU};
-use cw_sim_hydro::{CouplingPort, Hydro, HydroConfig, HydroHandle};
+use cw_sim_hydro::{Hydro, HydroConfig, HydroHandle};
 use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
 
 const SIZE_XZ: i32 = 512;

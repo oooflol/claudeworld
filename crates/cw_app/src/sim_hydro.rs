@@ -442,7 +442,7 @@ impl HydroTool {
                 ui.image((tex.id(), egui::vec2(300.0, 300.0)));
                 ui.label(format!(
                     "  window {:.0} m, from cell {:?} (tick {})",
-                    f64::from(m.dim) * 4.0 * cw_sim_hydro::units::CELL_SIZE_M,
+                    f64::from(m.dim) * 4.0 * cw_sim::units::CELL_SIZE_M,
                     m.origin_cell,
                     m.tick
                 ));

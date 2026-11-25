@@ -9,7 +9,7 @@ use common::headless;
 use cw_core::coords::VoxelPos;
 use cw_data::MaterialRegistry;
 use cw_sim::Sim;
-use cw_sim_hydro::units::{W_PER_FILL, W_PER_HU, fill_of_aux};
+use cw_sim::units::{W_PER_FILL, W_PER_HU, fill_of_aux};
 use cw_sim_hydro::{Edge, Hydro, HydroConfig, HydroHandle, InflowSource, RiverCrossing};
 use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
 use std::sync::Arc;

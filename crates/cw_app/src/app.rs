@@ -613,7 +613,7 @@ impl Game {
         let mut sim = SimHost::new(setup.config.seed);
         // The voxel water runs before the hydro (see `cw_sim_fluid3d`) and talks to it through a
         // coupling port.
-        let port = cw_sim_hydro::CouplingPort::new();
+        let port = cw_sim::CouplingPort::new();
         let hydro_created = sim_hydro::create(
             gpu.device.clone(),
             gpu.queue.clone(),

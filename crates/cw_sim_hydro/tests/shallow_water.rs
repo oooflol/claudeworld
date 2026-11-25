@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Rig, Soil, headless};
-use cw_sim_hydro::units::{CELL_SIZE_M, GRAVITY_M_S2};
+use cw_sim::units::{CELL_SIZE_M, GRAVITY_M_S2};
 
 const GROUND_UM: i32 = 1_000_000;
 

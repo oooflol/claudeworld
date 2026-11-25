@@ -7,18 +7,15 @@
 
 pub mod columns;
 pub mod config;
-pub mod coupling;
 pub mod gpu;
 mod hydro;
 pub mod inflow;
 pub mod moisture;
 pub mod persist;
 pub mod sediment;
-pub mod units;
 pub mod weather;
 
 pub use config::{ConfigError, HydroConfig, WeatherConfig};
-pub use coupling::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 pub use gpu::{
     BedCommit, CellUpdate, GridBuffers, GridSnapshot, GridTotals, HydroError, HydroGpu,
     PendingTick, SedimentExit, SedimentSnapshot, SedimentTick, SourceCounters, TickInput,

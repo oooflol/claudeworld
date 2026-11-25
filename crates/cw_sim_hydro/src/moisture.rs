@@ -7,11 +7,11 @@
 //!
 //! The saturation is the true saturation of the soil store, whether or not water stands over
 //! it. Next to it the grid carries the elevation of the surface water of the cells that are
-//! submerged (depth over [`crate::units::SUBMERGED_DEPTH_UM`]); consumers decide what
+//! submerged (depth over [`cw_sim::units::SUBMERGED_DEPTH_UM`]); consumers decide what
 //! submergence means for strength (buoyancy, the thrust of the water on a face).
 
-use crate::units::{CELL_VOXELS, VOXEL_UM};
 use cw_sim::SoilMoisture;
+use cw_sim::units::{CELL_VOXELS, VOXEL_UM};
 use std::sync::{Arc, PoisonError, RwLock};
 
 /// Saturation (0..=255) of every cell of the window at one tick.

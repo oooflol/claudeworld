@@ -1,5 +1,8 @@
 //! The coupling port between the hydro grid and the voxel water of `cw_sim_fluid3d` (M4 task D).
 //!
+//! It lives in `cw_sim`, below both subsystem crates, so neither depends on the other (the hydro
+//! drains it with [`CouplingPort::drain_for_tick`] and answers with [`CouplingPort::publish`]).
+//!
 //! The voxel side watches a set of grid cells (the cells beside a cave mouth) and asks for water
 //! to be added to or taken from them. The hydro applies the requests at the start of its next
 //! tick, from the exact depth of the cell after the previous tick (the GPU is idle then, one
@@ -75,7 +78,7 @@ struct PortState {
     state_tick: u64,
 }
 
-/// Shared mailbox between a [`crate::Hydro`] and a voxel water simulation. Cheap to clone.
+/// Shared mailbox between a the hydro and a voxel water simulation. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct CouplingPort {
     inner: Arc<Mutex<PortState>>,
@@ -140,14 +143,14 @@ impl CouplingPort {
 
     // ---- hydro side -------------------------------------------------------------------------
 
-    /// The cells to report, and the requests to apply (drained).
-    pub(crate) fn drain_for_tick(&self) -> (Vec<(i32, i32)>, Vec<Exchange>) {
+    /// Hydro side: the cells to report, and the requests to apply (drained).
+    pub fn drain_for_tick(&self) -> (Vec<(i32, i32)>, Vec<Exchange>) {
         let mut s = self.lock();
         (s.watch.clone(), std::mem::take(&mut s.requests))
     }
 
-    /// Publishes the outcome of a hydro tick.
-    pub(crate) fn publish(
+    /// Hydro side: publishes the outcome of a hydro tick.
+    pub fn publish(
         &self,
         tick: u64,
         window: Option<WindowInfo>,

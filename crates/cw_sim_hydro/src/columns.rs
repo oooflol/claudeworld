@@ -8,14 +8,14 @@
 
 use crate::HydroError;
 use crate::sediment::{MAX_CHANNELS, SedimentParams};
-use crate::units::{
-    CELL_VOXELS, CELLS_PER_CHUNK, FULL_FILL, VOXEL_UM, W_PER_FILL, W_PER_HU, fill_of_aux,
-};
 use cw_core::consts::CHUNK_SIZE;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::UVec3;
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
+use cw_sim::units::{
+    CELL_VOXELS, CELLS_PER_CHUNK, FULL_FILL, VOXEL_UM, W_PER_FILL, W_PER_HU, fill_of_aux,
+};
 use cw_voxel::{ChunkSlot, Voxel, VoxelWorld};
 
 /// Voxel columns per chunk column.

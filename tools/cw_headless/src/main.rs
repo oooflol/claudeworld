@@ -209,7 +209,7 @@ fn run(o: &Options) -> Result<()> {
     let mut hydro_handle = None;
     let mut atmos_handle = None;
     // `fluid3d` listed before `hydro` is coupled to it through a port.
-    let port = cw_sim_hydro::CouplingPort::new();
+    let port = cw_sim::CouplingPort::new();
     let coupled = o.subsystems.iter().position(|n| n == "fluid3d")
         < o.subsystems.iter().position(|n| n == "hydro")
         && o.subsystems.iter().any(|n| n == "hydro");

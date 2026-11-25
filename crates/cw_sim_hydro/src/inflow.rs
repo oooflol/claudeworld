@@ -7,7 +7,7 @@
 //! (NRCS National Engineering Handbook, part 630, chapter 16) whose lag comes from the time of
 //! concentration of Kirpich (1940) for a flow path length from Hack's law (1957).
 
-use crate::units::HU_M3;
+use cw_sim::units::HU_M3;
 use std::collections::VecDeque;
 
 /// Border of the window a river crosses.

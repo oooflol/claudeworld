@@ -11,7 +11,6 @@ publish.workspace = true
 cw_core.workspace = true
 cw_data.workspace = true
 cw_sim.workspace = true
-cw_sim_hydro.workspace = true
 cw_voxel.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
@@ -20,6 +19,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 cw_gpu.workspace = true
+cw_sim_hydro.workspace = true
 cw_sim_granular.workspace = true
 cw_sim_structural.workspace = true
 cw_worldgen.workspace = true

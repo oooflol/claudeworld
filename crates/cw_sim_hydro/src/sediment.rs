@@ -25,9 +25,9 @@
 //!   constant.
 
 use crate::HydroError;
-use crate::units::GRAVITY_M_S2;
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
+use cw_sim::units::GRAVITY_M_S2;
 
 /// Most sediment channels (granular materials) the GPU state holds.
 pub const MAX_CHANNELS: usize = 8;

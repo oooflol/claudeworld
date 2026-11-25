@@ -6,9 +6,10 @@ use crate::sim_host::SimHost;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::IVec3;
+use cw_sim::CouplingPort;
 use cw_sim::{SimEvent, VoxelBox};
 use cw_sim_fluid3d::{Fluid3d, Fluid3dConfig, Fluid3dHandle};
-use cw_sim_hydro::{CouplingPort, HydroHandle};
+use cw_sim_hydro::HydroHandle;
 use cw_voxel::{Voxel, VoxelWorld};
 
 /// `--set` key: 1 turns the voxel water off.
@@ -102,7 +103,7 @@ impl FluidTool {
             s.tick_ms,
             s.ca_ms + s.apply_ms,
             s.interface_ms,
-            s.pool_w as f64 / 255.0 * cw_sim_hydro::units::HU_M3 * 1.0e6
+            s.pool_w as f64 / 255.0 * cw_sim::units::HU_M3 * 1.0e6
         ));
     }
 
