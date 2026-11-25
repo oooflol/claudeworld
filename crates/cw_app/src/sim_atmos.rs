@@ -17,8 +17,11 @@ pub const XZ_KEY: &str = "atmos_xz";
 /// `--set` key: window size in cells along y.
 pub const Y_KEY: &str = "atmos_y";
 
+/// `--set` key: height of the slice relative to the camera in metres.
+pub const SLICE_KEY: &str = "atmos_slice";
+
 /// All `--set` keys of this module (so the render settings parser skips them).
-pub const KEYS: [&str; 4] = [ATMOS_KEY, MAP_KEY, XZ_KEY, Y_KEY];
+pub const KEYS: [&str; 5] = [ATMOS_KEY, MAP_KEY, XZ_KEY, Y_KEY, SLICE_KEY];
 
 /// File name of the air held outside the window inside the save directory.
 const STATE_FILE: &str = "atmos_state.bin";
@@ -96,7 +99,7 @@ pub fn create(
         texture_tick: u64::MAX,
         map_mode,
         o2_slot,
-        slice_offset_m: 0.0,
+        slice_offset_m: f64::from(value(overrides, SLICE_KEY).unwrap_or(0.0)),
         camera_y_m: focus_m[1],
     };
     tool.apply_map();
