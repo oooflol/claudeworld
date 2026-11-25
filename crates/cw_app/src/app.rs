@@ -430,6 +430,14 @@ fn terrain_top_m(world: &VoxelWorld, x_m: f64, z_m: f64) -> f64 {
     f64::from(bounds.min.0.y) * f64::from(VOXEL_SIZE_M)
 }
 
+/// The first terrain point on the view axis (marched in 0.5 m steps up to 2 km), for placing
+/// demo cameras from a screenshot log.
+fn view_target_m(world: &VoxelWorld, from_m: DVec3, forward: DVec3) -> Option<DVec3> {
+    (1..4000)
+        .map(|i| from_m + forward * (0.5 * f64::from(i)))
+        .find(|p| terrain_top_m(world, p.x, p.z) >= p.y)
+}
+
 fn make_settings(opts: &Options) -> RenderSettings {
     let mut settings = RenderSettings::default();
     if let Some(scale) = opts.render_scale {
@@ -1641,7 +1649,12 @@ impl App {
                 crate::png::write_rgba8(png, size, size, &pixels)
                     .with_context(|| format!("cannot write {}", png.display()))?;
             }
-            tracing::info!(path = %path.display(), width = w, height = h, camera = ?game.camera.position_m, yaw = game.camera.yaw.to_degrees(), "screenshot saved");
+            let target = view_target_m(
+                &game.world,
+                game.camera.position_m,
+                game.camera.forward().as_dvec3(),
+            );
+            tracing::info!(path = %path.display(), width = w, height = h, camera = ?game.camera.position_m, yaw = game.camera.yaw.to_degrees(), ground_under_camera_m = terrain_top_m(&game.world, game.camera.position_m.x, game.camera.position_m.z), view_target_m = ?target, "screenshot saved");
             self.screenshot_done = true;
             self.opts.screenshot = None;
         }

@@ -38,6 +38,8 @@ pub struct SimHost {
     speed_factor: f64,
     ticks_last_frame: u32,
     sim_ms_last_frame: f64,
+    /// Simulated time per real time, smoothed over about 50 frames (what the speed achieves).
+    achieved_speed: f64,
     /// Slowest tick executed through this host so far.
     worst_tick_ms: f64,
 }
@@ -62,6 +64,7 @@ impl SimHost {
             speed_factor: 1.0,
             ticks_last_frame: 0,
             sim_ms_last_frame: 0.0,
+            achieved_speed: 0.0,
             worst_tick_ms: 0.0,
         }
     }
@@ -183,6 +186,10 @@ impl SimHost {
         }
         self.ticks_last_frame = ticks;
         self.sim_ms_last_frame = started.elapsed().as_secs_f64() * 1e3;
+        if dt_s > 0.0 {
+            let now = f64::from(ticks) * TICK_DT_S / dt_s;
+            self.achieved_speed += 0.02 * (now - self.achieved_speed);
+        }
     }
 
     /// The simulation section of the debug window: controls, tick time per subsystem, activity.
@@ -211,6 +218,13 @@ impl SimHost {
                 }
             }
         });
+        // `--set sim_speed` multiplies the buttons; show what is asked for and what the frame
+        // budget lets through.
+        ui.label(format!(
+            "speed: requested {:.0}x, achieved {:.1}x real time",
+            f64::from(self.speed) * self.speed_factor,
+            self.achieved_speed
+        ));
         ui.label(format!(
             "tick {}  last {:.3} ms (framework {:.3})  worst {:.2} ms  {} tick(s) in {:.2} ms this frame",
             s.ticks,
