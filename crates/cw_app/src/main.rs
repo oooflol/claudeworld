@@ -63,7 +63,9 @@ claudeworld [options]
   --atmos-png PATH           with --screenshot: also save the atmosphere slice (x3) as PNG; use with
                              --set ignite_at=x,y,z lights the fuel within 0.4 m of that world position (metres)
                              about 15 s after the start (fire needs a combustible material such as oak_wood);
-                             in the app, F lights the fuel at the crosshair
+                             in the app, F lights the fuel at the crosshair; --set fuel_pile=x,y,z (x, z world metres, y
+                             metres above the ground) places a 2.8 m cube of oak in a checkerboard (10 976 voxels, every
+                             one with six free faces: a stress test of the fire) a little after the start
                              --set atmos_map=1|2|3|4 (O2 | gas temperature | pressure | matter temperature)
   --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
@@ -135,7 +137,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                 let (key, num) = text
                     .split_once('=')
                     .ok_or_else(|| anyhow!("--set: expected key=value, got `{text}`"))?;
-                if key == crate::sim_atmos::IGNITE_KEY {
+                if key == crate::sim_atmos::FUEL_KEY {
+                    // `fuel_pile=x,y,z`: metres, y above the ground.
+                    let [x, y, z] = parse_floats::<3>("--set fuel_pile", num)?;
+                    opts.overrides.push((key.to_owned(), x as f32));
+                    opts.overrides
+                        .push((crate::sim_atmos::FUEL_Y_KEY.to_owned(), y as f32));
+                    opts.overrides
+                        .push((crate::sim_atmos::FUEL_Z_KEY.to_owned(), z as f32));
+                } else if key == crate::sim_atmos::IGNITE_KEY {
                     // `ignite_at=x,y,z`: three values (world metres) in three keys.
                     let [x, y, z] = parse_floats::<3>("--set ignite_at", num)?;
                     opts.overrides.push((key.to_owned(), x as f32));

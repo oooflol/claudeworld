@@ -114,6 +114,8 @@ pub struct ReactionTable {
     pub reactants: Vec<(usize, u64)>,
     /// Gas released by a whole voxel: species slot and micromoles.
     pub products: Vec<(usize, u64)>,
+    /// Oxidiser consumed by a whole voxel, in micromoles.
+    pub oxidiser_umol: u64,
     /// Heat released by a whole voxel in mJ.
     pub heat_mj: u64,
     /// Atoms of each element (order of [`FireTables::elements`]) in a whole voxel of the fuel, in
@@ -248,6 +250,10 @@ impl FireTables {
                 residue,
                 voxel_mass_kg,
                 oxidiser,
+                oxidiser_umol: reactants
+                    .iter()
+                    .find(|(s, _)| *s == oxidiser)
+                    .map_or(0, |r| r.1),
                 reactants,
                 products,
                 heat_mj: (f64::from(r.heat_of_reaction_j_kg) * voxel_mass_kg * 1.0e3).round()
@@ -273,11 +279,6 @@ impl FireTables {
             pressure,
             min_ignition_k,
         })
-    }
-
-    /// `cv` of a species slot (tests).
-    pub fn cv_j_molk_for_tests(&self, slot: usize) -> f64 {
-        self.cv_j_molk[slot]
     }
 
     /// The reaction that burns a voxel of the material index.
@@ -309,6 +310,41 @@ impl FireTables {
     /// The amount released by a voxel of `total_umol` (whole micromoles) at progress `micro`.
     fn released(total_umol: u64, micro: u32) -> u64 {
         total_umol * u64::from(micro) / u64::from(TOTAL_MICRO)
+    }
+}
+
+/// Reads voxels with the chunk of the last read at hand (a burning voxel and its neighbours
+/// are nearly always in one chunk).
+struct Reader<'a> {
+    world: &'a VoxelWorld,
+    cp: cw_core::coords::ChunkPos,
+    slot: Option<&'a cw_voxel::ChunkSlot>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(world: &'a VoxelWorld) -> Self {
+        Self {
+            world,
+            cp: cw_core::coords::ChunkPos::new(i32::MIN, 0, 0),
+            slot: None,
+        }
+    }
+
+    fn get(&mut self, p: [i32; 3]) -> Voxel {
+        let v = voxel_pos(p);
+        if !self.world.bounds().contains(v) {
+            return Voxel::AIR;
+        }
+        let cp = v.chunk();
+        if cp != self.cp {
+            self.cp = cp;
+            self.slot = self.world.slot(cp);
+        }
+        match self.slot {
+            Some(cw_voxel::ChunkSlot::Mixed(c)) => c.get(v.local_in_chunk()),
+            Some(cw_voxel::ChunkSlot::Uniform(u)) => *u,
+            None => Voxel::AIR,
+        }
     }
 }
 
@@ -498,6 +534,8 @@ pub struct Fire {
 struct Acc {
     delta: [i64; SLOTS],
     energy_mj: f64,
+    /// Oxidiser taken from the cell so far in this tick, in micromoles.
+    o2_taken: f64,
 }
 
 fn cell_of_voxel(p: [i32; 3]) -> [i32; 3] {
@@ -623,15 +661,6 @@ impl Fire {
         !self.burning.is_empty() || !self.embers.is_empty() || !self.ignition_requests.is_empty()
     }
 
-    /// The burn rate of a face of a voxel of the reaction against a cell.
-    fn face_rate(&self, r: usize, view: &CellView) -> f64 {
-        let t = &self.tables.reactions[r];
-        f64::from(
-            t.reaction
-                .burn_rate_at(view.fraction(t.oxidiser), view.temperature_k),
-        )
-    }
-
     /// One tick of burning: every burning voxel takes the reactants from the cells it touches
     /// and gives them the products and the heat. `views` hold the state of the cells as of the
     /// last readback; cells that are not `usable` are left alone (the voxel waits).
@@ -648,194 +677,219 @@ impl Fire {
             return out;
         }
         let dt = TICK_DT_S;
-        let mut acc: BTreeMap<[i32; 3], Acc> = BTreeMap::new();
-        let mut granted: FxHashMap<[i32; 3], f64> = FxHashMap::default();
+        let Self {
+            tables,
+            burning,
+            books,
+            ..
+        } = &mut *self;
+        let tables = &*tables;
+        // Per cell: the index of its accumulator.
+        let mut index: FxHashMap<[i32; 3], u32> = FxHashMap::default();
+        let mut acc: Vec<([i32; 3], Acc)> = Vec::new();
         let mut finished: Vec<([i32; 3], bool)> = Vec::new();
-        let positions: Vec<[i32; 3]> = self.burning.keys().copied().collect();
-        for p in positions {
-            let Some(mut b) = self.burning.get(&p).copied() else {
-                continue;
-            };
-            let reaction = usize::from(b.reaction);
-            let voxel = world.get(voxel_pos(p));
-            if self.tables.reaction_of(voxel.material().index()) != Some(reaction)
-                || voxel.state() & BURNING_STATE_BIT == 0
-            {
-                // The voxel was removed or replaced.
-                finished.push((p, false));
-                continue;
-            }
-            // The faces: the gas voxels it touches and the cells they are in.
-            let mut faces: [([i32; 3], f64); 6] = [([0; 3], 0.0); 6];
-            let mut n_faces = 0usize;
-            let mut waiting = false;
-            for d in DIRS {
-                let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
-                if !self.tables.is_gas(world.get(voxel_pos(q))) {
-                    continue;
-                }
-                let cell = cell_of_voxel(q);
-                match views.get(cell) {
-                    Some(view) if view.usable => {
-                        let rate = self.face_rate(reaction, view);
-                        if rate > 0.0 {
-                            faces[n_faces] = (cell, rate);
-                            n_faces += 1;
-                        }
-                    }
-                    _ => waiting = true,
-                }
-            }
-            if n_faces == 0 {
-                if !waiting {
-                    // No gas to burn in (buried, or every face is out of oxidiser): it goes out
-                    // after a while.
-                    b.starved += 1;
-                    if b.starved >= STARVE_TICKS {
-                        finished.push((p, true));
-                    } else {
-                        self.burning.insert(p, b);
-                    }
-                }
-                continue;
-            }
-            b.starved = 0;
-            let table = &self.tables.reactions[reaction];
-            // Faces in the same cell share their share.
-            let mut cells: [([i32; 3], f64); 6] = [([0; 3], 0.0); 6];
-            let mut n_cells = 0usize;
-            let mut total_rate = 0.0;
-            for &(cell, rate) in &faces[..n_faces] {
-                total_rate += rate;
-                match cells[..n_cells].iter_mut().find(|c| c.0 == cell) {
-                    Some(c) => c.1 += rate,
-                    None => {
-                        cells[n_cells] = (cell, rate);
-                        n_cells += 1;
-                    }
-                }
-            }
-            let real = total_rate * FACE_AREA_M2 * dt / table.voxel_mass_kg
-                * f64::from(TOTAL_MICRO)
-                + f64::from(b.carry);
-            let mut step = real.floor();
-            let left = f64::from(TOTAL_MICRO - b.consumed_micro);
-            step = step.min(left);
-            // Integer weights of the cells.
-            let mut weights = [0u64; 6];
-            let mut weight_sum = 0u64;
-            for i in 0..n_cells {
-                weights[i] = ((cells[i].1 / total_rate) * WEIGHT_ONE as f64).round() as u64;
-                weight_sum += weights[i];
-            }
-            if weight_sum == 0 {
-                continue;
-            }
-            // The oxidiser each cell can give.
-            let o2_total = table
-                .reactants
-                .iter()
-                .find(|(s, _)| *s == table.oxidiser)
-                .map_or(0, |r| r.1);
-            let mut scale = 1.0f64;
-            for i in 0..n_cells {
-                let view = match views.get(cells[i].0) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let want = step * (weights[i] as f64 / weight_sum as f64) * o2_total as f64
-                    / f64::from(TOTAL_MICRO)
-                    + 2.0;
-                let have = f64::from(view.moles[table.oxidiser]) * OXIDISER_SHARE
-                    - OXIDISER_MARGIN_UMOL
-                    - granted.get(&cells[i].0).copied().unwrap_or(0.0);
-                if want > have {
-                    scale = scale.min((have / want).max(0.0));
-                }
-            }
-            let micro = (step * scale).floor() as u32;
-            b.carry = (real - real.floor()) as f32;
-            if micro == 0 {
-                self.burning.insert(p, b);
-                continue;
-            }
-            let from = b.consumed_micro;
-            let to = from + micro;
-            // What this step releases, per species, shared among the cells.
-            let heat_mj =
-                FireTables::released(table.heat_mj, to) - FireTables::released(table.heat_mj, from);
-            let mut share_cells: [[i64; SLOTS]; 6] = [[0; SLOTS]; 6];
-            let mut share_heat: [u64; 6] = [0; 6];
-            let distribute = |total: u64,
-                              signed: i64,
-                              slot: Option<usize>,
-                              shares: &mut [[i64; SLOTS]; 6],
-                              heat: &mut [u64; 6]| {
-                let mut given = 0u64;
-                for i in 0..n_cells {
-                    let part = if i + 1 == n_cells {
-                        total - given
-                    } else {
-                        (u128::from(total) * u128::from(weights[i]) / u128::from(weight_sum)) as u64
-                    };
-                    given += part;
-                    match slot {
-                        Some(s) => shares[i][s] += signed * part as i64,
-                        None => heat[i] += part,
-                    }
-                }
-            };
-            for &(s, n) in &table.reactants {
-                let d = FireTables::released(n, to) - FireTables::released(n, from);
-                distribute(d, -1, Some(s), &mut share_cells, &mut share_heat);
-                self.books.consumed_umol[s] += d;
-            }
-            for &(s, n) in &table.products {
-                let d = FireTables::released(n, to) - FireTables::released(n, from);
-                distribute(d, 1, Some(s), &mut share_cells, &mut share_heat);
-                self.books.released_umol[s] += d;
-            }
-            distribute(heat_mj, 0, None, &mut share_cells, &mut share_heat);
-            for i in 0..n_cells {
-                let cell = cells[i].0;
-                let view = match views.get(cell) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let a = acc.entry(cell).or_default();
-                let mut sensible = 0.0;
-                for (s, &share) in share_cells[i].iter().enumerate() {
-                    a.delta[s] += share;
-                    sensible += share as f64 * self.tables.cv_j_molk[s];
-                }
-                // Products and reactants are at the temperature of the cell: their sensible
-                // energy comes and goes with them; the heat of the reaction is added on top.
-                a.energy_mj +=
-                    share_heat[i] as f64 + sensible * f64::from(view.temperature_k) * 1.0e-3;
-                let o2_taken = (-share_cells[i][table.oxidiser]).max(0) as f64;
-                *granted.entry(cell).or_insert(0.0) += o2_taken;
-            }
-            let mass = f64::from(micro) / f64::from(TOTAL_MICRO) * table.voxel_mass_kg;
-            self.books.fuel_kg += mass;
-            self.books.heat_j += heat_mj as f64 * 1.0e-3;
-            out.fuel_kg += mass;
-            out.heat_j += heat_mj as f64 * 1.0e-3;
-            for (k, a) in table.fuel_atoms_umol.iter().enumerate() {
-                self.books.fuel_atoms_umol[k] +=
-                    u128::from(FireTables::released(*a, to) - FireTables::released(*a, from));
-            }
-            b.consumed_micro = to;
-            if to >= TOTAL_MICRO {
-                if world.set(voxel_pos(p), Voxel::from_material(table.residue)) {
-                    self.books.burnt_voxels += 1;
+        let mut edits: Vec<([i32; 3], Voxel)> = Vec::new();
+        {
+            let mut reader = Reader::new(world);
+            // The last cell looked up: most faces of a voxel look into the cell it is in.
+            let mut last: ([i32; 3], usize, Option<&CellView>, f64) =
+                ([i32::MIN; 3], usize::MAX, None, 0.0);
+            for (&p, b) in burning.iter_mut() {
+                let reaction = usize::from(b.reaction);
+                let table = &tables.reactions[reaction];
+                let voxel = reader.get(p);
+                if tables.reaction_of(voxel.material().index()) != Some(reaction)
+                    || voxel.state() & BURNING_STATE_BIT == 0
+                {
+                    // The voxel was removed or replaced.
                     finished.push((p, false));
                     continue;
                 }
-            } else if from / MICRO_PER_STEP != to / MICRO_PER_STEP {
-                let steps = (to / MICRO_PER_STEP) as u8;
-                world.set(voxel_pos(p), voxel.with_aux(steps));
+                // The faces: the gas voxels it touches and the cells they are in.
+                let mut faces: [([i32; 3], f64); 6] = [([0; 3], 0.0); 6];
+                let mut n_faces = 0usize;
+                let mut waiting = false;
+                for d in DIRS {
+                    let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+                    if !tables.is_gas(reader.get(q)) {
+                        continue;
+                    }
+                    let cell = cell_of_voxel(q);
+                    if last.0 != cell || last.1 != reaction {
+                        let view = views.get(cell);
+                        let rate = view.map_or(0.0, |v| {
+                            f64::from(
+                                table
+                                    .reaction
+                                    .burn_rate_at(v.fraction(table.oxidiser), v.temperature_k),
+                            )
+                        });
+                        last = (cell, reaction, view, rate);
+                    }
+                    match last.2 {
+                        Some(view) if view.usable => {
+                            let rate = last.3;
+                            if rate > 0.0 {
+                                faces[n_faces] = (cell, rate);
+                                n_faces += 1;
+                            }
+                        }
+                        _ => waiting = true,
+                    }
+                }
+                if n_faces == 0 {
+                    if !waiting {
+                        // No gas to burn in (buried, or every face is out of oxidiser): it goes
+                        // out after a while.
+                        b.starved += 1;
+                        if b.starved >= STARVE_TICKS {
+                            finished.push((p, true));
+                        }
+                    }
+                    continue;
+                }
+                b.starved = 0;
+                // Faces in the same cell share their share.
+                let mut cells: [([i32; 3], f64); 6] = [([0; 3], 0.0); 6];
+                let mut n_cells = 0usize;
+                let mut total_rate = 0.0;
+                for &(cell, rate) in &faces[..n_faces] {
+                    total_rate += rate;
+                    match cells[..n_cells].iter_mut().find(|c| c.0 == cell) {
+                        Some(c) => c.1 += rate,
+                        None => {
+                            cells[n_cells] = (cell, rate);
+                            n_cells += 1;
+                        }
+                    }
+                }
+                let real = total_rate * FACE_AREA_M2 * dt / table.voxel_mass_kg
+                    * f64::from(TOTAL_MICRO)
+                    + f64::from(b.carry);
+                let step = real.floor().min(f64::from(TOTAL_MICRO - b.consumed_micro));
+                // Integer weights of the cells.
+                let mut weights = [0u64; 6];
+                let mut weight_sum = 0u64;
+                for i in 0..n_cells {
+                    weights[i] = if n_cells == 1 {
+                        WEIGHT_ONE
+                    } else {
+                        ((cells[i].1 / total_rate) * WEIGHT_ONE as f64).round() as u64
+                    };
+                    weight_sum += weights[i];
+                }
+                if weight_sum == 0 {
+                    continue;
+                }
+                // The oxidiser each cell can give.
+                let mut scale = 1.0f64;
+                for i in 0..n_cells {
+                    let Some(view) = views.get(cells[i].0) else {
+                        continue;
+                    };
+                    let want =
+                        step * (weights[i] as f64 / weight_sum as f64) * table.oxidiser_umol as f64
+                            / f64::from(TOTAL_MICRO)
+                            + 2.0;
+                    let granted = index
+                        .get(&cells[i].0)
+                        .map_or(0.0, |&k| acc[k as usize].1.o2_taken);
+                    let have = f64::from(view.moles[table.oxidiser]) * OXIDISER_SHARE
+                        - OXIDISER_MARGIN_UMOL
+                        - granted;
+                    if want > have {
+                        scale = scale.min((have / want).max(0.0));
+                    }
+                }
+                let micro = (step * scale).floor() as u32;
+                b.carry = (real - real.floor()) as f32;
+                if micro == 0 {
+                    continue;
+                }
+                let from = b.consumed_micro;
+                let to = from + micro;
+                // What this step releases, per species, shared among the cells.
+                let heat_mj = FireTables::released(table.heat_mj, to)
+                    - FireTables::released(table.heat_mj, from);
+                let mut share_cells: [[i64; SLOTS]; 6] = [[0; SLOTS]; 6];
+                let mut share_heat: [u64; 6] = [0; 6];
+                // `total` split among the cells by weight, the last cell gets the rest.
+                let split = |total: u64, i: usize, given: u64| -> u64 {
+                    if i + 1 == n_cells {
+                        total - given
+                    } else {
+                        total * weights[i] / weight_sum
+                    }
+                };
+                for &(s, n) in &table.reactants {
+                    let d = FireTables::released(n, to) - FireTables::released(n, from);
+                    let mut given = 0;
+                    for (i, row) in share_cells.iter_mut().enumerate().take(n_cells) {
+                        let part = split(d, i, given);
+                        given += part;
+                        row[s] -= part as i64;
+                    }
+                    books.consumed_umol[s] += d;
+                }
+                for &(s, n) in &table.products {
+                    let d = FireTables::released(n, to) - FireTables::released(n, from);
+                    let mut given = 0;
+                    for (i, row) in share_cells.iter_mut().enumerate().take(n_cells) {
+                        let part = split(d, i, given);
+                        given += part;
+                        row[s] += part as i64;
+                    }
+                    books.released_umol[s] += d;
+                }
+                let mut given = 0;
+                for (i, h) in share_heat.iter_mut().enumerate().take(n_cells) {
+                    let part = split(heat_mj, i, given);
+                    given += part;
+                    *h = part;
+                }
+                for i in 0..n_cells {
+                    let cell = cells[i].0;
+                    let Some(view) = views.get(cell) else {
+                        continue;
+                    };
+                    let k = *index.entry(cell).or_insert_with(|| {
+                        acc.push((cell, Acc::default()));
+                        (acc.len() - 1) as u32
+                    }) as usize;
+                    let a = &mut acc[k].1;
+                    let mut sensible = 0.0;
+                    for (s, &share) in share_cells[i].iter().enumerate() {
+                        a.delta[s] += share;
+                        sensible += share as f64 * tables.cv_j_molk[s];
+                    }
+                    // Products and reactants are at the temperature of the cell: their sensible
+                    // energy comes and goes with them; the heat of the reaction is added on top.
+                    a.energy_mj +=
+                        share_heat[i] as f64 + sensible * f64::from(view.temperature_k) * 1.0e-3;
+                    a.o2_taken += (-share_cells[i][table.oxidiser]).max(0) as f64;
+                }
+                let mass = f64::from(micro) / f64::from(TOTAL_MICRO) * table.voxel_mass_kg;
+                let heat_j = heat_mj as f64 * 1.0e-3;
+                books.fuel_kg += mass;
+                books.heat_j += heat_j;
+                out.fuel_kg += mass;
+                out.heat_j += heat_j;
+                for (k, a) in table.fuel_atoms_umol.iter().enumerate() {
+                    books.fuel_atoms_umol[k] +=
+                        u128::from(FireTables::released(*a, to) - FireTables::released(*a, from));
+                }
+                b.consumed_micro = to;
+                if to >= TOTAL_MICRO {
+                    edits.push((p, Voxel::from_material(table.residue)));
+                    books.burnt_voxels += 1;
+                    finished.push((p, false));
+                } else if from / MICRO_PER_STEP != to / MICRO_PER_STEP {
+                    edits.push((p, voxel.with_aux((to / MICRO_PER_STEP) as u8)));
+                }
             }
-            self.burning.insert(p, b);
+        }
+        for (p, v) in edits {
+            world.set(voxel_pos(p), v);
         }
         for (p, starved) in finished {
             if starved {
@@ -847,6 +901,7 @@ impl Fire {
             }
             self.remove_burning(p);
         }
+        acc.sort_unstable_by_key(|(cell, _)| *cell);
         out.deltas = acc
             .into_iter()
             .map(|(cell, a)| {

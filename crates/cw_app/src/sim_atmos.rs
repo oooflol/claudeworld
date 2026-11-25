@@ -27,6 +27,15 @@ pub const IGNITE_KEY: &str = "ignite_at";
 pub const IGNITE_Y_KEY: &str = "ignite_at_y";
 /// See [`IGNITE_KEY`].
 pub const IGNITE_Z_KEY: &str = "ignite_at_z";
+/// `--set` keys: world position in metres (x, height above the ground, z) of a debug stack of
+/// oak that is placed once the terrain is there (`fuel_pile=x,y,z`).
+pub const FUEL_KEY: &str = "fuel_pile";
+/// See [`FUEL_KEY`].
+pub const FUEL_Y_KEY: &str = "fuel_pile_y";
+/// See [`FUEL_KEY`].
+pub const FUEL_Z_KEY: &str = "fuel_pile_z";
+/// Frames after the start at which the fuel pile is placed.
+const FUEL_AFTER_FRAMES: u32 = 120;
 /// Frames after the start at which a scripted ignition happens (the terrain and the window need
 /// to be there).
 const IGNITE_AFTER_FRAMES: u32 = 300;
@@ -34,7 +43,10 @@ const IGNITE_AFTER_FRAMES: u32 = 300;
 pub const IGNITE_RADIUS_VOXELS: i32 = 4;
 
 /// All `--set` keys of this module (so the render settings parser skips them).
-pub const KEYS: [&str; 8] = [
+pub const KEYS: [&str; 11] = [
+    FUEL_KEY,
+    FUEL_Y_KEY,
+    FUEL_Z_KEY,
     ATMOS_KEY,
     MAP_KEY,
     XZ_KEY,
@@ -76,6 +88,8 @@ pub struct AtmosTool {
     camera_y_m: f64,
     /// A scripted ignition (world metres) and the frames left until it happens.
     scripted_ignition: Option<([f64; 3], u32)>,
+    /// A debug pile of fuel to place (x, y above the ground, z in metres) and the frames left.
+    fuel_pile: Option<([f64; 3], u32)>,
 }
 
 /// Creates the subsystem for the world in `dir` (`None` with `--set atmos=0`).
@@ -130,6 +144,17 @@ pub fn create(
         o2_slot,
         slice_offset_m: f64::from(value(overrides, SLICE_KEY).unwrap_or(0.0)),
         camera_y_m: focus_m[1],
+        fuel_pile: match (
+            value(overrides, FUEL_KEY),
+            value(overrides, FUEL_Y_KEY),
+            value(overrides, FUEL_Z_KEY),
+        ) {
+            (Some(x), Some(y), Some(z)) => Some((
+                [f64::from(x), f64::from(y), f64::from(z)],
+                FUEL_AFTER_FRAMES,
+            )),
+            _ => None,
+        },
         scripted_ignition: match (
             value(overrides, IGNITE_KEY),
             value(overrides, IGNITE_Y_KEY),
@@ -163,6 +188,22 @@ impl AtmosTool {
                 lo,
                 hi,
             }));
+    }
+
+    /// The position of the debug fuel pile once it is due (once).
+    pub fn take_fuel_pile(&mut self) -> Option<[f64; 3]> {
+        match self.fuel_pile.as_mut() {
+            Some((at, 0)) => {
+                let at = *at;
+                self.fuel_pile = None;
+                Some(at)
+            }
+            Some((_, frames)) => {
+                *frames -= 1;
+                None
+            }
+            None => None,
+        }
     }
 
     /// Once per rendered frame: moves the window with the camera and writes checkpoints.

@@ -471,3 +471,72 @@ fn smoke_settles_onto_the_floor_and_is_booked_as_deposited() {
         "air {air} + deposited {deposited}"
     );
 }
+
+/// Cost of the burning voxels (CPU only): a lattice of 10 400 oak voxels with six exposed faces
+/// each, in cells of hot air that stay as they are. Prints ns per voxel and tick.
+/// `cargo test -p cw_sim_atmos --release --test fire bench_ -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_ten_thousand_burning_voxels() {
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let gases = GasRegistry::load_bundled().expect("gases");
+    let reactions = ReactionRegistry::load_bundled(&reg, &gases).expect("reactions");
+    let gas_tables = GasTables::new(&gases);
+    let tables = FireTables::new(&reactions, &gases, &reg, &gas_tables).expect("tables");
+    let mut world = VoxelWorld::new(VoxelBounds::new(p(0, 0, 0), p(128, 64, 128)));
+    let wood = Voxel::from_material(reg.id_of("oak_wood").expect("oak"));
+    // A checkerboard of 40 x 13 x 40 sites: every second one is oak.
+    let mut count = 0;
+    for z in 8..48 {
+        for y in 8..21 {
+            for x in 8..48 {
+                if (x + y + z) % 2 == 0 {
+                    world.set(p(x, y, z), wood);
+                    count += 1;
+                }
+            }
+        }
+    }
+    let mut fire = Fire::new(tables.clone());
+    let mut moles = [0u32; SLOTS];
+    moles[gases.id_of("O2").expect("O2").index()] = 4_500_000;
+    moles[gases.id_of("N2").expect("N2").index()] = 17_000_000;
+    let cv: f64 = (0..SLOTS)
+        .map(|s| f64::from(moles[s]) * 1.0e-6 * gas_tables.cv_j_molk[s])
+        .sum();
+    let energy_mj = (1000.0 * cv * 1.0e3) as u32;
+    let mut list = Vec::new();
+    for z in 0..16 {
+        for y in 0..8 {
+            for x in 0..16 {
+                list.push(CellView::new(&tables, [x, y, z], 0, 512, moles, energy_mj));
+            }
+        }
+    }
+    let mut views = CellViews::new(list);
+    views.mark_usable(|_| true);
+    fire.request_ignition([28, 14, 28], 22);
+    fire.ignite_scan(&mut world, &views);
+    let n = fire.burning_voxels();
+    assert!(n > 9000, "{n} of {count} burning");
+    let mut times = Vec::new();
+    for _ in 0..40 {
+        let t = std::time::Instant::now();
+        fire.burn(&mut world, &views);
+        times.push(t.elapsed().as_secs_f64());
+    }
+    times.sort_by(f64::total_cmp);
+    let median = times[times.len() / 2];
+    eprintln!(
+        "BENCH {n} burning voxels: median {:.3} ms per tick = {:.0} ns per voxel",
+        median * 1e3,
+        median * 1e9 / n as f64
+    );
+    // The ignition scan (every 4 ticks) with a hot lattice around.
+    let t = std::time::Instant::now();
+    fire.ignite_scan(&mut world, &views);
+    eprintln!(
+        "BENCH ignition scan {:.3} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
