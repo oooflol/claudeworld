@@ -706,6 +706,50 @@ fn lod_shading_normal(n: vec3<f32>, extent: f32) -> vec3<f32> {
     return normalize(n + vec3<f32>(0.0, select(0.35, 1.2, extent > 4.0), 0.0));
 }
 
+// Smoothed shading normal of a full-detail voxel face (xyz) and its weight (w, 0..1). The voxel
+// surface is a staircase of the plan height field plus metre-scale detail: lit with the face
+// normals, every step riser facing away from the sun is a dark line and every riser facing it a
+// bright one, which on gentle slopes reads as noisy contour lines and hard shadow bands. Where
+// the voxel surface still follows the plan (hit within SMOOTH_DY0_M .. SMOOTH_DY1_M of the plan
+// ground, so not dug, collapsed or built over) the face normal is blended towards the plan
+// height field's smooth normal, the one the far terrain is lit with, so near and far agree.
+// `p_vox` is the hit point in voxel units relative to the frame origin.
+const SMOOTH_STRENGTH: f32 = 0.85;
+const SMOOTH_DY0_M: f32 = 0.6;
+const SMOOTH_DY1_M: f32 = 1.4;
+const SMOOTH_LIFT_VOXELS: f32 = 3.0;
+
+fn terrain_smooth_normal(p_vox: vec3<f32>, n: vec3<i32>) -> vec4<f32> {
+    let nf = vec3<f32>(n);
+    if (n.y < 0) {
+        return vec4<f32>(nf, 0.0);
+    }
+    let pw = p_vox * VOXEL_M + frame.far_origin.xyz;
+    // The bilinear plan patch under the point (same nodes as `far_hw`): its height and gradient
+    // from the four corner heights.
+    let cs = frame.far_b.x;
+    let u = pw.x / cs - 0.5;
+    let v = pw.z / cs - 0.5;
+    let fu = floor(u);
+    let fv = floor(v);
+    let f = vec2<f32>(u - fu, v - fv);
+    let i = i32(fu);
+    let j = i32(fv);
+    let a = far_node(i, j).x;
+    let b = far_node(i + 1, j).x;
+    let c = far_node(i, j + 1).x;
+    let e = far_node(i + 1, j + 1).x;
+    let ground = mix(mix(a, b, f.x), mix(c, e, f.x), f.y);
+    let w = SMOOTH_STRENGTH * (1.0 - smoothstep(SMOOTH_DY0_M, SMOOTH_DY1_M, abs(pw.y - ground)));
+    if (w <= 0.0) {
+        return vec4<f32>(nf, 0.0);
+    }
+    let dx = mix(b - a, e - c, f.y);
+    let dz = mix(c - a, e - b, f.x);
+    let plan_n = normalize(vec3<f32>(-dx, cs, -dz));
+    return vec4<f32>(normalize(mix(nf, plan_n, w)), w);
+}
+
 fn gb_is_far(w: i32) -> bool {
     return (u32(w) & FAR_FLAG) != 0u;
 }

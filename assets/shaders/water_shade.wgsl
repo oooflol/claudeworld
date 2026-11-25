@@ -15,6 +15,16 @@ const W_BODY: vec3<f32> = vec3<f32>(0.012, 0.030, 0.030);
 // Reflectance of water at normal incidence ((n - 1)^2 / (n + 1)^2 for n = 1.33).
 const W_F0: f32 = 0.02;
 const W_FOAM_ALBEDO: vec3<f32> = vec3<f32>(0.85, 0.87, 0.90);
+// Foam of fast flow fades in between these Froude numbers; shallow fast flow is capped so that a
+// flood over a rough bed does not turn the whole river white.
+const W_FOAM_FROUDE0: f32 = 0.8;
+const W_FOAM_FROUDE1: f32 = 1.5;
+const W_FOAM_SHALLOW_MAX: f32 = 0.6;
+// Suspended silt (see `water_turbidity`): extra absorption (1/m) and body reflectance of fully
+// turbid water. Flood water of loamy catchments carries 0.5 to 5 g/l and looks tan to brown
+// (Kirk 1994; silt absorbs blue most).
+const W_SILT_ABSORB: vec3<f32> = vec3<f32>(0.60, 1.00, 1.80);
+const W_SILT_BODY: vec3<f32> = vec3<f32>(0.11, 0.080, 0.045);
 // Mean albedo of a river or lake bed seen through far water (no voxels there).
 const W_BED_ALBEDO: vec3<f32> = vec3<f32>(0.12, 0.10, 0.07);
 // Longest path (m) followed through water; deeper water is opaque for all practical purposes.
@@ -54,9 +64,14 @@ fn water_surface(n_geo: vec3<f32>, pw: vec2<f32>, vel: vec2<f32>, h: f32, dist_m
     out.n = normalize(n_geo + vec3<f32>(-slope.x, 0.0, -slope.y) * fade);
     out.foam = 0.0;
     // Foam: fast flow, shallow fast flow (breaking over the bed) and the thin wet edge.
-    let a_flow = smoothstep(2.5, 5.0, speed);
-    let a_shallow = smoothstep(0.30, 0.05, h) * smoothstep(1.5, 3.5, speed);
-    let a_edge = smoothstep(0.02, 0.004, h) * 0.45;
+    // Breaking needs a Froude number near 1 (a flood at 3 to 5 m/s in 2 m of water is
+    // sub-critical and stays smooth); the speed gate keeps slow shallow trickles clear.
+    let froude = speed / sqrt(9.81 * max(h, 0.05));
+    let a_flow = smoothstep(W_FOAM_FROUDE0, W_FOAM_FROUDE1, froude) * smoothstep(1.5, 3.0, speed);
+    let a_shallow = smoothstep(0.30, 0.05, h) * smoothstep(1.5, 3.5, speed) * W_FOAM_SHALLOW_MAX;
+    // The wet rim of a body of water. Rain films (a millimetre or two over all the ground) are
+    // thinner than the rim band and get none, else the whole terrain is speckled white in rain.
+    let a_edge = smoothstep(0.02, 0.008, h) * smoothstep(0.003, 0.006, h) * 0.45;
     let amount = clamp(max(max(a_flow, a_shallow), a_edge), 0.0, 1.0);
     if (amount > 0.01) {
         let thr = mix(0.72, 0.38, amount);
@@ -65,15 +80,23 @@ fn water_surface(n_geo: vec3<f32>, pw: vec2<f32>, vel: vec2<f32>, h: f32, dist_m
     return out;
 }
 
+// Turbidity 0..1 of hydro grid water from its speed. The renderer has no suspended sediment
+// concentration (the sediment channels stay inside cw_sim_hydro), so this uses the fact that the
+// carrying capacity of a flow grows steeply with speed (Meyer-Peter and Muller: ~ u^3): water
+// slower than 1 m/s is clear, a flood above 3 m/s is fully turbid.
+fn water_turbidity(speed: f32) -> f32 {
+    return smoothstep(1.0, 3.0, speed);
+}
+
 // Final colour of a water pixel. `bottom_lit`: the lit colour of what lies under the surface
 // (before absorption), `path_m`: length of the view path through the water, `vis`: sun
-// visibility of the surface.
-fn water_compose(d: vec3<f32>, n: vec3<f32>, path_m: f32, bottom_lit: vec3<f32>, vis: f32, foam: f32) -> vec3<f32> {
+// visibility of the surface, `turb`: turbidity 0..1.
+fn water_compose(d: vec3<f32>, n: vec3<f32>, path_m: f32, bottom_lit: vec3<f32>, vis: f32, foam: f32, turb: f32) -> vec3<f32> {
     let sun = frame.sun_dir.xyz;
-    let trans = exp(-W_ABSORB * min(path_m, W_MAX_PATH_M));
+    let trans = exp(-(W_ABSORB + W_SILT_ABSORB * turb) * min(path_m, W_MAX_PATH_M));
     let sky_irr = SKY_IRRADIANCE_UP * frame.params.w;
     let down_light = SUN_COLOR * (max(sun.y, 0.0) * frame.sun_dir.w * vis) + sky_irr;
-    var col = bottom_lit * trans + W_BODY * down_light * (vec3<f32>(1.0) - trans);
+    var col = bottom_lit * trans + mix(W_BODY, W_SILT_BODY, turb) * down_light * (vec3<f32>(1.0) - trans);
     let cosv = clamp(dot(-d, n), 0.0, 1.0);
     let fres = W_F0 + (1.0 - W_F0) * pow(1.0 - cosv, 5.0);
     var r = reflect(d, n);

@@ -196,6 +196,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var nf = vec3<f32>(n);
     var p = frame.camera_pos.xyz + d * t_vox;
     var shadow_bias = SHADOW_BIAS_VOXELS;
+    var shadow_lift = 0.0;
     if (is_far) {
         // Plan height field hit: smooth normal, the hit voxel is just the cell the point is in.
         nf = gb_far_normal(g);
@@ -210,6 +211,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         p = surface_point(v, n, d, t_vox, extent);
         nf = lod_shading_normal(nf, extent);
+        let sm = terrain_smooth_normal(p, n);
+        if (sm.w > 0.0) {
+            nf = sm.xyz;
+            shadow_lift = SMOOTH_LIFT_VOXELS * sm.w;
+        }
     }
 
     if (view == VIEW_NORMALS) {
@@ -249,7 +255,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndl = dot(nf, sun);
     var vis = 0.0;
     if (ndl > 0.0) {
-        vis = sun_visibility(px, depth_m, ncode, p + nf * shadow_bias);
+        vis = sun_visibility(px, depth_m, ncode,
+            p + select(nf, vec3<f32>(n), shadow_lift > 0.0) * shadow_bias + vec3<f32>(0.0, shadow_lift, 0.0));
     }
     let sun_light = max(ndl, 0.0) * frame.sun_dir.w * vis;
     let ao = mix(1.0 - frame.params.z, 1.0, ao_f);
@@ -270,7 +277,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let code = (u32(g.w) >> 24u) & 15u;
             let fill = select((f32(code) * 16.0 + 8.0) / 256.0, 1.0, code == 0u);
             var t_s = t_vox;
-            var n_s = nf;
+            // A standing surface is level. The side face of a water voxel that stands higher than
+            // its neighbour (the voxel staircase of a sloping or flushed flood surface) would be
+            // lit as a vertical mirror at grazing incidence, i.e. white.
+            var n_s = vec3<f32>(0.0, 1.0, 0.0);
             if (d.y < -1.0e-4) {
                 let y_pl = f32(v.y) + fill * extent;
                 let t_pl = (y_pl - frame.camera_pos.y) / d.y;
@@ -279,9 +289,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     && all(vec2<i32>(floor(pp.xz)) < v.xz + vec2<i32>(i32(extent)));
                 if (t_pl >= t_vox - 0.002 && inside) {
                     t_s = t_pl;
-                    n_s = vec3<f32>(0.0, 1.0, 0.0);
-                } else if (n.y > 0) {
-                    n_s = vec3<f32>(0.0, 1.0, 0.0);
                 }
             }
             let p_s = frame.camera_pos.xyz + d * t_s;
@@ -291,8 +298,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let path_m = b.t * VOXEL_M;
             var bed = vec3<f32>(0.0);
             if (b.found) {
-                let nb = vec3<f32>(b.normal);
                 let p_b = p_s + d * b.t;
+                // The stepped bed shows through shallow water as concentric bands: smooth it.
+                let nb = terrain_smooth_normal(p_b, b.normal).xyz;
                 let ndl_b = max(dot(nb, sun), 0.0);
                 let t_sun = exp(-W_ABSORB * ((p_b.y - p_s.y) * VOXEL_M / max(sun.y, 0.25)));
                 let alb_b = materials[b.material].albedo_flags.rgb
@@ -300,7 +308,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let amb_b = mix(ground_bounce, sky_irr, 0.5 + 0.5 * nb.y) * mix(1.0 - frame.params.z, 1.0, 0.8);
                 bed = alb_b * (SUN_COLOR * (ndl_b * frame.sun_dir.w * vis) * t_sun + amb_b);
             }
-            col = water_compose(d, look.n, path_m, bed, vis, look.foam);
+            col = water_compose(d, look.n, path_m, bed, vis, look.foam, 0.0);
             fog_t = t_s;
         } else if (is_liquid) {
             // Far (plan) water: flat, no voxels below; the bed is a mean colour at the plan depth.
@@ -311,7 +319,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let look = water_surface(vec3<f32>(0.0, 1.0, 0.0), pw, vec2<f32>(0.0), 100.0, t_vox * VOXEL_M);
             let t_sun = exp(-W_ABSORB * (depth_w / max(sun.y, 0.25)));
             let bed = W_BED_ALBEDO * (SUN_COLOR * (max(sun.y, 0.0) * frame.sun_dir.w * vis) * t_sun + sky_irr);
-            col = water_compose(d, look.n, path_m, bed, vis, look.foam);
+            col = water_compose(d, look.n, path_m, bed, vis, look.foam, 0.0);
         } else if (wp.info.w == 1u) {
             // Hydro grid water between the camera and the opaque surface.
             let o_h = wp.cam.xyz;
@@ -329,7 +337,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let look = water_surface(normalize(vec3<f32>(-sl.x, 1.0, -sl.y)), pw, vel, wl.y, ts);
                 let t_sun = exp(-W_ABSORB * (wl.y / max(sun.y, 0.25)));
                 let bed = albedo * (SUN_COLOR * sun_light * t_sun + ambient);
-                col = water_compose(d, look.n, depth_m - ts, bed, vis, look.foam);
+                col = water_compose(d, look.n, depth_m - ts, bed, vis, look.foam, water_turbidity(length(vel)));
                 out_depth = ts;
                 fog_t = ts / VOXEL_M;
             }
