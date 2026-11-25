@@ -827,6 +827,23 @@ impl Game {
         }
     }
 
+    /// Ignite tool: lights the fuel around the voxel under the crosshair (a match held to it).
+    fn ignite(&mut self) {
+        let hit = editing::pick(
+            &self.world,
+            &self.registry,
+            self.camera.position_m,
+            self.camera.forward(),
+            self.pick_policy(),
+        );
+        if let (Some(hit), Some(atmos)) = (hit, self.atmos.as_ref()) {
+            let v = hit.voxel.0;
+            atmos
+                .handle
+                .ignite_at([v.x, v.y, v.z], sim_atmos::IGNITE_RADIUS_VOXELS);
+        }
+    }
+
     /// How picking treats chunks that are not loaded: in the streamed world they are solid
     /// (you cannot dig into or place through terrain that has not arrived yet).
     fn pick_policy(&self) -> UnloadedPolicy {
@@ -1988,6 +2005,11 @@ impl App {
             KeyCode::KeyP => {
                 if let Some(g) = self.game.as_mut() {
                     g.granular.pour_mode = !g.granular.pour_mode;
+                }
+            }
+            KeyCode::KeyF => {
+                if let Some(g) = self.game.as_mut() {
+                    g.ignite();
                 }
             }
             KeyCode::BracketLeft => {

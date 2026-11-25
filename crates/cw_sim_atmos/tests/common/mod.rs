@@ -222,6 +222,7 @@ impl Rig {
                 .heat
                 .filter(|(n, _)| self.tick.is_multiple_of(*n))
                 .map(|(_, dt)| dt),
+            probes: Vec::new(),
         });
         self.tick += 1;
         let out = self.gpu.finish(pending).expect("tick results");

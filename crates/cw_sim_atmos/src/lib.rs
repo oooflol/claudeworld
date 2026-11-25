@@ -11,6 +11,7 @@
 
 mod atmos;
 pub mod config;
+pub mod fire;
 pub mod gas;
 pub mod gpu;
 pub mod heat;
@@ -20,8 +21,8 @@ pub mod scan;
 pub mod units;
 
 pub use atmos::{
-    Atmos, AtmosHandle, AtmosLedger, AtmosStats, Minimap, MinimapSetting, TimingSummary,
-    WindowSnapshot,
+    Atmos, AtmosHandle, AtmosLedger, AtmosStats, FireSummary, Minimap, MinimapSetting,
+    TimingSummary, WindowSnapshot,
 };
 pub use config::{AmbientConfig, AtmosConfig, ConfigError};
 pub use gas::{Ambient, AmbientLevel, CellState, GasTables, SLOTS};

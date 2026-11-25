@@ -1,0 +1,473 @@
+//! Fire (M5 task C): burn rate against the data, element conservation, a fire in a sealed box,
+//! spread along a wooden beam and not across stone, determinism.
+//!
+//! The scenes burn with a faster rate than the bundled data (`FAST_RATE`: the minutes of a real
+//! log would be hours of simulation); the burn-rate test uses the bundled data itself.
+
+#![allow(clippy::expect_used, clippy::needless_range_loop)]
+
+mod common;
+
+use common::headless;
+use cw_core::coords::VoxelPos;
+use cw_data::{GasRegistry, MaterialRegistry, ReactionRegistry};
+use cw_sim::Sim;
+use cw_sim_atmos::config::AmbientConfig;
+use cw_sim_atmos::fire::{BURNING_STATE_BIT, CellView, CellViews, Fire, FireTables, TOTAL_MICRO};
+use cw_sim_atmos::{Atmos, AtmosConfig, AtmosHandle, GasTables, SLOTS};
+use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
+use std::path::Path;
+
+const GROUND: i32 = 160;
+
+fn p(x: i32, y: i32, z: i32) -> VoxelPos {
+    VoxelPos::new(x, y, z)
+}
+
+/// The bundled reaction with its burn rate multiplied (a real log burns for hours).
+fn reaction_text(rate_factor: f64) -> String {
+    let text = std::fs::read_to_string(cw_data::assets_dir().join("data").join("reactions.ron"))
+        .expect("reactions.ron");
+    text.replace(
+        "burn_rate_kg_m2s: 0.015",
+        &format!("burn_rate_kg_m2s: {}", 0.015 * rate_factor),
+    )
+}
+
+struct Scene {
+    reg: MaterialRegistry,
+    gases: GasRegistry,
+    reactions: ReactionRegistry,
+    tables: FireTables,
+    world: VoxelWorld,
+    sim: Sim,
+    handle: AtmosHandle,
+    ticks: u64,
+    _gpu: cw_gpu::HeadlessGpu,
+}
+
+impl Scene {
+    /// A granite ground; `carve` edits the world before the simulation starts.
+    fn new(
+        rate_factor: f64,
+        carve: impl FnOnce(&mut VoxelWorld, &MaterialRegistry),
+    ) -> Option<Self> {
+        Self::custom(rate_factor, 1.0e-6, carve)
+    }
+
+    /// As [`Scene::new`] with smoke particles of the given diameter (larger ones settle fast).
+    fn custom(
+        rate_factor: f64,
+        soot_diameter_m: f64,
+        carve: impl FnOnce(&mut VoxelWorld, &MaterialRegistry),
+    ) -> Option<Self> {
+        let gpu = headless()?;
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        let gas_text =
+            std::fs::read_to_string(cw_data::assets_dir().join("data").join("gases.ron"))
+                .expect("gases.ron")
+                .replace(
+                    "diameter_m: 1.0e-6",
+                    &format!("diameter_m: {soot_diameter_m}"),
+                );
+        let gases = GasRegistry::parse(&gas_text, Path::new("gases-test.ron")).expect("gases");
+        let text = reaction_text(rate_factor);
+        let reactions =
+            ReactionRegistry::parse(&text, Path::new("fire-test.ron"), &reg, &gases).expect("r");
+        let gas_tables = GasTables::new(&gases);
+        let tables = FireTables::new(&reactions, &gases, &reg, &gas_tables).expect("fire tables");
+        let mut world = VoxelWorld::new(VoxelBounds::new(p(0, 0, 0), p(1024, 320, 1024)));
+        let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+        world.fill_box(p(0, 0, 0), p(1024, GROUND, 1024), granite);
+        carve(&mut world, &reg);
+        let cfg = AtmosConfig {
+            window_cells: [32, 24, 32],
+            ambient: AmbientConfig {
+                sea_level_y_m: 0.0,
+                ..AmbientConfig::default()
+            },
+            ..AtmosConfig::default()
+        };
+        let (mut atmos, handle) =
+            Atmos::new(gpu.device.clone(), gpu.queue.clone(), cfg, &gases, &reg).expect("atmos");
+        atmos
+            .set_reactions(&reactions, &gases, &reg)
+            .expect("reactions");
+        let mut sim = Sim::new(3);
+        sim.add_subsystem(Box::new(atmos), 1);
+        // From now on the handle's summary of the fire is kept up to date.
+        let _ = handle.fire_summary();
+        Some(Self {
+            reg,
+            gases,
+            reactions,
+            tables,
+            world,
+            sim,
+            handle,
+            ticks: 0,
+            _gpu: gpu,
+        })
+    }
+
+    fn run(&mut self, focus_m: [f64; 3], n: u64) {
+        self.handle.set_focus(focus_m[0], focus_m[1], focus_m[2]);
+        for _ in 0..n {
+            self.sim.tick(&mut self.world, &self.reg);
+        }
+        self.ticks += n;
+    }
+
+    fn id(&self, name: &str) -> cw_core::ids::MaterialId {
+        self.reg.id_of(name).expect("material")
+    }
+
+    fn slot(&self, name: &str) -> usize {
+        self.gases.id_of(name).expect("species").index()
+    }
+}
+
+/// Carves a sealed box of `cells` (minimum, size) in the ground and puts fuel voxels in it.
+fn box_scene(rate_factor: f64, min: [i32; 3], size: [i32; 3], fuel: &[[i32; 3]]) -> Option<Scene> {
+    Scene::new(rate_factor, |world, reg| {
+        world.fill_box(
+            p(min[0] * 8, min[1] * 8, min[2] * 8),
+            p(
+                (min[0] + size[0]) * 8,
+                (min[1] + size[1]) * 8,
+                (min[2] + size[2]) * 8,
+            ),
+            Voxel::AIR,
+        );
+        let wood = Voxel::from_material(reg.id_of("oak_wood").expect("oak"));
+        for f in fuel {
+            world.set(p(f[0], f[1], f[2]), wood);
+        }
+    })
+}
+
+/// Atoms of each element (micromoles of atoms) in the gas of the whole window, from a snapshot.
+fn window_atoms(scene: &Scene) -> Vec<u128> {
+    let snap = scene.handle.snapshot().expect("snapshot").expect("window");
+    let mut moles = [0u64; SLOTS];
+    for c in 0..snap.grid.moles.len() / SLOTS {
+        for s in 0..SLOTS {
+            moles[s] += u64::from(snap.grid.moles[c * SLOTS + s]);
+        }
+    }
+    scene.tables.element_umol(&moles)
+}
+
+#[test]
+fn the_burn_rate_matches_the_data_at_fixed_conditions() {
+    // No GPU: a voxel of oak on the floor of a cell of hot air, with the state of the cell held
+    // fixed, burns at the rate of the data per exposed face.
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let gases = GasRegistry::load_bundled().expect("gases");
+    let reactions = ReactionRegistry::load_bundled(&reg, &gases).expect("reactions");
+    let gas_tables = GasTables::new(&gases);
+    let tables = FireTables::new(&reactions, &gases, &reg, &gas_tables).expect("tables");
+    let rate = f64::from(tables.reactions[0].reaction.burn_rate_at(0.2095, 1200.0));
+    let mut world = VoxelWorld::new(VoxelBounds::new(p(0, 0, 0), p(64, 64, 64)));
+    let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+    world.fill_box(p(0, 0, 0), p(64, 8, 64), granite);
+    let wood = Voxel::from_material(reg.id_of("oak_wood").expect("oak"));
+    // Inside cell (1, 1, 1): five faces see air, the one below sees granite.
+    world.set(p(12, 8, 12), wood);
+    let mut fire = Fire::new(tables.clone());
+    let cell = [1, 1, 1];
+    let n_o2 = 4_500_000u32;
+    let mut moles = [0u32; SLOTS];
+    moles[gases.id_of("O2").expect("O2").index()] = n_o2;
+    moles[gases.id_of("N2").expect("N2").index()] = 17_000_000;
+    let cv: f64 = (0..SLOTS)
+        .map(|s| f64::from(moles[s]) * 1.0e-6 * gas_tables.cv_j_molk[s])
+        .sum();
+    let energy_mj = (1200.0 * cv * 1.0e3) as u32;
+    let mut views = CellViews::new(vec![CellView::new(&tables, cell, 0, 500, moles, energy_mj)]);
+    views.mark_usable(|_| true);
+    fire.request_ignition([12, 8, 12], 0);
+    assert_eq!(fire.ignite_scan(&mut world, &views), 1);
+    let ticks = 2000;
+    for _ in 0..ticks {
+        fire.burn(&mut world, &views);
+    }
+    let burnt_kg = fire.books().fuel_kg;
+    let seconds = f64::from(ticks) * 0.05;
+    let expected = 5.0 * 0.01 * rate;
+    let measured = burnt_kg / seconds;
+    assert!(
+        (measured / expected - 1.0).abs() < 0.01,
+        "measured {measured:.3e} kg/s, data says {expected:.3e}"
+    );
+    // The heat is the heat of reaction per kg, the oxygen the stoichiometry of the data.
+    let r = &tables.reactions[0];
+    let heat = fire.books().heat_j / burnt_kg;
+    assert!((heat / f64::from(r.reaction.heat_of_reaction_j_kg) - 1.0).abs() < 1.0e-3);
+    let o2 = fire.books().consumed_umol[gases.id_of("O2").expect("O2").index()] as f64 * 1.0e-6;
+    assert!((o2 / burnt_kg / 41.18 - 1.0).abs() < 0.01);
+    assert!(fire.books().fuel_kg < 0.75);
+    assert_eq!(TOTAL_MICRO, 255 * 4096);
+}
+
+#[test]
+fn a_fire_in_a_sealed_box_goes_out_below_the_oxygen_limit_and_leaves_the_predicted_co2() {
+    // A box of 2 x 2 x 2 cells (1.6 m, 4.1 m3: 35.8 mol of oxygen) with one voxel of oak.
+    let Some(mut s) = box_scene(3.0, [4, 8, 4], [2, 2, 2], &[[36, 64, 36]]) else {
+        return;
+    };
+    let focus = [3.6, 7.0, 3.6];
+    s.run(focus, 100);
+    let before = window_atoms(&s);
+    let co2 = s.slot("CO2");
+    let o2 = s.slot("O2");
+    let box_cells = [
+        [4, 8, 4],
+        [5, 8, 4],
+        [4, 9, 4],
+        [5, 9, 4],
+        [4, 8, 5],
+        [5, 8, 5],
+        [4, 9, 5],
+        [5, 9, 5],
+    ];
+    let box_moles = |s: &Scene, slot: usize| -> f64 {
+        let snap = s.handle.snapshot().expect("snapshot").expect("window");
+        box_cells
+            .iter()
+            .map(|c| f64::from(snap.cell(*c).expect("cell").0.moles[slot]))
+            .sum::<f64>()
+            * 1.0e-6
+    };
+    let gas_slots: Vec<usize> = (0..SLOTS)
+        .filter(|&i| i != s.slot("soot") && i < s.gases.len())
+        .collect();
+    let box_gas = |s: &Scene| -> f64 { gas_slots.iter().map(|&i| box_moles(s, i)).sum() };
+    let (o2_0, co2_0, gas_0) = (box_moles(&s, o2), box_moles(&s, co2), box_gas(&s));
+    s.handle.ignite_at([36, 64, 36], 0);
+    let mut out_at = None;
+    for k in 0..600 {
+        s.run(focus, 100);
+        let st = s.handle.stats();
+        if st.ignitions > 0 && st.burning_voxels == 0 {
+            out_at = Some(k);
+            break;
+        }
+    }
+    s.run(focus, 100);
+    let out_at = out_at.expect("the fire went out");
+    let books = s.handle.fire_summary().books;
+    let burnt_kg = books.fuel_kg;
+    // The fuel did not run out: the voxel is still wood, no longer burning.
+    let v = s.world.get(p(36, 64, 36));
+    assert_eq!(v.material(), s.id("oak_wood"), "the voxel is used up");
+    assert_eq!(v.state() & BURNING_STATE_BIT, 0);
+    assert!(burnt_kg < 0.6, "burnt {burnt_kg} kg");
+    // Oxygen fraction at the end: just under the limit of the data.
+    let limit = f64::from(s.reactions.iter().next().expect("r").min_oxidiser_fraction);
+    let x_o2 = box_moles(&s, o2) / box_gas(&s);
+    assert!(
+        x_o2 < limit + 0.002 && x_o2 > limit - 0.02,
+        "O2 fraction {x_o2:.4}, limit {limit} (out after {out_at} x 100 ticks)"
+    );
+    // Predicted amount of fuel from the limit: o2_0 - a m = limit (gas_0 + b m).
+    let table = &s.tables.reactions[0];
+    let per_kg = 1.0 / table.voxel_mass_kg;
+    let umol = |list: &[(usize, u64)], slot: usize| -> f64 {
+        list.iter()
+            .find(|(i, _)| *i == slot)
+            .map_or(0.0, |(_, n)| *n as f64 * 1.0e-6 * per_kg)
+    };
+    let a = umol(&table.reactants, o2);
+    let gas_made: f64 = table
+        .products
+        .iter()
+        .filter(|(i, _)| *i != s.slot("soot"))
+        .map(|(i, _)| umol(&table.products, *i))
+        .sum();
+    let b = gas_made - a;
+    let predicted_kg = (o2_0 - limit * gas_0) / (a + limit * b);
+    assert!(
+        (burnt_kg / predicted_kg - 1.0).abs() < 0.1,
+        "burnt {burnt_kg:.4} kg, the oxygen limit predicts {predicted_kg:.4} kg"
+    );
+    // The carbon dioxide is what the fuel makes. Not to the micromole: the water that condenses
+    // on the cold walls fills gas voxels with liquid, and the cell keeps its density when its gas
+    // volume changes (task A: the displaced gas goes to the surroundings, counted as exported),
+    // which took 0.13 % of the CO2 out of this sealed box. The element ledger is exact where
+    // nothing condenses (next test).
+    let co2_made = box_moles(&s, co2) - co2_0;
+    let co2_books = books.released_umol[co2] as f64 * 1.0e-6;
+    assert!(
+        (co2_made / co2_books - 1.0).abs() < 0.005,
+        "box gained {co2_made} mol of CO2, the books say {co2_books}"
+    );
+    assert!((co2_books / burnt_kg - umol(&table.products, co2)).abs() < 0.05);
+    assert!(s.handle.ledger().is_exact());
+    let _ = before;
+}
+
+#[test]
+fn burning_a_pile_conserves_every_element_exactly() {
+    // A box of 4 x 4 x 4 cells (33 m3) holds enough oxygen for three voxels of oak to burn
+    // away; they become ash and every atom they held is in the gas.
+    let fuel = [[44, 64, 44], [45, 64, 44], [44, 65, 44]];
+    let Some(mut s) = box_scene(4.0, [4, 8, 4], [6, 4, 6], &fuel) else {
+        return;
+    };
+    let focus = [6.0, 7.0, 6.0];
+    s.run(focus, 100);
+    let before = window_atoms(&s);
+    s.handle.ignite_at([44, 64, 44], 2);
+    let mut done = false;
+    for _ in 0..600 {
+        s.run(focus, 100);
+        let st = s.handle.stats();
+        if st.ignitions >= 3 && st.burning_voxels == 0 {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "the pile did not burn away: {:?}", s.handle.stats());
+    s.run(focus, 60);
+    let books = s.handle.fire_summary().books;
+    assert_eq!(books.burnt_voxels, 3);
+    let ash = s.id("ash");
+    for f in fuel {
+        assert_eq!(s.world.get(p(f[0], f[1], f[2])).material(), ash);
+    }
+    let table = &s.tables.reactions[0];
+    let after = window_atoms(&s);
+    assert!(s.handle.ledger().is_exact());
+    for (k, e) in s.tables.elements.iter().enumerate() {
+        let delta = after[k] as i128 - before[k] as i128;
+        let inventory = 3 * i128::from(table.fuel_atoms_umol[k]);
+        assert_eq!(delta, inventory, "element {e}");
+        assert_eq!(books.fuel_atoms_umol[k] as i128, inventory, "books of {e}");
+    }
+    // The inventory is the analysis of the wood within 2 % (checked when the tables are built):
+    // 3 voxels of 0.75 kg hold 1.1138 kg of carbon.
+    let carbon = s.tables.elements.iter().position(|e| e == "C").expect("C");
+    let grams = 3.0 * table.fuel_atoms_umol[carbon] as f64 * 1.0e-6 * 12.011;
+    assert!((grams / 1113.75 - 1.0).abs() < 0.02, "{grams} g of carbon");
+}
+
+/// Voxel coordinates of the cells that held burning voxels so far, from the books.
+fn burning_x_cells(s: &Scene, seen: &mut std::collections::BTreeSet<i32>) {
+    for (v, _, _) in s.handle.fire_summary().burning {
+        seen.insert(v[0].div_euclid(8));
+    }
+}
+
+fn beam_scene() -> Option<Scene> {
+    // (Burns ten times faster than the data: the beam is lit end to end in minutes.)
+    // A beam of 2 x 2 voxels on the ground (cell row y = 20, z = 20): oak from x = 80 to 128
+    // (cells 10-15), granite from 128 to 176 (cells 16-21), oak again from 176 to 200 (22-24).
+    Scene::new(10.0, |world, reg| {
+        let wood = Voxel::from_material(reg.id_of("oak_wood").expect("oak"));
+        let stone = Voxel::from_material(reg.id_of("granite").expect("granite"));
+        world.fill_box(p(80, GROUND, 160), p(128, GROUND + 2, 162), wood);
+        world.fill_box(p(128, GROUND, 160), p(176, GROUND + 2, 162), stone);
+        world.fill_box(p(176, GROUND, 160), p(200, GROUND + 2, 162), wood);
+    })
+}
+
+#[test]
+fn fire_spreads_along_a_wooden_beam_and_not_across_stone() {
+    let Some(mut s) = beam_scene() else { return };
+    let focus = [14.0, 13.5, 13.2];
+    s.run(focus, 100);
+    s.handle.ignite_at([81, GROUND, 160], 1);
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..120 {
+        s.run(focus, 50);
+        burning_x_cells(&s, &mut seen);
+    }
+    let st = s.handle.stats();
+    assert!(st.ledger_ok);
+    // The fire went on from the first cell into the next ones.
+    let furthest = *seen.iter().max().expect("burned somewhere");
+    assert!(
+        furthest >= 15,
+        "fire reached cell {furthest} only; cells that burned: {seen:?}"
+    );
+    // The far oak beyond three cells of stone never caught.
+    assert!(
+        seen.iter().all(|&c| c < 16),
+        "fire crossed the stone: {seen:?}"
+    );
+    let far = s.world.get(p(180, GROUND, 160));
+    assert_eq!(far.material(), s.id("oak_wood"));
+    assert_eq!(far.state() & BURNING_STATE_BIT, 0);
+    // Stone is never touched.
+    assert_eq!(s.world.get(p(140, GROUND, 160)).material(), s.id("granite"));
+}
+
+#[test]
+fn identical_fires_are_identical() {
+    let run = || -> Option<(u64, cw_sim_atmos::FireSummary)> {
+        let mut s = beam_scene()?;
+        let focus = [14.0, 13.5, 13.2];
+        s.run(focus, 100);
+        s.handle.ignite_at([81, GROUND, 160], 1);
+        s.run(focus, 1500);
+        let snap = s.handle.snapshot().expect("snapshot").expect("window");
+        Some((snap.grid.hash(), s.handle.fire_summary()))
+    };
+    let (Some(a), Some(b)) = (run(), run()) else {
+        return;
+    };
+    assert!(!a.1.burning.is_empty(), "nothing burned");
+    assert_eq!(a.0, b.0);
+    assert_eq!(a.1.burning, b.1.burning);
+    assert_eq!(a.1.books, b.1.books);
+}
+
+#[test]
+fn smoke_settles_onto_the_floor_and_is_booked_as_deposited() {
+    // Particles of 50 um settle at 7.6 cm/s (Stokes): smoke released at the top of a sealed box
+    // of 2 x 2 x 2 cells reaches its floor within minutes. Everything that left the gas is in
+    // the deposited account, and what is in the air plus what was deposited is what was released.
+    let Some(mut s) = Scene::custom(1.0, 5.0e-5, |world, _| {
+        world.fill_box(p(32, 64, 32), p(48, 80, 48), Voxel::AIR);
+    }) else {
+        return;
+    };
+    let focus = [3.6, 7.0, 3.6];
+    s.run(focus, 100);
+    let soot = s.slot("soot");
+    let released = 4_000_000i32;
+    for x in 4..6 {
+        for z in 4..6 {
+            let mut d = [0; SLOTS];
+            d[soot] = released / 4;
+            s.handle.add_source([x, 9, z], d, 0);
+        }
+    }
+    s.run(focus, 60);
+    let at = |s: &Scene, y: i32| -> u64 {
+        let snap = s.handle.snapshot().expect("snapshot").expect("window");
+        let mut n = 0u64;
+        for x in 4..6 {
+            for z in 4..6 {
+                n += u64::from(snap.cell([x, y, z]).expect("cell").0.moles[soot]);
+            }
+        }
+        n
+    };
+    assert!(at(&s, 9) + at(&s, 8) > 2_000_000, "released into the box");
+    s.run(focus, 400);
+    assert!(at(&s, 8) > 0, "no smoke came down");
+    s.run(focus, 4000);
+    s.run(focus, 20);
+    let ledger = s.handle.ledger();
+    assert!(ledger.is_exact(), "{:?}", ledger.violations);
+    let deposited = ledger.deposited[soot];
+    assert!(deposited > 3_600_000, "deposited {deposited}");
+    let air = at(&s, 8) + at(&s, 9);
+    assert_eq!(
+        air + deposited,
+        u64::try_from(released).expect("positive"),
+        "air {air} + deposited {deposited}"
+    );
+}

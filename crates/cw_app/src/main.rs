@@ -61,6 +61,9 @@ claudeworld [options]
   --hydro-png PATH           with --screenshot: also save the hydro minimap (x3) as PNG; use with
                              --set hydro_map=0|1|2|3 (depth | speed | moisture | ground)
   --atmos-png PATH           with --screenshot: also save the atmosphere slice (x3) as PNG; use with
+                             --set ignite_at=x,y,z lights the fuel within 0.4 m of that world position (metres)
+                             about 15 s after the start (fire needs a combustible material such as oak_wood);
+                             in the app, F lights the fuel at the crosshair
                              --set atmos_map=1|2|3|4 (O2 | gas temperature | pressure | matter temperature)
   --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
@@ -132,8 +135,18 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                 let (key, num) = text
                     .split_once('=')
                     .ok_or_else(|| anyhow!("--set: expected key=value, got `{text}`"))?;
-                let [num] = parse_floats::<1>("--set", num)?;
-                opts.overrides.push((key.to_owned(), num as f32));
+                if key == crate::sim_atmos::IGNITE_KEY {
+                    // `ignite_at=x,y,z`: three values (world metres) in three keys.
+                    let [x, y, z] = parse_floats::<3>("--set ignite_at", num)?;
+                    opts.overrides.push((key.to_owned(), x as f32));
+                    opts.overrides
+                        .push((crate::sim_atmos::IGNITE_Y_KEY.to_owned(), y as f32));
+                    opts.overrides
+                        .push((crate::sim_atmos::IGNITE_Z_KEY.to_owned(), z as f32));
+                } else {
+                    let [num] = parse_floats::<1>("--set", num)?;
+                    opts.overrides.push((key.to_owned(), num as f32));
+                }
             }
             "--stream" => {
                 let text = value("--stream")?;

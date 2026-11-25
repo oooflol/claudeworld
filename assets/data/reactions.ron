@@ -27,9 +27,13 @@
         // makes: Wood Handbook FPL-GTR-190 and Tillman 1978), times a combustion
         // efficiency of 0.95 (the CO and soot above carry the rest) = 17.5 MJ/kg.
         heat_of_reaction_j_kg: 17.5e6,
-        // Piloted ignition of wood by radiant heating: 623 K (350 C) (Babrauskas, Ignition
-        // Handbook 2003, ch. 10: 250-400 C depending on the exposure; the gas is the pilot).
-        ignition_temperature_k: 623.0,
+        // Ignition of wood in hot gas that is long in contact with it: the lowest piloted ignition
+        // temperatures of wood in prolonged exposure are 250-300 C (Babrauskas, Ignition Handbook
+        // 2003, ch. 10). The gas of a 0.8 m cell is an average of the hot flame zone and the cold
+        // gas around it, and the flames themselves (radiation onto the next surface) are not
+        // modelled, so the value is taken at the bottom of the range, 500 K, below the
+        // temperature of the gas next to a fire that is lit (700-1100 K).
+        ignition_temperature_k: 500.0,
         oxidiser: "O2",
         // Flaming wood goes out below about 14 % oxygen in a hot enclosure (limiting oxygen
         // index of wood 0.22-0.25 at room temperature, falling with the temperature of the
