@@ -21,6 +21,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 cw_gpu.workspace = true
+cw_sim_fluid3d.workspace = true
 
 [lints]
 workspace = true

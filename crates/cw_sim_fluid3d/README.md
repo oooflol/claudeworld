@@ -19,6 +19,6 @@ Voxel water (PLAN section 5, subsystem 4; ADR 0003): a cellular automaton on liq
 - Water is counted in W = 1/255 HU. Every cell has an account (a pool): outflow moves fill into the pool at once and the pool is given to the grid as whole HU (a positive `Exchange`); inflow takes HU from the grid with a negative `Exchange` (the hydro takes what the cell holds and answers), the pool becomes fill steps. Latency is one tick in each direction, accounting is exact (voxels + pools + requests in flight + grid = constant).
 - Caves from an earlier session are found when one of their chunks is edited or woken (the faces are not saved).
 
-**Depends on:** `cw_core`, `cw_data`, `cw_sim`, `cw_sim_hydro` (the `CouplingPort` types and units), `cw_voxel`, `rayon`, `rustc-hash`, `thiserror`, `tracing` (dev: `cw_gpu`, `cw_sim_granular`, `cw_sim_structural`, `cw_worldgen`).
+**Depends on:** `cw_core`, `cw_data`, `cw_sim` (the `CouplingPort` types and units), `cw_voxel`, `rayon`, `rustc-hash`, `thiserror`, `tracing` (dev: `cw_gpu`, `cw_sim_hydro`, `cw_sim_granular`, `cw_sim_structural`, `cw_worldgen`).
 
 **Tests**: `tests/ca.rs` (basin levels out with exact fill, settled pond sleeps, drop falls, chunk borders, identical hashes for 1, 3, 8 threads), unit test of the density layering, `tests/coupling.rs` (needs a GPU: cave fills when a pond floods and drains when it is let out, exact accounting every few ticks, roof dug away promotes the cave water), `tests/debris.rs` (sand poured into a pond: water and sand conserved).

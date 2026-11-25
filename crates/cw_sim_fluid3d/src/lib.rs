@@ -34,8 +34,8 @@ use crate::props::LIQUID;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::IVec3;
 use cw_core::time::TICK_DT_S;
+use cw_sim::{CouplingPort, WindowInfo};
 use cw_sim::{InvariantReport, SimContext, Subsystem, WakePolicy, checkerboard_phases};
-use cw_sim_hydro::{CouplingPort, WindowInfo};
 use cw_voxel::{Brick, ChunkSlot, Voxel, VoxelWorld};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -187,7 +187,7 @@ pub struct Fluid3d {
 /// hydro, and the effect of results the hydro has produced but this subsystem has not read yet
 /// (taken water, refused adds).
 fn transit_w(pool_w: u64, port: Option<&CouplingPort>) -> u64 {
-    use cw_sim_hydro::units::W_PER_HU;
+    use cw_sim::units::W_PER_HU;
     let mut w = pool_w;
     if let Some(port) = port {
         let (requests, results) = port.pending();

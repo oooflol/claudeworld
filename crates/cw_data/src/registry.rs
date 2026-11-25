@@ -90,7 +90,52 @@ impl MaterialRegistry {
             .collect();
 
         tracing::info!(count = materials.len(), dir = %dir.display(), "loaded materials");
-        Ok(Self { materials, by_name })
+        let registry = Self { materials, by_name };
+        registry.validate_melting_products()?;
+        Ok(registry)
+    }
+
+    /// Checks that every `melts_to` names a material of the registry and that following the
+    /// products never returns to a material already seen.
+    fn validate_melting_products(&self) -> Result<(), DataError> {
+        for (_, m) in self.iter() {
+            let bad = |message: String| DataError::BadPhaseProduct {
+                material: m.name.clone(),
+                message,
+            };
+            let mut at = m;
+            let mut steps = 0usize;
+            while let Some(next) = &at.thermal.melts_to {
+                let id = self
+                    .id_of(next)
+                    .ok_or_else(|| bad(format!("melts_to names unknown material `{next}`")))?;
+                if self.get(id).is_none() {
+                    return Err(bad(format!("melts_to names unknown material `{next}`")));
+                }
+                steps += 1;
+                if steps > self.len() {
+                    return Err(bad("melts_to leads in a circle".into()));
+                }
+                at = &self.materials[id.index()];
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that every `boils_to` names a species of `gases` (the two registries are loaded
+    /// separately, so this is checked by whoever uses both).
+    pub fn validate_boiling_products(&self, gases: &crate::GasRegistry) -> Result<(), DataError> {
+        for (_, m) in self.iter() {
+            if let Some(species) = &m.thermal.boils_to
+                && gases.id_of(species).is_none()
+            {
+                return Err(DataError::BadPhaseProduct {
+                    material: m.name.clone(),
+                    message: format!("boils_to names unknown gas species `{species}`"),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Loads the bundled materials from the workspace `assets/` directory.

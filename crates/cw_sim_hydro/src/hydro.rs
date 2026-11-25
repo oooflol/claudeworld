@@ -6,7 +6,6 @@ use crate::columns::{
     scan_column,
 };
 use crate::config::HydroConfig;
-use crate::coupling::{CellState, CouplingPort, ExchangeResult, WindowInfo};
 use crate::gpu::{
     CellUpdate, GridBuffers, GridSnapshot, HydroError, HydroGpu, PendingTick, SedimentExit,
     TickInput, TickOutput, snapshot_grid,
@@ -17,10 +16,11 @@ use crate::inflow::{
 use crate::moisture::{MoistureField, MoistureGrid, NO_SURFACE_WATER};
 use crate::persist::{HydroState, SOIL_UNKNOWN, SoilColumn};
 use crate::sediment::{MAX_CHANNELS, SOIL_DEPTH_SHIFT, SURFACE_CHANNEL_SHIFT, SedimentParams};
-use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, cell_of_m};
 use crate::weather::Weather;
 use cw_core::coords::ChunkPos;
 use cw_core::time::TICK_DT_S;
+use cw_sim::coupling::{CellState, CouplingPort, ExchangeResult, WindowInfo};
+use cw_sim::units::{CELL_SIZE_M, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, cell_of_m};
 use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy};
 use cw_voxel::VoxelWorld;
 use rayon::prelude::*;
@@ -1115,7 +1115,7 @@ impl Hydro {
                         let lx = (sx + n - slot.0) % n;
                         let lz = (sz + n - slot.1) % n;
                         let (cx, cz) = (ox + lx as i32, oz + lz as i32);
-                        let y_vox = self.ground_um[i].div_euclid(crate::units::VOXEL_UM);
+                        let y_vox = self.ground_um[i].div_euclid(cw_sim::units::VOXEL_UM);
                         bed.wake.insert(ChunkPos::new(
                             cx.div_euclid(CELLS_PER_CHUNK),
                             y_vox.div_euclid(cw_core::consts::CHUNK_SIZE),
@@ -1142,7 +1142,7 @@ impl Hydro {
                         let lx = (sx + n - slot.0) % n;
                         let lz = (sz + n - slot.1) % n;
                         let (cx, cz) = (ox + lx as i32, oz + lz as i32);
-                        let y_vox = self.ground_um[i].div_euclid(crate::units::VOXEL_UM);
+                        let y_vox = self.ground_um[i].div_euclid(cw_sim::units::VOXEL_UM);
                         for dy in [0, DRAWDOWN_WAKE_RISE_VOXELS] {
                             bed.wake.insert(ChunkPos::new(
                                 cx.div_euclid(CELLS_PER_CHUNK),

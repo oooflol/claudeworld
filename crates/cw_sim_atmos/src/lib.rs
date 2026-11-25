@@ -13,7 +13,9 @@ mod atmos;
 pub mod config;
 pub mod gas;
 pub mod gpu;
+pub mod heat;
 pub mod persist;
+pub mod phase;
 pub mod scan;
 pub mod units;
 
@@ -24,7 +26,9 @@ pub use atmos::{
 pub use config::{AmbientConfig, AtmosConfig, ConfigError};
 pub use gas::{Ambient, AmbientLevel, CellState, GasTables, SLOTS};
 pub use gpu::{
-    AtmosError, AtmosGpu, CellRecord, GatheredCell, GridSnapshot, LedgerSample, MinimapRequest,
-    NonAmbientCell, PendingTick, QUANTITIES, SnapshotParts, StepInput, TickOutput,
+    AtmosError, AtmosGpu, CellRecord, Condensed, GAS_ENERGY, GatheredCell, GridSnapshot,
+    HeatEvents, LedgerSample, MATTER_ENERGY, MinimapRequest, NonAmbientCell, PendingTick, PhaseDue,
+    QUANTITIES, SnapshotParts, StepInput, TickOutput,
 };
+pub use heat::{HeatError, HeatTables, MatterStatics};
 pub use persist::{AtmosState, CellKey, StateError};

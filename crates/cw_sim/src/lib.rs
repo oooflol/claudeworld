@@ -23,13 +23,16 @@
 
 mod active;
 mod context;
+pub mod coupling;
 mod events;
 mod moisture;
 mod partition;
 mod sim;
+pub mod units;
 
 pub use active::ActiveSet;
 pub use context::{InvariantReport, SimContext, Subsystem, SubsystemId, WakePolicy};
+pub use coupling::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 pub use events::{SimEvent, VoxelBox};
 pub use moisture::{ConstantMoisture, SoilMoisture};
 pub use partition::{CHECKERBOARD_MAX_REACH_VOXELS, checkerboard_phases};

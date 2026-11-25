@@ -27,3 +27,5 @@ Simulation framework (PLAN section 5, ADR 0002). Subsystem crates implement `Sub
 **M4 task C addition:** `SoilMoisture` (saturation 0..1 per voxel column, `None` where unknown) and `ConstantMoisture`: the hydro window publishes its soil moisture, granular matter reads it (`GranularHandle::set_soil_moisture`).
 
 **M4 task F addition:** `SoilMoisture::water_surface_at_voxel` (elevation of the standing water over a column in voxel heights, `None` where the column is not submerged: more than 1 cm of water over its ground). Granular matter uses it for the buoyancy and thrust of the water on a bank face.
+
+**Coupling types and units** (moved from `cw_sim_hydro`): `coupling` (`CouplingPort`, `Exchange`, `ExchangeResult`, `CellState`, `WindowInfo`: the mailbox between the hydro grid and the voxel water) and `units` (hydro units, voxel and cell sizes, `W` accounting), so `cw_sim_fluid3d` depends on `cw_sim` only and not on `cw_sim_hydro` (which is a dev-dependency for its tests).

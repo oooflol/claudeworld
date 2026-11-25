@@ -153,7 +153,7 @@ pub fn ui(handle: &HydroHandle, ui: &mut egui::Ui) {
         sum(&l.added_voxels),
         debt,
         l.debt_cells,
-        sum(&l.border_out_bu) as f64 * cw_sim_hydro::units::HU_M3,
+        sum(&l.border_out_bu) as f64 * cw_sim::units::HU_M3,
         t.mean,
         t.p95
     ));

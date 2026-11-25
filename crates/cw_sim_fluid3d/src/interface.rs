@@ -22,10 +22,10 @@ use crate::props::{FULL, LIQUID, Props, WALL, fill_of, liquid};
 use cw_core::consts::CHUNK_SIZE;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, UVec3};
-use cw_sim_hydro::units::{
+use cw_sim::units::{
     CELL_VOXELS, CELLS_PER_CHUNK, GRAVITY_M_S2, VOXEL_SIZE_M64, VOXEL_UM, W_PER_FILL, W_PER_HU,
 };
-use cw_sim_hydro::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
+use cw_sim::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 use cw_voxel::{ChunkSlot, VoxelWorld};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};

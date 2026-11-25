@@ -753,6 +753,7 @@ dependencies = [
  "cw_data",
  "cw_gpu",
  "cw_sim",
+ "cw_sim_fluid3d",
  "cw_voxel",
  "rayon",
  "rustc-hash 2.1.3",

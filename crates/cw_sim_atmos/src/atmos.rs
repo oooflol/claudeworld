@@ -4,12 +4,16 @@
 use crate::config::{AtmosConfig, SCROLL_HYSTERESIS_CELLS};
 use crate::gas::{Ambient, CellState, GasTables, SLOTS};
 use crate::gpu::{
-    AtmosError, AtmosGpu, CellRecord, GatheredCell, GridSnapshot, MinimapRequest, PendingTick,
-    QUANTITIES, SnapshotParts, StepInput, TickOutput,
+    AtmosError, AtmosGpu, CellRecord, Condensed, GatheredCell, GridSnapshot, MATTER_ENERGY,
+    MinimapRequest, PendingTick, QUANTITIES, SnapshotParts, StepInput, TickOutput,
 };
+use crate::heat::{HeatTables, MatterStatics, TransitionKind};
 use crate::persist::{AtmosState, CellKey, StateError};
-use crate::scan::{CELLS_PER_CHUNK_VOLUME, CellScan, GasMaterials, chunk_loaded, scan_chunk};
-use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, cell_of_m};
+use crate::phase;
+use crate::scan::{
+    CELLS_PER_CHUNK_VOLUME, CellScan, GasMaterials, ScanTables, chunk_loaded, scan_chunk,
+};
+use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, TICK_DT_S, cell_of_m};
 use cw_core::coords::ChunkPos;
 use cw_core::ids::MaterialId;
 use cw_data::{GasRegistry, MaterialRegistry};
@@ -27,16 +31,26 @@ const READINESS_INTERVAL_TICKS: u64 = 5;
 const WATCH_PER_CHECK: usize = 2048;
 /// Chunks rescanned per tick at least once the window exists (the rest waits in the backlog, in
 /// round-robin order: a lag of a second in the statics of a busy chunk costs nothing, a scan
-/// costs 10 us).
-const MIN_SCANS_PER_TICK: usize = 3;
-/// A backlog drains faster: this many more chunks per tick for every this many waiting.
-const BACKLOG_DRAIN_DIVISOR: usize = 8;
+/// costs 20 to 60 us now that it also sums the matter). A chunk that is edited again while it
+/// waits is scanned once: a longer backlog is cheaper.
+const MIN_SCANS_PER_TICK: usize = 2;
+/// A backlog drains faster: this many more chunks per tick for every this many waiting. With the
+/// 15 or so chunks that other subsystems edit per tick in a storm the backlog settles near 200
+/// chunks, a lag of about a second.
+const BACKLOG_DRAIN_DIVISOR: usize = 32;
 /// Ticks between debug slices.
 const MINIMAP_INTERVAL_TICKS: u64 = 4;
 /// Largest violation list kept.
 const MAX_VIOLATIONS: usize = 16;
 /// Records per batch when the first window is built.
 const INIT_BATCH: usize = 32_768;
+/// Cells per tick of which the voxel world owes condensed liquid that are settled at most.
+const DEBTS_PER_TICK: usize = 64;
+/// Ticks between looks at the chunks that hold liquid (the voxel water changes fill levels
+/// without waking anything for the atmosphere).
+const WET_INTERVAL_TICKS: u64 = 20;
+/// Chunks with liquid looked at per check.
+const WET_PER_CHECK: usize = 64;
 
 /// Statistics for the debug UI.
 #[derive(Clone, Debug, Default)]
@@ -73,6 +87,21 @@ pub struct AtmosStats {
     pub backlog_chunks: usize,
     /// Chunks of the window that are not loaded.
     pub unloaded_chunks: usize,
+    /// Tiles that ran the heat pass in the last run.
+    pub heat_tiles: u32,
+    /// GPU time of the last heat pass in ms (timestamp queries).
+    pub heat_gpu_ms: Option<f32>,
+    /// Fill steps of condensed liquid that the voxel world still owes.
+    pub water_debt_steps: u64,
+    /// Voxels melted, fill steps boiled and fill steps condensed since the start.
+    pub melted_voxels: u64,
+    /// See above.
+    pub boiled_steps: u64,
+    /// See above.
+    pub condensed_steps: u64,
+    /// Energy held by vapour as latent heat, in mJ (the bound account: boiling adds, condensing
+    /// returns; gas + matter + bound is conserved).
+    pub latent_bound_mj: i128,
 }
 
 /// Exact accounting of everything that crosses the window: per species slot and for the energy
@@ -89,6 +118,11 @@ pub struct AtmosLedger {
     /// Cumulative: from the window to the reservoir (border faces, cells filled with solid, cells
     /// that left the window at ambient, source term removals).
     pub exported: [u64; QUANTITIES],
+    /// Energy bound in vapour as latent heat, in mJ: what boiling took from the matter and did
+    /// not give to the gas as sensible energy, less what condensing gave back. Gas energy plus
+    /// 1000 times the matter enthalpy plus this is conserved (apart from the exports and
+    /// imports).
+    pub latent_bound_mj: i128,
     /// Tick of the last check.
     pub checked_tick: u64,
     /// Checks made.
@@ -123,7 +157,7 @@ pub struct Minimap {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MinimapSetting {
     /// 0 = mole fraction of the species `species`, 1 = temperature in K, 2 = pressure minus the
-    /// ambient pressure in Pa.
+    /// ambient pressure in Pa, 3 = temperature of the matter in K.
     pub mode: u32,
     /// Species slot for mode 0.
     pub species: u32,
@@ -207,6 +241,7 @@ struct SourceTerm {
     cell: [i32; 3],
     delta: [i32; SLOTS],
     energy_mj: i32,
+    matter_j: i32,
 }
 
 /// Origin cell and size of the window.
@@ -283,6 +318,20 @@ impl AtmosHandle {
             cell,
             delta: delta_umol,
             energy_mj,
+            matter_j: 0,
+        });
+    }
+
+    /// Queues heat for the matter of the cell at the absolute cell coordinates `cell`: a signed
+    /// change of its enthalpy in joules, applied once (a removal takes at most what the matter
+    /// holds). It counts in the ledger as import / export. The interface of hot sources (a
+    /// furnace, lava) and of tests.
+    pub fn add_heat(&self, cell: [i32; 3], joules: i32) {
+        lock(&self.shared).sources.push(SourceTerm {
+            cell,
+            delta: [0; SLOTS],
+            energy_mj: 0,
+            matter_j: joules,
         });
     }
 
@@ -396,6 +445,8 @@ impl Updates {
 struct InFlight {
     pending: PendingTick,
     substeps: u32,
+    /// Origin of the window when the tick was submitted (to name the cells of its events).
+    origin: [i32; 3],
 }
 
 /// Adds a state to a per-quantity total.
@@ -427,12 +478,30 @@ pub struct Atmos {
     gpu: AtmosGpu,
     tables: GasTables,
     ambient: Ambient,
-    gas_materials: GasMaterials,
+    scan_tables: ScanTables,
     shared: Arc<Mutex<Shared>>,
     /// Absolute cell coordinates of local cell (0, 0, 0), multiples of 8.
     origin: Option<[i32; 3]>,
     /// Static words per slot as the GPU holds them.
     statics: Vec<[u32; 2]>,
+    /// Hash of the eight static words of the matter per slot, and its heat capacity.
+    matter_hash: Vec<u32>,
+    matter_capacity: Vec<u32>,
+    /// Cells whose next upload keeps the enthalpy of the matter (a phase change moved no energy).
+    keep_energy: BTreeSet<u32>,
+    /// Events of the heat pass waiting for the next tick, with the origin of the window then.
+    heat_due: Vec<(u32, [i32; 3], u32)>,
+    /// Liquid that condensed in the gas and that the voxel world still owes: fill steps per
+    /// absolute cell.
+    water_debt: BTreeMap<[i32; 3], u32>,
+    /// Chunks that hold liquid (their fill levels change without waking anything).
+    wet: BTreeSet<ChunkPos>,
+    wet_cursor: Option<ChunkPos>,
+    melted_voxels: u64,
+    boiled_steps: u64,
+    condensed_steps: u64,
+    heat_tiles: u32,
+    heat_gpu_ms: Option<f32>,
     updates: Updates,
     /// Air outside the window (cells that differ from ambient).
     store: BTreeMap<CellKey, CellState>,
@@ -481,7 +550,9 @@ impl Atmos {
             .mole_fractions(air)
             .map_err(|e| AtmosError::Readback(e.to_string()))?;
         let ambient = Ambient::new(cfg.ambient.clone(), &tables, &fractions);
-        let gpu = AtmosGpu::new(device, queue, &cfg, &tables)?;
+        let heat = HeatTables::new(registry, gases)?;
+        let mut gpu = AtmosGpu::new(device, queue, &cfg, &tables)?;
+        gpu.set_vapour(heat.vapour.as_ref());
         let cells = cfg.cells() as usize;
         let shared = Arc::new(Mutex::new(Shared {
             focus_m: None,
@@ -511,10 +582,25 @@ impl Atmos {
                 gpu,
                 tables,
                 ambient,
-                gas_materials: GasMaterials::new(registry),
+                scan_tables: ScanTables {
+                    gas: GasMaterials::new(registry),
+                    heat,
+                },
                 shared,
                 origin: None,
                 statics: vec![[0, 0]; cells],
+                matter_hash: vec![0; cells],
+                matter_capacity: vec![0; cells],
+                keep_energy: BTreeSet::new(),
+                heat_due: Vec::new(),
+                water_debt: BTreeMap::new(),
+                wet: BTreeSet::new(),
+                wet_cursor: None,
+                melted_voxels: 0,
+                boiled_steps: 0,
+                condensed_steps: 0,
+                heat_tiles: 0,
+                heat_gpu_ms: None,
                 updates: Updates::new(cells),
                 store: BTreeMap::new(),
                 ledger: AtmosLedger::default(),
@@ -564,6 +650,11 @@ impl Atmos {
     /// The ambient atmosphere.
     pub fn ambient(&self) -> &Ambient {
         &self.ambient
+    }
+
+    /// The heat tables derived from the materials.
+    pub fn heat(&self) -> &HeatTables {
+        &self.scan_tables.heat
     }
 
     /// The ledger.
@@ -646,6 +737,24 @@ impl Atmos {
         s
     }
 
+    /// The enthalpy of the matter of a new cell: at the ambient temperature of its height, or at
+    /// the start of its plateau when its next phase change lies below (ice does not start above
+    /// its melting point). Counted as imported.
+    fn new_matter(&mut self, cell: [i32; 3], statics: &MatterStatics) -> u32 {
+        let t_amb = self.ambient.temperature_k(self.cell_centre_y_m(cell[1]));
+        let t = if statics.l_up_j > 0 {
+            t_amb.min(f64::from(statics.t_up_k))
+        } else {
+            t_amb
+        };
+        let e = statics
+            .enthalpy_j(t)
+            .round()
+            .clamp(0.0, f64::from(u32::MAX)) as u32;
+        self.ledger.imported[MATTER_ENERGY] += u64::from(e);
+        e
+    }
+
     /// Whether `s` differs from ambient air in a cell of `vox` gas voxels by more than the store
     /// tolerance.
     fn differs_from_ambient(&self, cell: [i32; 3], vox: u32, s: &CellState) -> bool {
@@ -676,12 +785,17 @@ impl Atmos {
             }
             let border = [0, 1, 2].map(|a| abs[a] - origin[a] == d[a] - 1);
             let words = scan.words(border);
+            let mwords = scan.matter.words();
+            let mhash = hash_words(&mwords);
             let slot = self.slot_of_abs(abs);
             let old = self.statics[slot as usize];
-            if words == old {
+            if words == old && mhash == self.matter_hash[slot as usize] {
                 continue;
             }
             self.statics[slot as usize] = words;
+            let old_capacity = self.matter_capacity[slot as usize];
+            self.matter_hash[slot as usize] = mhash;
+            self.matter_capacity[slot as usize] = mwords[0];
             let new_vox = words[0] & 1023;
             let old_vox = old[0] & 1023;
             let init = if old_vox == 0 && new_vox > 0 {
@@ -689,31 +803,41 @@ impl Atmos {
             } else {
                 None
             };
+            let init_matter =
+                (old_capacity == 0 && mwords[0] > 0).then(|| self.new_matter(abs, &scan.matter));
+            let keep = self.keep_energy.remove(&slot);
             let u = self.updates.entry(slot);
             u.rec.mode |= CellRecord::STATIC;
             u.rec.s0 = words[0];
             u.rec.s1 = words[1];
+            u.rec.matter_statics = mwords;
             if let Some(s) = init {
                 u.rec.mode |= CellRecord::INIT;
                 u.rec.n = s.moles;
                 u.rec.energy = s.energy;
+            }
+            if let Some(e) = init_matter {
+                u.rec.mode |= CellRecord::INIT_MATTER;
+                u.rec.matter = e;
+            } else if keep {
+                u.rec.mode |= CellRecord::KEEP_ENERGY;
             }
         }
     }
 
     /// Scans chunks (in parallel) and applies the results.
     fn rescan(&mut self, world: &VoxelWorld, origin: [i32; 3], chunks: &[ChunkPos]) {
-        let gas = &self.gas_materials;
+        let tables = &self.scan_tables;
         // A handful of chunks is faster on this thread than handed to the pool.
         let scans: Vec<(ChunkPos, [CellScan; CELLS_PER_CHUNK_VOLUME])> = if chunks.len() < 48 {
             chunks
                 .iter()
-                .map(|&cp| (cp, scan_chunk(world, gas, cp)))
+                .map(|&cp| (cp, scan_chunk(world, tables, cp)))
                 .collect()
         } else {
             chunks
                 .par_iter()
-                .map(|&cp| (cp, scan_chunk(world, gas, cp)))
+                .map(|&cp| (cp, scan_chunk(world, tables, cp)))
                 .collect()
         };
         for (cp, s) in &scans {
@@ -722,6 +846,11 @@ impl Atmos {
                 self.watch.remove(cp);
             } else {
                 self.watch.insert(*cp);
+            }
+            if s.iter().any(|c| c.liquid) {
+                self.wet.insert(*cp);
+            } else {
+                self.wet.remove(cp);
             }
             self.apply_scan(origin, *cp, s);
         }
@@ -742,12 +871,13 @@ impl Atmos {
         self.origin = Some(origin);
         self.upload_ambient();
         let chunks: Vec<ChunkPos> = self.window_chunks(origin).collect();
-        let gas = &self.gas_materials;
+        let tables = &self.scan_tables;
         let scans: Vec<(ChunkPos, [CellScan; CELLS_PER_CHUNK_VOLUME])> = chunks
             .par_iter()
-            .map(|&cp| (cp, scan_chunk(world, gas, cp)))
+            .map(|&cp| (cp, scan_chunk(world, tables, cp)))
             .collect();
         let d = self.dims_i32();
+        let mut matter_words: Vec<[u32; 8]> = vec![[0; 8]; self.statics.len()];
         for (cp, s) in &scans {
             self.keys.insert(*cp, chunk_key(world, *cp));
             if !chunk_loaded(world, *cp) {
@@ -762,6 +892,13 @@ impl Atmos {
                 let border = [0, 1, 2].map(|a| abs[a] - origin[a] == d[a] - 1);
                 let slot = self.slot_of_abs(abs);
                 self.statics[slot as usize] = scan.words(border);
+                let mw = scan.matter.words();
+                matter_words[slot as usize] = mw;
+                self.matter_hash[slot as usize] = hash_words(&mw);
+                self.matter_capacity[slot as usize] = mw[0];
+                if scan.liquid {
+                    self.wet.insert(*cp);
+                }
             }
         }
         drop(scans);
@@ -774,13 +911,20 @@ impl Atmos {
                     let slot = self.slot_of_abs(abs);
                     let words = self.statics[slot as usize];
                     let vox = words[0] & 1023;
+                    let mw = matter_words[slot as usize];
                     let mut rec = CellRecord {
                         slot,
                         mode: CellRecord::STATIC,
                         s0: words[0],
                         s1: words[1],
+                        matter_statics: mw,
                         ..CellRecord::default()
                     };
+                    if mw[0] > 0 {
+                        let e = self.new_matter(abs, &MatterStatics::from_words(&mw));
+                        rec.mode |= CellRecord::INIT_MATTER;
+                        rec.matter = e;
+                    }
                     if vox > 0 {
                         let s = self.new_cell_state(abs, vox);
                         rec.mode |= CellRecord::INIT;
@@ -818,8 +962,13 @@ impl Atmos {
                     }
                     let slot = self.slot_of_abs(abs);
                     self.statics[slot as usize] = [0, 0];
+                    self.matter_hash[slot as usize] = 0;
+                    self.matter_capacity[slot as usize] = 0;
+                    self.keep_energy.remove(&slot);
                     let u = self.updates.entry(slot);
-                    u.rec.mode = CellRecord::INIT | CellRecord::STATIC;
+                    u.rec.mode = CellRecord::INIT | CellRecord::STATIC | CellRecord::INIT_MATTER;
+                    u.rec.matter = 0;
+                    u.rec.matter_statics = [0; 8];
                     u.rec.s0 = 0;
                     u.rec.s1 = 0;
                     u.rec.n = [0; SLOTS];
@@ -858,6 +1007,7 @@ impl Atmos {
         self.backlog.retain(in_new);
         self.keys.retain(|cp, _| in_new(cp));
         self.watch.retain(in_new);
+        self.wet.retain(in_new);
         tracing::debug!(?old, ?new_origin, entering, "atmosphere window scrolled");
     }
 
@@ -865,6 +1015,10 @@ impl Atmos {
     fn settle_leavers(&mut self, records: &[Update], gathered: &[GatheredCell]) {
         let prev = self.prev_origin_for_gather.take();
         for (u, g) in records.iter().zip(gathered) {
+            // The enthalpy of the matter that a record overwrote leaves with it.
+            if u.rec.mode & CellRecord::INIT_MATTER != 0 {
+                self.ledger.exported[MATTER_ENERGY] += u64::from(g.matter);
+            }
             // Only records that set the state overwrite anything.
             if u.rec.mode & CellRecord::INIT == 0 {
                 continue;
@@ -920,6 +1074,18 @@ impl Atmos {
             }
         };
         self.choose_substeps(&out, f.substeps);
+        if out.heat_events.is_some() {
+            self.heat_tiles = out.heat_tiles;
+            self.heat_gpu_ms = out.heat_gpu_ms;
+        }
+        if let Some(events) = &out.heat_events {
+            self.book_condensation(f.origin, &events.condensed);
+            self.heat_due = events
+                .due
+                .iter()
+                .map(|d| (d.slot, f.origin, d.matter_j))
+                .collect();
+        }
         if out.saturations > 0 {
             self.saturations += u64::from(out.saturations);
             tracing::warn!(
@@ -935,19 +1101,32 @@ impl Atmos {
             self.ledger.window = l.totals;
             self.ledger.checks += 1;
             self.ledger.checked_tick = t.saturating_sub(1);
-            for q in 0..QUANTITIES {
-                let balance = i128::from(self.ledger.window[q])
-                    + i128::from(self.ledger.store[q])
-                    + i128::from(self.ledger.exported[q])
-                    - i128::from(self.ledger.imported[q]);
+            // Every species on its own; the energy of the gas (mJ) and the enthalpy of the matter
+            // (J) as one quantity, because heat moves between them inside the window.
+            let l = &self.ledger;
+            let mut checks: Vec<(String, i128)> = (0..SLOTS)
+                .map(|q| {
+                    (
+                        format!("species {q}"),
+                        i128::from(l.window[q])
+                            + i128::from(l.store[q])
+                            + i128::from(l.exported[q])
+                            - i128::from(l.imported[q]),
+                    )
+                })
+                .collect();
+            let energy_mj =
+                |a: &[u64; QUANTITIES]| i128::from(a[SLOTS]) + 1000 * i128::from(a[MATTER_ENERGY]);
+            checks.push((
+                "energy".to_owned(),
+                energy_mj(&l.window) + energy_mj(&l.store) + energy_mj(&l.exported)
+                    - energy_mj(&l.imported),
+            ));
+            let tick = l.checked_tick;
+            for (name, balance) in checks {
                 if balance != 0 && self.ledger.violations.len() < MAX_VIOLATIONS {
                     self.ledger.violations.push(format!(
-                        "quantity {q} at tick {}: window {} + store {} + exported {} - imported {} = {balance}",
-                        self.ledger.checked_tick,
-                        self.ledger.window[q],
-                        self.ledger.store[q],
-                        self.ledger.exported[q],
-                        self.ledger.imported[q]
+                        "{name} at tick {tick}: window + store + exported - imported = {balance}"
                     ));
                 }
             }
@@ -1013,11 +1192,185 @@ impl Atmos {
         s.stats.window_energy_j = self.window_energy_j;
         s.stats.backlog_chunks = self.backlog.len();
         s.stats.unloaded_chunks = self.watch.len();
+        s.stats.heat_tiles = self.heat_tiles;
+        s.stats.heat_gpu_ms = self.heat_gpu_ms;
+        s.stats.water_debt_steps = self.water_debt.values().map(|&v| u64::from(v)).sum();
+        s.stats.melted_voxels = self.melted_voxels;
+        s.stats.boiled_steps = self.boiled_steps;
+        s.stats.condensed_steps = self.condensed_steps;
+        s.stats.latent_bound_mj = self.ledger.latent_bound_mj;
         s.ledger = self.ledger.clone();
         let dims = self.cfg.window_cells;
         if let (Some((_, w)), Some(o)) = (s.snapshot.as_mut(), self.origin) {
             *w = Some((o, dims));
         }
+    }
+}
+
+/// A 32-bit hash of the static words of a cell (to tell whether they changed).
+fn hash_words(words: &[u32; 8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &w in words {
+        h = (h ^ w).wrapping_mul(0x0100_0193);
+        h ^= h >> 15;
+    }
+    h
+}
+
+impl Atmos {
+    /// Books what condensation did on the GPU (it took vapour from the gas and gave the released
+    /// heat to the matter or the gas of the cell): the vapour and its energy left the window for
+    /// the voxel world, the released heat came from the account of latent heat. The voxel world
+    /// owes the liquid.
+    fn book_condensation(&mut self, origin: [i32; 3], events: &[Condensed]) {
+        let Some(v) = self.scan_tables.heat.vapour.clone() else {
+            return;
+        };
+        for c in events {
+            let cell = self.abs_of_slot(origin, c.slot);
+            let released_mj = u64::from(c.released_j) * 1000;
+            self.ledger.exported[v.species] += u64::from(c.steps) * u64::from(v.step_umol);
+            self.ledger.exported[SLOTS] += u64::from(c.gas_mj);
+            if c.to_gas {
+                self.ledger.imported[SLOTS] += released_mj;
+            } else {
+                self.ledger.imported[MATTER_ENERGY] += u64::from(c.released_j);
+            }
+            self.ledger.latent_bound_mj -= i128::from(released_mj) - i128::from(c.gas_mj);
+            *self.water_debt.entry(cell).or_insert(0) += c.steps;
+            self.condensed_steps += u64::from(c.steps);
+        }
+    }
+
+    /// Carries out the phase changes that the heat pass found due, settles liquid owed to the
+    /// world, and rescans the chunks it edited right away (the statics of a converted cell must
+    /// be in the same upload as the energy it moved).
+    fn process_heat(&mut self, world: &mut VoxelWorld, origin: [i32; 3]) {
+        let due = std::mem::take(&mut self.heat_due);
+        let mut touched: BTreeSet<ChunkPos> = BTreeSet::new();
+        for (slot, event_origin, matter_j) in due {
+            let cell = self.abs_of_slot(event_origin, slot);
+            if !self.in_window(origin, cell) {
+                continue;
+            }
+            let now = self.slot_of_abs(cell);
+            if self.updates.contains(now) {
+                continue;
+            }
+            let cp = ChunkPos::new(
+                cell[0].div_euclid(CELLS_PER_CHUNK),
+                cell[1].div_euclid(CELLS_PER_CHUNK),
+                cell[2].div_euclid(CELLS_PER_CHUNK),
+            );
+            let local = [0, 1, 2].map(|a| cell[a].rem_euclid(CELLS_PER_CHUNK) as usize);
+            let scan = scan_chunk(world, &self.scan_tables, cp);
+            let ms = scan[(local[2] * 4 + local[1]) * 4 + local[0]].matter;
+            let heat = &self.scan_tables.heat;
+            let Some(tr) = heat.transitions.iter().find(|tr| {
+                tr.temp_k == ms.t_up_k && tr.latent_event_j.round().max(1.0) as u32 == ms.l_up_j
+            }) else {
+                continue;
+            };
+            let excess = f64::from(matter_j) - ms.plateau_start_j();
+            if ms.l_up_j == 0 || excess < f64::from(ms.l_up_j) {
+                continue;
+            }
+            match tr.kind {
+                TransitionKind::Melt => {
+                    if phase::melt_voxel(world, heat, tr, cell) {
+                        self.keep_energy.insert(now);
+                        touched.insert(cp);
+                        self.melted_voxels += 1;
+                    }
+                }
+                TransitionKind::Boil => {
+                    let Some(v) = heat
+                        .vapour
+                        .clone()
+                        .filter(|v| v.liquid_material == tr.material)
+                    else {
+                        continue;
+                    };
+                    let want = ((excess / f64::from(ms.l_up_j)).floor() as u32).clamp(1, 255);
+                    let taken = phase::boil_steps(world, heat, tr.material, cell, want);
+                    if taken == 0 {
+                        continue;
+                    }
+                    let matter = u64::from(taken) * u64::from(v.step_matter_j);
+                    let gas_mj = u64::from(taken) * u64::from(v.step_gas_mj);
+                    let umol = u64::from(taken) * u64::from(v.step_umol);
+                    let (Ok(matter_i), Ok(gas_i), Ok(umol_i)) = (
+                        i32::try_from(matter),
+                        i32::try_from(gas_mj),
+                        i32::try_from(umol),
+                    ) else {
+                        continue;
+                    };
+                    let u = self.updates.entry(now);
+                    u.rec.mode |= CellRecord::ADD;
+                    u.rec.n[v.species] = umol_i as u32;
+                    u.rec.energy = gas_i as u32;
+                    u.rec.matter = (-matter_i) as u32;
+                    self.keep_energy.insert(now);
+                    touched.insert(cp);
+                    self.boiled_steps += u64::from(taken);
+                    self.ledger.latent_bound_mj += i128::from(matter) * 1000 - i128::from(gas_mj);
+                }
+            }
+        }
+        // Liquid owed by condensation.
+        if let Some(v) = self.scan_tables.heat.vapour.clone() {
+            let cells: Vec<[i32; 3]> = self
+                .water_debt
+                .keys()
+                .take(DEBTS_PER_TICK)
+                .copied()
+                .collect();
+            for cell in cells {
+                let steps = self.water_debt.get(&cell).copied().unwrap_or(0);
+                let placed = phase::place_liquid(
+                    world,
+                    &self.scan_tables.heat,
+                    v.liquid_material,
+                    cell,
+                    steps,
+                );
+                if placed >= steps {
+                    self.water_debt.remove(&cell);
+                } else if placed > 0 {
+                    self.water_debt.insert(cell, steps - placed);
+                }
+            }
+        }
+        if !touched.is_empty() {
+            for cp in &touched {
+                self.backlog.remove(cp);
+            }
+            let list: Vec<ChunkPos> = touched.into_iter().collect();
+            self.rescan(world, origin, &list);
+            self.keep_energy.clear();
+        }
+    }
+
+    /// Looks at the chunks that hold liquid: the fill levels of the voxel water change without
+    /// waking the atmosphere, so a changed chunk is queued for a rescan of its heat capacity.
+    fn poll_wet(&mut self, world: &VoxelWorld) {
+        let from = self.wet_cursor.unwrap_or(ChunkPos::new(i32::MIN, 0, 0));
+        let batch: Vec<ChunkPos> = self
+            .wet
+            .range(from..)
+            .chain(self.wet.range(..from))
+            .take(WET_PER_CHECK)
+            .copied()
+            .collect();
+        for cp in &batch {
+            if self.keys.get(cp) != Some(&chunk_key(world, *cp)) {
+                self.backlog.insert(*cp);
+            }
+        }
+        self.wet_cursor = (batch.len() == WET_PER_CHECK)
+            .then(|| batch.last().copied())
+            .flatten();
     }
 }
 
@@ -1110,6 +1463,15 @@ impl Subsystem for Atmos {
             return;
         };
 
+        // Phase changes that are due, and liquid that the voxel world owes.
+        if !first {
+            self.process_heat(ctx.world, origin);
+        }
+        let world: &VoxelWorld = ctx.world;
+        if t.is_multiple_of(WET_INTERVAL_TICKS) {
+            self.poll_wet(world);
+        }
+
         // Rescans: edited chunks, the backlog and chunks that finished loading.
         for &cp in &awake {
             let lo = [cp.0.x, cp.0.y, cp.0.z].map(|v| v * CELLS_PER_CHUNK);
@@ -1179,13 +1541,23 @@ impl Subsystem for Atmos {
         // Source terms (a cell with a pending write waits for the next tick).
         let mut deferred = Vec::new();
         for src in sources {
-            let live = self.in_window(origin, src.cell) && {
-                let slot = self.slot_of_abs(src.cell);
-                self.statics[slot as usize][0] & 1023 > 0 && !self.updates.contains(slot)
+            // Heat for matter that is not there is dropped; a gas term for a cell without gas
+            // waits (the cell may get gas), as does anything for a cell with a pending write.
+            let slot = self.slot_of_abs(src.cell);
+            let in_window = self.in_window(origin, src.cell);
+            let wants_gas = src.delta.iter().any(|&d| d != 0) || src.energy_mj != 0;
+            if in_window && src.matter_j != 0 && self.matter_capacity[slot as usize] == 0 {
+                tracing::debug!(cell = ?src.cell, "heat for a cell without matter dropped");
+                continue;
+            }
+            let live = in_window && {
+                let gas = self.statics[slot as usize][0] & 1023 > 0;
+                (gas || !wants_gas) && !self.updates.contains(slot)
             };
             if live {
                 let slot = self.slot_of_abs(src.cell);
-                let r = CellRecord::add(slot, src.delta, src.energy_mj);
+                let mut r = CellRecord::add(slot, src.delta, src.energy_mj);
+                r.matter = src.matter_j as u32;
                 self.updates.entry(slot).rec = r;
             } else if self.in_window(origin, src.cell) {
                 deferred.push(src);
@@ -1234,15 +1606,23 @@ impl Subsystem for Atmos {
                 hi: m.hi,
             });
         let substeps = self.substeps;
+        let interval = u64::from(self.cfg.heat_interval_ticks);
+        let heat_dt_s = (interval > 0 && t.is_multiple_of(interval))
+            .then_some((interval as f64 * TICK_DT_S) as f32);
         let pending = self.gpu.step(&StepInput {
             tick: t as u32,
             substeps,
             origin_slot: self.origin_slot(),
             with_ledger,
             minimap,
+            heat_dt_s,
         });
 
-        self.in_flight = Some(InFlight { pending, substeps });
+        self.in_flight = Some(InFlight {
+            pending,
+            substeps,
+            origin,
+        });
         if let (Some(pixels), Some(o)) = (self.gpu.take_minimap(), self.origin) {
             let dims = self.cfg.window_cells;
             let rgba: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
@@ -1277,6 +1657,8 @@ impl Subsystem for Atmos {
                 t,
                 substeps,
                 awake_tiles = lock(&self.shared).stats.awake_tiles,
+                heat_tiles = self.heat_tiles,
+                heat_gpu_ms = ?self.heat_gpu_ms,
                 scanned,
                 records = n_records,
                 backlog = self.backlog.len(),
@@ -1324,6 +1706,14 @@ impl Subsystem for Atmos {
             mix(u64::from(c.energy));
         }
         mix(u64::from(self.substeps));
+        mix(self.ledger.latent_bound_mj as u64);
+        mix(self.melted_voxels);
+        mix(self.boiled_steps);
+        mix(self.condensed_steps);
+        for (c, steps) in &self.water_debt {
+            mix(c[0] as u64 ^ ((c[1] as u64) << 20) ^ ((c[2] as u64) << 40));
+            mix(u64::from(*steps));
+        }
         h
     }
 

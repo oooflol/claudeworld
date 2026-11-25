@@ -99,6 +99,14 @@ pub enum DataError {
         /// What is wrong.
         kind: ValidationKind,
     },
+    /// A material names a phase product that does not exist or leads in a circle.
+    #[error("material `{material}`: {message}")]
+    BadPhaseProduct {
+        /// Name of the material.
+        material: String,
+        /// What is wrong.
+        message: String,
+    },
     /// The required `air` material is not defined.
     #[error("material `air` is required but was not found in {}", dir.display())]
     MissingAir {

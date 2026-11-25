@@ -12,7 +12,7 @@ Where the project stands, for a new session. Read `CLAUDE.md` and `docs/PLAN.md`
   - Storm demo in the real world (bank collapse, channel shift): partly met; banks fail, the channel does not shift within one storm. See "Storm demo" below.
   - Budgets: partly missed, see "Known issues".
   - Not started: worldgen pre-ageing of terrain with the erosion model (PLAN section 8, M4 row).
-- **M5 (air and heat) started:** spec `docs/milestones/M5.md` accepted (decisions recorded there). Performance tasks before it, in `docs/milestones/M5-perf.md`:
+- **M5 (air and heat) started:** spec `docs/milestones/M5.md` accepted (decisions recorded there). Task A (atmosphere core) is merged; task B (heat and phase changes, branch `m5/heat`) is built and awaits review: outcome in M5.md. Performance tasks before it, in `docs/milestones/M5-perf.md`:
   - P1, simulation off the main thread: measured, not built. The sim is about 90 % of the frame even in the wet storm, so overlap gains at most about 1.1x. The implementation is kept in main's history as commit 133cb1d (reverted in e567f28). Merged: perf harness (`perf window` logs, `--set perf_from_tick/perf_to_tick` spans).
   - P2, granular scan: merged. Exact-input memo per chunk plus cheaper wedge scan; wet storm 0.63-0.77x → 1.03-1.07x real time, granular 22-27 → 8-9 ms per tick (floor 3-4 ms), proposals unchanged.
   - PLAN section 7 budgets re-baselined with M4 and P1/P2 numbers.
@@ -32,7 +32,7 @@ Result: **partly met.**
 
 1. **M5 tasks in order** (M5.md, "Tasks"): A atmosphere core, then B heat, then C fire; D rendering may run beside B and C (`cw_render` only).
 2. **Water and terrain look** (rendering only, can run beside task A): river water renders white and rough, lake ring bands, tone change at the hydro window edge; the terrain looks noisy (speckle and banding). A first idea for the water (untested): tint from suspended sediment concentration.
-3. **Before task B**: move the coupling types between `cw_sim_fluid3d` and `cw_sim_hydro` into `cw_sim`, as was done for soil moisture (task B couples heat to voxel water).
+3. ~~Before task B: move the coupling types between `cw_sim_fluid3d` and `cw_sim_hydro` into `cw_sim`~~ done (`cw_sim::coupling`, `cw_sim::units`; `cw_sim_fluid3d` depends on `cw_sim` only).
 4. **Later, when long storms matter again**: P3 voxel water interface cost (about 20 ms of a 42 ms wet-storm tick, now the largest item); capped-substep (CFL) warnings in storms (a face-velocity limiter, about 0.5 dx/dt); fresh worlds show 20-40 % more granular failures since task F (part unexplained, M4.md task F outcome); sediment state (`S`, `P`) is not saved and diverted rivers are re-fed at the old plan crossing.
 
 ## Known issues and budgets

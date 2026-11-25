@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 /// `--set` key: 0 turns the atmosphere off (it is on by default).
 pub const ATMOS_KEY: &str = "atmos";
-/// `--set` key: slice from the start (0 = off, 1 = O2 fraction, 2 = temperature, 3 = pressure
-/// relative to the ambient pressure).
+/// `--set` key: slice from the start (0 = off, 1 = O2 fraction, 2 = temperature of the gas,
+/// 3 = pressure relative to the ambient pressure, 4 = temperature of the matter).
 pub const MAP_KEY: &str = "atmos_map";
 /// `--set` key: window size in cells along x and z.
 pub const XZ_KEY: &str = "atmos_xz";
@@ -29,7 +29,7 @@ const STATE_FILE: &str = "atmos_state.bin";
 const MAP_SCALE: f32 = 2.0;
 
 /// What the slice shows, as the panel's buttons name it.
-const MAP_MODES: [(&str, u32); 4] = [("off", 0), ("O2", 1), ("T", 2), ("P", 3)];
+const MAP_MODES: [(&str, u32); 5] = [("off", 0), ("O2", 1), ("T", 2), ("P", 3), ("T matter", 4)];
 
 fn value(overrides: &[(String, f32)], key: &str) -> Option<f32> {
     overrides
@@ -46,7 +46,7 @@ pub struct AtmosTool {
     state_path: PathBuf,
     texture: Option<egui::TextureHandle>,
     texture_tick: u64,
-    /// 0 = no slice, 1 = O2, 2 = T, 3 = P.
+    /// 0 = no slice, 1 = O2, 2 = T, 3 = P, 4 = T of the matter.
     map_mode: u32,
     o2_slot: u32,
     /// Height of the slice relative to the camera in metres.
@@ -91,7 +91,7 @@ pub fn create(
     }
     let o2_slot = atmos.tables().index_of("O2").unwrap_or(1) as u32;
     handle.set_focus(focus_m[0], focus_m[1], focus_m[2]);
-    let map_mode = value(overrides, MAP_KEY).map_or(0, |v| v as u32).min(3);
+    let map_mode = value(overrides, MAP_KEY).map_or(0, |v| v as u32).min(4);
     let tool = AtmosTool {
         handle,
         state_path,
@@ -112,6 +112,7 @@ impl AtmosTool {
             1 => Some((0, 0.0, 0.3)),
             2 => Some((1, 260.0, 380.0)),
             3 => Some((2, -60.0, 60.0)),
+            4 => Some((3, 250.0, 450.0)),
             _ => None,
         };
         self.handle
@@ -183,6 +184,12 @@ impl AtmosTool {
             s.tiles,
             s.gpu_ms.map_or("n/a".to_owned(), |g| format!("{g:.2} ms")),
             s.cpu_ms
+        ));
+        ui.label(format!(
+            "  heat: {} tiles ran in {}, {} voxels melted, {} steps boiled, {} condensed, {} owed to the world",
+            s.heat_tiles,
+            s.heat_gpu_ms.map_or("n/a".to_owned(), |g| format!("{g:.2} ms")),
+            s.melted_voxels, s.boiled_steps, s.condensed_steps, s.water_debt_steps
         ));
         let total_moles: f64 = s.window_moles.iter().sum();
         let o2 = s.window_moles[self.o2_slot as usize];
