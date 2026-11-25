@@ -256,6 +256,8 @@ pub struct VoxelWorld {
     /// Chunks changed by the edit APIs since the last `take_edited_chunks` (simulation wake log).
     edited: FxHashMap<ChunkPos, ChunkEdit>,
     edits_need_loaded: bool,
+    /// Counts the replacements of whole chunk slots (see [`VoxelWorld::slot_epoch`]).
+    slot_epoch: u64,
 }
 
 #[inline]
@@ -277,6 +279,7 @@ impl VoxelWorld {
             modified: BTreeSet::new(),
             edited: FxHashMap::default(),
             edits_need_loaded: false,
+            slot_epoch: 0,
         }
     }
 
@@ -296,6 +299,14 @@ impl VoxelWorld {
     /// means "not generated here" rather than air.
     pub fn edits_need_loaded(&self) -> bool {
         self.edits_need_loaded
+    }
+
+    /// Counts the events that replace a whole chunk (insert, remove, demotion to a single value,
+    /// compaction). A mixed chunk's [`Chunk::version`] only grows while the chunk object lives;
+    /// together with this epoch, "same slot kind, same version, same epoch" means "same
+    /// contents", which lets readers fingerprint a neighbourhood of chunks cheaply.
+    pub fn slot_epoch(&self) -> u64 {
+        self.slot_epoch
     }
 
     /// The storage of the chunk at `pos`, `None` if it is not loaded.
@@ -359,6 +370,7 @@ impl VoxelWorld {
             None => ChunkSlot::Mixed(Box::new(chunk)),
         };
         self.chunks.insert(pos, slot);
+        self.slot_epoch += 1;
         let p = self.pending.entry(pos).or_default();
         p.mask = !0;
         p.structural = true;
@@ -372,6 +384,7 @@ impl VoxelWorld {
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<Chunk> {
         self.detach_dirty(pos);
         let slot = self.chunks.remove(&pos)?;
+        self.slot_epoch += 1;
         self.pending.entry(pos).or_default().structural = true;
         Some(match slot {
             ChunkSlot::Uniform(v) => ChunkSlot::Uniform(v).to_chunk(),
@@ -606,6 +619,7 @@ impl VoxelWorld {
     fn demote_to_air(&mut self, cp: ChunkPos) {
         self.detach_dirty(cp);
         self.chunks.insert(cp, ChunkSlot::Uniform(Voxel::AIR));
+        self.slot_epoch += 1;
         self.pending.entry(cp).or_default().structural = true;
     }
 
@@ -806,6 +820,7 @@ impl VoxelWorld {
         for (cp, v) in uniform {
             self.detach_dirty(cp);
             self.chunks.insert(cp, ChunkSlot::Uniform(v));
+            self.slot_epoch += 1;
             self.pending.entry(cp).or_default().structural = true;
         }
     }

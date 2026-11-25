@@ -4,8 +4,8 @@
 
 use crate::props::{Class, FIELD_CAPACITY_SATURATION, Props, REMOLDED_STATE_BIT, Reader};
 use crate::rules::{
-    DIRS, MIN_WATER_FRACTION, VoxelStrength, Wedge, find_slip, find_wedge, slide_target,
-    unstable_dirs,
+    CrestColumn, DIRS, MAX_FACE_DROP_CELLS, MIN_WATER_FRACTION, VoxelStrength, WEDGE_REACH_CELLS,
+    Wedge, find_slip, find_wedge_in, slide_target, unstable_dirs,
 };
 use cw_core::consts::{BRICK_SIZE, CHUNK_SIZE, CHUNK_VOLUME};
 use cw_core::coords::{ChunkPos, VoxelPos, chunk_brick_coords};
@@ -13,6 +13,7 @@ use cw_core::glam::{IVec3, UVec3};
 use cw_core::rng::Pcg32;
 use cw_sim::SoilMoisture;
 use cw_voxel::{Brick, BrickArray, ChunkSlot, Voxel, VoxelWorld};
+use std::cell::Cell;
 
 /// What a scan wants done in one chunk.
 #[derive(Default)]
@@ -28,6 +29,20 @@ pub struct ChunkProposals {
     /// Whether anything is unstable here (even if a coin flip postponed it): the chunk must
     /// stay awake.
     pub busy: bool,
+    /// The scan was skipped because nothing it reads has changed since the last stable scan.
+    pub skipped: bool,
+}
+
+impl ChunkProposals {
+    /// Whether the scan found nothing to do and nothing that keeps the chunk awake (the
+    /// result then only depends on what the scan read, not on random numbers).
+    pub fn is_stable(&self) -> bool {
+        !self.busy
+            && self.falls.is_empty()
+            && self.sinks.is_empty()
+            && self.slides.is_empty()
+            && self.wedges.is_empty()
+    }
 }
 
 /// Reusable per-thread scratch memory.
@@ -36,6 +51,8 @@ pub struct Scratch {
     cls: Vec<Class>,
     /// Per brick: its voxel when the brick holds a single value.
     uniform: [Option<Voxel>; BRICKS_PER_CHUNK],
+    /// Strength sums of the crest column being tested (reused to avoid allocating).
+    crest: CrestColumn,
 }
 
 impl Default for Scratch {
@@ -44,6 +61,7 @@ impl Default for Scratch {
             vox: vec![Voxel::AIR; CHUNK_VOLUME],
             cls: vec![Class::Gas; CHUNK_VOLUME],
             uniform: [None; BRICKS_PER_CHUNK],
+            crest: CrestColumn::default(),
         }
     }
 }
@@ -65,6 +83,13 @@ fn idx(x: i32, y: i32, z: i32) -> usize {
     (x + CHUNK_SIZE * (y + CHUNK_SIZE * z)) as usize
 }
 
+/// Whether the chunk-local cell is inside the chunk (every coordinate in `0..CHUNK_SIZE`).
+#[inline]
+fn in_chunk(l: IVec3) -> bool {
+    const { assert!(CHUNK_SIZE.count_ones() == 1) };
+    (l.x | l.y | l.z) & !(CHUNK_SIZE - 1) == 0
+}
+
 /// What lies directly below the cell being scanned.
 #[derive(Clone, Copy, PartialEq)]
 enum Below {
@@ -76,30 +101,30 @@ enum Below {
     Liquid(f32),
 }
 
-/// Copies the chunk into the scratch arrays. Returns `false` when the chunk holds nothing
-/// granular (nothing to do).
-fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, s: &mut Scratch) -> bool {
+/// Whether the chunk holds any granular matter (otherwise a scan has nothing to do).
+fn has_granular(world: &VoxelWorld, props: &Props, pos: ChunkPos) -> bool {
     let granular = |v: Voxel| props.class_of(v) == Class::Granular;
     match world.slot(pos) {
         None => false,
+        Some(ChunkSlot::Uniform(v)) => granular(*v),
+        Some(ChunkSlot::Mixed(c)) => c.bricks().any(|(_, brick)| match brick {
+            Brick::Uniform(v) => granular(*v),
+            Brick::Palette(p) => p.entries().iter().any(|&v| granular(v)),
+            Brick::Dense(d) => d.iter().any(|&v| granular(v)),
+        }),
+    }
+}
+
+/// Copies a chunk that [`has_granular`] into the scratch arrays.
+fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, s: &mut Scratch) {
+    match world.slot(pos) {
+        None => {}
         Some(ChunkSlot::Uniform(v)) => {
-            if !granular(*v) {
-                return false;
-            }
             s.vox.fill(*v);
             s.cls.fill(Class::Granular);
             s.uniform.fill(Some(*v));
-            true
         }
         Some(ChunkSlot::Mixed(c)) => {
-            let any = c.bricks().any(|(_, brick)| match brick {
-                Brick::Uniform(v) => granular(*v),
-                Brick::Palette(p) => p.entries().iter().any(|&v| granular(v)),
-                Brick::Dense(d) => d.iter().any(|&v| granular(v)),
-            });
-            if !any {
-                return false;
-            }
             let mut tmp: BrickArray = [Voxel::AIR; 512];
             for (bi, brick) in c.bricks() {
                 let b = chunk_brick_coords(bi).as_ivec3() * BRICK_SIZE;
@@ -130,9 +155,65 @@ fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, s: &mut Scratch) -> bo
                     }
                 }
             }
-            true
         }
     }
+}
+
+/// Fingerprint of everything a scan of the chunk at `pos` can read, see [`scan_chunk_memo`].
+type InputKey = u128;
+
+/// Chunks below the scanned one that a scan can read: a face is measured down to
+/// `MAX_FACE_DROP_CELLS` voxels below its crest.
+const READ_CHUNKS_BELOW: i32 = (MAX_FACE_DROP_CELLS + CHUNK_SIZE - 1) / CHUNK_SIZE + 1;
+/// Chunks above the scanned one that a scan can read: the cell above an exposed voxel, the
+/// surface search of the slip test (9 voxels up) and the first cells of a failure plane.
+const READ_CHUNKS_ABOVE: i32 = 1;
+/// Voxels around the chunk (horizontally) that a scan can read: the face reach, which also
+/// covers the slope reach and the slip stencil.
+const READ_REACH_VOXELS: i32 = WEDGE_REACH_CELLS;
+
+/// A fingerprint of the world and the moisture as a scan of `pos` can see them: for the
+/// neighbourhood of chunks that it reads, the kind, the version and the replacement epoch of
+/// every slot, and the moisture field over the columns it reads. Equal keys mean equal inputs
+/// (up to 64-bit hash collisions in the moisture signature and 128-bit ones in the rest), so
+/// equal results. `None` if the moisture field cannot fingerprint itself.
+fn input_key(
+    world: &VoxelWorld,
+    pos: ChunkPos,
+    moisture: Option<&dyn SoilMoisture>,
+) -> Option<InputKey> {
+    let (mut a, mut b) = (0x9e37_79b9_7f4a_7c15u64, 0xc2b2_ae3d_27d4_eb4fu64);
+    let mut put = |x: u64| {
+        a = (a ^ x).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(23);
+        b = (b.rotate_left(17) ^ x.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    };
+    put(world.slot_epoch());
+    put(u64::from(world.edits_need_loaded()));
+    for dy in -READ_CHUNKS_BELOW..=READ_CHUNKS_ABOVE {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let cp = ChunkPos::new(pos.0.x + dx, pos.0.y + dy, pos.0.z + dz);
+                put(match world.slot(cp) {
+                    None => 1,
+                    Some(ChunkSlot::Uniform(v)) => 2 | u64::from(v.raw()) << 8,
+                    Some(ChunkSlot::Mixed(c)) => 3 | c.version() << 8,
+                });
+            }
+        }
+    }
+    let o = pos.origin().0;
+    let m = match moisture {
+        None => 0,
+        Some(m) => m.columns_signature(
+            o.x - READ_REACH_VOXELS,
+            o.z - READ_REACH_VOXELS,
+            o.x + CHUNK_SIZE + READ_REACH_VOXELS,
+            o.z + CHUNK_SIZE + READ_REACH_VOXELS,
+        )?,
+    };
+    put(m);
+    Some(u128::from(a) << 64 | u128::from(b))
 }
 
 /// Scans one chunk. `rng` is the chunk's stream for this tick; every random draw is made in
@@ -148,31 +229,105 @@ pub fn scan_chunk(
     slide_probability: f32,
     moisture: Option<&dyn SoilMoisture>,
 ) -> ChunkProposals {
+    scan_impl(
+        world,
+        props,
+        pos,
+        scratch,
+        rng,
+        slide_probability,
+        moisture,
+        None,
+    )
+    .0
+}
+
+/// [`scan_chunk`] with a memo of the last stable scan. `stable_at` is the key returned by the
+/// previous scan of this chunk if that scan found nothing to do. When the inputs have not
+/// changed since (same key), the scan would again find nothing and draw no random numbers, so
+/// it is skipped and the empty result returned. The second value is the key of the inputs of
+/// this scan: store it (as `stable_at` of the next scan) only if the result is
+/// [stable](ChunkProposals::is_stable). `None` for chunks with no granular matter (nothing to
+/// remember) and when the moisture field cannot be fingerprinted.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_chunk_memo(
+    world: &VoxelWorld,
+    props: &Props,
+    pos: ChunkPos,
+    scratch: &mut Scratch,
+    rng: &mut Pcg32,
+    slide_probability: f32,
+    moisture: Option<&dyn SoilMoisture>,
+    stable_at: Option<InputKey>,
+) -> (ChunkProposals, Option<InputKey>) {
+    scan_impl(
+        world,
+        props,
+        pos,
+        scratch,
+        rng,
+        slide_probability,
+        moisture,
+        Some(stable_at),
+    )
+}
+
+/// The scan; `memo` is `Some(stable_at)` when the inputs are to be fingerprinted.
+#[allow(clippy::too_many_arguments)]
+fn scan_impl(
+    world: &VoxelWorld,
+    props: &Props,
+    pos: ChunkPos,
+    scratch: &mut Scratch,
+    rng: &mut Pcg32,
+    slide_probability: f32,
+    moisture: Option<&dyn SoilMoisture>,
+    memo: Option<Option<InputKey>>,
+) -> (ChunkProposals, Option<InputKey>) {
     let mut out = ChunkProposals::default();
-    if !load(world, props, pos, scratch) {
-        return out;
+    if !has_granular(world, props, pos) {
+        return (out, None);
     }
+    let key = memo.and_then(|_| input_key(world, pos, moisture));
+    if key.is_some() && key == memo.flatten() {
+        out.skipped = true;
+        return (out, key);
+    }
+    load(world, props, pos, scratch);
     let origin = pos.origin().0;
     let cls = &scratch.cls;
     let vox = &scratch.vox;
+    let crest = &mut scratch.crest;
     let reader = Reader::new(world, props);
     let class_at = |p: IVec3| -> Class {
         let l = p - origin;
-        if l.min_element() >= 0 && l.max_element() < CHUNK_SIZE {
+        if in_chunk(l) {
             cls[idx(l.x, l.y, l.z)]
         } else {
             reader.class(p)
         }
     };
+    // The saturation is a property of the column: consecutive lookups of the same column (the
+    // layers of a crest or slip column) share one field lookup.
+    let column_saturation = Cell::new((i32::MIN, i32::MIN, 0.0f32));
+    let saturation_at = |p: IVec3| -> f32 {
+        let (cx, cz, s) = column_saturation.get();
+        if cx == p.x && cz == p.z {
+            return s;
+        }
+        let s = moisture_at(moisture, p);
+        column_saturation.set((p.x, p.z, s));
+        s
+    };
     let strength_at = |p: IVec3| -> Option<VoxelStrength> {
         let l = p - origin;
-        let v = if l.min_element() >= 0 && l.max_element() < CHUNK_SIZE {
+        let v = if in_chunk(l) {
             vox[idx(l.x, l.y, l.z)]
         } else {
             world.get(VoxelPos(p))
         };
         props.granular(v.material()).map(|g| {
-            let saturation = moisture_at(moisture, p);
+            let saturation = saturation_at(p);
             VoxelStrength {
                 cohesion_pa: if v.state() & REMOLDED_STATE_BIT == 0 {
                     g.cohesion_at(saturation)
@@ -253,10 +408,11 @@ pub fn scan_chunk(
                                     &class_at,
                                     &strength_at,
                                     &water_surface_at,
+                                    &saturation_at,
+                                    crest,
                                     props,
                                     p,
                                     v,
-                                    moisture,
                                     &mut coin,
                                     &mut out,
                                 );
@@ -268,7 +424,7 @@ pub fn scan_chunk(
             }
         }
     }
-    out
+    (out, key)
 }
 
 /// What supports the grains of the column `(x, z)` (chunk-local) of chunk `pos`, looking at the
@@ -365,10 +521,11 @@ fn scan_exposed(
     class_at: &impl Fn(IVec3) -> Class,
     strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
     water_surface_at: &impl Fn(IVec3) -> Option<f32>,
+    saturation_at: &impl Fn(IVec3) -> f32,
+    crest: &mut CrestColumn,
     props: &Props,
     p: IVec3,
     v: Voxel,
-    moisture: Option<&dyn SoilMoisture>,
     coin: &mut SlideCoin<'_>,
     out: &mut ChunkProposals,
 ) {
@@ -383,7 +540,7 @@ fn scan_exposed(
     // weight alike, there is no seepage force): it has no pore pressure slip, only the
     // friction rules and the face test with the saturated strength and the buoyant weight.
     let submerged = water_surface_at(p).is_some_and(|w| w >= p.y as f32 + 1.0);
-    let saturation = moisture_at(moisture, p);
+    let saturation = saturation_at(p);
     // Only intact cohesive soil slips this way: debris that already moved (remolded) is governed
     // by the angle of repose, and re-testing it every tick while it stays wet would never end.
     if g.is_cohesive(v.state())
@@ -402,9 +559,11 @@ fn scan_exposed(
     if g.is_cohesive(v.state()) {
         // Intact cohesive soil holds slopes steeper than its repose angle up to the critical
         // height; only axis-aligned faces are evaluated, a failure removes a whole wedge.
+        crest.reset();
         for (i, &dir) in DIRS.iter().enumerate().take(4) {
             if mask & (1 << i) != 0
-                && let Some(w) = find_wedge(class_at, strength_at, water_surface_at, p, dir)
+                && let Some(w) =
+                    find_wedge_in(crest, class_at, strength_at, water_surface_at, p, dir)
             {
                 out.wedges.push(w);
                 out.busy = true;

@@ -6,7 +6,7 @@ Sparse voxel storage: the hottest data structure in the project. Depends only on
 - `Voxel`: `#[repr(transparent)]` packed `u32` (material 12 bits, state 4, aux 8, temperature delta 8). `AIR`, `from_material`, accessors, `with_*` builders.
 - `Brick` (8^3 voxels): `Uniform(Voxel)` | `Palette(Box<PaletteBrick>)` (<= 16 values, 4-bit indices) | `Dense(Box<[Voxel; 512]>)`. `get/set` (by `UVec3` or linear index; `set` promotes and reports whether the value changed), `fill`, `fill_region`, `compact`, `is_uniform`, `iter`, `write_to`, `from_array`, `memory_bytes`. A `Brick` is 16 bytes.
 - `Chunk` (4^3 bricks): `get/set`, `brick`, `version`, per-brick dirty mask (`take_dirty`).
-- `VoxelWorld`: chunks in an `FxHashMap` (a missing chunk is all air) inside inclusive-exclusive `VoxelBounds`. `get/set`, `fill_box`, `edit_sphere`, `brick`, `set_brick` (generator fast path), `compact`, `take_dirty_bricks` (sorted), `chunk_positions_sorted`, `stats` (`WorldStats`), `content_hash`.
+- `VoxelWorld`: chunks in an `FxHashMap` (a missing chunk is all air) inside inclusive-exclusive `VoxelBounds`. `get/set`, `fill_box`, `edit_sphere`, `brick`, `set_brick` (generator fast path), `compact`, `take_dirty_bricks` (sorted), `chunk_positions_sorted`, `slot_epoch` (counts whole-chunk replacements; with `Chunk::version` it identifies a chunk's contents), `stats` (`WorldStats`), `content_hash`.
 - `raycast`: Amanatides-Woo DDA in metres with uniform-brick skipping, returns `RayHit { voxel, normal, distance_m, previous }`.
 
 **Behaviour worth knowing**

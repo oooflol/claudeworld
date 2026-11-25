@@ -87,6 +87,7 @@ impl SimHost {
             tick_ms = s.last_tick_ms,
             scanned = g.scanned_chunks,
             busy = g.busy_chunks,
+            skipped = g.skipped_chunks,
             scan_ms = g.scan_ms,
             wedge_total = g.wedge_failures_total,
             moved = g.moved_voxels,

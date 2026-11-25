@@ -66,7 +66,7 @@ use grain::{Grain, Outcome, step_grain};
 use props::{Class, GRAVITY_M_S2, Props, REMOLDED_STATE_BIT, Reader};
 use rayon::prelude::*;
 use rules::unstable_dirs;
-use scan::{ChunkProposals, Scratch, scan_chunk};
+use scan::{ChunkProposals, Scratch, scan_chunk_memo};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -128,6 +128,9 @@ pub struct GranularStats {
     pub scanned_chunks: u32,
     /// Of those, chunks with something unstable.
     pub busy_chunks: u32,
+    /// Of those, chunks whose scan was skipped because nothing it reads had changed since the
+    /// last scan found them stable.
+    pub skipped_chunks: u32,
     /// Time stepping and landing grains (ms).
     pub grain_ms: f64,
     /// Time scanning chunks (ms).
@@ -226,6 +229,10 @@ pub struct Granular {
     sources: Vec<PourSource>,
     next_source_id: u64,
     quiet: BTreeMap<ChunkPos, u8>,
+    /// Per chunk whose last scan found nothing to do: the fingerprint of what that scan read.
+    /// A pure memo (never part of the state hash): a scan whose inputs are unchanged would
+    /// find nothing again.
+    stable_at: BTreeMap<ChunkPos, u128>,
     ledger: Ledger,
     stats: GranularStats,
     shared: Arc<Shared>,
@@ -247,6 +254,7 @@ impl Granular {
             sources: Vec::new(),
             next_source_id: 0,
             quiet: BTreeMap::new(),
+            stable_at: BTreeMap::new(),
             ledger: Vec::new(),
             stats: GranularStats::default(),
             shared: Arc::new(Shared {
@@ -647,14 +655,15 @@ impl Subsystem for Granular {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .map(|m| m.frozen().unwrap_or(m));
-        let results: Vec<ChunkProposals> = {
+        let results: Vec<(ChunkProposals, Option<u128>)> = {
             let shared_ctx: &SimContext<'_> = ctx;
             let field = moisture.as_deref();
+            let stable_at = &self.stable_at;
             chunks
                 .par_iter()
                 .map_init(Scratch::default, |scratch, &c| {
                     let mut rng = shared_ctx.chunk_rng(c);
-                    scan_chunk(
+                    scan_chunk_memo(
                         shared_ctx.world,
                         &props,
                         c,
@@ -662,6 +671,7 @@ impl Subsystem for Granular {
                         &mut rng,
                         p_move,
                         field,
+                        stable_at.get(&c).copied(),
                     )
                 })
                 .collect()
@@ -672,7 +682,18 @@ impl Subsystem for Granular {
         let t2 = Instant::now();
         self.stats.scanned_chunks = chunks.len() as u32;
         self.quiet.retain(|c, _| chunks.binary_search(c).is_ok());
-        for (c, r) in chunks.iter().zip(&results) {
+        self.stable_at
+            .retain(|c, _| chunks.binary_search(c).is_ok());
+        for (c, (r, key)) in chunks.iter().zip(&results) {
+            match key {
+                Some(k) if r.is_stable() => {
+                    self.stable_at.insert(*c, *k);
+                }
+                _ => {
+                    self.stable_at.remove(c);
+                }
+            }
+            self.stats.skipped_chunks += u32::from(r.skipped);
             let mut sink = Sink {
                 grains: &mut self.grains,
                 next_grain_id: &mut self.next_grain_id,

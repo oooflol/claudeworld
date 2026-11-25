@@ -173,33 +173,89 @@ pub fn find_wedge(
     p: IVec3,
     dir: (i32, i32),
 ) -> Option<Wedge> {
-    let step = IVec3::new(dir.0, 0, dir.1);
-    // Prefix sums of the strength parameters down the crest column: with the layers' own
-    // moisture, and as if every layer were submerged.
-    let mut sums: Vec<[f64; 3]> = vec![[0.0; 3]];
-    let mut sub_sums: Vec<[f64; 3]> = vec![[0.0; 3]];
-    while (sums.len() as i32) <= MAX_FACE_DROP_CELLS {
-        let depth = sums.len() as i32 - 1;
-        if class_at(p - UP * depth) != Class::Granular {
-            break;
-        }
-        let Some(s) = strength_at(p - UP * depth) else {
-            break;
-        };
-        let last = sums[sums.len() - 1];
-        sums.push([
-            last[0] + f64::from(s.cohesion_pa),
-            last[1] + f64::from(s.unit_weight_n_m3),
-            last[2] + f64::from(s.repose_rad),
-        ]);
-        let last = sub_sums[sub_sums.len() - 1];
-        sub_sums.push([
-            last[0] + f64::from(s.submerged_cohesion_pa),
-            last[1] + f64::from(s.buoyant_unit_weight_n_m3),
-            last[2] + f64::from(s.repose_rad),
-        ]);
+    let mut column = CrestColumn::default();
+    column.reset();
+    find_wedge_in(&mut column, class_at, strength_at, water_surface_at, p, dir)
+}
+
+/// Prefix sums of the strength parameters down the column of one crest voxel, built on demand
+/// and shared by the directions tested at the same voxel. A column is reused between voxels
+/// to avoid allocating: call [`CrestColumn::reset`] when the voxel changes.
+#[derive(Default)]
+pub struct CrestColumn {
+    /// `[cohesion, unit weight, friction angle]` summed over the first `i` layers, with the
+    /// layers' own moisture.
+    sums: Vec<[f64; 3]>,
+    /// The same as if every layer were submerged.
+    sub_sums: Vec<[f64; 3]>,
+    /// `tan` of the mean friction angle over the first `i` layers (`NAN` until computed).
+    tan_phi: Vec<f64>,
+    /// The column ends (not granular, or [`MAX_FACE_DROP_CELLS`] layers) at `sums.len() - 1`.
+    complete: bool,
+}
+
+impl CrestColumn {
+    /// Starts a new column: no layers summed yet.
+    pub fn reset(&mut self) {
+        self.sums.clear();
+        self.sums.push([0.0; 3]);
+        self.sub_sums.clear();
+        self.sub_sums.push([0.0; 3]);
+        self.tan_phi.clear();
+        self.complete = false;
     }
-    let soil_depth = sums.len() as i32 - 1;
+
+    /// Extends the sums down the column of `p` until they cover `depth` layers (at most
+    /// [`MAX_FACE_DROP_CELLS`]) or the soil ends.
+    fn extend_to(
+        &mut self,
+        depth: i32,
+        class_at: &impl Fn(IVec3) -> Class,
+        strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
+        p: IVec3,
+    ) {
+        let target = depth.min(MAX_FACE_DROP_CELLS);
+        while !self.complete && (self.sums.len() as i32) <= target {
+            let d = self.sums.len() as i32 - 1;
+            let layer = p - UP * d;
+            let Some(s) = (class_at(layer) == Class::Granular)
+                .then(|| strength_at(layer))
+                .flatten()
+            else {
+                self.complete = true;
+                break;
+            };
+            let last = self.sums[self.sums.len() - 1];
+            self.sums.push([
+                last[0] + f64::from(s.cohesion_pa),
+                last[1] + f64::from(s.unit_weight_n_m3),
+                last[2] + f64::from(s.repose_rad),
+            ]);
+            let last = self.sub_sums[self.sub_sums.len() - 1];
+            self.sub_sums.push([
+                last[0] + f64::from(s.submerged_cohesion_pa),
+                last[1] + f64::from(s.buoyant_unit_weight_n_m3),
+                last[2] + f64::from(s.repose_rad),
+            ]);
+            if d + 1 >= MAX_FACE_DROP_CELLS {
+                self.complete = true;
+            }
+        }
+    }
+}
+
+/// [`find_wedge`] with the prefix sums of the crest column kept in `column`, which must have
+/// been [reset](CrestColumn::reset) for `p`: the sums are only built as deep as the faces
+/// need.
+pub fn find_wedge_in(
+    column: &mut CrestColumn,
+    class_at: &impl Fn(IVec3) -> Class,
+    strength_at: &impl Fn(IVec3) -> Option<VoxelStrength>,
+    water_surface_at: &impl Fn(IVec3) -> Option<f32>,
+    p: IVec3,
+    dir: (i32, i32),
+) -> Option<Wedge> {
+    let step = IVec3::new(dir.0, 0, dir.1);
     for k in 1..=WEDGE_REACH_CELLS {
         let q = p + step * k;
         let Some(drop) = drop_at(class_at, q) else {
@@ -208,13 +264,30 @@ pub fn find_wedge(
         // Surface to surface: the crest voxel's top to the toe column's top, but the soil face
         // only reaches down to the bottom of the soil under the crest (a soil mantle on a rock
         // cliff has a face as high as the mantle is thick, not as high as the cliff).
+        column.extend_to(drop + 1, class_at, strength_at, p);
+        let (sums, sub_sums) = (&column.sums, &column.sub_sums);
+        let soil_depth = sums.len() as i32 - 1;
         let rise = (f64::from(drop) + 1.0).min(f64::from(soil_depth));
         let height_m = rise * f64::from(VOXEL_SIZE_M);
-        let beta = (rise / f64::from(k)).atan();
         let n = rise as usize;
         let n = n.min(sums.len() - 1);
         // The friction angle does not depend on the water.
         let phi = sums[n][2] / n as f64;
+        // Most runs are far below the friction angle: decide that from `tan(phi)` (cached per
+        // depth) with a margin far above rounding, without the arctangent. Anything close to
+        // the angle takes the exact test below.
+        if phi < 1.5 {
+            if column.tan_phi.len() <= n {
+                column.tan_phi.resize(n + 1, f64::NAN);
+            }
+            if column.tan_phi[n].is_nan() {
+                column.tan_phi[n] = phi.tan();
+            }
+            if rise / f64::from(k) < column.tan_phi[n] * (1.0 - 1e-9) {
+                continue;
+            }
+        }
+        let beta = (rise / f64::from(k)).atan();
         if beta <= phi {
             continue;
         }
@@ -309,7 +382,7 @@ pub fn find_slip(
         return None;
     }
     let beta = tan_beta.atan();
-    let mut layer = Vec::new();
+    let mut depth_cells = 0usize;
     let (mut c_sum, mut w_sum, mut phi_sum) = (0.0, 0.0, 0.0);
     for i in 0..SLIP_MAX_DEPTH_CELLS {
         let q = p - UP * i;
@@ -322,12 +395,12 @@ pub fn find_slip(
         c_sum += f64::from(s.cohesion_pa);
         w_sum += f64::from(s.unit_weight_n_m3);
         phi_sum += f64::from(s.repose_rad);
-        layer.push(q);
+        depth_cells += 1;
     }
-    if layer.is_empty() {
+    if depth_cells == 0 {
         return None;
     }
-    let n = layer.len() as f64;
+    let n = depth_cells as f64;
     let (cohesion, gamma, phi) = (c_sum / n, w_sum / n, phi_sum / n);
     let depth_m = n * f64::from(VOXEL_SIZE_M);
     let fs = infinite_slope_factor_of_safety(cohesion, gamma, m, depth_m, beta, phi);
@@ -344,10 +417,9 @@ pub fn find_slip(
     };
     Some(Wedge {
         dir,
-        cells: layer
-            .into_iter()
-            .map(|pos| WedgeCell {
-                pos,
+        cells: (0..depth_cells as i32)
+            .map(|i| WedgeCell {
+                pos: p - UP * i,
                 speed_m_s: speed,
             })
             .collect(),
