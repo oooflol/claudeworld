@@ -15,7 +15,8 @@ Atmosphere (PLAN section 5, subsystem 5; ADR 0005): gas mixtures, pressure and b
 - Diffusion of species (Fick, molecular plus 0.01 m2/s eddy) and of the deviation of the temperature from the ambient profile.
 - Six pair phases per substep update both cells of a pair in place (Gauss-Seidel), so conservation is exact and results do not depend on thread order. Substeps from the CFL fraction (cap 8, logged).
 - Tiles of 8^3 cells sleep when they and their neighbours were quiet for 3 substeps; running tiles are listed on the GPU and dispatched indirectly.
-- Window: scrolls in whole tiles with hysteresis on all axes; cells that leave go to a sparse store when they differ from ambient (else back to the reservoir); cells that enter take their stored state or ambient air. Edited chunks are rescanned (wake policy: material edits within 1 voxel of a chunk).
+- Pressure relaxation is a rate per tick split among the substeps, so the convection speed does not depend on the substep count (ADR 0005). A cell with an open face keeps its density when its gas volume changes.
+- Window: scrolls in whole tiles with hysteresis on all axes; cells that leave go to a sparse store when they differ from ambient (else back to the reservoir); cells that enter take their stored state or ambient air. Edited chunks are rescanned (wake policy: material edits wake their own chunk only; the work is `SimContext::pending_chunks`).
 - Ledger per species and energy: `window + store + exported - imported = 0` every 10 ticks (`AtmosStats::ledger_ok`, `invariants()`).
 
 **Depends on:** `cw_core`, `cw_data`, `cw_sim`, `cw_voxel`, `wgpu`, `bytemuck`, `rayon`, `rustc-hash`, `thiserror`, `tracing` (dev: `cw_gpu`).

@@ -24,9 +24,13 @@ use std::time::Instant;
 /// Ticks between looks at the chunks of the window that were not loaded.
 const READINESS_INTERVAL_TICKS: u64 = 5;
 /// Chunks of the watch list looked at per check.
-const WATCH_PER_CHECK: usize = 512;
-/// Chunks rescanned per tick once the window exists (the rest waits in the backlog).
-const MAX_SCANS_PER_TICK: usize = 384;
+const WATCH_PER_CHECK: usize = 2048;
+/// Chunks rescanned per tick at least once the window exists (the rest waits in the backlog, in
+/// round-robin order: a lag of a second in the statics of a busy chunk costs nothing, a scan
+/// costs 10 us).
+const MIN_SCANS_PER_TICK: usize = 3;
+/// A backlog drains faster: this many more chunks per tick for every this many waiting.
+const BACKLOG_DRAIN_DIVISOR: usize = 8;
 /// Ticks between debug slices.
 const MINIMAP_INTERVAL_TICKS: u64 = 4;
 /// Largest violation list kept.
@@ -440,8 +444,12 @@ pub struct Atmos {
     /// Chunks of the window that were not loaded at their last scan.
     watch: BTreeSet<ChunkPos>,
     watch_cursor: Option<ChunkPos>,
+    /// Where the round robin of the rescans stopped.
+    scan_cursor: Option<ChunkPos>,
     /// What the voxels of a chunk and of its +x, +y, +z neighbours looked like at its last scan.
     keys: FxHashMap<ChunkPos, [u64; 5]>,
+    /// Sums of the CPU phases of the current 100 ticks (ms).
+    prof: [f64; 6],
     /// Origin of the window before the scroll of this tick (to name the cells that leave).
     prev_origin_for_gather: Option<[i32; 3]>,
     last_loaded_total: usize,
@@ -515,7 +523,9 @@ impl Atmos {
                 backlog: BTreeSet::new(),
                 watch: BTreeSet::new(),
                 watch_cursor: None,
+                scan_cursor: None,
                 keys: FxHashMap::default(),
+                prof: [0.0; 6],
                 prev_origin_for_gather: None,
                 last_loaded_total: 0,
                 stopped: false,
@@ -694,10 +704,18 @@ impl Atmos {
     /// Scans chunks (in parallel) and applies the results.
     fn rescan(&mut self, world: &VoxelWorld, origin: [i32; 3], chunks: &[ChunkPos]) {
         let gas = &self.gas_materials;
-        let scans: Vec<(ChunkPos, [CellScan; CELLS_PER_CHUNK_VOLUME])> = chunks
-            .par_iter()
-            .map(|&cp| (cp, scan_chunk(world, gas, cp)))
-            .collect();
+        // A handful of chunks is faster on this thread than handed to the pool.
+        let scans: Vec<(ChunkPos, [CellScan; CELLS_PER_CHUNK_VOLUME])> = if chunks.len() < 48 {
+            chunks
+                .iter()
+                .map(|&cp| (cp, scan_chunk(world, gas, cp)))
+                .collect()
+        } else {
+            chunks
+                .par_iter()
+                .map(|&cp| (cp, scan_chunk(world, gas, cp)))
+                .collect()
+        };
         for (cp, s) in &scans {
             self.keys.insert(*cp, chunk_key(world, *cp));
             if chunk_loaded(world, *cp) {
@@ -1009,10 +1027,13 @@ impl Subsystem for Atmos {
     }
 
     fn wake_policy(&self) -> WakePolicy {
-        // Only edits that change a material matter (gas volume, open faces), and a face area
-        // depends on the voxel layer next to it in the neighbouring chunk.
+        // Only edits that change a material matter (gas volume, open faces), and only the chunk
+        // they land in is woken. The work of a tick is the chunks woken for this subsystem
+        // (`SimContext::pending_chunks`), not every chunk that is awake for someone: that is a
+        // few chunks instead of hundreds. The face areas of a chunk's cells read its +x, +y, +z
+        // neighbours; the fingerprint of the chunks (below) tells whether those changed.
         WakePolicy {
-            reach_voxels: 1,
+            reach_voxels: 0,
             own_reach_voxels: 0,
             on_value_changes: false,
         }
@@ -1021,10 +1042,11 @@ impl Subsystem for Atmos {
     fn tick(&mut self, ctx: &mut SimContext<'_>) {
         let started = Instant::now();
         let t = ctx.tick.0;
-        let awake: Vec<ChunkPos> = ctx.active_chunks().to_vec();
+        let awake: Vec<ChunkPos> = ctx.pending_chunks();
         for &c in &awake {
             ctx.settle(c);
         }
+        let t_settle = started.elapsed().as_secs_f64() * 1.0e3;
         if self.stopped {
             return;
         }
@@ -1095,9 +1117,15 @@ impl Subsystem for Atmos {
                 lo[a] + CELLS_PER_CHUNK > origin[a]
                     && lo[a] < origin[a] + self.cfg.window_cells[a] as i32
             }) {
-                self.backlog.insert(cp);
+                // The face areas of a chunk's cells depend on the +x, +y, +z neighbours: when
+                // `cp` changed, so may the chunks that read it (their fingerprint tells).
+                for d in [[0, 0, 0], [-1, 0, 0], [0, -1, 0], [0, 0, -1]] {
+                    self.backlog
+                        .insert(ChunkPos::new(cp.0.x + d[0], cp.0.y + d[1], cp.0.z + d[2]));
+                }
             }
         }
+        let t_wake = started.elapsed().as_secs_f64() * 1.0e3;
         let loaded_total = world.loaded_chunk_count();
         if t.is_multiple_of(READINESS_INTERVAL_TICKS)
             && (loaded_total != self.last_loaded_total || t.is_multiple_of(200))
@@ -1125,10 +1153,18 @@ impl Subsystem for Atmos {
         }
         if !self.backlog.is_empty() && !first {
             let mut todo: Vec<ChunkPos> = Vec::new();
-            while todo.len() < MAX_SCANS_PER_TICK {
-                let Some(cp) = self.backlog.pop_first() else {
+            let cap = MIN_SCANS_PER_TICK + self.backlog.len() / BACKLOG_DRAIN_DIVISOR;
+            while todo.len() < cap {
+                let next = match self.scan_cursor {
+                    Some(c) => self.backlog.range(c..).next().copied(),
+                    None => None,
+                }
+                .or_else(|| self.backlog.first().copied());
+                let Some(cp) = next else {
                     break;
                 };
+                self.backlog.remove(&cp);
+                self.scan_cursor = Some(cp);
                 // A chunk whose voxels are as they were at its last scan needs no new one.
                 if self.keys.get(&cp) != Some(&chunk_key(world, cp)) {
                     todo.push(cp);
@@ -1205,6 +1241,7 @@ impl Subsystem for Atmos {
             with_ledger,
             minimap,
         });
+
         self.in_flight = Some(InFlight { pending, substeps });
         if let (Some(pixels), Some(o)) = (self.gpu.take_minimap(), self.origin) {
             let dims = self.cfg.window_cells;
@@ -1222,19 +1259,34 @@ impl Subsystem for Atmos {
         }
         self.publish(t);
         let cpu_ms = started.elapsed().as_secs_f64() * 1.0e3;
+        let marks = [
+            t_settle,
+            t_collect - t_settle,
+            t_wake - t_collect,
+            t_scan - t_wake,
+            t_apply - t_scan,
+            cpu_ms - t_apply,
+        ];
+        for (acc, m) in self.prof.iter_mut().zip(marks) {
+            *acc += m;
+        }
         if t.is_multiple_of(100) {
+            let mean = self.prof.map(|v| v / 100.0);
+            self.prof = [0.0; 6];
             tracing::debug!(
                 t,
                 substeps,
-                awake = lock(&self.shared).stats.awake_tiles,
+                awake_tiles = lock(&self.shared).stats.awake_tiles,
                 scanned,
                 records = n_records,
                 backlog = self.backlog.len(),
-                collect_ms = t_collect,
-                scan_ms = t_scan - t_collect,
-                apply_ms = t_apply - t_scan,
-                total_ms = cpu_ms,
-                "atmosphere tick"
+                settle_ms = mean[0],
+                collect_ms = mean[1],
+                placement_and_awake_ms = mean[2],
+                rescan_ms = mean[3],
+                upload_ms = mean[4],
+                step_and_publish_ms = mean[5],
+                "atmosphere CPU per tick (mean of the last 100)"
             );
         }
         self.cpu_ms_max = self.cpu_ms_max.max(cpu_ms);

@@ -109,6 +109,16 @@ impl ActiveSet {
         self.chunks.is_empty()
     }
 
+    /// The chunks in ascending order that `subsystem` has not settled yet: the ones woken for it
+    /// by an edit its wake policy asks for, or by a direct wake, and not yet settled by it.
+    pub fn pending_for(&self, subsystem: SubsystemId) -> Vec<ChunkPos> {
+        self.chunks
+            .iter()
+            .filter(|(_, m)| **m & (1 << subsystem.0) != 0)
+            .map(|(p, _)| *p)
+            .collect()
+    }
+
     /// The awake chunks in ascending order.
     pub fn sorted(&self) -> Vec<ChunkPos> {
         self.chunks.keys().copied().collect()

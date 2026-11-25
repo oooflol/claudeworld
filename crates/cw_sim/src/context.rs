@@ -18,7 +18,8 @@ pub struct WakePolicy {
     /// How far (in voxels) across a chunk border the subsystem's work on a chunk depends on
     /// voxels of its neighbours. An edit wakes the neighbouring chunks that lie within this
     /// distance of an edited voxel: 0 wakes only the edited chunk, `CHUNK_SIZE` (32) or more
-    /// wakes all 26 neighbours of an edit at any position.
+    /// wakes all 26 neighbours of an edit at any position. A negative reach wakes nothing (not even
+    /// the edited chunk): the subsystem finds its work from the chunks other subsystems keep awake.
     pub reach_voxels: i32,
     /// Same, for edits made by the subsystem itself. A subsystem whose edits can only influence
     /// its own decisions nearby (matter moving downhill, say) may declare less than for edits
@@ -122,6 +123,14 @@ impl SimContext<'_> {
     /// a snapshot: waking and settling during the tick do not change it.
     pub fn active_chunks(&self) -> &[ChunkPos] {
         self.active_chunks
+    }
+
+    /// The chunks that were woken for *this* subsystem and that it has not settled yet (a subset
+    /// of [`SimContext::active_chunks`], plus chunks woken during this tick by earlier
+    /// subsystems): edits its wake policy asks for and direct wakes. A subsystem whose policy only
+    /// asks for the changes it cares about can restrict its work to these.
+    pub fn pending_chunks(&self) -> Vec<ChunkPos> {
+        self.active.pending_for(self.subsystem)
     }
 
     /// Reports that this subsystem has nothing left to do in `chunk` (it sleeps once all
