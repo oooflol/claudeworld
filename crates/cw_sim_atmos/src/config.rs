@@ -109,6 +109,9 @@ pub struct AtmosConfig {
     pub max_checkpoint_cells: u32,
     /// The ambient reservoir.
     pub ambient: AmbientConfig,
+    /// Ticks between the runs of the heat pass (conduction, convection, radiation, phase
+    /// changes); 0 switches the heat of matter off.
+    pub heat_interval_ticks: u32,
 }
 
 impl Default for AtmosConfig {
@@ -129,6 +132,7 @@ impl Default for AtmosConfig {
             checkpoint_interval_ticks: 1200,
             max_checkpoint_cells: 262_144,
             ambient: AmbientConfig::default(),
+            heat_interval_ticks: crate::heat::HEAT_INTERVAL_TICKS,
         }
     }
 }

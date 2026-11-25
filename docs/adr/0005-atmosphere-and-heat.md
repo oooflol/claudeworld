@@ -1,6 +1,6 @@
 # ADR 0005: Atmosphere and heat
 
-Status: accepted (2026-11-25, M5 task A; heat and fire follow in tasks B and C)
+Status: accepted (2026-11-25, M5 task A; heat of matter and phase changes in task B; fire follows in task C)
 
 ## Context
 
@@ -44,9 +44,55 @@ Cells that leave the window, and the non-ambient cells of the window at a checkp
 
 The ledger is checked every 10 ticks, per species and energy, to the last unit: `window + store + exported - imported = 0`. Sources (fire, machines) enter as signed integer terms applied once (`AtmosHandle::add_source`); a removal takes at most what the cell holds and the difference is not invented.
 
+## Heat of matter and phase changes (M5 task B)
+
+### State: one enthalpy per cell
+
+The matter of a cell (every voxel that is not gas: rock, soil, ice, liquid water; the cell is one brick) has **one temperature**. Its state is one `u32`, the **enthalpy** `E` in joules (`me` buffer), next to eight static words per cell (`ms`, written by the CPU scan like the gas statics): heat capacity `C` (J/K), enthalpy offset `H0` (J), the temperature `T_up` and latent heat `L_up` of the next phase change, the mean conductivity and emissivity, and the voxel-face contacts of the cell (gas-matter inside it; towards each +face neighbour: matter-matter, gas-matter, matter-gas). A full cell of granite is 1.1e6 J/K and holds 3.1e8 J at 288 K; the `u32` binds at 3.9e9 J, 3900 K for granite, and a flux that would pass it is cut.
+
+```
+E = C T + H0,   C = sum(m cp),   H0 = sum(m eps)
+T = (E - H0) / C                       below the plateau
+T = T_up                               for C T_up + H0 < E < C T_up + H0 + L_up
+T = T_up + (E - H0 - C T_up - L_up)/C  above it (the conversion is due)
+```
+
+`eps` is the enthalpy offset of a material relative to the root of its melting chain (`ice` is the root, offset 0): for a material that `melts_to` a product at `T_m` with latent heat `L`, `eps_product = eps + L - (cp_product - cp) T_m`, so that the enthalpy of the product at `T_m` exceeds that of the material by exactly `L` (checked against the data; two materials melting into one product must agree). A phase change changes `C` and `H0` but **not `E`**: the latent heat is the energy the matter takes in between `C T_m + H0` and `C T_m + H0 + L` while its temperature stays at `T_m`, and it needs no bookkeeping of its own. The rejected alternative was sensible energy `C T` with the latent heat booked at each conversion: the jump of `C` at constant `T` (water has twice the heat capacity of ice) then creates more energy than the latent heat itself (525 kJ against 306 kJ for one voxel of ice).
+
+The phase transition of a cell is the lowest one among its materials (`melts_to` at the melting point, a liquid with `boils_to` at its boiling point; at most 8 such materials, validated). Rock has a melting point but no product: it does not melt. Voxel `temp_delta` stays unused.
+
+### The heat pass
+
+Every `HEAT_INTERVAL_TICKS` = 20 ticks (1 s) one pass runs over the **tiles that were not quiet**: a tile runs while it or a neighbour changed in the last 3 runs (a heat flux, a gas change by anything including the gas passes, an upload from the CPU). A world at rest costs nothing (tested: rock and air on the ambient profile do not move by one joule and the pass goes to sleep). Six pair phases (the same pairs and ordering as the gas, the window border is adiabatic for matter) then one pass over the cells:
+
+- **Conduction** through the solid contact: `G = n 0.01 m2 k_h / 0.8 m` with `k_h` the harmonic mean of the mean conductivities of the two cells; `Q = G dt` of the difference of the temperatures **from the ambient profile** (so the lapse rate does not conduct), limited to half the equalising amount, rounded to whole joules and moved from one `E` to the other. Rock has `alpha` about 1.4e-6 m2/s, so a cell needs `dx^2 / (6 alpha)` = 8e4 s for an explicit step to be unstable: 1 s is far inside.
+- **Convection** between gas and matter: `Q = h A dt (T_m - T_g)` with `h` = 10 W/(m2 K) (`CONVECTIVE_COEFFICIENT_W_M2K`, natural convection at a wall, 2 to 25), `A` the gas-matter contact of the voxel faces, inside the cell and across each face (the gas of one cell against the matter of its neighbour, both ways), same limit and rounding. Joules of matter become 1000 mJ of gas.
+- **Radiation** of matter above `RADIATION_THRESHOLD_K` = 500 K: `emissivity sigma A (T^4 - T_n^4) dt` into the face neighbour across the matter-gas contact (to its matter, else to its gas: the sky above the surface is the gas of the cell above it, which exchanges with the reservoir).
+- **Phase changes**: a cell whose `E` passed `C T_up + H0 + L_up` is listed (at most 256 per run, the rest at the next).
+- **Condensation**: vapour in a gas cell above the saturation pressure (below).
+
+### Phase changes are edits of the voxels
+
+- **Melting** (CPU, one voxel per cell per run): the listed cell is rescanned, the transition identified from its statics, and the topmost voxel of the material with a gas neighbour becomes the product, a liquid voxel filled to `255 rho / rho_product` steps (234 for ice to water: the ice voxel is worth 234 fill steps of water in the water ledger), which the voxel water lets flow. The statics of the cell are uploaded with `KEEP_ENERGY` in the same tick, so the energy is unchanged and the temperature continues from the plateau.
+- **Boiling** (CPU): fill steps (1/255 of a dm3) are taken from the voxel, as many as the excess energy pays for (`L_up` is the latent heat of one step, 8.8 kJ for water). The vapour of a step is `rho dV / M` = 217 270 umol of the species named by `boils_to`; the matter loses the step's enthalpy at the boiling point plus its latent heat (14.0 kJ), the gas gains the vapour's `n cv T_b` (2.05 kJ). The difference is the **latent heat held by the vapour**, an account (`AtmosLedger::latent_bound_mj`): gas + matter + that account is conserved. One signed `ADD` record carries it (counted as import / export like every source term); the condensing side gives back what it books.
+- **Condensation** (GPU, in the heat pass, so exact): when the partial pressure of the vapour exceeds `p_sat(T)` (Magnus form of Alduchov and Eskridge 1996, constants in the data of the liquid, 0.4 % error from -40 to 50 C) a whole number of fill steps leaves the gas with its share of the gas energy; the heat it releases goes to the matter of the cell, or to the gas where the cell has none. The events are read back with the usual one tick latency; the CPU books them in the ledger and owes the liquid to the world (`water_debt`, settled a few cells per tick into the topmost gas voxel of the cell, from where the voxel water lets it fall). Water is conserved exactly in every form: liquid voxels, ice at 234 steps per voxel, vapour in the window and the debt (tested in a sealed room to the micromole). The granularity is a fill step, 0.22 mol: a cell holds about that much vapour at 18 C, so vapour condenses once it exceeds saturation by one step.
+- The rule of task A that a cell with an open face keeps its density when its gas volume changes does not apply to the vapour species (it would create vapour when a liquid voxel empties).
+
+### Matter that changes its content keeps its temperature
+
+When an edit or the flow of voxel water changes `C` or `H0` of a cell, the upload **keeps the temperature** (`E' = C' T + H0'`) and counts what appears or disappears as import or export; the part of `E` that is progress towards a phase change (above `C T_up + H0`) is carried over when the same change is still the next one (water that leaves an ice cell does not reset its melting). The fill levels of liquid change without waking the atmosphere (aux-only edits), so the chunks that hold liquid are looked at every 20 ticks and rescanned when they changed. New matter (a cell entering the window, matter that appears) starts at the ambient temperature of its height, ice at its melting point at most; matter that leaves the window takes its heat with it (exported), it is not stored.
+
+### Ledger
+
+Per species as before; **the energy of the gas (mJ) and of the matter (J) are one quantity** (`window + store + exported - imported = 0` with the matter counted at 1000 mJ per J), because heat moves between them inside the window. The matter has its own tile sums and border counters (10 quantities). Heat that is added (`AtmosHandle::add_heat`) or removed counts as import / export, like the phase changes and the rescaling of cells.
+
+### Limits
+
+Water that flows from one cell to another takes the temperature of the cell it arrives in (the heat of warming it is not taken from the room): up to `cp dT` per kg of moved water (226 kJ for a voxel from 273 K to 340 K) appears in the ledger as an import. Hydro water (sky-exposed) has no heat. Freezing and sublimation are not modelled (rivers freezing is M7). Only one vapour is condensable (the first liquid that boils: water). Matter heat is not persisted for cells that leave the window.
+
 ## Consequences
 
-- Heat in solids, phase changes and the radiation of hot sources (task B) add matter energy per cell next to the gas energy and use the same face geometry and tiles.
+- Fire (task C) adds its heat as gas energy (`add_source`) or matter heat (`add_heat`); the heat pass spreads it. Hot matter radiates above 500 K.
 - Fire (task C) writes source terms and reads the cell state through the readback with the usual one tick latency.
 - Wind and weather (M7) replace the still reservoir at the border; the border exchange is the only place that needs it.
 - Open: a pressure solve if plumes need to be faster than the relaxation allows; sub-cell detail of partly filled cells (hydrostatic offset of up to 4 Pa in cells that are half rock); a vertical window that does not cover the whole world.

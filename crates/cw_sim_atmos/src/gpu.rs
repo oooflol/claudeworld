@@ -18,11 +18,28 @@ use std::sync::atomic::{AtomicU8, Ordering};
 const SHADER: &str = include_str!("../../../assets/shaders/atmos.wgsl");
 
 /// Words of one update record.
-pub const RECORD_WORDS: usize = 16;
-/// Words of one gathered cell: 8 amounts, the energy and the first static word.
-pub const GATHER_WORDS: usize = 10;
-/// Quantities counted by the ledger: the 8 species slots and the energy.
-pub const QUANTITIES: usize = SLOTS + 1;
+pub const RECORD_WORDS: usize = 24;
+/// Words of one gathered cell: 8 amounts, the energy, the first static word and the enthalpy of
+/// the matter.
+pub const GATHER_WORDS: usize = 11;
+/// Words of one cell of the checkpoint scan: the slot, 8 amounts and the energy.
+const CHECKPOINT_WORDS: usize = 10;
+/// Quantities counted by the ledger: the 8 species slots, the energy of the gas and the enthalpy
+/// of the matter.
+pub const QUANTITIES: usize = SLOTS + 2;
+/// Index of the gas energy among the quantities.
+pub const GAS_ENERGY: usize = SLOTS;
+/// Index of the enthalpy of the matter among the quantities.
+pub const MATTER_ENERGY: usize = SLOTS + 1;
+/// Entries of the event lists of the heat pass (phase changes due, condensations).
+pub const MAX_READY: usize = 256;
+/// See [`MAX_READY`].
+pub const MAX_CONDENSED: usize = 256;
+const EVENT_READY_AT: usize = 4;
+const EVENT_COND_AT: usize = EVENT_READY_AT + 2 * MAX_READY;
+const EVENT_WORDS: usize = EVENT_COND_AT + 4 * MAX_CONDENSED;
+/// Words per tile of the heat section of the tile buffer.
+const HEAT_TILE_WORDS: usize = 5;
 /// Words per tile of the border counters: `[export, import][quantity][low, high]`.
 const BORDER_WORDS: usize = 2 * QUANTITIES * 2;
 /// Words per tile of the tile sums: `[quantity][low, high]`.
@@ -33,6 +50,9 @@ const SCALARS: usize = 16;
 const TIMESTAMP_BYTES: u64 = 256;
 /// Threads per workgroup of the 1D kernels.
 const GROUP_1D: u32 = 64;
+
+/// "No vapour species" in the parameters of the kernels.
+const NO_SPECIES: u32 = u32::MAX;
 
 const MM_IDLE: u8 = 0;
 const MM_MAPPING: u8 = 1;
@@ -57,6 +77,9 @@ pub enum AtmosError {
     /// A buffer readback failed.
     #[error("GPU readback failed: {0}")]
     Readback(String),
+    /// The heat data of the materials is inconsistent.
+    #[error(transparent)]
+    Heat(#[from] crate::heat::HeatError),
 }
 
 /// One record of the CPU -> GPU update list (16 words, layout shared with the shader).
@@ -75,8 +98,13 @@ pub struct CellRecord {
     pub n: [u32; SLOTS],
     /// With `INIT` the new energy in mJ; with `ADD` the signed change (`i32` bits).
     pub energy: u32,
+    /// With `INIT_MATTER` the new enthalpy of the matter in J; with `ADD` the signed change
+    /// (`i32` bits).
+    pub matter: u32,
     /// Padding.
-    pub pad: [u32; 3],
+    pub pad: [u32; 2],
+    /// With `STATIC`: the eight static words of the matter ([`crate::heat::MatterStatics`]).
+    pub matter_statics: [u32; 8],
 }
 
 impl CellRecord {
@@ -88,6 +116,11 @@ impl CellRecord {
     /// Add the signed amounts and energy (a source term). A removal takes at most what the
     /// cell holds. What moved counts as import / export in the border counters.
     pub const ADD: u32 = 4;
+    /// Set the enthalpy of the matter to `matter` (with `STATIC`).
+    pub const INIT_MATTER: u32 = 8;
+    /// With `STATIC`: keep the enthalpy of the matter instead of its temperature when the heat
+    /// capacity or the enthalpy offset changes (a phase change moves no energy).
+    pub const KEEP_ENERGY: u32 = 16;
 
     /// A source term of `deltas` umol per species and `energy_mj` mJ for `slot`.
     pub fn add(slot: u32, deltas: [i32; SLOTS], energy_mj: i32) -> Self {
@@ -96,6 +129,16 @@ impl CellRecord {
             mode: Self::ADD,
             n: deltas.map(|d| d as u32),
             energy: energy_mj as u32,
+            ..Self::default()
+        }
+    }
+
+    /// A source term of `matter_j` joules for the matter of `slot`.
+    pub fn add_matter(slot: u32, matter_j: i32) -> Self {
+        Self {
+            slot,
+            mode: Self::ADD,
+            matter: matter_j as u32,
             ..Self::default()
         }
     }
@@ -112,6 +155,8 @@ pub struct GatheredCell {
     pub energy: u32,
     /// First static word (gas voxels in bits 0..10).
     pub s0: u32,
+    /// Enthalpy of the matter in J.
+    pub matter: u32,
 }
 
 /// Uniform block shared by all kernels (128 bytes, layout shared with the shader).
@@ -126,6 +171,9 @@ struct GpuParams {
     c: [u32; 4],
     d: [f32; 4],
     e: [u32; 4],
+    f: [f32; 4],
+    g: [f32; 4],
+    h: [u32; 4],
 }
 
 /// A request for the debug slice of this tick.
@@ -157,6 +205,8 @@ pub struct StepInput {
     pub with_ledger: bool,
     /// Draw a debug slice.
     pub minimap: Option<MinimapRequest>,
+    /// Run the heat pass with this step in seconds (`None`: not in this tick).
+    pub heat_dt_s: Option<f32>,
 }
 
 /// What the ledger readback of a tick holds: exact 64-bit sums.
@@ -184,6 +234,48 @@ pub struct TickOutput {
     pub gpu_ms: Option<f32>,
     /// The ledger sample, when it was asked for.
     pub ledger: Option<LedgerSample>,
+    /// Tiles that ran the heat pass (0 when it did not run).
+    pub heat_tiles: u32,
+    /// GPU time of the heat pass in ms, when it ran and the device has timestamp queries.
+    pub heat_gpu_ms: Option<f32>,
+    /// The events of the heat pass, when it ran in this tick.
+    pub heat_events: Option<HeatEvents>,
+}
+
+/// A cell whose matter holds the latent heat of its next phase change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhaseDue {
+    /// Slot of the cell.
+    pub slot: u32,
+    /// Enthalpy of the matter in J.
+    pub matter_j: u32,
+}
+
+/// Vapour that condensed in a cell: the GPU took it from the gas and gave the heat it released
+/// to the matter of the cell (to the gas where the cell has none); the voxel world owes the
+/// liquid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Condensed {
+    /// Slot of the cell.
+    pub slot: u32,
+    /// Fill steps of liquid.
+    pub steps: u32,
+    /// Gas energy that left with the vapour in mJ.
+    pub gas_mj: u32,
+    /// Energy released in J (the latent heat of the steps and the sensible energy of the vapour).
+    pub released_j: u32,
+    /// Whether the released energy went to the gas (a cell without matter) instead of the
+    /// matter.
+    pub to_gas: bool,
+}
+
+/// What the heat pass reports.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeatEvents {
+    /// Cells whose next phase change is due (at most [`MAX_READY`], the rest next run).
+    pub due: Vec<PhaseDue>,
+    /// Condensations (at most [`MAX_CONDENSED`]).
+    pub condensed: Vec<Condensed>,
 }
 
 /// A tick that was submitted and whose results are read by [`AtmosGpu::finish`].
@@ -191,7 +283,9 @@ pub struct TickOutput {
 pub struct PendingTick {
     small: Arc<AtomicU8>,
     ledger: Option<Arc<AtomicU8>>,
+    events: Option<Arc<AtomicU8>>,
     has_timer: bool,
+    heat_ran: bool,
 }
 
 /// A blocking copy of the whole state, for tests and hashing.
@@ -203,6 +297,10 @@ pub struct GridSnapshot {
     pub energy: Vec<u32>,
     /// Statics, 2 words per cell.
     pub stat: Vec<u32>,
+    /// Enthalpy of the matter per cell in J.
+    pub matter: Vec<u32>,
+    /// Statics of the matter, 8 words per cell.
+    pub matter_stat: Vec<u32>,
 }
 
 impl GridSnapshot {
@@ -211,6 +309,7 @@ impl GridSnapshot {
         let mut c = GatheredCell {
             energy: self.energy[slot],
             s0: self.stat[2 * slot],
+            matter: self.matter[slot],
             ..GatheredCell::default()
         };
         c.moles
@@ -231,6 +330,10 @@ impl GridSnapshot {
             feed(self.stat[2 * slot]);
             feed(self.stat[2 * slot + 1]);
             feed(e);
+            feed(self.matter[slot]);
+            for &w in &self.matter_stat[slot * 8..slot * 8 + 8] {
+                feed(w);
+            }
             for &m in &self.moles[slot * SLOTS..(slot + 1) * SLOTS] {
                 feed(m);
             }
@@ -254,6 +357,12 @@ struct Buffers {
     moles: wgpu::Buffer,
     energy: wgpu::Buffer,
     stat: wgpu::Buffer,
+    /// Enthalpy of the matter per cell (J).
+    matter: wgpu::Buffer,
+    /// Statics of the matter, 8 words per cell.
+    matter_stat: wgpu::Buffer,
+    /// Events of the heat pass.
+    events: wgpu::Buffer,
     tile: wgpu::Buffer,
     border: wgpu::Buffer,
     amb: wgpu::Buffer,
@@ -276,6 +385,12 @@ struct Pipelines {
     tile_stats: wgpu::ComputePipeline,
     scan: wgpu::ComputePipeline,
     minimap: wgpu::ComputePipeline,
+    heat_age: wgpu::ComputePipeline,
+    heat_list: wgpu::ComputePipeline,
+    heat_args: wgpu::ComputePipeline,
+    /// `[axis][parity]`.
+    heat_pair: [[wgpu::ComputePipeline; 2]; 3],
+    heat_cell: wgpu::ComputePipeline,
 }
 
 struct Binds {
@@ -288,6 +403,11 @@ struct Binds {
     tile_stats: wgpu::BindGroup,
     scan: wgpu::BindGroup,
     minimap: wgpu::BindGroup,
+    heat_age: wgpu::BindGroup,
+    heat_list: wgpu::BindGroup,
+    heat_args: wgpu::BindGroup,
+    heat_pair: [[wgpu::BindGroup; 2]; 3],
+    heat_cell: wgpu::BindGroup,
 }
 
 struct Timer {
@@ -318,7 +438,10 @@ pub struct AtmosGpu {
     minimap_staging: wgpu::Buffer,
     minimap_state: Arc<AtomicU8>,
     nonamb_staging: wgpu::Buffer,
+    events_staging: wgpu::Buffer,
     update_capacity: usize,
+    /// Saturation curve of the vapour and its condensation constants for the kernels.
+    vapour_params: ([f32; 4], [u32; 4]),
 }
 
 fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -417,6 +540,9 @@ const B_TSUM: u32 = 10;
 const B_INDIRECT: u32 = 11;
 const B_NONAMB: u32 = 12;
 const B_MINIMAP: u32 = 13;
+const B_MATTER: u32 = 14;
+const B_MATTER_STAT: u32 = 15;
+const B_EVENTS: u32 = 16;
 
 impl AtmosGpu {
     /// Creates the grid on a shared device. The window size, the physical constants and the
@@ -446,12 +572,19 @@ impl AtmosGpu {
         }
         let update_capacity = (cells as usize).min(32_768);
         let nt = u64::from(n_tiles);
-        let ck_words = 1 + u64::from(cfg.max_checkpoint_cells) * GATHER_WORDS as u64;
+        let ck_words = 1 + u64::from(cfg.max_checkpoint_cells) * CHECKPOINT_WORDS as u64;
         let buf = Buffers {
             moles: storage(&device, "atmos moles", cells * 32),
             energy: storage(&device, "atmos energy", cells * 4),
             stat: storage(&device, "atmos statics", cells * 8),
-            tile: storage(&device, "atmos tiles", (5 * nt + SCALARS as u64) * 4),
+            matter: storage(&device, "atmos matter enthalpy", cells * 4),
+            matter_stat: storage(&device, "atmos matter statics", cells * 32),
+            events: storage(&device, "atmos heat events", EVENT_WORDS as u64 * 4),
+            tile: storage(
+                &device,
+                "atmos tiles",
+                (5 * nt + SCALARS as u64 + HEAT_TILE_WORDS as u64 * nt + 8) * 4,
+            ),
             border: storage(
                 &device,
                 "atmos border counters",
@@ -510,9 +643,23 @@ impl AtmosGpu {
             tile_stats: pipeline(&device, &module, "tile_stats", &[]),
             scan: pipeline(&device, &module, "scan_nonambient", &[]),
             minimap: pipeline(&device, &module, "minimap_pass", &[]),
+            heat_age: pipeline(&device, &module, "hage", &[]),
+            heat_list: pipeline(&device, &module, "hlist", &[]),
+            heat_args: pipeline(&device, &module, "hargs", &[]),
+            heat_pair: std::array::from_fn(|axis| {
+                std::array::from_fn(|p| {
+                    pipeline(
+                        &device,
+                        &module,
+                        "hpair",
+                        &[("AXIS", axis as f64), ("PARITY", p as f64)],
+                    )
+                })
+            }),
+            heat_cell: pipeline(&device, &module, "hcell", &[]),
         };
-        let params_tick = uniform(&device, "atmos params (tick)", 128);
-        let params_upd = uniform(&device, "atmos params (updates)", 128);
+        let params_tick = uniform(&device, "atmos params (tick)", 192);
+        let params_upd = uniform(&device, "atmos params (updates)", 192);
         let species = uniform(&device, "atmos species", 16 * 16);
         queue.write_buffer(&species, 0, bytemuck::cast_slice(&gases.uniform_block()));
         let pair_binds = |pipe: &wgpu::ComputePipeline| {
@@ -562,6 +709,7 @@ impl AtmosGpu {
                     (B_STAT, &buf.stat),
                     (B_UPDATES, &buf.updates),
                     (B_GATHERED, &buf.gathered),
+                    (B_MATTER, &buf.matter),
                 ],
             ),
             scatter: bind(
@@ -575,6 +723,8 @@ impl AtmosGpu {
                     (B_TILE, &buf.tile),
                     (B_BORDER, &buf.border),
                     (B_UPDATES, &buf.updates),
+                    (B_MATTER, &buf.matter),
+                    (B_MATTER_STAT, &buf.matter_stat),
                 ],
             ),
             tile_stats: bind(
@@ -586,6 +736,7 @@ impl AtmosGpu {
                     (B_ENERGY, &buf.energy),
                     (B_TILE, &buf.tile),
                     (B_TSUM, &buf.tsum),
+                    (B_MATTER, &buf.matter),
                 ],
             ),
             scan: bind(
@@ -612,6 +763,61 @@ impl AtmosGpu {
                     (B_STAT, &buf.stat),
                     (B_AMB, &buf.amb),
                     (B_MINIMAP, &buf.minimap),
+                    (B_MATTER, &buf.matter),
+                    (B_MATTER_STAT, &buf.matter_stat),
+                ],
+            ),
+            heat_age: bind(
+                &device,
+                &pipes.heat_age,
+                &[(B_PARAMS, &params_tick), (B_TILE, &buf.tile)],
+            ),
+            heat_list: bind(
+                &device,
+                &pipes.heat_list,
+                &[(B_PARAMS, &params_tick), (B_TILE, &buf.tile)],
+            ),
+            heat_args: bind(
+                &device,
+                &pipes.heat_args,
+                &[
+                    (B_PARAMS, &params_tick),
+                    (B_TILE, &buf.tile),
+                    (B_INDIRECT, &buf.indirect),
+                ],
+            ),
+            heat_pair: std::array::from_fn(|a| {
+                std::array::from_fn(|p| {
+                    bind(
+                        &device,
+                        &pipes.heat_pair[a][p],
+                        &[
+                            (B_PARAMS, &params_tick),
+                            (B_SPECIES, &species),
+                            (B_MOLES, &buf.moles),
+                            (B_ENERGY, &buf.energy),
+                            (B_STAT, &buf.stat),
+                            (B_TILE, &buf.tile),
+                            (B_AMB, &buf.amb),
+                            (B_MATTER, &buf.matter),
+                            (B_MATTER_STAT, &buf.matter_stat),
+                        ],
+                    )
+                })
+            }),
+            heat_cell: bind(
+                &device,
+                &pipes.heat_cell,
+                &[
+                    (B_PARAMS, &params_tick),
+                    (B_SPECIES, &species),
+                    (B_MOLES, &buf.moles),
+                    (B_ENERGY, &buf.energy),
+                    (B_STAT, &buf.stat),
+                    (B_TILE, &buf.tile),
+                    (B_MATTER, &buf.matter),
+                    (B_MATTER_STAT, &buf.matter_stat),
+                    (B_EVENTS, &buf.events),
                 ],
             ),
         };
@@ -622,7 +828,7 @@ impl AtmosGpu {
                 query_set: device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("atmos timestamps"),
                     ty: wgpu::QueryType::Timestamp,
-                    count: 2,
+                    count: 4,
                 }),
                 resolve: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("atmos timestamp resolve"),
@@ -632,7 +838,7 @@ impl AtmosGpu {
                 }),
                 period_ns: queue.get_timestamp_period(),
             });
-        let small_staging = staging(&device, "atmos readback", (SCALARS * 4 + 16) as u64);
+        let small_staging = staging(&device, "atmos readback", (SCALARS * 4 + 32) as u64);
         let ledger_staging = staging(
             &device,
             "atmos ledger readback",
@@ -649,12 +855,13 @@ impl AtmosGpu {
             u64::from(dims[0]) * u64::from(dims[2]) * 4,
         );
         let nonamb_staging = staging(&device, "atmos checkpoint staging", ck_words * 4);
+        let events_staging = staging(&device, "atmos events staging", EVENT_WORDS as u64 * 4);
         tracing::info!(
             cells,
             tiles = n_tiles,
             timestamps = timer.is_some(),
             "atmosphere grid created ({} MB)",
-            (cells * 44) >> 20
+            (cells * (44 + 36)) >> 20
         );
         Ok(Self {
             last_submission: None,
@@ -677,7 +884,9 @@ impl AtmosGpu {
             minimap_staging,
             minimap_state: Arc::new(AtomicU8::new(MM_IDLE)),
             nonamb_staging,
+            events_staging,
             update_capacity,
+            vapour_params: ([0.0; 4], [NO_SPECIES, 0, 0, crate::heat::HEAT_QUIET_RUNS]),
         })
     }
 
@@ -725,6 +934,22 @@ impl AtmosGpu {
             .write_buffer(&self.buf.amb, 0, bytemuck::cast_slice(levels));
     }
 
+    /// Tells the kernels which vapour condenses (`None`: none does).
+    pub fn set_vapour(&mut self, vapour: Option<&crate::heat::Vapour>) {
+        self.vapour_params = match vapour {
+            Some(v) => (
+                [v.magnus.a_pa, v.magnus.b, v.magnus.c_k, 0.0],
+                [
+                    v.species as u32,
+                    v.step_umol,
+                    v.step_bound_j,
+                    crate::heat::HEAT_QUIET_RUNS,
+                ],
+            ),
+            None => ([0.0; 4], [NO_SPECIES, 0, 0, crate::heat::HEAT_QUIET_RUNS]),
+        };
+    }
+
     fn params(&self, origin_slot: [u32; 3], tick: u32) -> GpuParams {
         let c = &self.cfg;
         GpuParams {
@@ -746,6 +971,14 @@ impl AtmosGpu {
             c: [c.quiet_substeps, 0, 0, 0],
             d: [0.0, 0.0, c.store_tolerance, c.equalisation_fraction],
             e: [c.max_checkpoint_cells, 0, 0, 0],
+            f: [
+                0.0,
+                crate::heat::CONVECTIVE_COEFFICIENT_W_M2K,
+                crate::heat::RADIATION_THRESHOLD_K,
+                crate::heat::STEFAN_BOLTZMANN_W_M2K4 as f32,
+            ],
+            g: self.vapour_params.0,
+            h: self.vapour_params.1,
         }
     }
 
@@ -829,6 +1062,7 @@ impl AtmosGpu {
                         let mut cell = GatheredCell {
                             energy: w[8],
                             s0: w[9],
+                            matter: w[10],
                             ..GatheredCell::default()
                         };
                         cell.moles.copy_from_slice(&w[..8]);
@@ -852,6 +1086,7 @@ impl AtmosGpu {
         // into (ADR 0005).
         params.d[3] =
             (params.d[3] / substeps as f32).min(crate::config::EQUALISATION_MAX_PER_PHASE);
+        params.f[0] = t.heat_dt_s.unwrap_or(0.0);
         if let Some(m) = &t.minimap {
             params.c[2] = m.mode;
             params.c[3] = m.level;
@@ -907,6 +1142,48 @@ impl AtmosGpu {
                 }
             }
         }
+        if t.heat_dt_s.is_some() {
+            enc.clear_buffer(&self.buf.events, 0, Some(8));
+            let heat_stamps = self
+                .timer
+                .as_ref()
+                .map(|tm| wgpu::ComputePassTimestampWrites {
+                    query_set: &tm.query_set,
+                    beginning_of_pass_write_index: Some(2),
+                    end_of_pass_write_index: Some(3),
+                });
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("atmos heat"),
+                timestamp_writes: heat_stamps,
+            });
+            pass.set_pipeline(&self.pipes.heat_age);
+            pass.set_bind_group(0, &self.binds.heat_age, &[]);
+            pass.dispatch_workgroups(tile_groups, 1, 1);
+            pass.set_pipeline(&self.pipes.heat_list);
+            pass.set_bind_group(0, &self.binds.heat_list, &[]);
+            pass.dispatch_workgroups(tile_groups, 1, 1);
+            pass.set_pipeline(&self.pipes.heat_args);
+            pass.set_bind_group(0, &self.binds.heat_args, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+            for axis in 0..3 {
+                for parity in 0..2 {
+                    pass.set_pipeline(&self.pipes.heat_pair[axis][parity]);
+                    pass.set_bind_group(0, &self.binds.heat_pair[axis][parity], &[]);
+                    pass.dispatch_workgroups_indirect(&self.buf.indirect, 0);
+                }
+            }
+            pass.set_pipeline(&self.pipes.heat_cell);
+            pass.set_bind_group(0, &self.binds.heat_cell, &[]);
+            pass.dispatch_workgroups_indirect(&self.buf.indirect, 0);
+            drop(pass);
+            enc.copy_buffer_to_buffer(
+                &self.buf.events,
+                0,
+                &self.events_staging,
+                0,
+                (EVENT_WORDS * 4) as u64,
+            );
+        }
         if t.with_ledger {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("atmos tile sums"),
@@ -953,13 +1230,13 @@ impl AtmosGpu {
             (SCALARS * 4) as u64,
         );
         if let Some(tm) = &self.timer {
-            enc.resolve_query_set(&tm.query_set, 0..2, &tm.resolve, 0);
+            enc.resolve_query_set(&tm.query_set, 0..4, &tm.resolve, 0);
             enc.copy_buffer_to_buffer(
                 &tm.resolve,
                 0,
                 &self.small_staging,
                 (SCALARS * 4) as u64,
-                16,
+                32,
             );
         }
         self.last_submission = Some(self.queue.submit([enc.finish()]));
@@ -968,7 +1245,10 @@ impl AtmosGpu {
             let bytes = nt * (TSUM_WORDS + BORDER_WORDS) as u64 * 4;
             map_read(&self.ledger_staging, bytes)
         });
-        let small = map_read(&self.small_staging, (SCALARS * 4 + 16) as u64);
+        let events = t
+            .heat_dt_s
+            .map(|_| map_read(&self.events_staging, (EVENT_WORDS * 4) as u64));
+        let small = map_read(&self.small_staging, (SCALARS * 4 + 32) as u64);
         if want_minimap {
             let state = self.minimap_state.clone();
             self.minimap_staging
@@ -983,7 +1263,9 @@ impl AtmosGpu {
         PendingTick {
             small,
             ledger,
+            events,
             has_timer: self.timer.is_some(),
+            heat_ran: t.heat_dt_s.is_some(),
         }
     }
 
@@ -997,10 +1279,16 @@ impl AtmosGpu {
             out.max_fraction = f32::from_bits(words[0]);
             out.saturations = words[1];
             out.awake_tiles = words[3];
+            out.heat_tiles = words[4];
             if let (Some(tm), true) = (&self.timer, pending.has_timer) {
                 let t0 = u64::from(words[SCALARS]) | (u64::from(words[SCALARS + 1]) << 32);
                 let t1 = u64::from(words[SCALARS + 2]) | (u64::from(words[SCALARS + 3]) << 32);
                 out.gpu_ms = Some(t1.saturating_sub(t0) as f32 * tm.period_ns * 1.0e-6);
+                if pending.heat_ran {
+                    let h0 = u64::from(words[SCALARS + 4]) | (u64::from(words[SCALARS + 5]) << 32);
+                    let h1 = u64::from(words[SCALARS + 6]) | (u64::from(words[SCALARS + 7]) << 32);
+                    out.heat_gpu_ms = Some(h1.saturating_sub(h0) as f32 * tm.period_ns * 1.0e-6);
+                }
             }
         }
         self.small_staging.unmap();
@@ -1035,6 +1323,36 @@ impl AtmosGpu {
             }
             self.ledger_staging.unmap();
             out.ledger = Some(sample);
+        }
+        if let Some(state) = &pending.events {
+            self.wait_for(state)?;
+            let mut events = HeatEvents::default();
+            {
+                let data = self.events_staging.slice(..).get_mapped_range();
+                let words: &[u32] = bytemuck::cast_slice(&data);
+                let due = (words[0] as usize).min(MAX_READY);
+                for k in 0..due {
+                    events.due.push(PhaseDue {
+                        slot: words[EVENT_READY_AT + 2 * k],
+                        matter_j: words[EVENT_READY_AT + 2 * k + 1],
+                    });
+                }
+                let cond = (words[1] as usize).min(MAX_CONDENSED);
+                for k in 0..cond {
+                    let w = &words[EVENT_COND_AT + 4 * k..EVENT_COND_AT + 4 * k + 4];
+                    events.condensed.push(Condensed {
+                        slot: w[0],
+                        steps: w[1] & 0x7fff_ffff,
+                        gas_mj: w[2],
+                        released_j: w[3],
+                        to_gas: w[1] >> 31 != 0,
+                    });
+                }
+            }
+            self.events_staging.unmap();
+            events.due.sort_unstable_by_key(|d| d.slot);
+            events.condensed.sort_unstable_by_key(|c| c.slot);
+            out.heat_events = Some(events);
         }
         Ok(out)
     }
@@ -1095,7 +1413,7 @@ impl AtmosGpu {
             let cap = self.cfg.max_checkpoint_cells as usize;
             overflow = count > cap;
             for k in 0..count.min(cap) {
-                let w = &words[1 + k * GATHER_WORDS..1 + (k + 1) * GATHER_WORDS];
+                let w = &words[1 + k * CHECKPOINT_WORDS..1 + (k + 1) * CHECKPOINT_WORDS];
                 let mut cell = NonAmbientCell {
                     slot: w[0],
                     moles: [0; SLOTS],
@@ -1112,25 +1430,22 @@ impl AtmosGpu {
 
     /// A blocking copy of the whole grid state, ordered after everything submitted so far.
     pub fn snapshot(&self) -> Result<GridSnapshot, AtmosError> {
-        snapshot_grid(
-            &self.device,
-            &self.queue,
-            (&self.buf.moles, &self.buf.energy, &self.buf.stat),
-            self.cells,
-        )
+        self.snapshot_parts().snapshot()
     }
 
-    /// Clones of the device, queue and state buffers (amounts, energy, statics): what a
-    /// [`snapshot_grid`] call from another thread needs.
+    /// Clones of the device, queue and state buffers: what a blocking snapshot from another
+    /// thread needs.
     pub fn snapshot_parts(&self) -> SnapshotParts {
         SnapshotParts {
             device: self.device.clone(),
             queue: self.queue.clone(),
-            buffers: (
+            buffers: [
                 self.buf.moles.clone(),
                 self.buf.energy.clone(),
                 self.buf.stat.clone(),
-            ),
+                self.buf.matter.clone(),
+                self.buf.matter_stat.clone(),
+            ],
             cells: self.cells,
         }
     }
@@ -1141,19 +1456,14 @@ impl AtmosGpu {
 pub struct SnapshotParts {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    buffers: (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer),
+    buffers: [wgpu::Buffer; 5],
     cells: u64,
 }
 
 impl SnapshotParts {
     /// A blocking copy of the grid state.
     pub fn snapshot(&self) -> Result<GridSnapshot, AtmosError> {
-        snapshot_grid(
-            &self.device,
-            &self.queue,
-            (&self.buffers.0, &self.buffers.1, &self.buffers.2),
-            self.cells,
-        )
+        snapshot_grid(&self.device, &self.queue, &self.buffers, self.cells)
     }
 }
 
@@ -1162,11 +1472,17 @@ impl SnapshotParts {
 pub fn snapshot_grid(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    buffers: (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer),
+    buffers: &[wgpu::Buffer; 5],
     cells: u64,
 ) -> Result<GridSnapshot, AtmosError> {
     let n = cells as usize;
-    let sources = [(buffers.0, n * 32), (buffers.1, n * 4), (buffers.2, n * 8)];
+    let sources = [
+        (&buffers[0], n * 32),
+        (&buffers[1], n * 4),
+        (&buffers[2], n * 8),
+        (&buffers[3], n * 4),
+        (&buffers[4], n * 32),
+    ];
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("atmos snapshot"),
     });
@@ -1198,5 +1514,7 @@ pub fn snapshot_grid(
         moles: it.next().unwrap_or_default(),
         energy: it.next().unwrap_or_default(),
         stat: it.next().unwrap_or_default(),
+        matter: it.next().unwrap_or_default(),
+        matter_stat: it.next().unwrap_or_default(),
     })
 }

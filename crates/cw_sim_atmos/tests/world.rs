@@ -10,7 +10,7 @@ use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_data::{GasRegistry, MaterialRegistry};
 use cw_sim::Sim;
 use cw_sim_atmos::config::AmbientConfig;
-use cw_sim_atmos::scan::{GasMaterials, scan_chunk};
+use cw_sim_atmos::scan::{ScanTables, scan_chunk};
 use cw_sim_atmos::{Atmos, AtmosConfig, AtmosHandle, AtmosState, CellState, SLOTS};
 use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
 
@@ -36,6 +36,8 @@ fn config() -> AtmosConfig {
             sea_level_y_m: 0.0,
             ..AmbientConfig::default()
         },
+        // These tests are about the gas: the cave air would otherwise trade heat with the rock.
+        heat_interval_ticks: 0,
         ..AtmosConfig::default()
     }
 }
@@ -134,7 +136,8 @@ impl Scene {
 #[test]
 fn statics_follow_the_voxels() {
     let (reg, mut world) = world_with_cave();
-    let gas = GasMaterials::new(&reg);
+    let gases = GasRegistry::load_bundled().expect("gases");
+    let gas = ScanTables::new(&reg, &gases).expect("tables");
     // The cave occupies voxels 40..64: chunk (1, 2, 1) holds its cells 5..8 x 10..12 (chunk
     // cells 1..4 x 2..4 x 1..4); the cells are fully gas and bounded by granite.
     let scans = scan_chunk(&world, &gas, ChunkPos::new(1, 2, 1));

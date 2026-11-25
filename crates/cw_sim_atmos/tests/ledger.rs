@@ -131,7 +131,7 @@ fn removal_takes_at_most_what_a_cell_holds_and_solid_cells_vent() {
     // A removal is bounded by the cell's content, and what left is counted as export. The cell
     // that was filled with solid gave all its gas away; the rest of the window is untouched
     // (all faces closed at the border, the air is in balance).
-    let vented: u64 = (0..QUANTITIES)
+    let vented: u64 = (0..=SLOTS)
         .map(|q| {
             if q < SLOTS {
                 u64::from(before.cell(rig.slot([5, 5, 5]) as usize).moles[q])
