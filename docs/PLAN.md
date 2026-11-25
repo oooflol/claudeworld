@@ -266,6 +266,20 @@ claudeworld/
 | World save | streamed. Only modified chunks, zstd compressed |
 | Load/stream | new chunks generated faster than walking/flying speed (target: 200 chunks/s generated across workers) |
 
+### Subsystem budgets (re-baselined 2026-11-25 from M4 measurements)
+
+The M4 specs set budgets before the designs were measured; several were below their own napkin floor. These replace them. "Storm" means a 100 mm/h storm over the whole 384 m hydro window in the real world (seed 1), the worst case we run.
+
+| Item | Old budget | Napkin floor | Measured (M4) | New budget |
+|---|---|---|---|---|
+| GPU frame, render scale 0.5 | ray march ≤ 8 ms | — | 9.6-11.5 ms flight; 14.2 ms close-up storm view at 3200×1800 (primary 5.3, shadow 1.9, lighting with water 4.9, TAA 2.1) | ≤ 12 ms (60 fps needs the CPU frame below 16.6 ms too) |
+| Hydro GPU per tick | 2 ms | ≈ 1.2 ms per substep with the whole window wet (bandwidth-bound) | dry 0.6 ms; storm p50 5.4-7.7, p95 13-15 ms at 4 substeps | dry ≤ 1 ms; storm p50 ≤ 6 ms, p95 ≤ 10 ms (p95 missed today) |
+| Sediment GPU per tick | 1 ms | 1.9 ms whole window wet | 0.45 ms typical, 2.6 ms whole window wet | ≤ 0.5 ms typical, ≤ 3 ms whole window wet |
+| Water rendering GPU | 0.8 ms | march ≈ 1.1 ms + shading ≈ 0.8 ms in water-filled views | +0.6 to +2.4 ms | ≤ 2 ms in water-filled views |
+| Voxel water (fluid3d) per tick | 5 ms p95 | 3 ms per 1 M liquid voxels per sweep | p50 10-12, p95 13-19 ms sampled in the wet storm (9-9.3 ms of it the 2D↔3D interface); mean 20 ms over a wet-storm span (M5 P1) | ≤ 5 ms p95 (missed in storms; the interface cost is the gap) |
+| Granular scan per tick | — | 0.33 ms memory floor for 500 awake chunks; compute-bound at ≈ 200 ns per exposed voxel | 7-18 ms sampled in storms; 22-27 ms granular per tick over a wet-storm span. After M5 P2 (scan memo): 8-9 ms wet storm, 6.6-7.4 ms early storm | ≤ 9 ms per tick in a wet storm, ≤ 5 ms typical (algorithmic floor about 3-4 ms) |
+| Whole tick (all subsystems) | ≤ 40 ms | — | mean 26 ms early storm, 61 ms wet storm (M5 P1 `perf span`; granular 24, voxel water 20, hydro 9 ms); the simulation is ≈ 90 % of the frame, so a running app reaches 0.7-1.7x real time in storms. After M5 P2: wet storm 42-43 ms, 1.03-1.07x | ≤ 40 ms p95 in a storm; achieved speed ≥ 1x real time in a storm (0.4-1.6x in M4) |
+
 Benchmarks run in CI-like local scripts. A PR that regresses a budget by >10% must justify it.
 
 Every budget is checked against a **napkin bound** first: the theoretical floor of the chosen design (bytes and steps per item × items × rate, against the hardware limits). A budget below the floor of a design means changing the design, not tuning it. Milestone specs state the bound next to each performance target, and outcomes report achieved vs bound.
