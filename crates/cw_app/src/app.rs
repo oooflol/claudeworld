@@ -1,7 +1,7 @@
 //! The winit application: window lifecycle, input, fixed-timestep simulation, editing and
 //! rendering.
 
-use crate::bench::{self, BENCH_FRAMES, BenchStats, FramePhases, WARMUP_FRAMES};
+use crate::bench::{self, BENCH_FRAMES, BenchStats, FramePhases, PerfWindow, WARMUP_FRAMES};
 use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
@@ -232,6 +232,8 @@ struct App {
     stats: FrameStats,
     /// CPU phase timings of the last frame.
     phases: FramePhases,
+    /// Throughput over the last few seconds (the periodic `perf window` log).
+    perf: PerfWindow,
     last_frame: Instant,
     frames_presented: u32,
     smoke_start: Option<Instant>,
@@ -361,6 +363,7 @@ pub fn run(opts: Options) -> Result<()> {
         error: None,
         stats: FrameStats::default(),
         phases: FramePhases::default(),
+        perf: PerfWindow::default(),
         last_frame: Instant::now(),
         frames_presented: 0,
         smoke_start: None,
@@ -942,6 +945,11 @@ impl App {
         match self.draw_frame(dt_s) {
             Ok(true) => {
                 self.frames_presented += 1;
+                if let Some(game) = self.game.as_ref() {
+                    let (ms, ticks) = game.sim.last_frame();
+                    self.perf
+                        .record(dt_s, &self.phases, ms, ticks, game.sim.tick_index().0);
+                }
                 if self.opts.smoke_test {
                     self.smoke_progress(event_loop);
                 }

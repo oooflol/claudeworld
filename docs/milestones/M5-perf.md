@@ -1,0 +1,69 @@
+# M5 prerequisites: simulation performance
+
+Two tasks before M5 adds atmosphere cells: long storm runs are slow (the close-up storm demo took 2 h 50 min of wall time for 1 h 44 min of storm). Read `CLAUDE.md`, `docs/PLAN.md` §5 and §7, `docs/adr/0002-sim-tick-model.md` and `docs/STATUS.md` first.
+
+| Task | Branch | Depends on |
+|---|---|---|
+| P1: simulation off the main thread | `m5/sim-thread` | `main` at `v0.4.0` |
+| P2: granular scan cost | `m5/granular-scan` | P1 merged (different crates; sequential so benchmarks compare one change at a time) |
+
+## Measurement harness (both tasks)
+
+The app logs `perf window` at info level every 10 s (`bench::PerfWindow`, added at the start of P1): frames, fps, frame p95, ticks, achieved speed (simulated / wall time), main-thread ms per frame in the simulation, and the mean CPU frame phases.
+
+**Reference scenarios** (release build; each run on a fresh copy of the world, because exiting saves it; never on `target/demo/world_base` itself):
+
+```
+cp -R target/demo/world_base target/demo/perf_X
+target/release/claudeworld --world target/demo/perf_X --seed 1 \
+  --camera 2150,182,2650,-56,-25 --set sim_speed=16 [storm flags] \
+  --set perf_from_tick=A --set perf_to_tick=B
+```
+
+- **S (storm)**: `--set storm_at=100 --set storm_mm_h=100 --set storm_s=7200`, span ticks 1000 → 4000.
+- **W (wet storm)**: as S, but on a copy of `target/demo/perf_wet` (a world saved after about 40,000 ticks of that storm, made by the reviewer; flood water and wet soil are in the save), span ticks 1000 → 3000. This is the state where the original storm ran at 0.4-0.6x.
+- **C (calm fast-forward)**: no storm flags, span ticks 1000 → 6000.
+- **R (real time)**: no storm, `sim_speed` 1, span ticks 200 → 1400 (one minute); measures fps and frame p95 only.
+
+`perf_from_tick` / `perf_to_tick` (P1 adds them, in `cw_app` only): when the simulation reaches tick A, start a span; at tick B log `perf span` (wall s, ticks/s, achieved speed, fps, frame mean / p95, mean `tick_ms` from the simulation's own stats) and exit normally. Comparisons follow `CLAUDE.md`: interleaved pairs A, B, A, B (≥ 3 pairs), median of the differences, `pgrep -fl 'claudeworld --|cw_headless'` first, window in front, nothing else heavy running.
+
+## Task P1: simulation off the main thread (`cw_app`, `cw_sim`)
+
+### Napkin bound (reviewer, 2026-11-25, main at `4ff7af2`)
+
+Today `SimHost::advance` runs ticks on the main thread until the frame has spent 40 ms in the simulation, then renders. Achievable simulation speed is `share × 50 ms / tick_ms`, where `share` is the fraction of wall time the main thread spends ticking.
+
+- **Early storm (scenario S)**: frame 56 ms, of which the simulation 49 ms, upload/sync 5.5 ms, everything else < 2 ms; tick 19 ms by the simulation's own stats (but 29 ms per tick as the main thread sees it: find out where the difference goes). `share` ≈ 0.87, achieved 1.5-1.6x. Moving the simulation to its own thread can raise `share` to about 1 - (lease time / tick time) ≈ 0.95: **at most about 1.1-1.2x faster**. The lever there is the tick itself (task P2 and the subsystems).
+- **Wet storm (original demo, ticks 48-80k)**: tick 36-46 ms, but only about 8 ticks per wall second (0.4x): `share` ≈ 0.35-0.45. About 70 ms of every frame is spent outside the simulation. If that time does not need the world (GPU waits, present, egui), overlap gives **up to 2-2.5x**; if it is upload/sync of the chunks the water edits, it needs the world and overlap gives little. **First measure scenario W and report what those 70 ms are** before building anything; if the time needs the world, stop and report.
+- Cores: the tick uses about 4.4 of 8 P-cores on average (serial parts: applies, fluid3d interface, hydro readback). The render thread needs one core; overlap does not oversubscribe.
+
+### Design (decided; record as `docs/adr/0004-sim-thread.md`, superseding the "M3 runs the tick on the main thread" part of ADR 0002)
+
+**A dedicated simulation thread owns the ticking; the main thread leases the world once per frame.**
+
+- `SimHost` moves `Sim`, the `VoxelWorld` and an `Arc<MaterialRegistry>` into shared state guarded by one `Mutex` plus a `Condvar`, and spawns one named thread (`sim`). The thread loops: wait until it owes ticks, is not paused (or a step was requested), and the main thread is not waiting for the lease; run **one** tick; publish stats; repeat. It never holds the lock between ticks.
+- **Lease**: `SimHost::lease(&self) -> Lease<'_>` sets a `main_waiting` flag, takes the lock (so it waits for at most the tick in flight), and gives `&mut VoxelWorld`, `&MaterialRegistry` and the event queue (`emit`). Dropping it clears the flag and notifies the thread. The flag guarantees the main thread gets the lock at the next tick boundary (do not rely on mutex fairness). Ticks never run during a lease, so the world the main thread sees is always between ticks.
+- **The frame** takes one lease for everything that touches the world: input edits and `emit`, the pour tool, debug dig, scripted demos (trench, collapse, granular scenes), streaming update, hydro `frame`, picking, renderer `sync_world*`, world stats, anything egui reads from the world. Then it drops the lease and encodes, submits and presents while the simulation ticks. Things egui shows from the simulation (subsystem timings, structural view, granular stats) come from data copied during the lease or from the existing thread-safe handles. Restructure `draw_frame` accordingly; keep behaviour identical otherwise.
+- **Real-time accounting** stays on the main thread: during the lease it adds `dt × speed` to an accumulator and moves whole ticks into the thread's "owed" counter, capped at `MAX_TICKS_PER_FRAME_PER_SPEED × speed` owed ticks (backlog beyond is dropped, as today). Delete `SIM_FRAME_BUDGET_MS`. `alpha()` / `since_tick_s()` keep working (from the accumulator and the owed count). The achieved speed is measured from tick indices over wall time.
+- **Determinism**: unchanged contract. Events emitted during a lease are delivered at the next tick exactly as today. The tick a frame-triggered scripted event lands on may differ between runs (it already does today because of the 40 ms budget); do not change that in this task.
+- `cw_sim::Subsystem` gets a `Send` supertrait (and whatever else must be `Send`); every subsystem is already driven through thread-safe handles. GPU work from the sim thread uses the shared `wgpu::Device`/`Queue` (both thread-safe); the hydro readback `poll(wait)` now waits on the sim thread, not the frame.
+- **Thread QoS**: set the sim thread (and, if cheap, the rayon pool) to `QOS_CLASS_USER_INITIATED` on macOS via `libc::pthread_set_qos_class_self_np` so it stays on P-cores (`unsafe` is not allowed in `cw_app` by PLAN §6: if it needs `unsafe`, put a small safe wrapper in `cw_gpu` or skip it and note that `cw_app::power` already prevents App Nap).
+- **Lifecycle and errors**: on exit, stop the thread, join it, take the world back and save as today. A panic in the sim thread must surface as an error in the app (join result / poisoned lock → `anyhow` error and a clean exit), not a hang. No `unwrap`/`expect` outside startup.
+- `run_ticks` (used by tests and scripted setup) runs synchronously under a lease.
+- `cw_headless` is unchanged (it calls `Sim` directly).
+
+### Acceptance
+
+- `scripts/check.sh` passes. Existing app tests pass; add a unit test for the lease/owed-ticks logic (a fake `Sim` or a tiny subsystem: ticks run only outside leases, owed count respected, pause/step, exit joins).
+- Determinism: a test (or headless check) that the same scripted event sequence at the same ticks gives the same world hash through the threaded host as through direct `Sim::tick` calls.
+- Benchmarks (3 interleaved pairs each, `main` = A, branch = B), reported as a table in the task outcome with median differences: **W** and **S** achieved speed, **C** achieved speed, **R** fps and frame p95. Expectations from the bound: W ≥ 1.5x faster if the measured non-world time allows it, S about 1.1x, C ≥ 1.5x, R no worse.
+- Smoke test and the close-up screenshot (`--screenshot`) still work; a 20-minute interactive check by the agent is not required, but `--debug-dig` and the scripted trench must still edit the world.
+- Write the outcome (numbers vs bound, what the 70 ms were, what remains serial) at the end of this file under "Task P1 outcome".
+
+### Do not touch
+
+Simulation subsystems' algorithms, `cw_render` internals (beyond what threading strictly needs), worldgen, saves format.
+
+## Task P2: granular scan cost (`cw_sim_granular`)
+
+Spec follows after P1 is merged (it needs P1's numbers).

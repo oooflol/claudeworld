@@ -123,6 +123,11 @@ impl SimHost {
         self.sim.tick_index()
     }
 
+    /// Main-thread milliseconds spent in the simulation during the last frame, and the ticks run.
+    pub fn last_frame(&self) -> (f64, u32) {
+        (self.sim_ms_last_frame, self.ticks_last_frame)
+    }
+
     /// The structural subsystem's published state (debris to draw, counters).
     pub fn structural(&self) -> &StructuralView {
         &self.structural

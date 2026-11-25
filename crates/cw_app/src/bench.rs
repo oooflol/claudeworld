@@ -1,6 +1,7 @@
 //! `--bench-render`: a scripted camera flight and timing statistics.
 
 use cw_core::glam::DVec3;
+use std::time::Instant;
 
 /// Frames excluded from the statistics while pipelines and caches warm up.
 pub const WARMUP_FRAMES: u32 = 60;
@@ -159,5 +160,80 @@ mod tests {
             assert!(p.y > 40.0);
             assert!((-35.0..=12.0).contains(&pitch));
         }
+    }
+}
+
+/// Wall-clock length of one [`PerfWindow`] report (seconds).
+pub const PERF_WINDOW_S: f64 = 10.0;
+
+/// Frame and simulation throughput over a wall-clock window, logged at info level every
+/// [`PERF_WINDOW_S`] seconds (`perf window`): the numbers the sim-thread benchmarks compare.
+#[derive(Debug)]
+pub struct PerfWindow {
+    started: Instant,
+    frame_ms: Vec<f64>,
+    phases_sum: [f64; 6],
+    /// Main-thread time spent inside the simulation (ticking or waiting for it), ms.
+    sim_ms_sum: f64,
+    ticks: u64,
+}
+
+impl Default for PerfWindow {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            frame_ms: Vec::new(),
+            phases_sum: [0.0; 6],
+            sim_ms_sum: 0.0,
+            ticks: 0,
+        }
+    }
+}
+
+impl PerfWindow {
+    /// Records one presented frame; logs and restarts the window once it is long enough.
+    /// `tick_index` is the simulation's next tick (for the log only).
+    pub fn record(
+        &mut self,
+        dt_s: f64,
+        phases: &FramePhases,
+        sim_ms: f64,
+        ticks: u32,
+        tick_index: u64,
+    ) {
+        self.frame_ms.push(dt_s * 1000.0);
+        for (sum, (_, v)) in self.phases_sum.iter_mut().zip(phases.named()) {
+            *sum += v;
+        }
+        self.sim_ms_sum += sim_ms;
+        self.ticks += u64::from(ticks);
+        let wall_s = self.started.elapsed().as_secs_f64();
+        if wall_s < PERF_WINDOW_S {
+            return;
+        }
+        let n = self.frame_ms.len().max(1) as f64;
+        let frame = summarize(&self.frame_ms);
+        let mean = |i: usize| self.phases_sum[i] / n;
+        tracing::info!(
+            wall_s = format!("{wall_s:.1}"),
+            frames = self.frame_ms.len(),
+            fps = format!("{:.1}", self.frame_ms.len() as f64 / wall_s),
+            frame_p95_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p95)),
+            ticks = self.ticks,
+            tick = tick_index,
+            achieved_speed = format!(
+                "{:.2}",
+                self.ticks as f64 * cw_core::time::TICK_DT_S / wall_s
+            ),
+            sim_ms_per_frame = format!("{:.1}", self.sim_ms_sum / n),
+            stream_ms = format!("{:.2}", mean(0)),
+            sync_ms = format!("{:.2}", mean(1)),
+            egui_ms = format!("{:.2}", mean(2)),
+            acquire_ms = format!("{:.2}", mean(3)),
+            encode_ms = format!("{:.2}", mean(4)),
+            submit_ms = format!("{:.2}", mean(5)),
+            "perf window"
+        );
+        *self = Self::default();
     }
 }
