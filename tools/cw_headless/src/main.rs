@@ -25,6 +25,7 @@ cw_headless [options]
   --threads N            rayon worker threads (default: all)
   --rain-mm-h R          constant rain for the hydro subsystem (default: the weather)
   --hydro-cells N        hydro window size in cells (default 160)
+  --atmos-cells X,Y,Z    atmosphere window size in cells (multiples of 8, default 160,120,160)
   --erosion-years N      fast-forward N storm-years of hydro + erosion + granular over a synthetic
                          alluvial valley (ignores the options above), print the sediment balance;
                          with --storms-per-year K (4), --storm-mm-h R (80), --storm-minutes M (20),
@@ -55,6 +56,8 @@ struct Options {
     print_every: u64,
     rain_mm_h: Option<f64>,
     hydro_cells: u32,
+    atmos_cells: [u32; 3],
+    atmos_focus_y_m: f64,
     erosion: Option<erosion::Options>,
     bank: Option<bank::Options>,
     png: Option<std::path::PathBuf>,
@@ -71,6 +74,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
         print_every: 10,
         rain_mm_h: None,
         hydro_cells: 160,
+        atmos_cells: [160, 120, 160],
+        atmos_focus_y_m: 90.0,
         erosion: None,
         bank: None,
         png: None,
@@ -105,6 +110,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             }
             "--hydro-cells" => {
                 o.hydro_cells = value("--hydro-cells")?.parse().context("--hydro-cells")?
+            }
+            "--atmos-cells" => {
+                let [x, y, z] = o.atmos_cells;
+                let text = value("--atmos-cells")?;
+                let mut it = text.split(',').map(str::parse::<u32>);
+                let mut next = |d: u32| -> Result<u32> {
+                    it.next().map_or(Ok(d), |r| r.context("--atmos-cells"))
+                };
+                o.atmos_cells = [next(x)?, next(y)?, next(z)?];
             }
             "--erosion-years" => {
                 let e = o.erosion.get_or_insert_with(erosion::Options::default);
@@ -193,6 +207,7 @@ fn run(o: &Options) -> Result<()> {
     let _ = world.take_edited_chunks();
     let mut sim = Sim::new(o.seed);
     let mut hydro_handle = None;
+    let mut atmos_handle = None;
     // `fluid3d` listed before `hydro` is coupled to it through a port.
     let port = cw_sim_hydro::CouplingPort::new();
     let coupled = o.subsystems.iter().position(|n| n == "fluid3d")
@@ -202,6 +217,29 @@ fn run(o: &Options) -> Result<()> {
         if name == "fluid3d" && coupled {
             let (fluid, _) = cw_sim_fluid3d::Fluid3d::new(cw_sim_fluid3d::Fluid3dConfig::default());
             sim.add_subsystem(Box::new(fluid.with_port(port.clone())), 1);
+            continue;
+        }
+        if name == "atmos" {
+            let gpu = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig {
+                optional_features: wgpu::Features::TIMESTAMP_QUERY,
+                ..cw_gpu::GpuConfig::default()
+            })
+            .context("no GPU for the atmosphere subsystem")?;
+            let gases = cw_data::GasRegistry::load_bundled().context("cannot load the gases")?;
+            let cfg = cw_sim_atmos::AtmosConfig {
+                window_cells: o.atmos_cells,
+                ..cw_sim_atmos::AtmosConfig::default()
+            };
+            let (atmos, handle) =
+                cw_sim_atmos::Atmos::new(gpu.device, gpu.queue, cfg, &gases, &registry)
+                    .context("cannot create the atmosphere subsystem")?;
+            handle.set_focus(
+                f64::from(o.size_m.0) * 0.5,
+                o.atmos_focus_y_m,
+                f64::from(o.size_m.1) * 0.5,
+            );
+            sim.add_subsystem(Box::new(atmos), 1);
+            atmos_handle = Some(handle);
             continue;
         }
         if name == "hydro" {
@@ -291,6 +329,17 @@ fn run(o: &Options) -> Result<()> {
             "hydro: gpu {:?}, cpu {:?}, ledger exact: {}",
             h.gpu_timing(),
             h.cpu_timing(),
+            s.ledger_ok
+        );
+    }
+    if let Some(h) = &atmos_handle {
+        let s = h.stats();
+        println!(
+            "atmos: gpu {:?}, cpu {:?}, awake tiles {}/{}, ledger exact: {}",
+            h.gpu_timing(),
+            h.cpu_timing(),
+            s.awake_tiles,
+            s.tiles,
             s.ledger_ok
         );
     }

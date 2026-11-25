@@ -15,6 +15,7 @@ path = "src/main.rs"
 cw_core.workspace = true
 cw_data.workspace = true
 cw_gpu.workspace = true
+cw_sim_atmos.workspace = true
 cw_sim_hydro.workspace = true
 cw_sim.workspace = true
 cw_sim_fluid3d.workspace = true

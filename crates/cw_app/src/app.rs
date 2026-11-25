@@ -7,6 +7,7 @@ use crate::bench::{
 use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
+use crate::sim_atmos::{self, AtmosTool};
 use crate::sim_erosion::{self, Trench};
 use crate::sim_fluid3d::{self, FluidTool};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
@@ -120,6 +121,8 @@ pub struct Options {
     pub test_scene: bool,
     /// With `--screenshot`: also save the hydro minimap here.
     pub hydro_png: Option<PathBuf>,
+    /// With `--screenshot`: also save the atmosphere slice here.
+    pub atmos_png: Option<PathBuf>,
 }
 
 /// Everything that exists only while a window is open.
@@ -171,6 +174,8 @@ struct Game {
     trench: Option<Trench>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
+    /// The atmosphere window (persistent worlds only).
+    atmos: Option<AtmosTool>,
     /// The voxel water and its scripted cave.
     fluid: Option<FluidTool>,
     /// Scratch for the structural subsystem's boxes.
@@ -412,6 +417,15 @@ pub fn run(opts: Options) -> Result<()> {
             tracing::error!("cannot save the stored water: {e:#}");
         }
     }
+    if let Some(g) = app.game.as_mut()
+        && let Some(atmos) = g.atmos.as_ref()
+    {
+        atmos.handle.flush_and_stop();
+        g.sim.run_ticks(1, &mut g.world, &g.registry);
+        if let Err(e) = atmos.save_state() {
+            tracing::error!("cannot save the atmosphere state: {e:#}");
+        }
+    }
     let saved = app
         .game
         .as_mut()
@@ -475,6 +489,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == PERF_FROM_TICK_KEY
             || key == PERF_TO_TICK_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
+            || sim_atmos::KEYS.contains(&key.as_str())
             || sim_fluid3d::KEYS.contains(&key.as_str())
             || sim_erosion::KEYS.contains(&key.as_str())
         {
@@ -633,6 +648,26 @@ impl Game {
             }
             None => None,
         };
+        // The atmosphere only reads the voxels: it runs after everything that edits them.
+        let atmos = match sim_atmos::create(
+            gpu.device.clone(),
+            gpu.queue.clone(),
+            &dir,
+            &registry,
+            &opts.overrides,
+            [
+                camera.position_m.x,
+                camera.position_m.y,
+                camera.position_m.z,
+            ],
+            f64::from(setup.plan.config().sea_level_m),
+        )? {
+            Some((subsystem, tool)) => {
+                sim.add_subsystem(Box::new(subsystem));
+                Some(tool)
+            }
+            None => None,
+        };
         if let Some(speed) = sim_hydro::override_value(&opts.overrides, sim_hydro::SPEED_KEY) {
             sim.set_speed(f64::from(speed));
         }
@@ -660,6 +695,7 @@ impl Game {
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
             hydro,
+            atmos,
             fluid,
             body_boxes: Vec::new(),
             dyn_demo: None,
@@ -750,6 +786,7 @@ impl Game {
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
             hydro: None,
+            atmos: None,
             fluid: None,
             body_boxes: Vec::new(),
             dyn_demo: None,
@@ -1099,6 +1136,10 @@ impl App {
             });
             self.phases.water_grid_ms = grid_started.elapsed().as_secs_f64() * 1000.0;
         }
+        if let Some(atmos) = game.atmos.as_mut() {
+            let p = game.camera.position_m;
+            atmos.frame([p.x, p.y, p.z]);
+        }
         if game.debug_dig_pending {
             let ready = game.session.as_ref().is_none_or(|s| s.streamer.is_idle());
             if ready {
@@ -1381,6 +1422,9 @@ impl App {
                     if let Some(hydro) = game.hydro.as_mut() {
                         hydro.ui(ui);
                         sim_erosion::ui(&hydro.handle, ui);
+                    }
+                    if let Some(atmos) = game.atmos.as_mut() {
+                        atmos.ui(ui);
                     }
                     if let Some(fluid) = game.fluid.as_ref() {
                         fluid.ui(ui);
@@ -1696,6 +1740,12 @@ impl App {
                 && let Some((size, pixels)) = hydro.minimap_rgba(3)
             {
                 crate::png::write_rgba8(png, size, size, &pixels)
+                    .with_context(|| format!("cannot write {}", png.display()))?;
+            }
+            if let (Some(png), Some(atmos)) = (self.opts.atmos_png.as_ref(), game.atmos.as_ref())
+                && let Some((w, h, pixels)) = atmos.minimap_rgba(3)
+            {
+                crate::png::write_rgba8(png, w, h, &pixels)
                     .with_context(|| format!("cannot write {}", png.display()))?;
             }
             let target = view_target_m(
