@@ -65,6 +65,32 @@ impl MoistureGrid {
 }
 
 impl SoilMoisture for MoistureGrid {
+    fn columns_signature(&self, x0: i32, z0: i32, x1: i32, z1: i32) -> Option<u64> {
+        // The grid is constant over a cell: hash the cells that cover the columns.
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut put = |x: u64| {
+            h = (h ^ x).wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= h >> 29;
+        };
+        for cz in z0.div_euclid(CELL_VOXELS)..=(z1 - 1).div_euclid(CELL_VOXELS) {
+            for cx in x0.div_euclid(CELL_VOXELS)..=(x1 - 1).div_euclid(CELL_VOXELS) {
+                match self.slot_of_cell(cx, cz) {
+                    None => put(u64::MAX),
+                    Some(i) => {
+                        let s = self.saturation.get(i).copied().map_or(256, u64::from);
+                        let w = self
+                            .water_surface_um
+                            .get(i)
+                            .copied()
+                            .unwrap_or(NO_SURFACE_WATER);
+                        put(s << 32 | u64::from(w as u32));
+                    }
+                }
+            }
+        }
+        Some(h)
+    }
+
     fn saturation_at_voxel(&self, voxel_x: i32, voxel_z: i32) -> Option<f32> {
         self.saturation_at_cell(
             voxel_x.div_euclid(CELL_VOXELS),
@@ -103,6 +129,10 @@ impl MoistureField {
 }
 
 impl SoilMoisture for MoistureField {
+    fn columns_signature(&self, x0: i32, z0: i32, x1: i32, z1: i32) -> Option<u64> {
+        self.grid().columns_signature(x0, z0, x1, z1)
+    }
+
     fn saturation_at_voxel(&self, voxel_x: i32, voxel_z: i32) -> Option<f32> {
         self.current
             .read()
@@ -145,6 +175,15 @@ mod tests {
         assert_eq!(g.saturation_at_cell(106, -16), Some(9.0 / 255.0));
         assert_eq!(g.saturation_at_cell(99, -20), None);
         assert_eq!(g.saturation_at_cell(108, -20), None);
+        // The signature follows the data of the cells that cover the columns, nothing else.
+        let sig = |g: &MoistureGrid| g.columns_signature(400, -80, 408, -76);
+        let before = sig(&g);
+        let mut other = g.clone();
+        other.saturation[43] ^= 1; // cell (100, -20)
+        assert_ne!(before, sig(&other));
+        let mut far = g.clone();
+        far.saturation[9] ^= 1; // cell (106, -16), outside the columns
+        assert_eq!(before, sig(&far));
         // voxel columns map to cells of 4
         assert_eq!(
             g.saturation_at_voxel(100 * 4 + 3, -20 * 4),

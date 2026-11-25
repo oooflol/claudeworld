@@ -121,3 +121,41 @@ Known waste (read `scan.rs` and `rules.rs`):
 ### Do not touch
 
 The failure rules' physics (formulas, constants, `QUIET_TICKS`, wake policies), other subsystems, `cw_app` beyond logging.
+
+
+## Task P2 outcome
+
+**Profile (harness, 3 patches x 5 rounds; per chunk that holds granular matter, about 238 us of which scan_exposed 200, load 13).** Manual per-function timers (timer overhead included, so only the split is meaningful), dry variant: `unstable_dirs` about 88 us (447 calls, 0.2 us each), `find_wedge` about 87 us (53 calls, 1.6 us each, the 32-step run loop), the rest of `scan_exposed` about 25 us. Wet variants: `find_slip` about 88 us (about 0.24 us per call, 644k calls, almost all rejected on the slope stencil), `find_wedge` about 75 us. A sampling profile (xctrace) put about 30 % of scan time in `class_at` (closure plus the out-of-chunk `Reader::class` fallback).
+
+**Harness (`report_scan_cost`, now dry / wet 0.95 / wet plus standing water; us per chunk over all chunks of the patches, including empty ones):**
+
+| variant | before | after cheap wins | proposals hash (unchanged) |
+|---|---|---|---|
+| dry | 25.0 | 23.0 | 0f2c5dbe794e7fed |
+| wet | 30.1 | 26.2 | 01252039e4c911d9 |
+| wet+water | 29.1 | 25.7 | 0fd1ad5fd20faabf |
+
+Cheap wins kept (bit-identical): lazy shared prefix sums of the crest column (`CrestColumn`, no allocation, built only as deep as a face needs, shared by the 4 directions), arctangent skipped when `rise/k` is far below `tan(phi)` (1e-9 margin, exact test otherwise), one moisture lookup per column, no `Vec` in `find_slip`, branch-free in-chunk test. Total only about 8-13 %: the remaining cost is the geometry itself. Tried and dropped: a 64-entry chunk-slot cache for out-of-chunk reads (slower, 25 -> 27 us).
+
+**Cache decision: built, on exact inputs.** Probe in scenario W (ticks 1000-1400, 2.43 M no-proposal scans): 47 % had exactly the same inputs as at their previous scan (51 % of the time of scans above 30 us); moisture never differed (the grid only changes every 10 ticks), so the hit rate is far above the 30 % bar and no quantisation or model change is needed. Implementation: `scan_chunk_memo` skips a chunk whose previous scan was stable (no proposals, not busy: it drew no random numbers) when the key is unchanged. Key = kind and `Chunk::version` of the 3 x 3 x 13 chunks it can read, the new `VoxelWorld::slot_epoch` (whole-chunk replacements restart versions), and `SoilMoisture::columns_signature` of the 96 x 96 columns around the chunk (hash of the grid cells; default `None` = never cached, so fields that cannot fingerprint themselves are unaffected). In app runs 570-580 chunks per tick are skipped (`skipped=` in `sim activity`). Hash collisions: 128-bit for the world part, 64-bit for the moisture part.
+
+**A/B (3 interleaved pairs, A = main binary, B = branch; per-run values A / B).**
+
+| | speed A | speed B | tick ms A | tick ms B | granular ms A | granular ms B |
+|---|---|---|---|---|---|---|
+| W 1 | 0.767 | 1.066 | 58.7 | 42.1 | 25.7 | 9.2 |
+| W 2 | 0.632 | 1.033 | 71.5 | 43.4 | 26.6 | 9.3 |
+| W 3 | 0.763 | 1.052 | 59.0 | 42.5 | 21.5 | 8.3 |
+| median diff | +0.30x | | -16.6 | | -16.5 | |
+| S 1 | 1.646 | 1.914 | 26.9 | 23.1 | 10.9 | 6.6 |
+| S 2 | 1.317 | 1.462 | 33.0 | 29.5 | 11.8 | 7.2 |
+| S 3 | 1.155 | 1.379 | 37.6 | 31.1 | 15.9 | 7.4 |
+| median diff | +0.22x | | -3.8 | | -4.6 | |
+
+(`granular` is the subsystem's moving-average tick time from `perf span`, scan plus grains plus apply; the scan ms alone was not extracted from the logs.) Run-to-run noise of A is large (S speed 1.16-1.65), hence the pairs.
+
+**Against the bound.** Granular in W: about 24 ms -> about 9 ms, below the 8-12 ms target but above the 3-4 ms scan bound; the gap is the scans that still run (about 55 % of the awake chunks, each at the 238 us per-granular-chunk cost, i.e. the unavoidable `unstable_dirs` and run loops are still about 3x the napkin estimate of 60 ns per exposed voxel) plus grains and apply. W speed 0.74x -> 1.05x.
+
+**Determinism.** Harness hashes identical in all variants; the cache is a pure function of its key. App `wedge_total` at fixed ticks cannot be compared A to B: two runs of A already differ (5929 vs 6058 at tick 1000, scripted events and frame timing), so it was not used.
+
+**What remains.** W is now tick 42 ms: voxel water 13-20 ms, granular 9, hydro 9. Cheaper scans of the remaining 45 %: `find_slip` stencil (4 surface searches per exposed voxel, mostly rejected) and the `find_wedge` run loop (32 steps with a column walk each) are the next candidates; both need an algorithmic change (reuse of neighbour column heights across voxels), not tuning.

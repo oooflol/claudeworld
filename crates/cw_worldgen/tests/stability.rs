@@ -627,41 +627,77 @@ fn proposals_hash(p: &cw_sim_granular::scan::ChunkProposals) -> u64 {
     h
 }
 
-/// Scans every chunk of a few terrain patches (as a quiet, awake world does every tick) and
-/// prints the time per chunk and a hash of all proposals. Used to check scan rewrites: the
-/// hash must not change, the time should.
+/// A moisture field for the scan-cost harness: constant saturation everywhere, and optionally
+/// standing water over the columns with `x` below `water_x_below` (voxels) at elevation
+/// `water_level` (voxel heights).
+struct HarnessMoisture {
+    saturation: f32,
+    water_x_below: i32,
+    water_level: f32,
+}
+
+impl cw_sim::SoilMoisture for HarnessMoisture {
+    fn saturation_at_voxel(&self, _x: i32, _z: i32) -> Option<f32> {
+        Some(self.saturation)
+    }
+    fn water_surface_at_voxel(&self, x: i32, _z: i32) -> Option<f32> {
+        (x < self.water_x_below).then_some(self.water_level)
+    }
+}
+
+/// Scans every chunk of a few terrain patches (as a quiet, awake world does every tick) with
+/// three moisture variants (dry, soil at 95 % saturation, and that plus standing water over
+/// half of each patch at its mid height) and prints the time per chunk and a hash of all
+/// proposals per variant. Used to check scan rewrites: the hashes must not change, the times
+/// should.
 #[test]
 #[ignore = "measurement"]
 fn report_scan_cost() {
+    use cw_sim::SoilMoisture;
     use cw_sim_granular::props::Props;
     use cw_sim_granular::scan::{Scratch, scan_chunk};
     let f = fixture();
     let props = Props::new(&f.registry);
     let mut scratch = Scratch::default();
-    let mut total_hash = 0u64;
-    let mut chunks_scanned = 0usize;
-    let mut elapsed = std::time::Duration::ZERO;
-    for s in sites(2, 2) {
-        let (world, loaded) = load_patch(s);
-        for round in 0..std::env::var("CW_ROUNDS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(5u64)
-        {
-            let t = std::time::Instant::now();
-            for &c in &loaded {
-                let mut rng = cw_core::rng::Pcg32::from_seed(round * 1000 + c.0.x as u64);
-                let r = scan_chunk(&world, &props, c, &mut scratch, &mut rng, 0.7, None);
-                if round == 0 {
-                    total_hash = total_hash.rotate_left(7) ^ proposals_hash(&r);
+    let rounds: u64 = std::env::var("CW_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5);
+    let patches: Vec<_> = sites(2, 2).into_iter().map(load_patch).collect();
+    for variant in ["dry", "wet", "wet+water"] {
+        let mut total_hash = 0u64;
+        let mut chunks_scanned = 0usize;
+        let mut busy = 0usize;
+        let mut elapsed = std::time::Duration::ZERO;
+        for (world, loaded) in &patches {
+            let (lo, hi) = patch_box(loaded);
+            let field = HarnessMoisture {
+                saturation: 0.95,
+                water_x_below: (lo.0.x + hi.0.x) / 2,
+                water_level: (lo.0.y + hi.0.y) as f32 / 2.0,
+            };
+            let moisture: Option<&dyn SoilMoisture> = match variant {
+                "dry" => None,
+                "wet" => Some(&cw_sim::ConstantMoisture(0.95)),
+                _ => Some(&field),
+            };
+            for round in 0..rounds {
+                let t = std::time::Instant::now();
+                for &c in loaded {
+                    let mut rng = cw_core::rng::Pcg32::from_seed(round * 1000 + c.0.x as u64);
+                    let r = scan_chunk(world, &props, c, &mut scratch, &mut rng, 0.7, moisture);
+                    if round == 0 {
+                        total_hash = total_hash.rotate_left(7) ^ proposals_hash(&r);
+                        busy += usize::from(r.busy);
+                    }
                 }
+                elapsed += t.elapsed();
+                chunks_scanned += loaded.len();
             }
-            elapsed += t.elapsed();
-            chunks_scanned += loaded.len();
         }
+        println!(
+            "scan {variant}: {chunks_scanned} chunk scans, {:.1} us per chunk, {busy} busy chunks, proposals hash {total_hash:016x}",
+            elapsed.as_secs_f64() * 1e6 / chunks_scanned as f64
+        );
     }
-    println!(
-        "scan: {chunks_scanned} chunk scans, {:.1} us per chunk, proposals hash {total_hash:016x}",
-        elapsed.as_secs_f64() * 1e6 / chunks_scanned as f64
-    );
 }

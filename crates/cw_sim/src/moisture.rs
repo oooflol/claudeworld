@@ -21,6 +21,15 @@ pub trait SoilMoisture: Send + Sync {
         None
     }
 
+    /// A fingerprint of everything the field says about the voxel columns `x0..x1` by `z0..z1`
+    /// (absolute voxel coordinates, maxima exclusive): saturation and surface water. Two calls
+    /// that return the same value saw the same data there (up to the collisions of a 64-bit
+    /// hash). `None` when the field cannot fingerprint itself, which tells callers not to
+    /// cache anything derived from it; that is the default.
+    fn columns_signature(&self, _x0: i32, _z0: i32, _x1: i32, _z1: i32) -> Option<u64> {
+        None
+    }
+
     /// An immutable copy of the field as it is now, cheap to query from many threads (no
     /// locks): fields that are replaced between ticks return the current version here, and
     /// readers take it once per tick. The default is no copy (the field itself is queried).
@@ -34,6 +43,10 @@ pub trait SoilMoisture: Send + Sync {
 pub struct ConstantMoisture(pub f32);
 
 impl SoilMoisture for ConstantMoisture {
+    fn columns_signature(&self, _x0: i32, _z0: i32, _x1: i32, _z1: i32) -> Option<u64> {
+        Some(u64::from(self.0.to_bits()))
+    }
+
     fn saturation_at_voxel(&self, _voxel_x: i32, _voxel_z: i32) -> Option<f32> {
         Some(self.0)
     }
