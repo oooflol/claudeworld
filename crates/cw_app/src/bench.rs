@@ -186,6 +186,8 @@ pub struct SimCounters {
     pub tick_ms_sum: f64,
     /// Sum of the wall time the main thread spent around each `Sim::tick` call.
     pub tick_wall_ms_sum: f64,
+    /// Sum of the simulation's own framework overhead per tick (outside the subsystems).
+    pub overhead_ms_sum: f64,
 }
 
 impl SimCounters {
@@ -196,6 +198,7 @@ impl SimCounters {
             tick_index: self.tick_index,
             tick_ms_sum: self.tick_ms_sum - earlier.tick_ms_sum,
             tick_wall_ms_sum: self.tick_wall_ms_sum - earlier.tick_wall_ms_sum,
+            overhead_ms_sum: self.overhead_ms_sum - earlier.overhead_ms_sum,
         }
     }
 }
@@ -213,6 +216,8 @@ pub struct FrameSample<'a> {
     pub sim_ms: f64,
     /// Simulation counters after this frame.
     pub counters: SimCounters,
+    /// Mean milliseconds per run of every subsystem (`name=ms ...`), for the span log.
+    pub subsystems: &'a str,
 }
 
 /// Frame and simulation throughput over a wall-clock window, logged at info level every
@@ -374,6 +379,8 @@ impl PerfSpan {
             frame_p95_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p95)),
             tick_ms = format!("{:.2}", per_tick(sim.tick_ms_sum)),
             tick_wall_ms = format!("{:.2}", per_tick(sim.tick_wall_ms_sum)),
+            framework_ms = format!("{:.2}", per_tick(sim.overhead_ms_sum)),
+            subsystems = %sample.subsystems,
             sim_ms_per_frame = format!("{:.2}", self.sim_ms_sum / n),
             stream_ms = format!("{:.2}", mean(0)),
             sync_ms = format!("{:.2}", mean(1)),

@@ -1,7 +1,7 @@
 //! App side of the structural subsystem (`cw_sim_structural`): registration, the debris boxes
 //! handed to the renderer, the debug overlay and the scripted `collapse_demo`.
 
-use crate::sim_host::Events;
+use crate::sim_host::SimHost;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, IVec3, Vec3};
@@ -201,7 +201,7 @@ impl CollapseDemo {
         &mut self,
         world: &mut VoxelWorld,
         registry: &MaterialRegistry,
-        sim: &mut Events<'_>,
+        sim: &mut SimHost,
         camera_m: DVec3,
         forward: Vec3,
         world_ready: bool,
@@ -234,7 +234,7 @@ impl CollapseDemo {
     /// Cuts a slot through the middle of the largest body, perpendicular to its longest
     /// horizontal axis, with a grid of spheres over the other two axes. Like a player's clicks,
     /// it goes through the structural view and `SimEvent::DigBody`.
-    fn dig_slot(sim: &mut Events<'_>) {
+    fn dig_slot(sim: &mut SimHost) {
         let Some(info) = sim
             .structural()
             .bodies()

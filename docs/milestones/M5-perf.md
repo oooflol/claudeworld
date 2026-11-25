@@ -67,3 +67,27 @@ Simulation subsystems' algorithms, `cw_render` internals (beyond what threading 
 ## Task P2: granular scan cost (`cw_sim_granular`)
 
 Spec follows after P1 is merged (it needs P1's numbers).
+
+## Task P1 outcome
+
+**Decision: the sim thread is not built now.** Measured with `perf span` (this branch's logging on top of main's behaviour, release build, one run each, fresh world copies), the main thread already spends 90-93% of its wall time ticking, so the napkin bound for overlapping the simulation with the rest of the frame is `1 / share` = **about 1.07-1.12x**, far below the spec's expectation (W >= 1.5x) that rested on "about 70 ms per frame outside the simulation". There is no such time:
+
+| Scenario | ticks | achieved speed | frame mean / p95 (ms) | simulation per frame (ms) | share | upload/sync | stream | egui | acquire | encode | submit | hydro frame, other, gap |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| W (wet, ticks 1000-3000) | 2000 in 136 s | 0.735x | 73.2 / 113 | 65.9 | 0.90 | 5.5 | 0.3 | 0.6 | 0.01 | 0.4 | 0.07 | < 0.4 total |
+| S (storm, ticks 1000-4000) | 2999 in 89 s | 1.69x | 59.7 / 85 | 52.9 | 0.89 | 5.3 | 0.1 | 0.6 | 0.04 | 0.35 | 0.09 | < 0.3 total |
+
+(The reviewer's long baseline run at ticks up to 63k agrees: frame 75 ms, simulation 70 ms.) The only frame work that needs the world and is not simulation is upload/sync, 5.3-5.5 ms; everything else is below 1 ms. The earlier "70 ms outside the simulation in the wet storm" does not reproduce in the instrumented runs.
+
+**The "29 vs 19 ms" and "59 vs 36 ms per tick" gaps are a sampling artefact, not lost time.** The 19 / 36 ms figures were the simulation's `last_tick_ms` sampled by the `sim activity` probe and the fluid3d log (every 100th tick or frame), not a mean. Summed over every tick of the span, the simulation's own `tick_ms` equals the wall time the main thread spends around `Sim::tick` (`tick_wall_ms`) to the second decimal, and the framework overhead outside the subsystems is 0.2-0.4 ms per tick:
+
+| | mean tick (own) | wall around `Sim::tick` | framework | granular | fluid3d | hydro | structural |
+|---|---|---|---|---|---|---|---|
+| W | 61.4 ms | 61.4 ms | 0.41 | 23.9 | 20.3 | 9.3 | 0.08 |
+| S | 26.3 ms | 26.3 ms | 0.18 | 8.6 | 6.1 | 6.3 | 0.02 |
+
+(Subsystem figures are the end-of-span moving averages, so they sum to a bit less than the mean tick.) The wet storm is expensive because the mean tick is 61 ms, not because of anything between the ticks; the levers are the subsystems (granular scan 24 ms and voxel water 20 ms in W: task P2 and fluid3d), not scheduling.
+
+**What was built.** `bench::PerfWindow` and `PerfSpan` (`--set perf_from_tick` / `perf_to_tick`: logs `perf span` and exits when the simulation reaches tick B) with hydro frame, water grid bind, `other_ms`, `gap_ms`, `tick_ms` / `tick_wall_ms` / `framework_ms` and per-subsystem means. Perf-span runs render offscreen when the window is occluded (like smoke and screenshot runs); without that, an occluded window skipped every frame and the span measured nothing.
+
+**Not done, kept for later.** A complete implementation of the design (sim thread, lease, owed ticks, `Subsystem: Send`, ADR 0004, six unit tests including a threaded-versus-direct determinism hash test, check.sh green) exists as commit `133cb1d` on this branch's history, undone in the following commit; the patch is `git diff dd74bfd 133cb1d`. It becomes worth merging if the per-frame non-simulation work grows (atmosphere cells, heavier rendering) or if smoother frames at a long tick are wanted (with 61 ms ticks, frames still wait for the tick in flight, so the frame rate would be bound by the tick either way). It was not benchmarked A/B because the bound above says the gain is at most about 1.1x.

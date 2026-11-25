@@ -59,7 +59,7 @@ impl InvariantReport {
 
 /// One simulation system (granular matter, structural integrity, ...). Subsystems read material
 /// properties from the registry and never match on specific materials.
-pub trait Subsystem: Send {
+pub trait Subsystem {
     /// Stable snake_case name. Seeds the RNG streams and keys the debug timings, so it must
     /// not change between versions.
     fn name(&self) -> &str;

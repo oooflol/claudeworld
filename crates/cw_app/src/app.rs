@@ -10,7 +10,7 @@ use crate::editing::{self, Brush};
 use crate::sim_erosion::{self, Trench};
 use crate::sim_fluid3d::{self, FluidTool};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
-use crate::sim_host::{Lease, SimHost};
+use crate::sim_host::SimHost;
 use crate::sim_hydro::{self, HydroTool};
 use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, COLLAPSE_DIG_KEY, CollapseDemo};
 use crate::stats::FrameStats;
@@ -136,8 +136,8 @@ struct Gfx {
 
 /// The world, its renderer and the player-facing state.
 struct Game {
-    /// Shared with the simulation thread, which owns the world: reach it with `sim.lease()`.
-    registry: Arc<MaterialRegistry>,
+    world: VoxelWorld,
+    registry: MaterialRegistry,
     renderer: Renderer,
     camera: FlyCamera,
     brush: Brush,
@@ -154,8 +154,8 @@ struct Game {
     upload_s: f64,
     /// The persistent streamed world (`None` for the test scene).
     session: Option<Session>,
-    /// The simulation thread, the world it owns and the real-time controls.
-    sim: Arc<SimHost>,
+    /// The simulation scheduler and its real-time controls.
+    sim: SimHost,
     /// Pour tool, grain drawing and the scripted granular scenes.
     granular: GranularTool,
     /// `--set dyn_demo=N`: the scripted box swarm (created at the first frame, near the camera).
@@ -398,46 +398,34 @@ pub fn run(opts: Options) -> Result<()> {
     let loop_result = event_loop.run_app(&mut app).context("event loop failed");
     // Hand the surface water back to the voxels, then save the world (modified chunks and the
     // region files) before anything else can fail.
-    // A panic of the simulation thread leaves the world possibly half-ticked: it is not saved
-    // (the autosaves stay), and the error is reported.
-    let sim_failure = app.game.as_ref().and_then(|g| g.sim.stop().err());
-    let saved = match (sim_failure.as_ref(), app.game.as_mut()) {
-        (None, Some(g)) => shutdown_and_save(g),
-        _ => Ok(()),
-    };
-    loop_result?;
-    if let Some(e) = app.error {
-        return Err(e);
-    }
-    if let Some(e) = sim_failure {
-        return Err(e.context("the simulation failed; the world was not saved"));
-    }
-    saved?;
-    Ok(())
-}
-
-/// Hands the surface water back to the voxels (two synchronous ticks under a lease; the
-/// simulation thread is stopped), then saves the modified chunks and the region files.
-fn shutdown_and_save(g: &mut Game) -> Result<()> {
-    let sim = Arc::clone(&g.sim);
-    let mut lease = sim.lease()?;
-    if let Some(hydro) = g.hydro.as_ref() {
+    if let Some(g) = app.game.as_mut()
+        && let Some(hydro) = g.hydro.as_ref()
+    {
         // The voxel water hands its interface water back first (it runs before the hydro).
         if let Some(fluid) = g.fluid.as_ref() {
             fluid.flush();
-            lease.run_ticks(1);
+            g.sim.run_ticks(1, &mut g.world, &g.registry);
         }
         hydro.handle.flush_and_stop();
-        lease.run_ticks(1);
+        g.sim.run_ticks(1, &mut g.world, &g.registry);
         if let Err(e) = hydro.save_store() {
             tracing::error!("cannot save the stored water: {e:#}");
         }
     }
-    if let Some(s) = g.session.as_mut() {
-        s.streamer
-            .shutdown(lease.world())
-            .context("saving the world failed")?;
+    let saved = app
+        .game
+        .as_mut()
+        .and_then(|g| {
+            g.session
+                .as_mut()
+                .map(|s| s.streamer.shutdown(&mut g.world))
+        })
+        .transpose();
+    loop_result?;
+    if let Some(e) = app.error {
+        return Err(e);
     }
+    saved.context("saving the world failed")?;
     Ok(())
 }
 
@@ -516,7 +504,7 @@ impl Game {
     /// Opens or creates the persistent world, builds the renderer window and the streamer.
     fn new_world(gpu: &GpuContext, opts: &Options) -> Result<Self> {
         let started = Instant::now();
-        let registry = Arc::new(MaterialRegistry::load_bundled().context("cannot load materials")?);
+        let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
         let dir = opts
             .world_dir
             .clone()
@@ -607,7 +595,7 @@ impl Game {
             "streaming world ready"
         );
         let brush = Brush::new(&registry);
-        let sim = SimHost::new(setup.config.seed, world, Arc::clone(&registry))?;
+        let mut sim = SimHost::new(setup.config.seed);
         // The voxel water runs before the hydro (see `cw_sim_fluid3d`) and talks to it through a
         // coupling port.
         let port = cw_sim_hydro::CouplingPort::new();
@@ -627,7 +615,7 @@ impl Game {
         );
         let fluid = match fluid_created {
             Some((subsystem, tool)) => {
-                sim.add_subsystem(Box::new(subsystem))?;
+                sim.add_subsystem(Box::new(subsystem));
                 Some(tool)
             }
             None => None,
@@ -635,7 +623,7 @@ impl Game {
         let hydro = match hydro_created {
             Some((mut subsystem, tool)) => {
                 subsystem.set_coupling(port.clone());
-                sim.add_subsystem(Box::new(subsystem))?;
+                sim.add_subsystem(Box::new(subsystem));
                 // Granular matter reads the soil moisture of the hydro window (wet slopes).
                 if std::env::var("CW_NO_MOISTURE").is_err() {
                     sim.granular()
@@ -646,13 +634,14 @@ impl Game {
             None => None,
         };
         if let Some(speed) = sim_hydro::override_value(&opts.overrides, sim_hydro::SPEED_KEY) {
-            sim.set_speed(f64::from(speed))?;
+            sim.set_speed(f64::from(speed));
         }
         let granular = GranularTool::new(
             sim.granular().clone(),
             sim_granular::demo_kind(&opts.overrides),
         );
         Ok(Self {
+            world,
             registry,
             renderer,
             camera,
@@ -666,7 +655,7 @@ impl Game {
             frames_since_dig: None,
             scene_gen_s: setup.plan_s + setup.source_s,
             upload_s,
-            sim: Arc::new(sim),
+            sim,
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
@@ -689,7 +678,7 @@ impl Game {
 
     /// Loads materials, generates the test scene and uploads it to the GPU.
     fn new_scene(gpu: &GpuContext, opts: &Options) -> Result<Self> {
-        let registry = Arc::new(MaterialRegistry::load_bundled().context("cannot load materials")?);
+        let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
         let gen_start = Instant::now();
         let mut world = cw_worldgen::generate(&registry, SCENE_SEED, cw_worldgen::DEFAULT_SIZE_M)
             .context("cannot generate the test scene")?;
@@ -736,12 +725,13 @@ impl Game {
         let world_stats_initial = world.stats();
         // The generated scene is the initial state, not an edit: only edits wake chunks.
         let _ = world.take_edited_chunks();
-        let sim = SimHost::new(SCENE_SEED, world, Arc::clone(&registry))?;
+        let sim = SimHost::new(SCENE_SEED);
         let granular = GranularTool::new(
             sim.granular().clone(),
             sim_granular::demo_kind(&opts.overrides),
         );
         Ok(Self {
+            world,
             registry,
             renderer,
             camera,
@@ -755,7 +745,7 @@ impl Game {
             frames_since_dig: None,
             scene_gen_s,
             upload_s,
-            sim: Arc::new(sim),
+            sim,
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
@@ -772,7 +762,7 @@ impl Game {
 
     /// Pour tool: while the button is held, a stream of the selected (granular) material falls
     /// from above the surface under the crosshair.
-    fn pour(&mut self, lease: &mut Lease<'_>) {
+    fn pour(&mut self) {
         let material = self.brush.material();
         let granular = self
             .registry
@@ -782,21 +772,21 @@ impl Game {
             return;
         }
         let hit = editing::pick(
-            lease.world(),
+            &self.world,
             &self.registry,
             self.camera.position_m,
             self.camera.forward(),
             self.pick_policy(),
         );
         if let Some(hit) = hit
-            && lease.world().is_loaded(hit.previous.chunk())
+            && self.world.is_loaded(hit.previous.chunk())
             && let Some(event) = self.granular.pour(
-                lease.tick_index().0,
+                self.sim.tick_index().0,
                 GranularTool::release_point(hit.previous),
                 material,
             )
         {
-            lease.emit(event);
+            self.sim.emit(event);
         }
     }
 
@@ -812,14 +802,14 @@ impl Game {
 
     /// Dig (`left`) or place (`!left`) at the crosshair. Returns the event describing the change
     /// for the simulation subsystems.
-    fn edit(&mut self, lease: &mut Lease<'_>, left: bool) -> Option<SimEvent> {
+    fn edit(&mut self, left: bool) -> Option<SimEvent> {
         if left && self.granular.pour_mode {
             return None; // left click pours (see `Game::pour`)
         }
         let eye = self.camera.position_m;
         let forward = self.camera.forward();
         let terrain = editing::pick(
-            lease.world(),
+            &self.world,
             &self.registry,
             eye,
             forward,
@@ -831,20 +821,20 @@ impl Game {
         let body =
             self.sim
                 .structural()
-                .pick(eye, forward, editing::PICK_DISTANCE_M, lease.alpha());
+                .pick(eye, forward, editing::PICK_DISTANCE_M, self.sim.alpha());
         if let Some(b) = body
             && terrain.as_ref().is_none_or(|h| b.distance_m < h.distance_m)
         {
             return left.then(|| editing::dig_body_event(&b, &self.brush));
         }
         let hit = terrain?;
-        if !lease.world().is_loaded(hit.voxel.chunk()) {
+        if !self.world.is_loaded(hit.voxel.chunk()) {
             return None;
         }
         if left {
-            editing::dig(lease.world(), &hit, eye, forward, &self.brush);
+            editing::dig(&mut self.world, &hit, eye, forward, &self.brush);
         } else {
-            editing::place(lease.world(), &self.registry, &hit, &self.brush);
+            editing::place(&mut self.world, &self.registry, &hit, &self.brush);
         }
         let reach = (self.brush.radius_m / VOXEL_SIZE_M).ceil() as i32 + 2;
         let r = cw_core::glam::IVec3::splat(reach);
@@ -934,6 +924,17 @@ impl App {
         self.input.right_held = false;
     }
 
+    /// Runs the fixed simulation steps the elapsed time requires (see `SimHost::advance`).
+    fn advance_simulation(&mut self, dt_s: f64) {
+        // Scripted runs step the simulation in fixed 1/60 s frames so they are reproducible.
+        let scripted =
+            self.opts.smoke_test || self.opts.bench_render || self.opts.screenshot.is_some();
+        let dt_s = if scripted { 1.0 / 60.0 } else { dt_s };
+        if let Some(game) = self.game.as_mut() {
+            game.sim.advance(dt_s, &mut game.world, &game.registry);
+        }
+    }
+
     fn move_input(&self) -> MoveInput {
         let k = &self.input.keys;
         MoveInput {
@@ -952,6 +953,7 @@ impl App {
         let dt_s = frame_start.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = frame_start;
         self.stats.record(dt_s);
+        self.advance_simulation(dt_s);
 
         if self.opts.smoke_test && self.started.elapsed() > SMOKE_TEST_TIMEOUT {
             self.fail(
@@ -965,7 +967,13 @@ impl App {
                 self.frames_presented += 1;
                 if let Some(game) = self.game.as_ref() {
                     let (sim_ms, _) = game.sim.last_frame();
+                    let subsystems = if self.span.is_some() {
+                        game.sim.subsystem_summary()
+                    } else {
+                        String::new()
+                    };
                     let sample = FrameSample {
+                        subsystems: &subsystems,
                         dt_s,
                         cpu_ms: frame_start.elapsed().as_secs_f64() * 1000.0,
                         phases: &self.phases,
@@ -1009,12 +1017,6 @@ impl App {
         let (Some(gfx), Some(game)) = (self.gfx.as_mut(), self.game.as_mut()) else {
             return Ok(false);
         };
-        // One lease of the world for everything of this frame that touches it (ADR 0004): input
-        // edits, streaming, picking, upload, the debug UI. The simulation ticks again once it is
-        // dropped, while the frame is encoded, submitted and presented.
-        let sim = Arc::clone(&game.sim);
-        let mut lease = sim.lease()?;
-        lease.advance(demo_dt_s);
 
         // Player and editing.
         if let Some((frame, flight_frame)) = bench_info {
@@ -1024,14 +1026,14 @@ impl App {
                     world::surface_m(plan, x, z)
                 })
             } else {
-                let bounds = lease.world().bounds();
+                let bounds = game.world.bounds();
                 let half =
                     f64::from(bounds.max.0.x - bounds.min.0.x) * f64::from(VOXEL_SIZE_M) * 0.5;
                 let centre = (
                     f64::from(bounds.max.0.x + bounds.min.0.x) * 0.5 * f64::from(VOXEL_SIZE_M),
                     f64::from(bounds.max.0.z + bounds.min.0.z) * 0.5 * f64::from(VOXEL_SIZE_M),
                 );
-                let world = &*lease.world();
+                let world = &game.world;
                 bench::camera_pose(frame.saturating_sub(WARMUP_FRAMES), centre, half, |x, z| {
                     terrain_top_m(world, x, z)
                 })
@@ -1049,21 +1051,21 @@ impl App {
                 .scroll_speed(std::mem::take(&mut self.input.wheel_notches));
             game.camera.update(move_input, dt_s);
             if self.input.left_held && game.granular.pour_mode {
-                game.pour(&mut lease);
+                game.pour();
             }
             if self.input.left_held || self.input.right_held {
                 self.input.edit_cooldown_s -= dt_s as f32;
                 if self.input.edit_cooldown_s <= 0.0 {
                     self.input.edit_cooldown_s = EDIT_REPEAT_S;
                     if self.input.left_held
-                        && let Some(event) = game.edit(&mut lease, true)
+                        && let Some(event) = game.edit(true)
                     {
-                        lease.emit(event);
+                        game.sim.emit(event);
                     }
                     if self.input.right_held
-                        && let Some(event) = game.edit(&mut lease, false)
+                        && let Some(event) = game.edit(false)
                     {
-                        lease.emit(event);
+                        game.sim.emit(event);
                     }
                 }
             }
@@ -1074,9 +1076,11 @@ impl App {
         // Streaming: load and unload chunks around the camera, move the render window.
         let stream_started = Instant::now();
         if let Some(session) = game.session.as_mut() {
-            session
-                .streamer
-                .update(lease.world(), game.camera.position_m, game.camera.forward());
+            session.streamer.update(
+                &mut game.world,
+                game.camera.position_m,
+                game.camera.forward(),
+            );
             game.renderer
                 .set_window_centre(chunk_of(game.camera.position_m));
         }
@@ -1101,22 +1105,22 @@ impl App {
                 let eye = game.camera.position_m;
                 let forward = game.camera.forward();
                 let hit = editing::pick(
-                    lease.world(),
+                    &game.world,
                     &game.registry,
                     eye,
                     forward,
                     game.pick_policy(),
                 );
                 match hit {
-                    Some(hit) if lease.world().is_loaded(hit.voxel.chunk()) => {
+                    Some(hit) if game.world.is_loaded(hit.voxel.chunk()) => {
                         let brush = Brush {
                             radius_m: DEBUG_DIG_RADIUS_M,
                             ..game.brush.clone()
                         };
-                        let changed = editing::dig(lease.world(), &hit, eye, forward, &brush);
+                        let changed = editing::dig(&mut game.world, &hit, eye, forward, &brush);
                         let reach = (DEBUG_DIG_RADIUS_M / VOXEL_SIZE_M).ceil() as i32 + 2;
                         let r = cw_core::glam::IVec3::splat(reach);
-                        lease.emit(SimEvent::VoxelsRemoved {
+                        game.sim.emit(SimEvent::VoxelsRemoved {
                             region: VoxelBox::new(
                                 VoxelPos(hit.voxel.0 - r),
                                 VoxelPos(hit.voxel.0 + r + cw_core::glam::IVec3::ONE),
@@ -1138,9 +1142,9 @@ impl App {
         let sync_started = Instant::now();
         game.last_sync = if game.session.is_some() {
             game.renderer
-                .sync_world_budgeted(&gfx.gpu.queue, lease.world(), SYNC_BUDGET)
+                .sync_world_budgeted(&gfx.gpu.queue, &mut game.world, SYNC_BUDGET)
         } else {
-            game.renderer.sync_world(&gfx.gpu.queue, lease.world())
+            game.renderer.sync_world(&gfx.gpu.queue, &mut game.world)
         };
         let sync_ms = game.renderer.uploader().last_sync_time().as_secs_f64() * 1000.0;
         self.phases.sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
@@ -1157,7 +1161,7 @@ impl App {
                 )
                 .normalize_or(cw_core::glam::DVec3::Z);
                 let at = game.camera.position_m + flat * DYN_DEMO_AHEAD_M;
-                let ground = terrain_top_m(lease.world(), at.x, at.z);
+                let ground = terrain_top_m(&game.world, at.x, at.z);
                 let count = if game.dyn_demo_count == usize::MAX {
                     0
                 } else {
@@ -1176,35 +1180,33 @@ impl App {
         }
         let mut granular_events = Vec::new();
         let frame = DemoFrame {
-            tick: lease.tick_index().0,
+            tick: game.sim.tick_index().0,
             ready: game.session.as_ref().is_none_or(|s| s.idle_frames >= 5),
             camera_m: game.camera.position_m,
             forward: game.camera.forward(),
         };
         game.granular.run_demo(
-            lease.world(),
+            &mut game.world,
             &game.registry,
             &frame,
             terrain_top_m,
             &mut granular_events,
         );
         for event in granular_events {
-            lease.emit(event);
+            game.sim.emit(event);
         }
         game.granular
-            .append_boxes(lease.since_tick_s() as f32, &mut game.dyn_boxes);
+            .append_boxes(game.sim.since_tick_s() as f32, &mut game.dyn_boxes);
         if let Some(trench) = game.trench.as_mut() {
             let ready = game.session.as_ref().is_none_or(Session::settled);
-            let (world, mut events) = lease.parts(sim.structural());
-            trench.update(world, &mut events, ready);
+            trench.update(&mut game.world, &mut game.sim, ready);
         }
         if let Some(demo) = game.collapse_demo.as_mut() {
             let ready = game.session.as_ref().is_none_or(Session::settled);
-            let (world, mut events) = lease.parts(sim.structural());
             demo.update(
-                world,
+                &mut game.world,
                 &game.registry,
-                &mut events,
+                &mut game.sim,
                 game.camera.position_m,
                 game.camera.forward(),
                 ready,
@@ -1212,17 +1214,16 @@ impl App {
         }
         if let Some(fluid) = game.fluid.as_mut() {
             let ready = game.session.as_ref().is_none_or(Session::settled);
-            let (world, mut events) = lease.parts(sim.structural());
             fluid.frame(
-                world,
-                &mut events,
+                &mut game.world,
+                &mut game.sim,
                 ready,
                 game.hydro.as_ref().map(|h| &h.handle),
             );
         }
         sim_structural::append_boxes(
-            sim.structural(),
-            lease.alpha(),
+            game.sim.structural(),
+            game.sim.alpha(),
             &mut game.body_boxes,
             &mut game.dyn_boxes,
         );
@@ -1233,7 +1234,7 @@ impl App {
         }
         if let Some(session) = game.session.as_mut() {
             let busy = !session.streamer.is_idle()
-                || lease.world().pending_dirty_chunks() > 0
+                || game.world.pending_dirty_chunks() > 0
                 || game.renderer.uploader().backlog_len() > 0;
             session.idle_frames = if busy { 0 } else { session.idle_frames + 1 };
             session.loaded_frames = if session.streamer.is_idle() {
@@ -1246,7 +1247,7 @@ impl App {
         // Debug UI.
         let egui_started = Instant::now();
         let looked_at = editing::pick(
-            lease.world(),
+            &game.world,
             &game.registry,
             game.camera.position_m,
             game.camera.forward(),
@@ -1255,12 +1256,12 @@ impl App {
         let looked_at_text = looked_at.map_or_else(
             || "nothing in range".to_owned(),
             |hit| {
-                if !lease.world().is_loaded(hit.voxel.chunk()) {
+                if !game.world.is_loaded(hit.voxel.chunk()) {
                     return format!("unloaded terrain, {:.1} m", hit.distance_m);
                 }
                 let name = game
                     .registry
-                    .get(lease.world().get(hit.voxel).material())
+                    .get(game.world.get(hit.voxel).material())
                     .map_or("?", |m| m.display_name.as_str());
                 format!(
                     "{name} at ({}, {}, {}), {:.1} m",
@@ -1345,7 +1346,7 @@ impl App {
         {
             game.world_stats_age = 0;
             game.stats_stale = false;
-            game.world_stats = lease.world().stats();
+            game.world_stats = game.world.stats();
         }
         let world_stats = game.world_stats;
         let gpu_timings = game.renderer.gpu_timings();
@@ -1376,7 +1377,7 @@ impl App {
                         None => ui.label("GPU: n/a (no timestamp queries)"),
                     };
                     ui.label(format!("{} ({:?})", adapter.name, adapter.backend));
-                    lease.ui(game.sim.structural(), ui);
+                    game.sim.ui(ui);
                     if let Some(hydro) = game.hydro.as_mut() {
                         hydro.ui(ui);
                         sim_erosion::ui(&hydro.handle, ui);
@@ -1517,9 +1518,6 @@ impl App {
         let paint_jobs = gfx
             .egui_ctx
             .tessellate(output.shapes, output.pixels_per_point);
-        // Everything that needs the world is done: the simulation ticks again while the frame
-        // is encoded, submitted and presented.
-        drop(lease);
 
         // Texture uploads must happen every frame, even when the frame is skipped, because
         // egui sends each texture update exactly once.
@@ -1530,8 +1528,10 @@ impl App {
         // Smoke test, benchmark and screenshot runs must work with no visible window (display
         // asleep, window hidden): when the surface is skipped they still render everything
         // into an offscreen target and only skip the present.
-        let headless_ok =
-            self.opts.smoke_test || self.opts.bench_render || self.opts.screenshot.is_some();
+        let headless_ok = self.opts.smoke_test
+            || self.opts.bench_render
+            || self.opts.screenshot.is_some()
+            || self.span.is_some();
         self.phases.egui_ms = egui_started.elapsed().as_secs_f64() * 1000.0;
         let acquire_started = Instant::now();
         let frame = match gfx.gpu.acquire_frame()? {
@@ -1698,13 +1698,12 @@ impl App {
                 crate::png::write_rgba8(png, size, size, &pixels)
                     .with_context(|| format!("cannot write {}", png.display()))?;
             }
-            let mut lease = sim.lease()?;
             let target = view_target_m(
-                lease.world(),
+                &game.world,
                 game.camera.position_m,
                 game.camera.forward().as_dvec3(),
             );
-            tracing::info!(path = %path.display(), width = w, height = h, camera = ?game.camera.position_m, yaw = game.camera.yaw.to_degrees(), ground_under_camera_m = terrain_top_m(lease.world(), game.camera.position_m.x, game.camera.position_m.z), view_target_m = ?target, "screenshot saved");
+            tracing::info!(path = %path.display(), width = w, height = h, camera = ?game.camera.position_m, yaw = game.camera.yaw.to_degrees(), ground_under_camera_m = terrain_top_m(&game.world, game.camera.position_m.x, game.camera.position_m.z), view_target_m = ?target, "screenshot saved");
             self.screenshot_done = true;
             self.opts.screenshot = None;
         }
@@ -1736,10 +1735,7 @@ impl App {
             tracing::info!(
                 frames = self.frames_presented,
                 avg_frame_ms = format!("{avg_ms:.2}"),
-                sim_ticks = self
-                    .game
-                    .as_ref()
-                    .map_or(0, |g| g.sim.counters().tick_index),
+                sim_ticks = self.game.as_ref().map_or(0, |g| g.sim.tick_index().0),
                 "smoke test finished"
             );
             event_loop.exit();
@@ -2066,18 +2062,10 @@ impl ApplicationHandler for App {
                 if pressed {
                     // The first edit happens immediately, repeats follow while held.
                     self.input.edit_cooldown_s = EDIT_REPEAT_S;
-                    if let Some(game) = self.game.as_mut() {
-                        let sim = Arc::clone(&game.sim);
-                        match sim.lease() {
-                            Ok(mut lease) => {
-                                if let Some(event) =
-                                    game.edit(&mut lease, button == MouseButton::Left)
-                                {
-                                    lease.emit(event);
-                                }
-                            }
-                            Err(e) => self.fail(event_loop, e),
-                        }
+                    if let Some(game) = self.game.as_mut()
+                        && let Some(event) = game.edit(button == MouseButton::Left)
+                    {
+                        game.sim.emit(event);
                     }
                 }
             }

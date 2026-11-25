@@ -3,7 +3,7 @@
 //! and `cw_sim_granular` (bank failure, wet slopes); the hydro window publishes its soil moisture
 //! to granular matter in `app.rs`.
 
-use crate::sim_host::Events;
+use crate::sim_host::SimHost;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::IVec3;
 use cw_sim::{SimEvent, VoxelBox};
@@ -73,7 +73,7 @@ impl Trench {
     }
 
     /// Once per frame; `ready` says that the terrain around the camera is loaded and settled.
-    pub fn update(&mut self, world: &mut VoxelWorld, sim: &mut Events<'_>, ready: bool) {
+    pub fn update(&mut self, world: &mut VoxelWorld, sim: &mut SimHost, ready: bool) {
         if self.done || !ready {
             return;
         }
@@ -88,7 +88,7 @@ impl Trench {
 
     /// Digs the trench: along the axis, every column within half the width loses the voxels from
     /// its ground down to `depth_m` below it (the floor follows the ground).
-    fn dig(&self, world: &mut VoxelWorld, sim: &mut Events<'_>) -> u64 {
+    fn dig(&self, world: &mut VoxelWorld, sim: &mut SimHost) -> u64 {
         let voxel_m = f64::from(cw_core::consts::VOXEL_SIZE_M);
         let (dx, dz) = (self.to_m.0 - self.from_m.0, self.to_m.1 - self.from_m.1);
         let len = dx.hypot(dz).max(1.0e-6);

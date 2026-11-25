@@ -10,7 +10,8 @@ use cw_sim::{
 };
 use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
 use rayon::prelude::*;
-use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 fn registry() -> MaterialRegistry {
     MaterialRegistry::load_bundled().expect("bundled materials")
@@ -231,7 +232,7 @@ fn unloaded_chunks_are_never_simulated() {
     }
 }
 
-type EventLog = Arc<Mutex<Vec<(u64, Vec<SimEvent>)>>>;
+type EventLog = Rc<RefCell<Vec<(u64, Vec<SimEvent>)>>>;
 
 /// Records the events it receives, emits one per tick, and logs tick numbers.
 struct Recorder {
@@ -243,8 +244,7 @@ impl Subsystem for Recorder {
     }
     fn tick(&mut self, ctx: &mut SimContext<'_>) {
         self.log
-            .lock()
-            .expect("lock")
+            .borrow_mut()
             .push((ctx.tick.0, ctx.events().to_vec()));
         let p = VoxelPos::new(ctx.tick.0 as i32, 0, 0);
         ctx.emit(SimEvent::VoxelsAdded {
@@ -262,7 +262,7 @@ fn events_are_delivered_next_tick_in_emission_order() {
     let reg = registry();
     let mut w = world();
     let mut sim = Sim::new(1);
-    let log = Arc::new(Mutex::new(Vec::new()));
+    let log = Rc::new(RefCell::new(Vec::new()));
     sim.add_subsystem(Box::new(Recorder { log: log.clone() }), 1);
     let dug = SimEvent::VoxelsRemoved {
         region: VoxelBox::single(VoxelPos::new(9, 9, 9)),
@@ -271,7 +271,7 @@ fn events_are_delivered_next_tick_in_emission_order() {
     sim.tick(&mut w, &reg);
     sim.tick(&mut w, &reg);
     sim.tick(&mut w, &reg);
-    let log = log.lock().expect("lock");
+    let log = log.borrow();
     assert_eq!(log[0].1, vec![dug]);
     assert_eq!(log[1].1.len(), 2);
     assert!(matches!(log[1].1[0], SimEvent::VoxelsAdded { .. }));
@@ -288,17 +288,14 @@ fn events_are_delivered_next_tick_in_emission_order() {
 }
 
 struct Counter {
-    ticks: Arc<Mutex<Vec<(u64, f64)>>>,
+    ticks: Rc<RefCell<Vec<(u64, f64)>>>,
 }
 impl Subsystem for Counter {
     fn name(&self) -> &str {
         "counter"
     }
     fn tick(&mut self, ctx: &mut SimContext<'_>) {
-        self.ticks
-            .lock()
-            .expect("lock")
-            .push((ctx.tick.0, ctx.dt_s));
+        self.ticks.borrow_mut().push((ctx.tick.0, ctx.dt_s));
     }
 }
 
@@ -307,7 +304,7 @@ fn rate_divisor_runs_every_nth_tick_with_scaled_dt() {
     let reg = registry();
     let mut w = world();
     let mut sim = Sim::new(1);
-    let ticks = Arc::new(Mutex::new(Vec::new()));
+    let ticks = Rc::new(RefCell::new(Vec::new()));
     sim.add_subsystem(
         Box::new(Counter {
             ticks: ticks.clone(),
@@ -317,14 +314,14 @@ fn rate_divisor_runs_every_nth_tick_with_scaled_dt() {
     for _ in 0..9 {
         sim.tick(&mut w, &reg);
     }
-    let ran: Vec<u64> = ticks.lock().expect("lock").iter().map(|t| t.0).collect();
+    let ran: Vec<u64> = ticks.borrow().iter().map(|t| t.0).collect();
     assert_eq!(ran, vec![0, 4, 8]);
-    assert!((ticks.lock().expect("lock")[0].1 - 0.2).abs() < 1e-12);
+    assert!((ticks.borrow()[0].1 - 0.2).abs() < 1e-12);
     assert_eq!(sim.tick_index().0, 9);
 }
 
 struct RngProbe {
-    out: Arc<Mutex<Vec<u32>>>,
+    out: Rc<RefCell<Vec<u32>>>,
 }
 impl Subsystem for RngProbe {
     fn name(&self) -> &str {
@@ -335,8 +332,7 @@ impl Subsystem for RngProbe {
         let mut b = ctx.chunk_rng(ChunkPos::new(1, 2, 4));
         let mut c = ctx.rng(&[5]);
         self.out
-            .lock()
-            .expect("lock")
+            .borrow_mut()
             .extend([a.next_u32(), b.next_u32(), c.next_u32()]);
     }
 }
@@ -347,11 +343,11 @@ fn rng_streams_are_reproducible_and_distinct() {
     let run = |seed: u64| {
         let mut w = world();
         let mut sim = Sim::new(seed);
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let out = Rc::new(RefCell::new(Vec::new()));
         sim.add_subsystem(Box::new(RngProbe { out: out.clone() }), 1);
         sim.tick(&mut w, &reg);
         sim.tick(&mut w, &reg);
-        out.lock().expect("lock").clone()
+        out.borrow().clone()
     };
     let a = run(9);
     assert_eq!(a, run(9));

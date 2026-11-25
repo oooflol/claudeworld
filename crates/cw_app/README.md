@@ -6,7 +6,7 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 - Startup: loads `cw_data` materials, generates the M1 test scene (`cw_worldgen`, 256 m x 256 m), uploads it through `cw_render` and logs the timings.
 - Controls: click grabs the mouse (Tab releases, Escape quits). WASD move, Space/Shift up/down, Ctrl x4 boost, mouse wheel changes speed (1 to 200 m/s, log scale). Left click digs a sphere, right click places the selected material on the empty side of the hit face (nothing when starting inside solid); holding repeats. `[` `]` change the brush radius (0.1 to 3 m), `1`-`9` select from the first nine non-gas materials.
 - Debug overlay: FPS, CPU frame ms, GPU pass times (timestamp queries, "n/a" without), camera, looked-at voxel and material, brush and palette, render scale 0.25 to 1.0, view mode (lit, albedo, normals, ao, step count), sun angle, fov, `WorldStats`, GPU memory and brick slots, last upload sync. A crosshair marks the screen centre.
-- Simulation runs at `TICK_RATE_HZ` on its own thread (ADR 0004): the frame leases the world once, owes ticks via a fixed-timestep accumulator (at most 5 owed ticks per unit of speed). The simulation is hosted by `sim_host.rs` (see below). Camera and editing use the render frame dt.
+- Simulation runs at `TICK_RATE_HZ` via a fixed-timestep accumulator (max 5 ticks per frame). The simulation is hosted by `sim_host.rs` (see below). Camera and editing use the render frame dt.
 - Vsync on except for `--bench-render`.
 
 **Command line** (`--help` lists everything)
@@ -46,8 +46,3 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 
 ## Background speed
 `power::keep_full_speed` opts out of macOS App Nap for the life of the process. Without it the simulation drops to the efficiency cores shortly after the window leaves the front, and scans take over 10× longer. Idle system sleep stays allowed.
-
-## M5 task P1: simulation thread
-
-- `sim_host.rs`: `SimHost` owns the `Sim`, the `VoxelWorld` and the controls behind one mutex and runs the ticks on the `sim` thread; `SimHost::lease()` gives the main thread `&mut VoxelWorld` between ticks (see `docs/adr/0004-sim-thread.md`). `Lease::advance(dt)` turns frame time into owed ticks, `Lease::emit` queues events, `Lease::run_ticks` ticks synchronously (exit, tests). `SimHost::stop` joins the thread; a panic in a tick surfaces as an error from `lease`/`stop`.
-- Perf logs: `perf window` every 10 s and `perf span` (`--set perf_from_tick=A --set perf_to_tick=B`: measures from tick A to tick B, logs and exits) with the frame phases (stream, sync, egui, acquire, encode, submit, hydro frame, water grid bind), `other_ms` (frame CPU outside simulation and named phases), `gap_ms` (between frames), `tick_ms` (the simulation's own) and `tick_wall_ms` (as the host sees it).
