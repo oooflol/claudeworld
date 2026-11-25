@@ -2,7 +2,7 @@
 //! line and the scripted `cave` demo (a tunnel dug into a river bank so that the river can
 //! flood it).
 
-use crate::sim_host::SimHost;
+use crate::sim_host::Events;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::IVec3;
@@ -110,7 +110,7 @@ impl FluidTool {
     pub fn frame(
         &mut self,
         world: &mut VoxelWorld,
-        sim: &mut SimHost,
+        sim: &mut Events<'_>,
         ready: bool,
         hydro: Option<&HydroHandle>,
     ) {
@@ -217,7 +217,7 @@ impl CaveScript {
     fn update(
         &mut self,
         world: &mut VoxelWorld,
-        sim: &mut SimHost,
+        sim: &mut Events<'_>,
         ready: bool,
         hydro: Option<&HydroHandle>,
     ) {

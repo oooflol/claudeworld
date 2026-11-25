@@ -1,6 +1,6 @@
 # ADR 0002: Simulation tick model
 
-Status: accepted (2026-10-31, M3 task A)
+Status: accepted (2026-10-31, M3 task A); the "runs on the main thread" decision is superseded by [ADR 0004](0004-sim-thread.md)
 
 ## Context
 

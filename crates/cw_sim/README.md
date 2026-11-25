@@ -3,7 +3,7 @@
 Simulation framework (PLAN section 5, ADR 0002). Subsystem crates implement `Subsystem`; the app registers them on a `Sim` and calls `Sim::tick` at `TICK_RATE_HZ`.
 
 **Public API**
-- `Subsystem { name, tick(&mut SimContext), invariants(world) -> InvariantReport, state_hash() }`.
+- `Subsystem: Send { name, tick(&mut SimContext), invariants(world) -> InvariantReport, state_hash() }`.
 - `Sim`: `new(world_seed)`, `add_subsystem(Box<dyn Subsystem>, rate_divisor) -> SubsystemId`, `tick(&mut VoxelWorld, &MaterialRegistry)`, `emit(SimEvent)`, `wake_around(ChunkPos)`, `active()`, `stats()` (`SimStats`: tick/overhead ms, active chunks, events, per-subsystem last/avg/max ms), `state_hash(world)`, `check_invariants(world)`, `tick_index()`.
 - `SimContext` (per subsystem call): `world: &mut VoxelWorld`, `registry`, `tick`, `dt_s` (tick length times rate divisor), `active_chunks()` (sorted snapshot of loaded awake chunks), `settle(chunk)`, `wake(chunk)`, `events()`, `emit(event)`, `rng(&[u64])`, `chunk_rng(chunk)` (`Pcg32` seeded from world seed, subsystem name, tick and key).
 - `Subsystem::wake_policy() -> WakePolicy` (`reach_voxels`, `own_reach_voxels`, `on_value_changes`; default `WakePolicy::ALL`): which edits wake chunks for that subsystem. The scheduler drains `VoxelWorld::take_edit_log` after every subsystem and at tick start and wakes, per subsystem bit, the edited chunk and the neighbours within its reach of the changed voxels; material-unchanged edits wake only subsystems with `on_value_changes`. `SimStats::wake_sources` counts edit-log chunks, material changes, wake targets and direct wakes per source.
