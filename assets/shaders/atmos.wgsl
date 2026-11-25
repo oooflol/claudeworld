@@ -1,5 +1,5 @@
 // Atmosphere window (M5 task A, ADR 0005). Integer state per cell of 0.8 m (one brick):
-//   moles[8 * slot + i]  amount of species i in umol (u32),
+//   moles[2 * slot], moles[2 * slot + 1]  amounts of species 0..3 and 4..7 in umol (u32),
 //   energy[slot]         internal energy of the gas in mJ (u32),
 //   stat[slot]           (S0, S1): S0 = gas voxels (bits 0..9) | open area of the -x, -y, -z faces
 //                        in voxel faces (7 bits each from bit 10), S1 = open area of the +x, +y, +z
@@ -39,8 +39,8 @@ struct Params {
 }
 
 @group(0) @binding(0) var<uniform> prm: Params;
-@group(0) @binding(1) var<uniform> sp: array<vec4<f32>, 16>; // (cp, cv, M, pressure weight); (D, 0, 0, 0)
-@group(0) @binding(2) var<storage, read_write> moles: array<u32>;
+@group(0) @binding(1) var<uniform> spv: array<vec4<f32>, 10>; // cp, cv, M, pressure weight, D: low and high half of the species
+@group(0) @binding(2) var<storage, read_write> moles: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read_write> energy: array<u32>;
 @group(0) @binding(4) var<storage, read_write> stat: array<vec2<u32>>;
 // Per tile 4 words (quiet, run, dirty, changed), then the list of tiles to run (count words),
@@ -88,13 +88,32 @@ fn border_add(tile_id: u32, dir: u32, q: u32, v: u32) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Cells
+// Cells. The eight species live in two vec4s so that the kernels need no arrays with dynamic
+// indices (those go to slow private memory on the GPU).
+
+// Species constants (uniform `spv`): cp, cv, molar mass, pressure weight, diffusivity, each as
+// a low and a high vec4.
+fn cv_of(i: u32) -> f32 {
+    return spv[2u + (i >> 2u)][i & 3u];
+}
+
+fn mget(slot: u32, i: u32) -> u32 {
+    return moles[slot * 2u + (i >> 2u)][i & 3u];
+}
+
+fn mset(slot: u32, i: u32, v: u32) {
+    var w = moles[slot * 2u + (i >> 2u)];
+    w[i & 3u] = v;
+    moles[slot * 2u + (i >> 2u)] = w;
+}
 
 struct Cell {
-    nu: array<u32, 8>,
+    nu0: vec4<u32>,
+    nu1: vec4<u32>,
     uu: u32,
     vox: u32,
-    n: array<f32, 8>,
+    n0: vec4<f32>,
+    n1: vec4<f32>,
     u: f32,
     vol: f32,
     p: f32,
@@ -107,17 +126,12 @@ struct Cell {
 }
 
 fn derive(c: ptr<function, Cell>) {
-    var ngas = 0.0;
-    var nall = 0.0;
-    var cvt = 0.0;
-    var mass = 0.0;
-    for (var i = 0u; i < 8u; i++) {
-        let n = (*c).n[i];
-        ngas += n * sp[i].w;
-        nall += n;
-        cvt += n * sp[i].y;
-        mass += n * sp[i].z;
-    }
+    let n0 = (*c).n0;
+    let n1 = (*c).n1;
+    let ngas = dot(n0, spv[6]) + dot(n1, spv[7]);
+    let nall = n0.x + n0.y + n0.z + n0.w + n1.x + n1.y + n1.z + n1.w;
+    let cvt = dot(n0, spv[2]) + dot(n1, spv[3]);
+    let mass = dot(n0, spv[4]) + dot(n1, spv[5]);
     (*c).ntot = nall;
     var tk = 0.0;
     if (cvt > 0.0) {
@@ -135,11 +149,10 @@ fn derive(c: ptr<function, Cell>) {
 }
 
 fn load_cell(slot: u32, c: ptr<function, Cell>) {
-    for (var i = 0u; i < 8u; i++) {
-        let v = moles[slot * 8u + i];
-        (*c).nu[i] = v;
-        (*c).n[i] = f32(v);
-    }
+    (*c).nu0 = moles[slot * 2u];
+    (*c).nu1 = moles[slot * 2u + 1u];
+    (*c).n0 = vec4<f32>((*c).nu0);
+    (*c).n1 = vec4<f32>((*c).nu1);
     (*c).uu = energy[slot];
     (*c).u = f32((*c).uu);
     (*c).vox = stat[slot].x & 1023u;
@@ -153,23 +166,12 @@ fn load_cell(slot: u32, c: ptr<function, Cell>) {
 // The ambient reservoir beyond a border face, as a cell of virtual volume.
 fn virtual_cell(level: u32, c: ptr<function, Cell>) {
     let e0 = amb[level * 4u];
-    let e1 = amb[level * 4u + 1u];
-    let e2 = amb[level * 4u + 2u];
     let vv = prm.b.w;
     (*c).virt = true;
     (*c).vol = vv;
-    (*c).n[0] = e1.x * vv;
-    (*c).n[1] = e1.y * vv;
-    (*c).n[2] = e1.z * vv;
-    (*c).n[3] = e1.w * vv;
-    (*c).n[4] = e2.x * vv;
-    (*c).n[5] = e2.y * vv;
-    (*c).n[6] = e2.z * vv;
-    (*c).n[7] = e2.w * vv;
-    var cvt = 0.0;
-    for (var i = 0u; i < 8u; i++) {
-        cvt += (*c).n[i] * sp[i].y;
-    }
+    (*c).n0 = amb[level * 4u + 1u] * vv;
+    (*c).n1 = amb[level * 4u + 2u] * vv;
+    let cvt = dot((*c).n0, spv[2]) + dot((*c).n1, spv[3]);
     (*c).u = cvt * e0.y * 1.0e-3;
     derive(c);
     (*c).p = e0.x;
@@ -183,6 +185,25 @@ fn virtual_cell(level: u32, c: ptr<function, Cell>) {
 struct Outcome {
     phi: f32,
     changed: bool,
+}
+
+const SATF: f32 = 2000000000.0;
+
+// Clamps the change `d` (positive from a to b) so that neither real cell leaves the u32 range.
+fn limit4(d: vec4<i32>, na: vec4<u32>, nb: vec4<u32>, a_real: bool, b_real: bool) -> vec4<i32> {
+    let sat = vec4<u32>(SAT_I);
+    let room = vec4<u32>(MAXU);
+    var hi = vec4<i32>(i32(SAT_I));
+    var lo = vec4<i32>(-i32(SAT_I));
+    if (a_real) {
+        hi = min(hi, vec4<i32>(min(na, sat)));
+        lo = max(lo, -vec4<i32>(min(room - na, sat)));
+    }
+    if (b_real) {
+        hi = min(hi, vec4<i32>(min(room - nb, sat)));
+        lo = max(lo, -vec4<i32>(min(nb, sat)));
+    }
+    return clamp(d, lo, hi);
 }
 
 // `a` is the lower cell along the axis, `b` the upper one; either may be virtual (not both).
@@ -199,7 +220,8 @@ fn exchange(
     tref_b: f32,
 ) -> Outcome {
     var out: Outcome;
-    var dn: array<i32, 8>;
+    var dn0 = vec4<i32>(0);
+    var dn1 = vec4<i32>(0);
     var de = 0;
     let dt = prm.a.x;
 
@@ -219,66 +241,36 @@ fn exchange(
     let x = abs(dp) - (prm.a.z + qa + qb);
     if (x > 0.0) {
         let a_sends = dp > 0.0;
-        var ns: array<f32, 8>;
-        var rho_s = (*b).rho;
-        var p_s = (*b).p;
-        var t_s = (*b).t;
-        var vol_s = (*b).vol;
-        var inv_r = 0.0;
-        if (a_sends) {
-            ns = (*a).n;
-            rho_s = (*a).rho;
-            p_s = (*a).p;
-            t_s = (*a).t;
-            vol_s = (*a).vol;
-            if (!(*b).virt) {
-                inv_r = 1.0 / (*b).vol;
-            }
-        } else {
-            ns = (*b).n;
-            if (!(*a).virt) {
-                inv_r = 1.0 / (*a).vol;
-            }
-        }
-        var inv_s = 0.0;
-        if (a_sends) {
-            if (!(*a).virt) {
-                inv_s = 1.0 / vol_s;
-            }
-        } else {
-            if (!(*b).virt) {
-                inv_s = 1.0 / vol_s;
-            }
-        }
-        // Volume through the face: the orifice law, limited to what equalises half of the
-        // pressure difference (the pressure change of sender and receiver per unit of volume).
+        let ns0 = select((*b).n0, (*a).n0, a_sends);
+        let ns1 = select((*b).n1, (*a).n1, a_sends);
+        let rho_s = select((*b).rho, (*a).rho, a_sends);
+        let p_s = select((*b).p, (*a).p, a_sends);
+        let t_s = select((*b).t, (*a).t, a_sends);
+        let vol_s = select((*b).vol, (*a).vol, a_sends);
+        let s_real = select(!(*b).virt, !(*a).virt, a_sends);
+        let r_real = select(!(*a).virt, !(*b).virt, a_sends);
+        let vol_r = select((*a).vol, (*b).vol, a_sends);
+        let inv_s = select(0.0, 1.0 / vol_s, s_real);
+        let inv_r = select(0.0, 1.0 / vol_r, r_real);
+        // Volume through the face: the orifice law, limited to what relieves the pressure
+        // difference (the pressure change of sender and receiver per unit of volume).
         let dv_orifice = prm.a.y * area_m2 * dt * sqrt(2.0 * x / max(rho_s, 1.0e-6));
         let dv_eq = prm.d.w * x / (prm.b.z * max(p_s, 1.0) * (inv_s + inv_r));
         let phi_raw = min(dv_orifice, dv_eq) / vol_s;
         out.phi = phi_raw;
         let phi = min(phi_raw, prm.a.w);
-        var qcp = 0.0;
-        for (var i = 0u; i < 8u; i++) {
-            var q = u32(min(floor(ns[i] * phi), f32(SAT_I)));
-            // The receiver must have room.
-            if (a_sends && !(*b).virt) {
-                q = min(q, MAXU - (*b).nu[i]);
-            }
-            if (!a_sends && !(*a).virt) {
-                q = min(q, MAXU - (*a).nu[i]);
-            }
-            qcp += f32(q) * sp[i].x;
-            if (a_sends) {
-                dn[i] += i32(q);
-            } else {
-                dn[i] -= i32(q);
-            }
-        }
+        var q0 = vec4<u32>(min(floor(ns0 * phi), vec4<f32>(SATF)));
+        var q1 = vec4<u32>(min(floor(ns1 * phi), vec4<f32>(SATF)));
+        let qcp = dot(vec4<f32>(q0), spv[0]) + dot(vec4<f32>(q1), spv[1]);
         // Energy leaves as enthalpy: cp T per mole moved.
-        let e = i32(min(floor(t_s * qcp * 1.0e-3), f32(SAT_I)));
+        let e = i32(min(floor(t_s * qcp * 1.0e-3), SATF));
         if (a_sends) {
+            dn0 += vec4<i32>(q0);
+            dn1 += vec4<i32>(q1);
             de += e;
         } else {
+            dn0 -= vec4<i32>(q0);
+            dn1 -= vec4<i32>(q1);
             de -= e;
         }
     }
@@ -288,94 +280,64 @@ fn exchange(
     if ((*a).ntot > 0.0 && (*b).ntot > 0.0) {
         let conc = 0.5 * ((*a).conc + (*b).conc);
         let f = area_m2 * dt / CELL_M * conc; // umol per (m2/s)
-        for (var i = 0u; i < 8u; i++) {
-            if ((*a).n[i] == 0.0 && (*b).n[i] == 0.0) {
-                continue;
-            }
-            let xa = (*a).n[i] / (*a).ntot;
-            let xb = (*b).n[i] / (*b).ntot;
-            var d = (sp[8u + i].x + prm.b.x) * f * (xa - xb);
-            // At most an eighth of what the donor holds per phase.
-            if (d > 0.0) {
-                d = min(d, 0.125 * (*a).n[i]);
-            } else {
-                d = max(d, -0.125 * (*b).n[i]);
-            }
-            dn[i] += i32(round(d));
-        }
+        let ia = 1.0 / (*a).ntot;
+        let ib = 1.0 / (*b).ntot;
+        var d0 = (spv[8] + prm.b.x) * f * ((*a).n0 * ia - (*b).n0 * ib);
+        var d1 = (spv[9] + prm.b.x) * f * ((*a).n1 * ia - (*b).n1 * ib);
+        // At most an eighth of what the donor holds per phase.
+        d0 = clamp(d0, -0.125 * (*b).n0, 0.125 * (*a).n0);
+        d1 = clamp(d1, -0.125 * (*b).n1, 0.125 * (*a).n1);
+        dn0 += vec4<i32>(round(d0));
+        dn1 += vec4<i32>(round(d1));
         // Heat diffuses down the gradient of the deviation from the ambient profile: the
         // stratification of the reservoir (maintained by radiation and weather, M7) is not
         // mixed away by the eddy diffusion.
         let dtemp = ((*a).t - tref_a) - ((*b).t - tref_b);
         let dth = (prm.b.y + prm.b.x) * f * 0.5 * ((*a).cvm + (*b).cvm) * 1.0e-3 * dtemp;
-        var h = dth;
-        if (h > 0.0) {
-            h = min(h, 0.125 * (*a).u);
-        } else {
-            h = max(h, -0.125 * (*b).u);
-        }
-        de += i32(round(h));
+        de += i32(round(clamp(dth, -0.125 * (*b).u, 0.125 * (*a).u)));
     }
 
     // Apply to the real cells, never beyond what a cell holds or can count.
-    for (var i = 0u; i < 9u; i++) {
-        var d = de;
-        var nua = (*a).uu;
-        var nub = (*b).uu;
-        if (i < 8u) {
-            d = dn[i];
-            nua = (*a).nu[i];
-            nub = (*b).nu[i];
-        }
-        if (d == 0) {
-            continue;
-        }
-        var hi = i32(SAT_I);
-        var lo = -i32(SAT_I);
-        if (!(*a).virt) {
-            hi = min(hi, i32(min(nua, SAT_I)));
-            lo = max(lo, -i32(min(MAXU - nua, SAT_I)));
-        }
-        if (!(*b).virt) {
-            hi = min(hi, i32(min(MAXU - nub, SAT_I)));
-            lo = max(lo, -i32(min(nub, SAT_I)));
-        }
-        let dc = clamp(d, lo, hi);
-        if (dc != d) {
-            atomicAdd(&tile[scal(1u)], 1u);
-        }
-        d = dc;
-        if (d == 0) {
-            continue;
-        }
-        out.changed = true;
-        if (!(*a).virt) {
-            let v = select(nua + u32(-d), nua - u32(d), d > 0);
-            if (i < 8u) {
-                moles[sa * 8u + i] = v;
-            } else {
-                energy[sa] = v;
+    let a_real = !(*a).virt;
+    let b_real = !(*b).virt;
+    dn0 = limit4(dn0, (*a).nu0, (*b).nu0, a_real, b_real);
+    dn1 = limit4(dn1, (*a).nu1, (*b).nu1, a_real, b_real);
+    let de_lim = limit4(
+        vec4<i32>(de, 0, 0, 0),
+        vec4<u32>((*a).uu, 0u, 0u, 0u),
+        vec4<u32>((*b).uu, 0u, 0u, 0u),
+        a_real,
+        b_real,
+    );
+    de = de_lim.x;
+    if (all(dn0 == vec4<i32>(0)) && all(dn1 == vec4<i32>(0)) && de == 0) {
+        return out;
+    }
+    out.changed = true;
+    // Wrapping u32 arithmetic gives the right result for any change inside the limits.
+    if (a_real) {
+        moles[sa * 2u] = (*a).nu0 - vec4<u32>(dn0);
+        moles[sa * 2u + 1u] = (*a).nu1 - vec4<u32>(dn1);
+        energy[sa] = (*a).uu - u32(de);
+    }
+    if (b_real) {
+        moles[sb * 2u] = (*b).nu0 + vec4<u32>(dn0);
+        moles[sb * 2u + 1u] = (*b).nu1 + vec4<u32>(dn1);
+        energy[sb] = (*b).uu + u32(de);
+    }
+    // The reservoir side: what the real cell gave (an export) or took (an import).
+    if (!a_real || !b_real) {
+        let t_real = select(tile_b, tile_a, a_real);
+        for (var i = 0u; i < 9u; i++) {
+            var d = de;
+            if (i < 4u) {
+                d = dn0[i];
+            } else if (i < 8u) {
+                d = dn1[i - 4u];
             }
-        }
-        if (!(*b).virt) {
-            let v = select(nub - u32(-d), nub + u32(d), d > 0);
-            if (i < 8u) {
-                moles[sb * 8u + i] = v;
-            } else {
-                energy[sb] = v;
-            }
-        }
-        if ((*a).virt) {
-            if (d > 0) {
-                border_add(tile_b, 1u, i, u32(d));
-            } else {
-                border_add(tile_b, 0u, i, u32(-d));
-            }
-        } else if ((*b).virt) {
-            if (d > 0) {
-                border_add(tile_a, 0u, i, u32(d));
-            } else {
-                border_add(tile_a, 1u, i, u32(-d));
+            if (d != 0) {
+                let exporting = (d > 0) == a_real;
+                border_add(t_real, select(1u, 0u, exporting), i, u32(abs(d)));
             }
         }
     }
@@ -577,7 +539,7 @@ fn gather(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let slot = updates[k * REC];
     for (var i = 0u; i < 8u; i++) {
-        gathered[k * GATH + i] = moles[slot * 8u + i];
+        gathered[k * GATH + i] = mget(slot, i);
     }
     gathered[k * GATH + 8u] = energy[slot];
     gathered[k * GATH + 9u] = stat[slot].x;
@@ -599,7 +561,7 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tile_id = tile_index(cell_of_slot(slot) / 8u);
     if ((mode & MODE_INIT) != 0u) {
         for (var i = 0u; i < 8u; i++) {
-            moles[slot * 8u + i] = updates[base + 4u + i];
+            mset(slot, i, updates[base + 4u + i]);
         }
         energy[slot] = updates[base + 12u];
     }
@@ -609,13 +571,41 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
         if ((new_s0 & 1023u) == 0u && old_vox > 0u && (mode & MODE_INIT) == 0u) {
             // The cell is filled with solid: its gas goes to the reservoir.
             for (var i = 0u; i < 8u; i++) {
-                border_add(tile_id, 0u, i, moles[slot * 8u + i]);
-                moles[slot * 8u + i] = 0u;
+                border_add(tile_id, 0u, i, mget(slot, i));
+                mset(slot, i, 0u);
             }
             border_add(tile_id, 0u, 8u, energy[slot]);
             energy[slot] = 0u;
         }
-        stat[slot] = vec2<u32>(new_s0, updates[base + 3u]);
+        let new_s1 = updates[base + 3u];
+        let new_vox = new_s0 & 1023u;
+        // A cell with an open face whose gas volume changes (water rises or falls in it, a
+        // voxel is dug or built) keeps its density: the gas that the water displaces or that
+        // fills the new volume comes from or goes to the surroundings, which the cell does not
+        // see as a pressure surge. The difference is counted as import or export. A cell
+        // without open faces keeps its moles (a sealed room changes its pressure).
+        if (old_vox > 0u && new_vox > 0u && new_vox != old_vox && (mode & MODE_INIT) == 0u
+            && (new_s1 & 0xFFFFFFu) != 0u) {
+            let r = f32(new_vox) / f32(old_vox);
+            for (var i = 0u; i < 9u; i++) {
+                var old = energy[slot];
+                if (i < 8u) {
+                    old = mget(slot, i);
+                }
+                let nv = u32(clamp(round(f32(old) * r), 0.0, 4294967040.0));
+                if (nv >= old) {
+                    border_add(tile_id, 1u, i, nv - old);
+                } else {
+                    border_add(tile_id, 0u, i, old - nv);
+                }
+                if (i < 8u) {
+                    mset(slot, i, nv);
+                } else {
+                    energy[slot] = nv;
+                }
+            }
+        }
+        stat[slot] = vec2<u32>(new_s0, new_s1);
     }
     if ((mode & MODE_ADD) != 0u) {
         // Signed source terms: a removal takes at most what the cell holds, an addition at most
@@ -624,7 +614,7 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
             let d = bitcast<i32>(updates[base + 4u + i]);
             var old = energy[slot];
             if (i < 8u) {
-                old = moles[slot * 8u + i];
+                old = mget(slot, i);
             }
             var nv = old;
             if (d >= 0) {
@@ -637,7 +627,7 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
                 border_add(tile_id, 0u, i, rem);
             }
             if (i < 8u) {
-                moles[slot * 8u + i] = nv;
+                mset(slot, i, nv);
             } else {
                 energy[slot] = nv;
             }
@@ -666,7 +656,7 @@ fn tile_stats(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_i
             for (var q = 0u; q < 9u; q++) {
                 var v = energy[slot];
                 if (q < 8u) {
-                    v = moles[slot * 8u + q];
+                    v = mget(slot, q);
                 }
                 atomicAdd(&ws[2u * q], v & 0xFFFFu);
                 atomicAdd(&ws[2u * q + 1u], v >> 16u);
@@ -723,8 +713,8 @@ fn scan_nonambient(@builtin(global_invocation_id) gid: vec3<u32>) {
             c = e2.w;
         }
         let want = c * vol;
-        cvt += want * sp[i].y;
-        let have = f32(moles[slot * 8u + i]);
+        cvt += want * cv_of(i);
+        let have = f32(mget(slot, i));
         if (abs(have - want) > tol * e0.w * vol) {
             differs = true;
         }
@@ -739,7 +729,7 @@ fn scan_nonambient(@builtin(global_invocation_id) gid: vec3<u32>) {
             let o = 1u + idx * GATH;
             atomicStore(&nonamb[o], slot);
             for (var i = 0u; i < 8u; i++) {
-                atomicStore(&nonamb[o + 1u + i], moles[slot * 8u + i]);
+                atomicStore(&nonamb[o + 1u + i], mget(slot, i));
             }
             atomicStore(&nonamb[o + 9u], energy[slot]);
         }
@@ -781,7 +771,8 @@ fn minimap_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (prm.c.z == 0u) {
             var frac = 0.0;
             if (c.ntot > 0.0) {
-                frac = c.n[min(prm.e.y, 7u)] / c.ntot;
+                let k = min(prm.e.y, 7u);
+                frac = select(c.n0, c.n1, k >= 4u)[k & 3u] / c.ntot;
             }
             value = frac;
         } else if (prm.c.z == 1u) {

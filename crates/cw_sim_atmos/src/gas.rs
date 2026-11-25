@@ -52,18 +52,21 @@ impl GasTables {
         t
     }
 
-    /// The uniform block of the kernels: per species `(cp, cv, molar mass, pressure weight)`,
-    /// then `(diffusivity, 0, 0, 0)` for the same species.
-    pub fn uniform_block(&self) -> [[f32; 4]; 2 * SLOTS] {
-        let mut out = [[0.0f32; 4]; 2 * SLOTS];
-        for i in 0..SLOTS {
-            out[i] = [
-                self.cp_j_molk[i] as f32,
-                self.cv_j_molk[i] as f32,
-                self.molar_mass_kg_mol[i] as f32,
-                self.pressure_weight[i] as f32,
-            ];
-            out[SLOTS + i] = [self.diffusivity_m2_s[i] as f32, 0.0, 0.0, 0.0];
+    /// The uniform block of the kernels: for each of cp, cv, molar mass, pressure weight and
+    /// diffusivity the low and the high half of the species slots as a vec4 (10 vec4s).
+    pub fn uniform_block(&self) -> [[f32; 4]; 10] {
+        let mut out = [[0.0f32; 4]; 10];
+        let columns = [
+            &self.cp_j_molk,
+            &self.cv_j_molk,
+            &self.molar_mass_kg_mol,
+            &self.pressure_weight,
+            &self.diffusivity_m2_s,
+        ];
+        for (k, column) in columns.iter().enumerate() {
+            for i in 0..SLOTS {
+                out[2 * k + i / 4][i % 4] = column[i] as f32;
+            }
         }
         out
     }

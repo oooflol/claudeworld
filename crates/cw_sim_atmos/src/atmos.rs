@@ -14,8 +14,9 @@ use cw_core::coords::ChunkPos;
 use cw_core::ids::MaterialId;
 use cw_data::{GasRegistry, MaterialRegistry};
 use cw_sim::{InvariantReport, SimContext, Subsystem, WakePolicy};
-use cw_voxel::VoxelWorld;
+use cw_voxel::{ChunkSlot, VoxelWorld};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -319,6 +320,24 @@ impl AtmosHandle {
     }
 }
 
+/// A fingerprint of the voxels a scan of `cp` reads: the chunk and its +x, +y, +z neighbours, and
+/// the count of whole-chunk replacements (streaming).
+fn chunk_key(world: &VoxelWorld, cp: ChunkPos) -> [u64; 5] {
+    let part = |p: ChunkPos| match world.slot(p) {
+        None => 0,
+        Some(ChunkSlot::Uniform(v)) => (1 << 40) | v.material().index() as u64,
+        Some(ChunkSlot::Mixed(c)) => (2 << 40) | c.version(),
+    };
+    let at = |d: [i32; 3]| ChunkPos::new(cp.0.x + d[0], cp.0.y + d[1], cp.0.z + d[2]);
+    [
+        part(cp),
+        part(at([1, 0, 0])),
+        part(at([0, 1, 0])),
+        part(at([0, 0, 1])),
+        world.slot_epoch(),
+    ]
+}
+
 /// An update waiting for the end of the tick.
 struct Update {
     rec: CellRecord,
@@ -421,6 +440,8 @@ pub struct Atmos {
     /// Chunks of the window that were not loaded at their last scan.
     watch: BTreeSet<ChunkPos>,
     watch_cursor: Option<ChunkPos>,
+    /// What the voxels of a chunk and of its +x, +y, +z neighbours looked like at its last scan.
+    keys: FxHashMap<ChunkPos, [u64; 5]>,
     /// Origin of the window before the scroll of this tick (to name the cells that leave).
     prev_origin_for_gather: Option<[i32; 3]>,
     last_loaded_total: usize,
@@ -494,6 +515,7 @@ impl Atmos {
                 backlog: BTreeSet::new(),
                 watch: BTreeSet::new(),
                 watch_cursor: None,
+                keys: FxHashMap::default(),
                 prev_origin_for_gather: None,
                 last_loaded_total: 0,
                 stopped: false,
@@ -677,6 +699,7 @@ impl Atmos {
             .map(|&cp| (cp, scan_chunk(world, gas, cp)))
             .collect();
         for (cp, s) in &scans {
+            self.keys.insert(*cp, chunk_key(world, *cp));
             if chunk_loaded(world, *cp) {
                 self.watch.remove(cp);
             } else {
@@ -708,6 +731,7 @@ impl Atmos {
             .collect();
         let d = self.dims_i32();
         for (cp, s) in &scans {
+            self.keys.insert(*cp, chunk_key(world, *cp));
             if !chunk_loaded(world, *cp) {
                 self.watch.insert(*cp);
             }
@@ -810,9 +834,11 @@ impl Atmos {
             });
             if !inside_old || last_layer {
                 self.backlog.insert(cp);
+                self.keys.remove(&cp);
             }
         }
         self.backlog.retain(in_new);
+        self.keys.retain(|cp, _| in_new(cp));
         self.watch.retain(in_new);
         tracing::debug!(?old, ?new_origin, entering, "atmosphere window scrolled");
     }
@@ -1014,6 +1040,8 @@ impl Subsystem for Atmos {
             )
         };
         self.collect_previous(t);
+        let t_collect = started.elapsed().as_secs_f64() * 1.0e3;
+        let mut scanned = 0usize;
         if self.stopped {
             return;
         }
@@ -1096,15 +1124,17 @@ impl Subsystem for Atmos {
             self.watch_cursor = last.filter(|_| checked == WATCH_PER_CHECK);
         }
         if !self.backlog.is_empty() && !first {
-            let todo: Vec<ChunkPos> = self
-                .backlog
-                .iter()
-                .take(MAX_SCANS_PER_TICK)
-                .copied()
-                .collect();
-            for cp in &todo {
-                self.backlog.remove(cp);
+            let mut todo: Vec<ChunkPos> = Vec::new();
+            while todo.len() < MAX_SCANS_PER_TICK {
+                let Some(cp) = self.backlog.pop_first() else {
+                    break;
+                };
+                // A chunk whose voxels are as they were at its last scan needs no new one.
+                if self.keys.get(&cp) != Some(&chunk_key(world, cp)) {
+                    todo.push(cp);
+                }
             }
+            scanned = todo.len();
             self.rescan(world, origin, &todo);
         } else if first {
             self.backlog.clear();
@@ -1130,11 +1160,21 @@ impl Subsystem for Atmos {
         }
 
         // Upload (gathering what is overwritten first).
+        let t_scan = started.elapsed().as_secs_f64() * 1.0e3;
         let records = self.updates.take();
+        let n_records = records.len();
         if !records.is_empty() {
             let list: Vec<CellRecord> = records.iter().map(|u| u.rec).collect();
-            match self.gpu.apply_updates(&list, self.origin_slot(), true) {
-                Ok(gathered) => self.settle_leavers(&records, &gathered),
+            let want_gathered = records.iter().any(|u| u.leaving);
+            match self
+                .gpu
+                .apply_updates(&list, self.origin_slot(), want_gathered)
+            {
+                Ok(gathered) => {
+                    if want_gathered {
+                        self.settle_leavers(&records, &gathered);
+                    }
+                }
                 Err(e) => {
                     tracing::error!("atmosphere disabled: {e}");
                     self.stopped = true;
@@ -1143,6 +1183,7 @@ impl Subsystem for Atmos {
             }
         }
 
+        let t_apply = started.elapsed().as_secs_f64() * 1.0e3;
         // The tick itself.
         let with_ledger = self.cfg.ledger_interval_ticks > 0
             && (t.is_multiple_of(self.cfg.ledger_interval_ticks) || checkpoint_req);
@@ -1181,6 +1222,21 @@ impl Subsystem for Atmos {
         }
         self.publish(t);
         let cpu_ms = started.elapsed().as_secs_f64() * 1.0e3;
+        if t.is_multiple_of(100) {
+            tracing::debug!(
+                t,
+                substeps,
+                awake = lock(&self.shared).stats.awake_tiles,
+                scanned,
+                records = n_records,
+                backlog = self.backlog.len(),
+                collect_ms = t_collect,
+                scan_ms = t_scan - t_collect,
+                apply_ms = t_apply - t_scan,
+                total_ms = cpu_ms,
+                "atmosphere tick"
+            );
+        }
         self.cpu_ms_max = self.cpu_ms_max.max(cpu_ms);
         let mut s = lock(&self.shared);
         s.stats.cpu_ms = cpu_ms;

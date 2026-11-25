@@ -38,8 +38,9 @@ pub const GAMMA_LIMITER: f32 = 1.4;
 /// Substeps without any change after which a tile (and its neighbours) goes to sleep.
 pub const QUIET_SUBSTEPS: u32 = 3;
 /// Cells whose state differs from the ambient air by less than this fraction (of the moles of the
-/// cell, per species, and of its energy) are not stored when they leave the window.
-pub const STORE_TOLERANCE: f32 = 1.0e-5;
+/// cell, per species, and of its energy) are not stored when they leave the window. 2e-4 is about
+/// 20 Pa or 0.06 K: above the hydrostatic offsets of partly filled cells (up to 4 Pa).
+pub const STORE_TOLERANCE: f32 = 2.0e-4;
 /// Scroll when the wanted origin is this many cells away from the current one.
 pub const SCROLL_HYSTERESIS_CELLS: i32 = 16;
 /// Volume of a virtual ambient cell in m3 (large against any cell; only ratios matter).
