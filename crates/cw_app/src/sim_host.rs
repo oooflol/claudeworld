@@ -2,6 +2,7 @@
 //! debug panel. Subsystems are registered in [`register_subsystems`] (one line per subsystem,
 //! kept here so milestone tasks do not touch the main loop).
 
+use crate::bench::SimCounters;
 use cw_core::time::{SimTick, TICK_DT_S};
 use cw_data::MaterialRegistry;
 use cw_sim::{Sim, SimEvent};
@@ -42,6 +43,7 @@ pub struct SimHost {
     achieved_speed: f64,
     /// Slowest tick executed through this host so far.
     worst_tick_ms: f64,
+    counters: SimCounters,
 }
 
 impl SimHost {
@@ -66,6 +68,7 @@ impl SimHost {
             sim_ms_last_frame: 0.0,
             achieved_speed: 0.0,
             worst_tick_ms: 0.0,
+            counters: SimCounters::default(),
         }
     }
 
@@ -114,13 +117,47 @@ impl SimHost {
     /// Runs `n` ticks right now, outside the real-time accumulator.
     pub fn run_ticks(&mut self, n: u32, world: &mut VoxelWorld, registry: &MaterialRegistry) {
         for _ in 0..n {
-            self.sim.tick(world, registry);
+            self.timed_tick(world, registry);
+        }
+    }
+
+    /// One tick, with the counters of the perf logs updated.
+    fn timed_tick(&mut self, world: &mut VoxelWorld, registry: &MaterialRegistry) {
+        let started = Instant::now();
+        self.sim.tick(world, registry);
+        self.counters.ticks += 1;
+        self.counters.tick_ms_sum += self.sim.stats().last_tick_ms;
+        self.counters.tick_wall_ms_sum += started.elapsed().as_secs_f64() * 1e3;
+        self.counters.overhead_ms_sum += self.sim.stats().last_overhead_ms;
+    }
+
+    /// Mean milliseconds per run of every subsystem, `name=ms ...` (perf logs).
+    pub fn subsystem_summary(&self) -> String {
+        self.sim
+            .stats()
+            .subsystems
+            .iter()
+            .map(|s| format!("{}={:.2}", s.name, s.avg_ms))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Cumulative tick counters for the perf logs.
+    pub fn counters(&self) -> SimCounters {
+        SimCounters {
+            tick_index: self.sim.tick_index().0,
+            ..self.counters
         }
     }
 
     /// The next tick to run (number of ticks executed so far).
     pub fn tick_index(&self) -> SimTick {
         self.sim.tick_index()
+    }
+
+    /// Main-thread milliseconds spent in the simulation during the last frame, and the ticks run.
+    pub fn last_frame(&self) -> (f64, u32) {
+        (self.sim_ms_last_frame, self.ticks_last_frame)
     }
 
     /// The structural subsystem's published state (debris to draw, counters).
@@ -162,7 +199,7 @@ impl SimHost {
         if self.paused {
             self.accumulator_s = 0.0;
             if std::mem::take(&mut self.step_requested) {
-                self.sim.tick(world, registry);
+                self.timed_tick(world, registry);
                 ticks = 1;
             }
         } else {
@@ -173,7 +210,7 @@ impl SimHost {
                 if ticks > 0 && started.elapsed().as_secs_f64() * 1e3 > SIM_FRAME_BUDGET_MS {
                     break;
                 }
-                self.sim.tick(world, registry);
+                self.timed_tick(world, registry);
                 self.probe();
                 self.accumulator_s -= TICK_DT_S;
                 ticks += 1;

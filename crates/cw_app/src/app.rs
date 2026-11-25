@@ -1,7 +1,9 @@
 //! The winit application: window lifecycle, input, fixed-timestep simulation, editing and
 //! rendering.
 
-use crate::bench::{self, BENCH_FRAMES, BenchStats, FramePhases, WARMUP_FRAMES};
+use crate::bench::{
+    self, BENCH_FRAMES, BenchStats, FramePhases, FrameSample, PerfSpan, PerfWindow, WARMUP_FRAMES,
+};
 use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
@@ -232,6 +234,10 @@ struct App {
     stats: FrameStats,
     /// CPU phase timings of the last frame.
     phases: FramePhases,
+    /// Throughput over the last few seconds (the periodic `perf window` log).
+    perf: PerfWindow,
+    /// `--set perf_from_tick` / `perf_to_tick`: the measured span, if asked for.
+    span: Option<PerfSpan>,
     last_frame: Instant,
     frames_presented: u32,
     smoke_start: Option<Instant>,
@@ -336,11 +342,24 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
     true
 }
 
+/// `--set` key: start the perf span when the simulation reaches this tick.
+const PERF_FROM_TICK_KEY: &str = "perf_from_tick";
+/// `--set` key: end the perf span (log and exit) when the simulation reaches this tick.
+const PERF_TO_TICK_KEY: &str = "perf_to_tick";
+
+/// The perf span asked for by `--set perf_from_tick` / `perf_to_tick`.
+fn perf_span(overrides: &[(String, f32)]) -> Option<PerfSpan> {
+    let to = sim_hydro::override_value(overrides, PERF_TO_TICK_KEY)?;
+    let from = sim_hydro::override_value(overrides, PERF_FROM_TICK_KEY).unwrap_or(0.0);
+    Some(PerfSpan::new(from as u64, to as u64))
+}
+
 /// Runs the application until the window closes (or the smoke test / benchmark completes).
 pub fn run(opts: Options) -> Result<()> {
     let event_loop = EventLoop::new().context("cannot create event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let (smoke_test, bench_render) = (opts.smoke_test, opts.bench_render);
+    let opts_overrides = opts.overrides.clone();
     let mut app = App {
         opts,
         gfx: None,
@@ -361,6 +380,8 @@ pub fn run(opts: Options) -> Result<()> {
         error: None,
         stats: FrameStats::default(),
         phases: FramePhases::default(),
+        perf: PerfWindow::default(),
+        span: perf_span(&opts_overrides),
         last_frame: Instant::now(),
         frames_presented: 0,
         smoke_start: None,
@@ -451,6 +472,8 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == COLLAPSE_DEMO_KEY
             || key == COLLAPSE_DIG_KEY
             || key == sim_granular::DEMO_KEY
+            || key == PERF_FROM_TICK_KEY
+            || key == PERF_TO_TICK_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
             || sim_fluid3d::KEYS.contains(&key.as_str())
             || sim_erosion::KEYS.contains(&key.as_str())
@@ -942,6 +965,26 @@ impl App {
         match self.draw_frame(dt_s) {
             Ok(true) => {
                 self.frames_presented += 1;
+                if let Some(game) = self.game.as_ref() {
+                    let (sim_ms, _) = game.sim.last_frame();
+                    let subsystems = if self.span.is_some() {
+                        game.sim.subsystem_summary()
+                    } else {
+                        String::new()
+                    };
+                    let sample = FrameSample {
+                        subsystems: &subsystems,
+                        dt_s,
+                        cpu_ms: frame_start.elapsed().as_secs_f64() * 1000.0,
+                        phases: &self.phases,
+                        sim_ms,
+                        counters: game.sim.counters(),
+                    };
+                    self.perf.record(&sample);
+                    if self.span.as_mut().is_some_and(|span| span.record(&sample)) {
+                        event_loop.exit();
+                    }
+                }
                 if self.opts.smoke_test {
                     self.smoke_progress(event_loop);
                 }
@@ -1044,13 +1087,17 @@ impl App {
         let stream_ms = stream_started.elapsed().as_secs_f64() * 1000.0;
         self.phases.stream_ms = stream_ms;
         if let Some(hydro) = game.hydro.as_mut() {
+            let hydro_started = Instant::now();
             hydro.frame(game.camera.position_m.x, game.camera.position_m.z);
+            self.phases.hydro_ms = hydro_started.elapsed().as_secs_f64() * 1000.0;
+            let grid_started = Instant::now();
             game.renderer
                 .set_water_grid(&gfx.gpu.device, hydro.water_grid());
             game.renderer.set_water_state(cw_render::WaterState {
                 time_s: self.started.elapsed().as_secs_f32(),
                 rain: hydro.rain_intensity(),
             });
+            self.phases.water_grid_ms = grid_started.elapsed().as_secs_f64() * 1000.0;
         }
         if game.debug_dig_pending {
             let ready = game.session.as_ref().is_none_or(|s| s.streamer.is_idle());
@@ -1481,8 +1528,10 @@ impl App {
         // Smoke test, benchmark and screenshot runs must work with no visible window (display
         // asleep, window hidden): when the surface is skipped they still render everything
         // into an offscreen target and only skip the present.
-        let headless_ok =
-            self.opts.smoke_test || self.opts.bench_render || self.opts.screenshot.is_some();
+        let headless_ok = self.opts.smoke_test
+            || self.opts.bench_render
+            || self.opts.screenshot.is_some()
+            || self.span.is_some();
         self.phases.egui_ms = egui_started.elapsed().as_secs_f64() * 1000.0;
         let acquire_started = Instant::now();
         let frame = match gfx.gpu.acquire_frame()? {
