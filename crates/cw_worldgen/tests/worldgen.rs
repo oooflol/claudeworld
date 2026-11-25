@@ -395,13 +395,14 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// bit-identical. Update only for an intentional content change, with a note in the commit.
 /// Re-recorded for M2.5 task V4 (strata variation and dip, soil patches, flooded caves).
 /// Re-recorded for M4 task E (stable soils: factor-of-safety thinning and smoother cohesionless
-/// ground; cliffs, notches and cut banks).
+/// ground; cliffs, notches and cut banks). Re-recorded for M5 task C: the new `ash` material
+/// shifts the ids of every material after it (the terrain itself is unchanged).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x9a1c_6438_7579_f192, 0x6550_b748_6573_5db3];
+    let expected: [u64; 2] = [0x66e6_176a_a11e_20fe, 0x8e30_421c_5f59_2ef9];
     assert_eq!(got, expected);
 }
 

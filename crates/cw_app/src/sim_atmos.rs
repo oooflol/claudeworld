@@ -20,8 +20,42 @@ pub const Y_KEY: &str = "atmos_y";
 /// `--set` key: height of the slice relative to the camera in metres.
 pub const SLICE_KEY: &str = "atmos_slice";
 
+/// `--set` keys: world position in metres where the fuel is lit once the world has loaded
+/// (x, y, z; `ignite_at=x,y,z` on the command line).
+pub const IGNITE_KEY: &str = "ignite_at";
+/// See [`IGNITE_KEY`].
+pub const IGNITE_Y_KEY: &str = "ignite_at_y";
+/// See [`IGNITE_KEY`].
+pub const IGNITE_Z_KEY: &str = "ignite_at_z";
+/// `--set` keys: world position in metres (x, height above the ground, z) of a debug stack of
+/// oak that is placed once the terrain is there (`fuel_pile=x,y,z`).
+pub const FUEL_KEY: &str = "fuel_pile";
+/// See [`FUEL_KEY`].
+pub const FUEL_Y_KEY: &str = "fuel_pile_y";
+/// See [`FUEL_KEY`].
+pub const FUEL_Z_KEY: &str = "fuel_pile_z";
+/// Frames after the start at which the fuel pile is placed.
+const FUEL_AFTER_FRAMES: u32 = 120;
+/// Frames after the start at which a scripted ignition happens (the terrain and the window need
+/// to be there).
+const IGNITE_AFTER_FRAMES: u32 = 300;
+/// Radius in voxels of what the ignition tool lights (0.4 m).
+pub const IGNITE_RADIUS_VOXELS: i32 = 4;
+
 /// All `--set` keys of this module (so the render settings parser skips them).
-pub const KEYS: [&str; 5] = [ATMOS_KEY, MAP_KEY, XZ_KEY, Y_KEY, SLICE_KEY];
+pub const KEYS: [&str; 11] = [
+    FUEL_KEY,
+    FUEL_Y_KEY,
+    FUEL_Z_KEY,
+    ATMOS_KEY,
+    MAP_KEY,
+    XZ_KEY,
+    Y_KEY,
+    SLICE_KEY,
+    IGNITE_KEY,
+    IGNITE_Y_KEY,
+    IGNITE_Z_KEY,
+];
 
 /// File name of the air held outside the window inside the save directory.
 const STATE_FILE: &str = "atmos_state.bin";
@@ -52,6 +86,10 @@ pub struct AtmosTool {
     /// Height of the slice relative to the camera in metres.
     slice_offset_m: f64,
     camera_y_m: f64,
+    /// A scripted ignition (world metres) and the frames left until it happens.
+    scripted_ignition: Option<([f64; 3], u32)>,
+    /// A debug pile of fuel to place (x, y above the ground, z in metres) and the frames left.
+    fuel_pile: Option<([f64; 3], u32)>,
 }
 
 /// Creates the subsystem for the world in `dir` (`None` with `--set atmos=0`).
@@ -80,6 +118,11 @@ pub fn create(
     let gases = GasRegistry::load_bundled().context("cannot load the gas species")?;
     let (mut atmos, handle) =
         Atmos::new(device, queue, cfg, &gases, registry).context("cannot create the atmosphere")?;
+    let reactions = cw_data::ReactionRegistry::load_bundled(registry, &gases)
+        .context("cannot load the reactions")?;
+    atmos
+        .set_reactions(&reactions, &gases, registry)
+        .context("cannot set up the fire")?;
     let state_path = dir.join(STATE_FILE);
     if state_path.exists() {
         let bytes = std::fs::read(&state_path)
@@ -101,6 +144,28 @@ pub fn create(
         o2_slot,
         slice_offset_m: f64::from(value(overrides, SLICE_KEY).unwrap_or(0.0)),
         camera_y_m: focus_m[1],
+        fuel_pile: match (
+            value(overrides, FUEL_KEY),
+            value(overrides, FUEL_Y_KEY),
+            value(overrides, FUEL_Z_KEY),
+        ) {
+            (Some(x), Some(y), Some(z)) => Some((
+                [f64::from(x), f64::from(y), f64::from(z)],
+                FUEL_AFTER_FRAMES,
+            )),
+            _ => None,
+        },
+        scripted_ignition: match (
+            value(overrides, IGNITE_KEY),
+            value(overrides, IGNITE_Y_KEY),
+            value(overrides, IGNITE_Z_KEY),
+        ) {
+            (Some(x), Some(y), Some(z)) => Some((
+                [f64::from(x), f64::from(y), f64::from(z)],
+                IGNITE_AFTER_FRAMES,
+            )),
+            _ => None,
+        },
     };
     tool.apply_map();
     Ok(Some((atmos, tool)))
@@ -125,10 +190,35 @@ impl AtmosTool {
             }));
     }
 
+    /// The position of the debug fuel pile once it is due (once).
+    pub fn take_fuel_pile(&mut self) -> Option<[f64; 3]> {
+        match self.fuel_pile.as_mut() {
+            Some((at, 0)) => {
+                let at = *at;
+                self.fuel_pile = None;
+                Some(at)
+            }
+            Some((_, frames)) => {
+                *frames -= 1;
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Once per rendered frame: moves the window with the camera and writes checkpoints.
     pub fn frame(&mut self, camera_m: [f64; 3]) {
         self.camera_y_m = camera_m[1];
         self.handle.set_focus(camera_m[0], camera_m[1], camera_m[2]);
+        if let Some((at, frames)) = self.scripted_ignition.as_mut() {
+            if *frames == 0 {
+                let v = at.map(|m| (m * 10.0).floor() as i32);
+                self.handle.ignite_at(v, IGNITE_RADIUS_VOXELS);
+                self.scripted_ignition = None;
+            } else {
+                *frames -= 1;
+            }
+        }
         if self.map_mode != 0 {
             self.apply_map();
         }
@@ -190,6 +280,19 @@ impl AtmosTool {
             s.heat_tiles,
             s.heat_gpu_ms.map_or("n/a".to_owned(), |g| format!("{g:.2} ms")),
             s.melted_voxels, s.boiled_steps, s.condensed_steps, s.water_debt_steps
+        ));
+        ui.label(format!(
+            "  fire: {} voxels burning in {} cells ({} probed), {} used up, {} lit, {} out for lack of air; {:.2} kg burnt, {:.1} kW, {:.2} ms; smoke deposited {:.2} mol",
+            s.burning_voxels,
+            s.burning_cells,
+            s.fire_probes,
+            s.burnt_voxels,
+            s.ignitions,
+            s.starved_voxels,
+            s.fuel_burnt_kg,
+            s.fire_power_w * 1.0e-3,
+            s.fire_ms,
+            s.deposited_mol
         ));
         let total_moles: f64 = s.window_moles.iter().sum();
         let o2 = s.window_moles[self.o2_slot as usize];

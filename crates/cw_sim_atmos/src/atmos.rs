@@ -2,6 +2,7 @@
 //! store of the air outside the window, the exact ledger and the handle for the application.
 
 use crate::config::{AtmosConfig, SCROLL_HYSTERESIS_CELLS};
+use crate::fire::{CellDelta, CellView, CellViews, Fire, FireBooks, FireError, FireTables};
 use crate::gas::{Ambient, CellState, GasTables, SLOTS};
 use crate::gpu::{
     AtmosError, AtmosGpu, CellRecord, Condensed, GatheredCell, GridSnapshot, MATTER_ENERGY,
@@ -16,7 +17,7 @@ use crate::scan::{
 use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, TICK_DT_S, cell_of_m};
 use cw_core::coords::ChunkPos;
 use cw_core::ids::MaterialId;
-use cw_data::{GasRegistry, MaterialRegistry};
+use cw_data::{GasKind, GasRegistry, MaterialRegistry, ReactionRegistry};
 use cw_sim::{InvariantReport, SimContext, Subsystem, WakePolicy};
 use cw_voxel::{ChunkSlot, VoxelWorld};
 use rayon::prelude::*;
@@ -51,6 +52,8 @@ const DEBTS_PER_TICK: usize = 64;
 const WET_INTERVAL_TICKS: u64 = 20;
 /// Chunks with liquid looked at per check.
 const WET_PER_CHECK: usize = 64;
+/// Ticks between the scans for fuel that touches hot gas (a tool's ignition is immediate).
+const IGNITION_INTERVAL_TICKS: u64 = 4;
 
 /// Statistics for the debug UI.
 #[derive(Clone, Debug, Default)]
@@ -102,6 +105,26 @@ pub struct AtmosStats {
     /// Energy held by vapour as latent heat, in mJ (the bound account: boiling adds, condensing
     /// returns; gas + matter + bound is conserved).
     pub latent_bound_mj: i128,
+    /// Voxels burning now, and cells that hold them.
+    pub burning_voxels: usize,
+    /// See above.
+    pub burning_cells: usize,
+    /// Cells the fire reads back each tick.
+    pub fire_probes: usize,
+    /// Fuel voxels used up, ignitions and voxels that starved since the start.
+    pub burnt_voxels: u64,
+    /// See above.
+    pub ignitions: u64,
+    /// See above.
+    pub starved_voxels: u64,
+    /// Fuel burnt since the start in kg, and the heat released by the last tick in W.
+    pub fuel_burnt_kg: f64,
+    /// See above.
+    pub fire_power_w: f64,
+    /// CPU time of the fire in the last tick in ms.
+    pub fire_ms: f64,
+    /// Smoke that settled onto surfaces since the start, in mol.
+    pub deposited_mol: f64,
 }
 
 /// Exact accounting of everything that crosses the window: per species slot and for the energy
@@ -118,6 +141,9 @@ pub struct AtmosLedger {
     /// Cumulative: from the window to the reservoir (border faces, cells filled with solid, cells
     /// that left the window at ambient, source term removals).
     pub exported: [u64; QUANTITIES],
+    /// Cumulative: aerosol (smoke) that settled onto a surface; it is also counted in
+    /// `exported` (it left the gas), the element ledger counts it as deposited carbon.
+    pub deposited: [u64; QUANTITIES],
     /// Energy bound in vapour as latent heat, in mJ: what boiling took from the matter and did
     /// not give to the gas as sensible energy, less what condensing gave back. Gas energy plus
     /// 1000 times the matter enthalpy plus this is conserved (apart from the exports and
@@ -237,6 +263,16 @@ impl WindowSnapshot {
     }
 }
 
+/// What fire looks like from outside: books and the list of voxels that burn.
+#[derive(Clone, Debug, Default)]
+pub struct FireSummary {
+    /// Cumulative books.
+    pub books: FireBooks,
+    /// Burning voxels with the progress of each in micro steps of a whole voxel (reaction index,
+    /// voxel coordinates).
+    pub burning: Vec<([i32; 3], usize, u32)>,
+}
+
 struct SourceTerm {
     cell: [i32; 3],
     delta: [i32; SLOTS],
@@ -254,6 +290,10 @@ struct Shared {
     stats: AtmosStats,
     ledger: AtmosLedger,
     sources: Vec<SourceTerm>,
+    /// Voxels the tool wants lit (centre and radius in voxels).
+    ignitions: Vec<([i32; 3], i32)>,
+    fire: FireSummary,
+    fire_wanted_summary: bool,
     checkpoint_requested: bool,
     checkpoint: Option<Vec<u8>>,
     flush_requested: bool,
@@ -333,6 +373,20 @@ impl AtmosHandle {
             energy_mj: 0,
             matter_j: joules,
         });
+    }
+
+    /// Lights the fuel within `radius_voxels` of the voxel (absolute voxel coordinates): the
+    /// debug tool of the application and of scripts. Nothing happens where there is no fuel.
+    pub fn ignite_at(&self, voxel: [i32; 3], radius_voxels: i32) {
+        lock(&self.shared).ignitions.push((voxel, radius_voxels));
+    }
+
+    /// The books of the fire and its burning voxels (tests); asking makes the next ticks copy
+    /// them.
+    pub fn fire_summary(&self) -> FireSummary {
+        let mut s = lock(&self.shared);
+        s.fire_wanted_summary = true;
+        s.fire.clone()
     }
 
     /// Asks for a checkpoint of the air outside the window (and of the non-ambient cells in it);
@@ -443,6 +497,8 @@ impl Updates {
 }
 
 struct InFlight {
+    /// The cells (absolute) whose state the tick reads back for fire, in order.
+    probe_cells: Vec<[i32; 3]>,
     pending: PendingTick,
     substeps: u32,
     /// Origin of the window when the tick was submitted (to name the cells of its events).
@@ -502,6 +558,10 @@ pub struct Atmos {
     condensed_steps: u64,
     heat_tiles: u32,
     heat_gpu_ms: Option<f32>,
+    fire: Option<Fire>,
+    fire_views: CellViews,
+    fire_power_w: f64,
+    fire_ms: f64,
     updates: Updates,
     /// Air outside the window (cells that differ from ambient).
     store: BTreeMap<CellKey, CellState>,
@@ -553,6 +613,14 @@ impl Atmos {
         let heat = HeatTables::new(registry, gases)?;
         let mut gpu = AtmosGpu::new(device, queue, &cfg, &tables)?;
         gpu.set_vapour(heat.vapour.as_ref());
+        // The first aerosol with particles settles (smoke).
+        if let Some((id, v)) = gases
+            .iter()
+            .find(|(_, g)| g.kind == GasKind::Aerosol)
+            .and_then(|(id, g)| g.settling_velocity_m_s().map(|v| (id, v)))
+        {
+            gpu.set_settling(Some(id.index()), v);
+        }
         let cells = cfg.cells() as usize;
         let shared = Arc::new(Mutex::new(Shared {
             focus_m: None,
@@ -565,6 +633,9 @@ impl Atmos {
             },
             ledger: AtmosLedger::default(),
             sources: Vec::new(),
+            ignitions: Vec::new(),
+            fire: FireSummary::default(),
+            fire_wanted_summary: false,
             checkpoint_requested: false,
             checkpoint: None,
             flush_requested: false,
@@ -601,6 +672,10 @@ impl Atmos {
                 condensed_steps: 0,
                 heat_tiles: 0,
                 heat_gpu_ms: None,
+                fire: None,
+                fire_views: CellViews::default(),
+                fire_power_w: 0.0,
+                fire_ms: 0.0,
                 updates: Updates::new(cells),
                 store: BTreeMap::new(),
                 ledger: AtmosLedger::default(),
@@ -625,6 +700,23 @@ impl Atmos {
             },
             handle,
         ))
+    }
+
+    /// Gives the atmosphere the reactions of the data: fuel then burns, ignites and spreads.
+    pub fn set_reactions(
+        &mut self,
+        reactions: &ReactionRegistry,
+        gases: &GasRegistry,
+        materials: &MaterialRegistry,
+    ) -> Result<(), FireError> {
+        let tables = FireTables::new(reactions, gases, materials, &self.tables)?;
+        self.fire = (!tables.reactions.is_empty()).then(|| Fire::new(tables));
+        Ok(())
+    }
+
+    /// The fire, if reactions were set.
+    pub fn fire(&self) -> Option<&Fire> {
+        self.fire.as_ref()
     }
 
     /// Loads the air held outside the window from a state file (before the first tick).
@@ -1074,6 +1166,28 @@ impl Atmos {
             }
         };
         self.choose_substeps(&out, f.substeps);
+        if let Some(fire) = &self.fire {
+            if out.probes.is_empty() || out.probes.len() != f.probe_cells.len() {
+                self.fire_views = CellViews::default();
+            } else {
+                let list: Vec<CellView> = f
+                    .probe_cells
+                    .iter()
+                    .zip(&out.probes)
+                    .map(|(cell, g)| {
+                        CellView::new(
+                            fire.tables(),
+                            *cell,
+                            self.slot_of_abs(*cell),
+                            g.s0 & 1023,
+                            g.moles,
+                            g.energy,
+                        )
+                    })
+                    .collect();
+                self.fire_views = CellViews::new(list);
+            }
+        }
         if out.heat_events.is_some() {
             self.heat_tiles = out.heat_tiles;
             self.heat_gpu_ms = out.heat_gpu_ms;
@@ -1097,6 +1211,7 @@ impl Atmos {
             for q in 0..QUANTITIES {
                 self.ledger.imported[q] += l.imported[q];
                 self.ledger.exported[q] += l.exported[q];
+                self.ledger.deposited[q] += l.deposited[q];
             }
             self.ledger.window = l.totals;
             self.ledger.checks += 1;
@@ -1199,6 +1314,26 @@ impl Atmos {
         s.stats.boiled_steps = self.boiled_steps;
         s.stats.condensed_steps = self.condensed_steps;
         s.stats.latent_bound_mj = self.ledger.latent_bound_mj;
+        if let Some(fire) = &self.fire {
+            let b = fire.books();
+            s.stats.burning_voxels = fire.burning_voxels();
+            s.stats.burning_cells = fire.burning_cells();
+            s.stats.burnt_voxels = b.burnt_voxels;
+            s.stats.ignitions = b.ignitions;
+            s.stats.starved_voxels = b.extinguished;
+            s.stats.fuel_burnt_kg = b.fuel_kg;
+            s.stats.fire_power_w = self.fire_power_w;
+            s.stats.fire_ms = self.fire_ms;
+            s.stats.fire_probes = self.fire_views.len();
+            if s.fire_wanted_summary {
+                s.fire = FireSummary {
+                    books: b.clone(),
+                    burning: fire.progress().collect(),
+                };
+            }
+        }
+        s.stats.deposited_mol =
+            self.ledger.deposited.iter().sum::<u64>() as f64 * crate::units::MOLE_UNIT_MOL;
         s.ledger = self.ledger.clone();
         let dims = self.cfg.window_cells;
         if let (Some((_, w)), Some(o)) = (s.snapshot.as_mut(), self.origin) {
@@ -1567,6 +1702,55 @@ impl Subsystem for Atmos {
             lock(&self.shared).sources.extend(deferred);
         }
 
+        // Fire: ignition, burning, and the source terms of the cells it touches. The state of the
+        // cells is what the GPU read back at the end of the last tick, and nothing has changed
+        // it since except the updates in the list (those cells are left alone this tick), so the
+        // oxidiser that fire takes is always there.
+        let fire_started = Instant::now();
+        let mut probe_cells: Vec<[i32; 3]> = Vec::new();
+        let mut probe_slots: Vec<u32> = Vec::new();
+        if self.fire.is_some() {
+            let requests = std::mem::take(&mut lock(&self.shared).ignitions);
+            let dims = self.dims_i32();
+            let slot_of = |c: [i32; 3]| {
+                let g = [0, 1, 2].map(|a| c[a].rem_euclid(dims[a]) as u32);
+                (g[2] * dims[1] as u32 + g[1]) * dims[0] as u32 + g[0]
+            };
+            let updates = &self.updates;
+            self.fire_views.mark_usable(|v| {
+                (0..3).all(|a| v.cell[a] >= origin[a] && v.cell[a] < origin[a] + dims[a])
+                    && v.gas_voxels > 0
+                    && !updates.contains(slot_of(v.cell))
+            });
+            let mut deltas: Vec<CellDelta> = Vec::new();
+            if let Some(fire) = self.fire.as_mut() {
+                for (c, r) in requests {
+                    fire.request_ignition(c, r);
+                }
+                if !self.fire_views.is_empty() || fire.ignition_pending() {
+                    if fire.ignition_pending() || t.is_multiple_of(IGNITION_INTERVAL_TICKS) {
+                        fire.ignite_scan(ctx.world, &self.fire_views);
+                    }
+                    let out = fire.burn(ctx.world, &self.fire_views);
+                    self.fire_power_w = out.heat_j / TICK_DT_S;
+                    deltas = out.deltas;
+                } else {
+                    self.fire_power_w = 0.0;
+                }
+                for cell in fire.probe_cells() {
+                    if (0..3).all(|a| cell[a] >= origin[a] && cell[a] < origin[a] + dims[a]) {
+                        probe_cells.push(*cell);
+                        probe_slots.push(slot_of(*cell));
+                    }
+                }
+            }
+            for d in deltas {
+                let slot = slot_of(d.cell);
+                self.updates.entry(slot).rec = CellRecord::add(slot, d.delta_umol, d.energy_mj);
+            }
+        }
+        self.fire_ms = fire_started.elapsed().as_secs_f64() * 1.0e3;
+
         // Upload (gathering what is overwritten first).
         let t_scan = started.elapsed().as_secs_f64() * 1.0e3;
         let records = self.updates.take();
@@ -1616,9 +1800,11 @@ impl Subsystem for Atmos {
             with_ledger,
             minimap,
             heat_dt_s,
+            probes: probe_slots,
         });
 
         self.in_flight = Some(InFlight {
+            probe_cells,
             pending,
             substeps,
             origin,
@@ -1708,6 +1894,19 @@ impl Subsystem for Atmos {
         mix(u64::from(self.substeps));
         mix(self.ledger.latent_bound_mj as u64);
         mix(self.melted_voxels);
+        if let Some(fire) = &self.fire {
+            let b = fire.books();
+            mix(fire.burning_voxels() as u64);
+            mix(b.burnt_voxels);
+            mix(b.ignitions);
+            for q in 0..SLOTS {
+                mix(b.released_umol[q]);
+                mix(b.consumed_umol[q]);
+            }
+        }
+        for q in 0..QUANTITIES {
+            mix(self.ledger.deposited[q]);
+        }
         mix(self.boiled_steps);
         mix(self.condensed_steps);
         for (c, steps) in &self.water_debt {

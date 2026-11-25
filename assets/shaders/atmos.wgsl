@@ -53,7 +53,7 @@ struct Params {
 // Per tile 4 words (quiet, run, dirty, changed), then the list of tiles to run (count words),
 // then 16 scalars: 0 max fraction (f32 bits), 1 saturations, 2 list length, 3 awake tiles.
 @group(0) @binding(5) var<storage, read_write> tile: array<atomic<u32>>;
-// Per tile: [export, import][species 0..7, energy][low 16 bits, high 16 bits].
+// Per tile: [export, import, deposited][species 0..7, energy, matter][low 16 bits, high 16 bits].
 @group(0) @binding(6) var<storage, read_write> border: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read> amb: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read> updates: array<u32>;
@@ -66,6 +66,10 @@ struct Params {
 @group(0) @binding(15) var<storage, read_write> ms: array<vec4<u32>>;
 // Events of the heat pass: [phase changes due, condensations], then entries (see below).
 @group(0) @binding(16) var<storage, read_write> ev: array<atomic<u32>>;
+// Cells whose state fire wants back at the end of the tick (slots), and their state (GATH words
+// each: 8 amounts, the energy, the first static word, the enthalpy of the matter).
+@group(0) @binding(17) var<storage, read> probes: array<u32>;
+@group(0) @binding(18) var<storage, read_write> probe_out: array<u32>;
 
 fn scal(i: u32) -> u32 {
     return 5u * prm.tiles.w + i;
@@ -93,7 +97,7 @@ fn border_add(tile_id: u32, dir: u32, q: u32, v: u32) {
     if (v == 0u) {
         return;
     }
-    let base = tile_id * 40u + (dir * NQ + q) * 2u;
+    let base = tile_id * 60u + (dir * NQ + q) * 2u;
     atomicAdd(&border[base], v & 0xFFFFu);
     atomicAdd(&border[base + 1u], v >> 16u);
 }
@@ -1341,4 +1345,89 @@ fn hcell(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index)
             mark_gas(tile_id);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Smoke settles. Stokes settling of the aerosol species (prm.e.z = its slot, prm.g.w = settling
+// velocity / cell height in 1/s): per heat run each cell sends floor(n v dt / h) of its aerosol
+// down. The share that crosses the open part of the face goes to the cell below, the rest is
+// deposited on the surface under it and leaves the window (booked as exported and deposited).
+// The bottom row of the window deposits everything (nothing is below it).
+
+@compute @workgroup_size(256)
+fn hsettle(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    if (prm.e.z == NO_SLOT || prm.g.w <= 0.0) {
+        return;
+    }
+    let tile_id = atomicLoad(&tile[hlist_at(wid.x)]);
+    let tx = tile_id % prm.tiles.x;
+    let ty = (tile_id / prm.tiles.x) % prm.tiles.y;
+    let tz = tile_id / (prm.tiles.x * prm.tiles.y);
+    let l = vec3<u32>(li & 7u, 2u * ((li >> 3u) & 3u) + PARITY, li >> 5u);
+    // g is the lower cell of the pair, gb the one above it (the seam: gb is the bottom row).
+    let g = vec3<u32>(tx * 8u + l.x, ty * 8u + l.y, tz * 8u + l.z);
+    var gb = g;
+    gb.y = (g.y + 1u) % prm.dims.y;
+    let seam = gb.y == prm.oslot.y;
+    let sa = slot_of(gb);
+    let sl = slot_of(g);
+    let vox = stat[sa].x & 1023u;
+    let n = mget(sa, prm.e.z);
+    if (vox == 0u || n == 0u) {
+        return;
+    }
+    let frac = min(prm.g.w * prm.f.x, 0.5);
+    let total = u32(floor(f32(n) * frac));
+    if (total == 0u) {
+        return;
+    }
+    var down = 0u;
+    if (!seam) {
+        let open = (stat[sl].y >> 8u) & 255u;
+        down = min(total, u32(floor(f32(total) * f32(open) / 64.0)));
+        if ((stat[sl].x & 1023u) == 0u) {
+            down = 0u;
+        }
+        down = min(down, MAXU - mget(sl, prm.e.z));
+    }
+    let dep = total - down;
+    var cvt = 0.0;
+    let tk = gas_temp_cap(sa, &cvt);
+    let per_umol_mj = cv_of(prm.e.z) * tk * 1.0e-3;
+    let have = energy[sa];
+    let e_down = min(u32(floor(f32(down) * per_umol_mj)), have);
+    let e_dep = min(u32(floor(f32(dep) * per_umol_mj)), have - e_down);
+    let tile_a = tile_index(gb / 8u);
+    let tile_l = tile_index(g / 8u);
+    mset(sa, prm.e.z, n - total);
+    energy[sa] = have - e_down - e_dep;
+    if (down > 0u) {
+        mset(sl, prm.e.z, mget(sl, prm.e.z) + down);
+        energy[sl] = energy[sl] + min(e_down, MAXU - energy[sl]);
+        mark_gas(tile_l);
+    }
+    if (dep > 0u) {
+        border_add(tile_a, 0u, prm.e.z, dep);
+        border_add(tile_a, 2u, prm.e.z, dep);
+        border_add(tile_a, 0u, 8u, e_dep);
+    }
+    mark_gas(tile_a);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The state of the cells fire asked for.
+
+@compute @workgroup_size(64)
+fn probe_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= prm.c.y) {
+        return;
+    }
+    let slot = probes[k];
+    for (var i = 0u; i < 8u; i++) {
+        probe_out[k * GATH + i] = mget(slot, i);
+    }
+    probe_out[k * GATH + 8u] = energy[slot];
+    probe_out[k * GATH + 9u] = stat[slot].x;
+    probe_out[k * GATH + 10u] = me[slot];
 }

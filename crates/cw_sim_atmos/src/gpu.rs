@@ -40,8 +40,10 @@ const EVENT_COND_AT: usize = EVENT_READY_AT + 2 * MAX_READY;
 const EVENT_WORDS: usize = EVENT_COND_AT + 4 * MAX_CONDENSED;
 /// Words per tile of the heat section of the tile buffer.
 const HEAT_TILE_WORDS: usize = 5;
-/// Words per tile of the border counters: `[export, import][quantity][low, high]`.
-const BORDER_WORDS: usize = 2 * QUANTITIES * 2;
+/// Words per tile of the border counters: `[export, import, deposited][quantity][low, high]`.
+const BORDER_WORDS: usize = 3 * QUANTITIES * 2;
+/// Cells whose state a tick can read back for fire.
+pub const PROBE_CAPACITY: usize = 65_536;
 /// Words per tile of the tile sums: `[quantity][low, high]`.
 const TSUM_WORDS: usize = QUANTITIES * 2;
 /// Scalars at the end of the tile buffer.
@@ -207,6 +209,9 @@ pub struct StepInput {
     pub minimap: Option<MinimapRequest>,
     /// Run the heat pass with this step in seconds (`None`: not in this tick).
     pub heat_dt_s: Option<f32>,
+    /// Slots of cells whose state is read back at the end of the tick (fire), at most
+    /// [`PROBE_CAPACITY`].
+    pub probes: Vec<u32>,
 }
 
 /// What the ledger readback of a tick holds: exact 64-bit sums.
@@ -219,6 +224,9 @@ pub struct LedgerSample {
     pub exported: [u64; QUANTITIES],
     /// What came from the reservoir (border faces, source term additions) since the last readback.
     pub imported: [u64; QUANTITIES],
+    /// Aerosol that settled onto a surface and left the window since the last readback (also
+    /// counted in `exported`).
+    pub deposited: [u64; QUANTITIES],
 }
 
 /// Results of one tick.
@@ -240,6 +248,8 @@ pub struct TickOutput {
     pub heat_gpu_ms: Option<f32>,
     /// The events of the heat pass, when it ran in this tick.
     pub heat_events: Option<HeatEvents>,
+    /// The state of the cells asked for in [`StepInput::probes`], in that order, after the tick.
+    pub probes: Vec<GatheredCell>,
 }
 
 /// A cell whose matter holds the latent heat of its next phase change.
@@ -284,6 +294,7 @@ pub struct PendingTick {
     small: Arc<AtomicU8>,
     ledger: Option<Arc<AtomicU8>>,
     events: Option<Arc<AtomicU8>>,
+    probes: Option<(Arc<AtomicU8>, usize)>,
     has_timer: bool,
     heat_ran: bool,
 }
@@ -372,6 +383,9 @@ struct Buffers {
     indirect: wgpu::Buffer,
     nonamb: wgpu::Buffer,
     minimap: wgpu::Buffer,
+    /// Slots of the cells to read back, and their state.
+    probes: wgpu::Buffer,
+    probe_out: wgpu::Buffer,
 }
 
 struct Pipelines {
@@ -391,6 +405,9 @@ struct Pipelines {
     /// `[axis][parity]`.
     heat_pair: [[wgpu::ComputePipeline; 2]; 3],
     heat_cell: wgpu::ComputePipeline,
+    probe: wgpu::ComputePipeline,
+    /// `[parity]`.
+    settle: [wgpu::ComputePipeline; 2],
 }
 
 struct Binds {
@@ -408,6 +425,8 @@ struct Binds {
     heat_args: wgpu::BindGroup,
     heat_pair: [[wgpu::BindGroup; 2]; 3],
     heat_cell: wgpu::BindGroup,
+    probe: wgpu::BindGroup,
+    settle: [wgpu::BindGroup; 2],
 }
 
 struct Timer {
@@ -439,7 +458,11 @@ pub struct AtmosGpu {
     minimap_state: Arc<AtomicU8>,
     nonamb_staging: wgpu::Buffer,
     events_staging: wgpu::Buffer,
+    probe_staging: wgpu::Buffer,
     update_capacity: usize,
+    /// Slot of the aerosol that settles (`NO_SPECIES` for none) and its settling rate per
+    /// second (velocity over the height of a cell).
+    settling: (u32, f32),
     /// Saturation curve of the vapour and its condensation constants for the kernels.
     vapour_params: ([f32; 4], [u32; 4]),
 }
@@ -543,6 +566,8 @@ const B_MINIMAP: u32 = 13;
 const B_MATTER: u32 = 14;
 const B_MATTER_STAT: u32 = 15;
 const B_EVENTS: u32 = 16;
+const B_PROBES: u32 = 17;
+const B_PROBE_OUT: u32 = 18;
 
 impl AtmosGpu {
     /// Creates the grid on a shared device. The window size, the physical constants and the
@@ -620,6 +645,12 @@ impl AtmosGpu {
                 "atmos minimap",
                 u64::from(dims[0]) * u64::from(dims[2]) * 4,
             ),
+            probes: storage(&device, "atmos probes", (PROBE_CAPACITY * 4) as u64),
+            probe_out: storage(
+                &device,
+                "atmos probe states",
+                (PROBE_CAPACITY * GATHER_WORDS * 4) as u64,
+            ),
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("atmos"),
@@ -657,6 +688,10 @@ impl AtmosGpu {
                 })
             }),
             heat_cell: pipeline(&device, &module, "hcell", &[]),
+            probe: pipeline(&device, &module, "probe_cells", &[]),
+            settle: std::array::from_fn(|p| {
+                pipeline(&device, &module, "hsettle", &[("PARITY", p as f64)])
+            }),
         };
         let params_tick = uniform(&device, "atmos params (tick)", 192);
         let params_upd = uniform(&device, "atmos params (updates)", 192);
@@ -820,6 +855,34 @@ impl AtmosGpu {
                     (B_EVENTS, &buf.events),
                 ],
             ),
+            probe: bind(
+                &device,
+                &pipes.probe,
+                &[
+                    (B_PARAMS, &params_tick),
+                    (B_MOLES, &buf.moles),
+                    (B_ENERGY, &buf.energy),
+                    (B_STAT, &buf.stat),
+                    (B_MATTER, &buf.matter),
+                    (B_PROBES, &buf.probes),
+                    (B_PROBE_OUT, &buf.probe_out),
+                ],
+            ),
+            settle: std::array::from_fn(|p| {
+                bind(
+                    &device,
+                    &pipes.settle[p],
+                    &[
+                        (B_PARAMS, &params_tick),
+                        (B_SPECIES, &species),
+                        (B_MOLES, &buf.moles),
+                        (B_ENERGY, &buf.energy),
+                        (B_STAT, &buf.stat),
+                        (B_TILE, &buf.tile),
+                        (B_BORDER, &buf.border),
+                    ],
+                )
+            }),
         };
         let timer = device
             .features()
@@ -856,6 +919,11 @@ impl AtmosGpu {
         );
         let nonamb_staging = staging(&device, "atmos checkpoint staging", ck_words * 4);
         let events_staging = staging(&device, "atmos events staging", EVENT_WORDS as u64 * 4);
+        let probe_staging = staging(
+            &device,
+            "atmos probe staging",
+            (PROBE_CAPACITY * GATHER_WORDS * 4) as u64,
+        );
         tracing::info!(
             cells,
             tiles = n_tiles,
@@ -885,6 +953,8 @@ impl AtmosGpu {
             minimap_state: Arc::new(AtomicU8::new(MM_IDLE)),
             nonamb_staging,
             events_staging,
+            probe_staging,
+            settling: (NO_SPECIES, 0.0),
             update_capacity,
             vapour_params: ([0.0; 4], [NO_SPECIES, 0, 0, crate::heat::HEAT_QUIET_RUNS]),
         })
@@ -950,6 +1020,15 @@ impl AtmosGpu {
         };
     }
 
+    /// Tells the kernels which species settles (an aerosol) and how fast: `velocity_m_s` is its
+    /// terminal velocity (`None`: nothing settles).
+    pub fn set_settling(&mut self, species: Option<usize>, velocity_m_s: f64) {
+        self.settling = match species {
+            Some(s) => (s as u32, (velocity_m_s / crate::units::CELL_SIZE_M) as f32),
+            None => (NO_SPECIES, 0.0),
+        };
+    }
+
     fn params(&self, origin_slot: [u32; 3], tick: u32) -> GpuParams {
         let c = &self.cfg;
         GpuParams {
@@ -970,14 +1049,19 @@ impl AtmosGpu {
             ],
             c: [c.quiet_substeps, 0, 0, 0],
             d: [0.0, 0.0, c.store_tolerance, c.equalisation_fraction],
-            e: [c.max_checkpoint_cells, 0, 0, 0],
+            e: [c.max_checkpoint_cells, 0, self.settling.0, 0],
             f: [
                 0.0,
                 crate::heat::CONVECTIVE_COEFFICIENT_W_M2K,
                 crate::heat::RADIATION_THRESHOLD_K,
                 crate::heat::STEFAN_BOLTZMANN_W_M2K4 as f32,
             ],
-            g: self.vapour_params.0,
+            g: [
+                self.vapour_params.0[0],
+                self.vapour_params.0[1],
+                self.vapour_params.0[2],
+                self.settling.1,
+            ],
             h: self.vapour_params.1,
         }
     }
@@ -1087,6 +1171,15 @@ impl AtmosGpu {
         params.d[3] =
             (params.d[3] / substeps as f32).min(crate::config::EQUALISATION_MAX_PER_PHASE);
         params.f[0] = t.heat_dt_s.unwrap_or(0.0);
+        let n_probes = t.probes.len().min(PROBE_CAPACITY);
+        params.c[1] = n_probes as u32;
+        if n_probes > 0 {
+            self.queue.write_buffer(
+                &self.buf.probes,
+                0,
+                bytemuck::cast_slice(&t.probes[..n_probes]),
+            );
+        }
         if let Some(m) = &t.minimap {
             params.c[2] = m.mode;
             params.c[3] = m.level;
@@ -1172,6 +1265,13 @@ impl AtmosGpu {
                     pass.dispatch_workgroups_indirect(&self.buf.indirect, 0);
                 }
             }
+            if self.settling.0 != NO_SPECIES {
+                for parity in 0..2 {
+                    pass.set_pipeline(&self.pipes.settle[parity]);
+                    pass.set_bind_group(0, &self.binds.settle[parity], &[]);
+                    pass.dispatch_workgroups_indirect(&self.buf.indirect, 0);
+                }
+            }
             pass.set_pipeline(&self.pipes.heat_cell);
             pass.set_bind_group(0, &self.binds.heat_cell, &[]);
             pass.dispatch_workgroups_indirect(&self.buf.indirect, 0);
@@ -1182,6 +1282,23 @@ impl AtmosGpu {
                 &self.events_staging,
                 0,
                 (EVENT_WORDS * 4) as u64,
+            );
+        }
+        if n_probes > 0 {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("atmos probes"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipes.probe);
+            pass.set_bind_group(0, &self.binds.probe, &[]);
+            pass.dispatch_workgroups((n_probes as u32).div_ceil(GROUP_1D), 1, 1);
+            drop(pass);
+            enc.copy_buffer_to_buffer(
+                &self.buf.probe_out,
+                0,
+                &self.probe_staging,
+                0,
+                (n_probes * GATHER_WORDS * 4) as u64,
             );
         }
         if t.with_ledger {
@@ -1248,6 +1365,12 @@ impl AtmosGpu {
         let events = t
             .heat_dt_s
             .map(|_| map_read(&self.events_staging, (EVENT_WORDS * 4) as u64));
+        let probes = (n_probes > 0).then(|| {
+            (
+                map_read(&self.probe_staging, (n_probes * GATHER_WORDS * 4) as u64),
+                n_probes,
+            )
+        });
         let small = map_read(&self.small_staging, (SCALARS * 4 + 32) as u64);
         if want_minimap {
             let state = self.minimap_state.clone();
@@ -1264,6 +1387,7 @@ impl AtmosGpu {
             small,
             ledger,
             events,
+            probes,
             has_timer: self.timer.is_some(),
             heat_ran: t.heat_dt_s.is_some(),
         }
@@ -1308,14 +1432,14 @@ impl AtmosGpu {
                 }
                 let base = nt * TSUM_WORDS;
                 for t in 0..nt {
-                    for dir in 0..2 {
+                    for dir in 0..3 {
                         for q in 0..QUANTITIES {
                             let at = base + t * BORDER_WORDS + (dir * QUANTITIES + q) * 2;
                             let v = u64::from(words[at]) + (u64::from(words[at + 1]) << 16);
-                            if dir == 0 {
-                                sample.exported[q] += v;
-                            } else {
-                                sample.imported[q] += v;
+                            match dir {
+                                0 => sample.exported[q] += v,
+                                1 => sample.imported[q] += v,
+                                _ => sample.deposited[q] += v,
                             }
                         }
                     }
@@ -1323,6 +1447,28 @@ impl AtmosGpu {
             }
             self.ledger_staging.unmap();
             out.ledger = Some(sample);
+        }
+        if let Some((state, n)) = &pending.probes {
+            self.wait_for(state)?;
+            {
+                let data = self
+                    .probe_staging
+                    .slice(0..(n * GATHER_WORDS * 4) as u64)
+                    .get_mapped_range();
+                let words: &[u32] = bytemuck::cast_slice(&data);
+                for k in 0..*n {
+                    let w = &words[k * GATHER_WORDS..(k + 1) * GATHER_WORDS];
+                    let mut cell = GatheredCell {
+                        energy: w[8],
+                        s0: w[9],
+                        matter: w[10],
+                        ..GatheredCell::default()
+                    };
+                    cell.moles.copy_from_slice(&w[..8]);
+                    out.probes.push(cell);
+                }
+            }
+            self.probe_staging.unmap();
         }
         if let Some(state) = &pending.events {
             self.wait_for(state)?;

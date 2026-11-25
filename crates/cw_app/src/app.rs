@@ -452,6 +452,39 @@ fn chunk_of(position_m: DVec3) -> ChunkPos {
     )
 }
 
+/// Debug tool of the fire tests: a cube of 28 voxels of oak in a checkerboard (10 976 voxels,
+/// each with six free faces) standing on the ground at (x, z) metres, `y_above_m` above it.
+fn place_fuel_pile(world: &mut VoxelWorld, registry: &MaterialRegistry, at_m: [f64; 3]) {
+    let Some(oak) = registry.id_of("oak_wood") else {
+        return;
+    };
+    let ground = terrain_top_m(world, at_m[0], at_m[2]);
+    let v = |m: f64| (m / f64::from(VOXEL_SIZE_M)).floor() as i32;
+    let (x0, y0, z0) = (v(at_m[0]), v(ground + at_m[1]), v(at_m[2]));
+    let mut placed = 0;
+    for dz in 0..28 {
+        for dy in 0..28 {
+            for dx in 0..28 {
+                if (dx + dy + dz) % 2 == 0
+                    && world.set(
+                        VoxelPos::new(x0 + dx, y0 + dy, z0 + dz),
+                        cw_voxel::Voxel::from_material(oak),
+                    )
+                {
+                    placed += 1;
+                }
+            }
+        }
+    }
+    tracing::info!(
+        placed,
+        x0,
+        y0,
+        z0,
+        "placed the debug fuel pile (voxel coordinates of its corner)"
+    );
+}
+
 /// Height in metres of the highest non-air voxel in the column at world (x, z) metres.
 fn terrain_top_m(world: &VoxelWorld, x_m: f64, z_m: f64) -> f64 {
     let bounds = world.bounds();
@@ -827,6 +860,23 @@ impl Game {
         }
     }
 
+    /// Ignite tool: lights the fuel around the voxel under the crosshair (a match held to it).
+    fn ignite(&mut self) {
+        let hit = editing::pick(
+            &self.world,
+            &self.registry,
+            self.camera.position_m,
+            self.camera.forward(),
+            self.pick_policy(),
+        );
+        if let (Some(hit), Some(atmos)) = (hit, self.atmos.as_ref()) {
+            let v = hit.voxel.0;
+            atmos
+                .handle
+                .ignite_at([v.x, v.y, v.z], sim_atmos::IGNITE_RADIUS_VOXELS);
+        }
+    }
+
     /// How picking treats chunks that are not loaded: in the streamed world they are solid
     /// (you cannot dig into or place through terrain that has not arrived yet).
     fn pick_policy(&self) -> UnloadedPolicy {
@@ -1139,6 +1189,9 @@ impl App {
         if let Some(atmos) = game.atmos.as_mut() {
             let p = game.camera.position_m;
             atmos.frame([p.x, p.y, p.z]);
+            if let Some(at) = atmos.take_fuel_pile() {
+                place_fuel_pile(&mut game.world, &game.registry, at);
+            }
         }
         if game.debug_dig_pending {
             let ready = game.session.as_ref().is_none_or(|s| s.streamer.is_idle());
@@ -1988,6 +2041,11 @@ impl App {
             KeyCode::KeyP => {
                 if let Some(g) = self.game.as_mut() {
                     g.granular.pour_mode = !g.granular.pour_mode;
+                }
+            }
+            KeyCode::KeyF => {
+                if let Some(g) = self.game.as_mut() {
+                    g.ignite();
                 }
             }
             KeyCode::BracketLeft => {

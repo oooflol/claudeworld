@@ -4,15 +4,18 @@
 pub mod error;
 pub mod gas;
 pub mod material;
+pub mod reaction;
 pub mod registry;
 
 pub use error::{DataError, ValidationKind};
 pub use gas::{
-    GAS_CONSTANT_J_MOLK, Gas, GasError, GasId, GasKind, GasRegistry, GasValidation, MAX_GAS_SPECIES,
+    AIR_VISCOSITY_PA_S, GAS_CONSTANT_J_MOLK, Gas, GasError, GasId, GasKind, GasRegistry,
+    GasValidation, MAX_GAS_SPECIES, Particle, atomic_mass_g_mol,
 };
 pub use material::{
     DEFAULT_EMISSIVITY, Granular, Hydraulic, Magnus, Material, Phase, Strength, Thermal,
 };
+pub use reaction::{Reaction, ReactionError, ReactionRegistry};
 pub use registry::MaterialRegistry;
 
 use std::path::PathBuf;

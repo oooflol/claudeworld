@@ -68,6 +68,9 @@ pub enum ValidationKind {
     /// Composition mass fractions are invalid or do not sum to 1 within tolerance.
     #[error("composition must have fractions in (0, 1] summing to 1 +- 0.01, got sum {0}")]
     BadComposition(f32),
+    /// The element list names an unknown element, has a fraction outside (0, 1] or sums above 1.
+    #[error("invalid elements: {0}")]
+    BadElements(String),
 }
 
 /// Errors from loading data definitions.

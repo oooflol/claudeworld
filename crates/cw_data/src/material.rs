@@ -171,6 +171,12 @@ pub struct Material {
     pub hydraulic: Option<Hydraulic>,
     /// Composition as (element or compound name, mass fraction); fractions sum to 1.
     pub composition: Vec<(String, f32)>,
+    /// Chemical elements of the material as (symbol, mass fraction), an ultimate analysis, for
+    /// the element ledger of reactions. Only materials that take part in reactions need it; the
+    /// rest of the mass (up to 1) is mineral matter that stays behind (ash). Fractions sum to at
+    /// most 1.
+    #[serde(default)]
+    pub elements: Vec<(String, f32)>,
     /// Free-form tags such as `ore` or `soil`.
     #[serde(default)]
     pub tags: Vec<String>,
@@ -383,6 +389,15 @@ impl Material {
         if self.composition.is_empty() || !fractions_ok || (sum - 1.0).abs() > COMPOSITION_TOLERANCE
         {
             return Err(V::BadComposition(sum));
+        }
+        let element_sum: f32 = self.elements.iter().map(|(_, f)| f).sum();
+        if let Some((e, f)) = self.elements.iter().find(|(e, f)| {
+            crate::gas::atomic_mass_g_mol(e).is_none() || !(f.is_finite() && *f > 0.0 && *f <= 1.0)
+        }) {
+            return Err(V::BadElements(format!("`{e}` with fraction {f}")));
+        }
+        if element_sum > 1.0 + COMPOSITION_TOLERANCE {
+            return Err(V::BadElements(format!("fractions sum to {element_sum}")));
         }
         match (&self.hydraulic, self.phase == Phase::Solid) {
             (None, true) => return Err(V::MissingHydraulic),

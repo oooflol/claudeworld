@@ -1,0 +1,55 @@
+// Reactions (M5 task C): what a material does when it burns. Format: `cw_data::reaction`.
+// All amounts are per kilogram of fuel. The systems that run reactions read these fields; they
+// never name a material or a species. Each reaction balances in mass (1 %) and in every element
+// (1.5 %) against the `elements` of its fuel; the simulation rounds the amounts to whole
+// micromoles per voxel and derives the fuel's element inventory from them, so the books are exact.
+[
+    (
+        // Flaming combustion of dry oak.
+        //
+        // Elements of the fuel (resources.ron): C 49.5 %, H 6.0 %, O 43.5 %, N 0.2 %, mineral
+        // matter 0.8 % -> per kg: 41.21 mol C, 59.52 mol H, 27.19 mol O, 0.143 mol N.
+        // Products (yields of flaming wood, Tewarson in the SFPE Handbook of Fire Protection
+        // Engineering, "Generation of heat and chemical compounds in fires", rounded): CO 0.004
+        // kg/kg (0.143 mol), soot
+        // 0.015 kg/kg (1.249 mol of carbon). The rest of the carbon goes to CO2 (39.82 mol), all
+        // hydrogen to water vapour (29.76 mol), the nitrogen to N2 (0.0714 mol). Oxygen needed
+        // to balance the atoms: 41.18 mol (1.318 kg/kg, the stoichiometric air-to-fuel ratio of
+        // wood is about 5.8 kg of air per kg).
+        // Ash: the mineral matter, 0.008 kg/kg; the voxel that is used up turns into it.
+        name: "oak_wood_flaming",
+        fuel: "oak_wood",
+        gas_reactants: [("O2", 41.18)],
+        gas_products: [("CO2", 39.82), ("H2O", 29.76), ("CO", 0.1428), ("soot", 1.249), ("N2", 0.0714)],
+        solid_products: [("ash", 0.008)],
+        // Net heat of combustion of dry oak 18.4 MJ/kg (higher heating value 19.8-20.2 MJ/kg for
+        // oaks, less 2.44 MJ/kg for the vapour of the 54 g of water per kg that the hydrogen
+        // makes: Wood Handbook FPL-GTR-190 and Tillman 1978), times a combustion
+        // efficiency of 0.95 (the CO and soot above carry the rest) = 17.5 MJ/kg.
+        heat_of_reaction_j_kg: 17.5e6,
+        // Ignition of wood in hot gas that is long in contact with it: the lowest piloted ignition
+        // temperatures of wood in prolonged exposure are 250-300 C (Babrauskas, Ignition Handbook
+        // 2003, ch. 10). The gas of a 0.8 m cell is an average of the hot flame zone and the cold
+        // gas around it, and the flames themselves (radiation onto the next surface) are not
+        // modelled, so the value is taken at the bottom of the range, 500 K, below the
+        // temperature of the gas next to a fire that is lit (700-1100 K).
+        ignition_temperature_k: 500.0,
+        oxidiser: "O2",
+        // Flaming wood goes out below about 14 % oxygen in a hot enclosure (limiting oxygen
+        // index of wood 0.22-0.25 at room temperature, falling with the temperature of the
+        // surroundings to 0.13-0.16 at 800-1000 K: Quintiere 2006, Fundamentals of Fire
+        // Phenomena).
+        min_oxidiser_fraction: 0.14,
+        // Reference burn rate: peak mass loss rate of hardwoods in the cone calorimeter at
+        // 35-50 kW/m2 of external flux, 10-20 g/(m2 s) (Janssens 1991; Babrauskas, Heat Release
+        // in Fires 1992, table of wood products).
+        burn_rate_kg_m2s: 0.015,
+        // The flame is weaker in thin air: half the rate at 14 %, full at 21 % (the mass loss
+        // rate follows the flame's heat flux to the surface, about linear in oxygen).
+        oxidiser_factor: [(0.14, 0.3), (0.21, 1.0)],
+        // The heat feedback of a hot environment: a fire in cold gas burns at 15 % of the
+        // reference (a log burning in the open, one exposed face), in the hot gas of a room
+        // fire (above 1100 K) at the reference.
+        temperature_factor: [(290.0, 0.15), (600.0, 0.4), (900.0, 0.8), (1200.0, 1.0)],
+    ),
+]
