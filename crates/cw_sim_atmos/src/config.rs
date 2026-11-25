@@ -17,11 +17,16 @@ pub const PRESSURE_DEAD_BAND_PA: f32 = 0.1;
 /// Energy leaves as enthalpy, `gamma` times the internal energy of that gas, so 0.4 keeps both
 /// above zero.
 pub const MAX_PHASE_FRACTION: f32 = 0.4;
-/// Largest share of the pressure difference of a face (after the hydrostatic part) that the
-/// flux of one phase may relieve (sender and receiver pressure change as the gas moves). Keeps
-/// the explicit scheme from overshooting; 1 relieves a pair completely. Convection speed is
-/// limited by how fast this relaxation spreads, see ADR 0005 (it is about proportional to it).
-pub const EQUALISATION_FRACTION: f32 = 1.0;
+/// Relaxation rate of the pressure differences across faces, per tick: the share of its pressure
+/// difference (after the hydrostatic part) that a face may relieve per phase is this value divided
+/// by the substeps of the tick, so the relaxation, and with it the convection speed, does not
+/// depend on the substep count. 8 puts the continuum limit (many substeps) at the plume speed of
+/// the buoyancy estimate within 20 % (tested at 1, 2, 4 and 8 substeps).
+pub const EQUALISATION_FRACTION: f32 = 8.0;
+/// Largest share of a pressure difference that one phase may relieve (over-relaxation of the
+/// Gauss-Seidel sweep; 1 would be exact for an isolated pair, 2 is unstable). 1.5 lets one substep
+/// per tick reach the speed of many.
+pub const EQUALISATION_MAX_PER_PHASE: f32 = 1.5;
 /// The substep count is chosen so that no face wants more than this fraction of the gas of its
 /// sender per substep.
 pub const CFL_FRACTION: f32 = 0.25;
@@ -82,7 +87,7 @@ pub struct AtmosConfig {
     pub pressure_dead_band_pa: f32,
     /// Largest fraction of a cell's gas through one face per phase.
     pub max_phase_fraction: f32,
-    /// Largest share of a pressure difference that one face may relieve per phase.
+    /// Pressure relaxation rate per tick, see [`EQUALISATION_FRACTION`].
     pub equalisation_fraction: f32,
     /// Fraction per substep that sets the substep count.
     pub cfl_fraction: f32,
@@ -161,8 +166,8 @@ impl AtmosConfig {
         if !(self.max_phase_fraction > 0.0 && self.max_phase_fraction <= 0.45) {
             return bad("max_phase_fraction must be within (0, 0.45]");
         }
-        if !(self.equalisation_fraction > 0.0 && self.equalisation_fraction <= 1.0) {
-            return bad("equalisation_fraction must be within (0, 1]");
+        if !(self.equalisation_fraction > 0.0 && self.equalisation_fraction <= 64.0) {
+            return bad("equalisation_fraction must be within (0, 64]");
         }
         if !(self.cfl_fraction > 0.0 && self.cfl_fraction <= self.max_phase_fraction) {
             return bad("cfl_fraction must be within (0, max_phase_fraction]");

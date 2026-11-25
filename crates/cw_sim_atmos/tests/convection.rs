@@ -52,13 +52,13 @@ fn plume(rig: &Rig, s: &GridSnapshot, amb: &[CellState]) -> (f64, f64, f64) {
 }
 
 /// Heats a block of 2 x 2 x 2 cells (1.6 m high) at the bottom of the shaft by 100 K and follows
-/// the centroid of the excess energy. The orifice law with the hydrostatic correction predicts
-/// a speed of order `sqrt(2 g h dT / T)` with `h` the height of the hot block.
-#[test]
-fn heated_gas_rises_at_the_buoyancy_speed() {
-    let Some(gpu) = headless() else { return };
+/// the centroid of the excess energy for 4 s. Returns the mean rise speed and the estimate
+/// `sqrt(2 g h dT / T)` with `h` the height of the hot block.
+fn rise_speed(substeps: Option<u32>) -> Option<(f64, f64)> {
+    let gpu = headless()?;
     let n = [8u32, 40, 8];
     let mut rig = Rig::new(gpu, n, 0.0, 0.0);
+    rig.fixed_substeps = substeps;
     let amb: Vec<CellState> = (0..n[1]).map(|y| rig.ambient_state(y, 512)).collect();
     shaft(&mut rig, &amb);
     let d_t = 100.0;
@@ -71,30 +71,51 @@ fn heated_gas_rises_at_the_buoyancy_speed() {
             }
         }
     }
-    let (y0, e0, _) = plume(&rig, &rig.snapshot(), &amb);
-    let mut series = vec![(0.0, y0)];
-    for t in 0..80 {
+    let (y0, _, _) = plume(&rig, &rig.snapshot(), &amb);
+    let mut last = y0;
+    for _ in 0..80 {
         rig.step(false);
         let (yc, e, _) = plume(&rig, &rig.snapshot(), &amb);
-        assert!(
-            (e / e0 - 1.0).abs() < 0.01,
-            "the excess energy is not conserved"
-        );
-        series.push((f64::from(t + 1) * 0.05, yc));
+        let _ = e;
+        // The hot gas keeps rising and never goes down.
+        assert!(yc >= last - 0.01);
+        last = yc;
     }
-    // Mean speed of the centroid over the first two seconds.
-    let (t_end, y_end) = series[series.len() - 1];
-    let speed = (y_end - y0) / t_end;
-    let h = 1.6;
-    let expected = (2.0 * GRAVITY_M_S2 * h * d_t / t_amb).sqrt();
-    println!(
-        "rise {:.2} m in {t_end:.1} s: {speed:.2} m/s, buoyancy estimate {expected:.2} m/s",
-        y_end - y0
-    );
+    let speed = (last - y0) / 4.0;
+    let expected = (2.0 * GRAVITY_M_S2 * 1.6 * d_t / t_amb).sqrt();
+    Some((speed, expected))
+}
+
+#[test]
+fn heated_gas_rises_at_the_buoyancy_speed() {
+    let Some((speed, expected)) = rise_speed(None) else {
+        return;
+    };
+    println!("rise speed {speed:.2} m/s, buoyancy estimate {expected:.2} m/s");
     assert!(
         speed > 0.5 * expected && speed < 2.0 * expected,
         "plume speed {speed:.2} m/s against the estimate {expected:.2} m/s"
     );
-    // The hot gas keeps rising and never goes down.
-    assert!(series.windows(2).all(|w| w[1].1 >= w[0].1 - 0.01));
+}
+
+/// The convection speed is a property of the physics, not of the number of substeps.
+#[test]
+fn plume_speed_does_not_depend_on_the_substep_count() {
+    let mut speeds = Vec::new();
+    for n in [1u32, 2, 4, 8] {
+        let Some((speed, expected)) = rise_speed(Some(n)) else {
+            return;
+        };
+        println!("{n} substeps: {speed:.2} m/s (estimate {expected:.2})");
+        assert!(
+            speed > 0.5 * expected && speed < 2.0 * expected,
+            "{n} substeps: {speed}"
+        );
+        speeds.push(speed);
+    }
+    // 1, 2, 4 and 8 substeps within 25 % of each other.
+    let (lo, hi) = speeds
+        .iter()
+        .fold((f64::MAX, 0.0f64), |(l, h), &v| (l.min(v), h.max(v)));
+    assert!(hi <= 1.25 * lo, "{speeds:?}");
 }

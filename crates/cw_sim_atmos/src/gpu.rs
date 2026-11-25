@@ -846,6 +846,12 @@ impl AtmosGpu {
         let substeps = t.substeps.max(1);
         let mut params = self.params(t.origin_slot, t.tick);
         params.a[0] = (crate::units::TICK_DT_S / f64::from(substeps)) as f32;
+        // The share of a pressure difference that a face may relieve per phase is a rate: the
+        // configured value is per tick and is divided among the substeps, so that the relaxation
+        // (and with it the convection speed) does not depend on how many substeps the tick is cut
+        // into (ADR 0005).
+        params.d[3] =
+            (params.d[3] / substeps as f32).min(crate::config::EQUALISATION_MAX_PER_PHASE);
         if let Some(m) = &t.minimap {
             params.c[2] = m.mode;
             params.c[3] = m.level;
