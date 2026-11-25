@@ -1,4 +1,10 @@
 // Water and ice at 1 atm. Sources: CRC Handbook / engineering tables.
+// Phase changes (M5 task B): `melts_to` / `boils_to` name the product (a material, a gas species of
+// `gases.ron`); a material without them does not change phase in the simulation. Latent heats at the
+// transition point: fusion of ice 333.55 kJ/kg (CRC Handbook, 273.15 K), vaporization of water
+// 2256.4 kJ/kg (NIST webbook, 373.15 K, 1 atm). Saturation vapour pressure: the Magnus form of
+// Alduchov and Eskridge (1996) over water, 6.1094 hPa exp(17.625 t / (t + 243.04)) with t in C,
+// error below 0.4 % from -40 to 50 C. Emissivity of water 0.96, of ice 0.97 (Incropera table A.11).
 #![enable(implicit_some)]
 [
     (
@@ -12,6 +18,10 @@
             conductivity_w_mk: 0.598,
             melting_point_k: 273.15,
             boiling_point_k: 373.15,
+            latent_heat_vaporization_j_kg: 2.2564e6,
+            boils_to: "H2O",
+            vapour_pressure: (a_pa: 610.94, b: 17.625, c_k: 243.04),
+            emissivity: 0.96,
         ),
         composition: [("H2O", 1.0)],
         tags: ["liquid", "water"],
@@ -32,6 +42,9 @@
             conductivity_w_mk: 2.22,
             melting_point_k: 273.15,
             // Sublimates rather than boils at 1 atm.
+            latent_heat_fusion_j_kg: 3.3355e5,
+            melts_to: "water",
+            emissivity: 0.97,
         ),
         composition: [("H2O", 1.0)],
         tags: ["ice", "water"],
@@ -47,6 +60,8 @@
             specific_heat_j_kgk: 2090.0,
             conductivity_w_mk: 0.2,
             melting_point_k: 273.15,
+            latent_heat_fusion_j_kg: 3.3355e5,
+            melts_to: "water",
         ),
         granular: (
             angle_of_repose_deg: 38.0,

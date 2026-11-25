@@ -10,7 +10,9 @@ pub use error::{DataError, ValidationKind};
 pub use gas::{
     GAS_CONSTANT_J_MOLK, Gas, GasError, GasId, GasKind, GasRegistry, GasValidation, MAX_GAS_SPECIES,
 };
-pub use material::{Granular, Hydraulic, Material, Phase, Strength, Thermal};
+pub use material::{
+    DEFAULT_EMISSIVITY, Granular, Hydraulic, Magnus, Material, Phase, Strength, Thermal,
+};
 pub use registry::MaterialRegistry;
 
 use std::path::PathBuf;

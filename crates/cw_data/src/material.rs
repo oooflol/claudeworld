@@ -16,6 +16,36 @@ pub enum Phase {
     Gas,
 }
 
+/// Magnus form of the saturation vapour pressure over a liquid:
+/// `p_sat(T) = a_pa * exp(b * t / (t + c_k))` with `t = T - 273.15 K` in degrees Celsius.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Magnus {
+    /// Pressure at 0 C in pascals.
+    pub a_pa: f32,
+    /// Dimensionless coefficient.
+    pub b: f32,
+    /// Temperature offset in kelvin.
+    pub c_k: f32,
+}
+
+impl Magnus {
+    /// Saturation vapour pressure in pascals at `temperature_k`.
+    pub fn pressure_pa(&self, temperature_k: f64) -> f64 {
+        let t = temperature_k - 273.15;
+        f64::from(self.a_pa) * (f64::from(self.b) * t / (t + f64::from(self.c_k))).exp()
+    }
+}
+
+/// Emissivity of the surface of a material for thermal radiation when the data does not say
+/// (non-metallic natural surfaces, rock, soil and wood: 0.85 to 0.95, Incropera, Fundamentals of
+/// Heat and Mass Transfer, table A.11).
+pub const DEFAULT_EMISSIVITY: f32 = 0.9;
+
+fn default_emissivity() -> f32 {
+    DEFAULT_EMISSIVITY
+}
+
 /// Thermal properties.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +60,26 @@ pub struct Thermal {
     /// Boiling point in kelvin, if the material has one.
     #[serde(default)]
     pub boiling_point_k: Option<f32>,
+    /// Latent heat of fusion in J/kg at the melting point. Required with `melts_to`.
+    #[serde(default)]
+    pub latent_heat_fusion_j_kg: Option<f32>,
+    /// Latent heat of vaporization in J/kg at the boiling point. Required with `boils_to`.
+    #[serde(default)]
+    pub latent_heat_vaporization_j_kg: Option<f32>,
+    /// The material this one becomes above its melting point (by name). A material without it
+    /// does not melt in the simulation, whatever its melting point says.
+    #[serde(default)]
+    pub melts_to: Option<String>,
+    /// The gas species this liquid becomes above its boiling point (by name in `gases.ron`).
+    #[serde(default)]
+    pub boils_to: Option<String>,
+    /// Saturation vapour pressure of the liquid (the vapour condenses above it). Required with
+    /// `boils_to`.
+    #[serde(default)]
+    pub vapour_pressure: Option<Magnus>,
+    /// Emissivity of the surface for thermal radiation, in `(0, 1]`.
+    #[serde(default = "default_emissivity")]
+    pub emissivity: f32,
 }
 
 /// Structural strength of an intact solid.
@@ -210,6 +260,51 @@ impl Material {
                 melting_k,
                 boiling_k,
             });
+        }
+
+        for (label, v) in [
+            ("latent_heat_fusion_j_kg", t.latent_heat_fusion_j_kg),
+            (
+                "latent_heat_vaporization_j_kg",
+                t.latent_heat_vaporization_j_kg,
+            ),
+        ] {
+            if let Some(v) = v
+                && !(v.is_finite() && v > 0.0)
+            {
+                return Err(V::BadThermal(format!("{label} must be positive, got {v}")));
+            }
+        }
+        if !(t.emissivity > 0.0 && t.emissivity <= 1.0) {
+            return Err(V::BadThermal(format!(
+                "emissivity must be within (0, 1], got {}",
+                t.emissivity
+            )));
+        }
+        if t.melts_to.is_some()
+            && (t.melting_point_k.is_none() || t.latent_heat_fusion_j_kg.is_none())
+        {
+            return Err(V::BadThermal(
+                "melts_to needs melting_point_k and latent_heat_fusion_j_kg".into(),
+            ));
+        }
+        if t.boils_to.is_some() {
+            let magnus_ok = t
+                .vapour_pressure
+                .is_some_and(|m| m.a_pa > 0.0 && m.b > 0.0 && m.c_k > 0.0);
+            if t.boiling_point_k.is_none() || t.latent_heat_vaporization_j_kg.is_none() {
+                return Err(V::BadThermal(
+                    "boils_to needs boiling_point_k and latent_heat_vaporization_j_kg".into(),
+                ));
+            }
+            if !magnus_ok {
+                return Err(V::BadThermal(
+                    "boils_to needs a vapour_pressure with positive a_pa, b and c_k".into(),
+                ));
+            }
+            if self.phase != Phase::Liquid {
+                return Err(V::BadThermal("boils_to is for liquids".into()));
+            }
         }
 
         let needs_hardness = matches!(self.phase, Phase::Solid | Phase::Granular);
