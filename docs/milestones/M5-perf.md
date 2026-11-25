@@ -5,7 +5,7 @@ Two tasks before M5 adds atmosphere cells: long storm runs are slow (the close-u
 | Task | Branch | Depends on |
 |---|---|---|
 | P1: simulation off the main thread | `m5/sim-thread` | `main` at `v0.4.0` |
-| P2: granular scan cost | `m5/granular-scan` | P1 merged (different crates; sequential so benchmarks compare one change at a time) |
+| P2: granular scan cost | `m5/granular-scan` | P1 merged (sequential so benchmarks compare one change at a time) |
 
 ## Measurement harness (both tasks)
 
@@ -28,6 +28,8 @@ target/release/claudeworld --world target/demo/perf_X --seed 1 \
 `perf_from_tick` / `perf_to_tick` (P1 adds them, in `cw_app` only): when the simulation reaches tick A, start a span; at tick B log `perf span` (wall s, ticks/s, achieved speed, fps, frame mean / p95, mean `tick_ms` from the simulation's own stats) and exit normally. Comparisons follow `CLAUDE.md`: interleaved pairs A, B, A, B (≥ 3 pairs), median of the differences, `pgrep -fl 'claudeworld --|cw_headless'` first, window in front, nothing else heavy running.
 
 ## Task P1: simulation off the main thread (`cw_app`, `cw_sim`)
+
+**Outcome: measured, not built** (the bound is about 1.1x; see "Task P1 outcome"). The design below is kept for when per-frame work grows.
 
 ### Napkin bound (reviewer, 2026-11-25, main at `4ff7af2`)
 
@@ -64,9 +66,6 @@ Today `SimHost::advance` runs ticks on the main thread until the frame has spent
 
 Simulation subsystems' algorithms, `cw_render` internals (beyond what threading strictly needs), worldgen, saves format.
 
-## Task P2: granular scan cost (`cw_sim_granular`)
-
-Spec follows after P1 is merged (it needs P1's numbers).
 
 ## Task P1 outcome
 
@@ -91,3 +90,34 @@ Spec follows after P1 is merged (it needs P1's numbers).
 **What was built.** `bench::PerfWindow` and `PerfSpan` (`--set perf_from_tick` / `perf_to_tick`: logs `perf span` and exits when the simulation reaches tick B) with hydro frame, water grid bind, `other_ms`, `gap_ms`, `tick_ms` / `tick_wall_ms` / `framework_ms` and per-subsystem means. Perf-span runs render offscreen when the window is occluded (like smoke and screenshot runs); without that, an occluded window skipped every frame and the span measured nothing.
 
 **Not done, kept for later.** A complete implementation of the design (sim thread, lease, owed ticks, `Subsystem: Send`, ADR 0004, six unit tests including a threaded-versus-direct determinism hash test, check.sh green) exists as commit `133cb1d` on this branch's history, undone in the following commit; the patch is `git diff dd74bfd 133cb1d`. It becomes worth merging if the per-frame non-simulation work grows (atmosphere cells, heavier rendering) or if smoother frames at a long tick are wanted (with 61 ms ticks, frames still wait for the tick in flight, so the frame rate would be bound by the tick either way). It was not benchmarked A/B because the bound above says the gain is at most about 1.1x.
+
+## Task P2: granular scan cost (`cw_sim_granular`, measurement harness in `cw_worldgen/tests/stability.rs` and `cw_app`)
+
+### Where the time goes (reviewer, 2026-11-25, scenario W baseline)
+
+In the wet storm (scenario W, P1 outcome) the mean tick is 61 ms: granular 24 ms (almost all of it the scan, with about 870 awake chunks), voxel water 20 ms, hydro 9 ms. Granular is the largest single item; the simulation is about 90 % of the frame, so a faster tick is directly a faster simulation. Task C follow-up measured about 200 µs of CPU per awake chunk that holds granular matter and 1.5 µs for the others; the scan is compute-bound on the exposed surface voxels, not on memory.
+
+**Napkin bound for the current algorithm.** An awake chunk with a soil surface has about 1024 exposed columns. The work per exposed voxel that cannot be avoided: the 8-direction run test (`unstable_dirs`, about 30 class lookups at about 2 ns from the scratch copy), about 60 ns. 870 chunks × 1024 × 60 ns / 8 cores ≈ 6.7 ms if every awake chunk had a full surface; roughly half do, so **≈ 3-4 ms**. The memory floor (copying 870 chunks into scratch, 128 KB each) is 0.6 ms. Everything above 4 ms is wedge and slip analysis that repeats identical work every tick, and allocation.
+
+Known waste (read `scan.rs` and `rules.rs`):
+1. `find_wedge` allocates two `Vec`s per call and builds prefix sums down the **whole** crest column (up to `MAX_FACE_DROP_CELLS` = 300 voxels, each with a class lookup, a strength lookup and a moisture lookup) before it knows how deep the analysis needs to go. Only `n = min(rise, soil_depth)` layers are ever used, and `rise` is bounded by the drop of the toe columns, which is known before the sums are needed.
+2. `strength_at` calls `moisture_at` (a field lookup) for every voxel of the crest column, but the column is the same `(x, z)`: one lookup per column is enough. The same holds in `find_slip`. `water_surface_at` is per toe column and is called per `k`.
+3. `find_slip` allocates its layer `Vec`.
+4. `find_wedge` is called for every unstable direction of every intact cohesive crest voxel every tick, even though the answer only changes when the voxels, the moisture or the water surface around it change.
+
+### Work, in order (measure after each step)
+
+1. **Harness first.** Extend `report_scan_cost` (or add a sibling) so it also runs **wet**: `ConstantMoisture(0.95)` and a moisture field with a water surface over part of the patch, so the slip and submerged paths are exercised. It prints µs per chunk and the proposals hash per variant. Add a profile of one wet run (`cargo instruments` or `samply` if available, otherwise manual timers per function) and report the split between `load`, `unstable_dirs`, `find_wedge`, `find_slip`, moisture lookups.
+2. **Cheap wins, bit-identical** (the proposals hashes of all variants must not change; the app's wedge totals at fixed ticks in scenario W must match main where the run is deterministic): no allocation in `find_wedge` / `find_slip` (fixed-size arrays or scratch passed in), lazy prefix sums (only as deep as the largest `n` any `k` can use), moisture looked up once per column, `water_surface_at` once per toe column. Order the cheap rejections first. Do not change any formula or constant.
+3. **Decide on a cache with data, not by guessing.** Instrument scenario W: of the awake chunks scanned in a tick that produce no proposals, what fraction had exactly the same inputs as at their previous scan? Inputs = the versions of every chunk the scan can read (its 3 × 3 chunk columns from the chunk 10 below — `MAX_FACE_DROP_CELLS` — to the one above), the moisture saturation of the columns it reads, and the water surfaces. Report that hit rate. Only if it is above about 30 % implement the per-chunk "stable at inputs K" cache (skip the scan, emit the same empty result; a non-busy scan draws no random numbers, check that). The moisture field changes every tick during infiltration, so an exact key on saturation will probably miss on wet ground; **do not quantise moisture or otherwise change the model to get hits** — if the cache would need a model change, stop and report with the numbers.
+4. Benchmarks: interleaved pairs (≥ 3) main vs branch on scenarios W and S (see "Measurement harness"), reporting achieved speed, the scan ms (`sim activity` lines) and tick ms. Determinism test (same hash twice) stays green.
+
+### Acceptance
+
+- `scripts/check.sh` passes; proposals hashes unchanged in all harness variants; no `unsafe`.
+- Scan in scenario W reduced, reported against the bound of 3-4 ms with the remaining gap explained. Target ≤ 8 ms (half of today) from steps 1-2; the cache decision documented either way.
+- Outcome written under "Task P2 outcome" in this file.
+
+### Do not touch
+
+The failure rules' physics (formulas, constants, `QUIET_TICKS`, wake policies), other subsystems, `cw_app` beyond logging.
