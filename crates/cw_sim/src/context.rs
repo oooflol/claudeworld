@@ -18,8 +18,7 @@ pub struct WakePolicy {
     /// How far (in voxels) across a chunk border the subsystem's work on a chunk depends on
     /// voxels of its neighbours. An edit wakes the neighbouring chunks that lie within this
     /// distance of an edited voxel: 0 wakes only the edited chunk, `CHUNK_SIZE` (32) or more
-    /// wakes all 26 neighbours of an edit at any position. A negative reach wakes nothing (not even
-    /// the edited chunk): the subsystem finds its work from the chunks other subsystems keep awake.
+    /// wakes all 26 neighbours of an edit at any position.
     pub reach_voxels: i32,
     /// Same, for edits made by the subsystem itself. A subsystem whose edits can only influence
     /// its own decisions nearby (matter moving downhill, say) may declare less than for edits

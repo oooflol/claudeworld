@@ -59,9 +59,6 @@ fn wake_edit(
         } else {
             p.reach_voxels
         };
-        if reach < 0 {
-            continue;
-        }
         for o in region.neighbour_offsets(reach) {
             let c = ChunkPos::new(chunk.0.x + o.x, chunk.0.y + o.y, chunk.0.z + o.z);
             *pending.entry(c).or_insert(0) |= 1 << entry.id.0;
