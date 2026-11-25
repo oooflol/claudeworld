@@ -56,6 +56,33 @@
             // Pyrolyses above ~550 K; no melting point.
         ),
         composition: [("cellulose", 0.45), ("hemicellulose", 0.25), ("lignin", 0.25), ("extractives", 0.03), ("H2O", 0.02)],
+        // Ultimate analysis of dry oak (Phyllis2 / Tillman 1978 / Jenkins 1998 for hardwoods, mass
+        // fractions of the dry fuel): C 49.5 %, H 6.0 %, O 43.5 %, N 0.2 %. The rest, 0.8 %, is the
+        // mineral matter that stays behind as ash (hardwood ash content 0.3-1.5 %).
+        elements: [("C", 0.495), ("H", 0.060), ("O", 0.435), ("N", 0.002)],
         tags: ["wood", "combustible", "organic"],
+    ),
+    (
+        // What a burnt voxel of wood leaves: a crumbly cake of char and ash that keeps the shape of
+        // the voxel until it is touched. A voxel is a 1 dm3 block, so it stands for the residue
+        // of a whole voxel of wood, not for its 0.8 % ash mass. Solid, not granular: the sediment
+        // model of the hydro simulation holds at most 8 granular materials and is full.
+        name: "ash",
+        display_name: "Wood ash",
+        phase: Solid,
+        density_kg_m3: 550.0, // loose wood ash 450-650 (Misra et al. 1993; Etiegni and Campbell 1991)
+        color_srgb: (110, 108, 105),
+        hardness_mohs: 1.0, // crushes between the fingers
+        // Strength: a weak sintered char and ash cake, at the lower bound the data accepts for solids (it keeps its shape under its own
+        // weight and little more).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.7), // caked block, intact-solid bound; porosity 1 - 550 / 1800
+        strength: (compressive_pa: 1.0e6, tensile_pa: 5.0e5),
+        thermal: (
+            specific_heat_j_kgk: 840.0, // mineral ash (Incropera table A.3: coal ash 800-900)
+            conductivity_w_mk: 0.15, // loose ash, an insulator
+            // Calcium carbonate decomposes at ~1100 K; no melting in the range of the simulation.
+        ),
+        composition: [("CaCO3", 0.60), ("CaO", 0.07), ("K2CO3", 0.10), ("MgO", 0.08), ("SiO2", 0.10), ("P2O5", 0.05)],
+        tags: ["ash", "residue"],
     ),
 ]

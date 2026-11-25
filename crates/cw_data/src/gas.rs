@@ -24,8 +24,23 @@ const ATOMIC_MASS_G_MOL: &[(&str, f64)] = &[
     ("Cl", 35.45),
     ("Ar", 39.948),
 ];
+/// Atomic weight of an element in g/mol (`None` for an element the data does not know).
+pub fn atomic_mass_g_mol(element: &str) -> Option<f64> {
+    ATOMIC_MASS_G_MOL
+        .iter()
+        .find(|(e, _)| *e == element)
+        .map(|(_, m)| *m)
+}
 /// Largest relative difference between the stated molar mass and the formula weight.
 const MOLAR_MASS_TOLERANCE: f64 = 0.005;
+
+/// Dynamic viscosity of air at 288 K in Pa s (Sutherland's law with the ISA constants, 1.789e-5).
+pub const AIR_VISCOSITY_PA_S: f64 = 1.789e-5;
+/// Mass density of air at the sea-level standard state in kg/m3 (the buoyancy of a settling
+/// particle).
+const AIR_DENSITY_KG_M3: f64 = 1.225;
+/// Standard gravity in m/s2 (CGPM 1901).
+const GRAVITY_M_S2: f64 = 9.806_65;
 
 /// Index of a species in the registry (file order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -47,6 +62,16 @@ pub enum GasKind {
     Aerosol,
 }
 
+/// The particles of an aerosol, for the settling velocity.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Particle {
+    /// Effective (aerodynamic) diameter of a particle in metres.
+    pub diameter_m: f32,
+    /// Effective density of a particle in kg/m3 (a soot aggregate is far lighter than graphite).
+    pub density_kg_m3: f32,
+}
+
 /// A gas species as authored in RON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +91,9 @@ pub struct Gas {
     pub diffusivity_m2_s: f32,
     /// Gas or aerosol.
     pub kind: GasKind,
+    /// The particles of an aerosol (required for [`GasKind::Aerosol`], not allowed for gases).
+    #[serde(default)]
+    pub particle: Option<Particle>,
 }
 
 impl Gas {
@@ -81,6 +109,19 @@ impl Gas {
             GasKind::Gas => f64::from(self.cp_j_molk) - GAS_CONSTANT_J_MOLK,
             GasKind::Aerosol => f64::from(self.cp_j_molk),
         }
+    }
+
+    /// Terminal (Stokes) settling velocity of the particles of an aerosol in m/s, `None` for a
+    /// gas: `v = (rho_p - rho_air) g d^2 / (18 mu)`, valid for a particle Reynolds number far
+    /// below 1 (Seinfeld and Pandis, "Atmospheric Chemistry and Physics", eq. 9.42; the slip
+    /// correction of sub-micron particles, about 1.2 at 1 um, is left out).
+    pub fn settling_velocity_m_s(&self) -> Option<f64> {
+        let p = self.particle?;
+        let d = f64::from(p.diameter_m);
+        Some(
+            (f64::from(p.density_kg_m3) - AIR_DENSITY_KG_M3) * GRAVITY_M_S2 * d * d
+                / (18.0 * AIR_VISCOSITY_PA_S),
+        )
     }
 
     /// Moles of `element` in one mole of the species.
@@ -113,6 +154,22 @@ impl Gas {
         }
         if self.kind == GasKind::Gas && f64::from(self.cp_j_molk) <= GAS_CONSTANT_J_MOLK {
             return Err(V::HeatCapacityBelowR(self.cp_j_molk));
+        }
+        match (self.kind, &self.particle) {
+            (GasKind::Aerosol, None) => {
+                return Err(V::BadParticle("an aerosol needs a particle group".into()));
+            }
+            (GasKind::Gas, Some(_)) => {
+                return Err(V::BadParticle("only an aerosol has particles".into()));
+            }
+            (GasKind::Aerosol, Some(p)) => {
+                if !(positive(p.diameter_m) && positive(p.density_kg_m3)) {
+                    return Err(V::BadParticle(
+                        "diameter_m and density_kg_m3 must be positive".into(),
+                    ));
+                }
+            }
+            (GasKind::Gas, None) => {}
         }
         if self.formula.is_empty() || self.formula.iter().any(|(_, n)| *n == 0) {
             return Err(V::BadFormula(
@@ -152,6 +209,9 @@ pub enum GasValidation {
     /// `cp` of a gas must exceed R so that `cv` is positive.
     #[error("cp_j_molk {0} must exceed the gas constant (cv would not be positive)")]
     HeatCapacityBelowR(f32),
+    /// The particle group is missing, not allowed or out of range.
+    #[error("invalid particle: {0}")]
+    BadParticle(String),
     /// Empty formula, zero counts or an unknown element.
     #[error("invalid formula: {0}")]
     BadFormula(String),

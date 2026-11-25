@@ -73,5 +73,10 @@
         cp_j_molk: 8.52,
         diffusivity_m2_s: 6.0e-10,
         kind: Aerosol,
+        // Fire smoke is made of aggregates of 30 nm primary spheres, 0.1 to 1 um in aerodynamic
+        // diameter (Seinfeld and Pandis 2006, ch. 8; Bond et al. 2013); 1 um with an effective
+        // density of 1000 kg/m3 (open aggregates, graphite itself is 2000) settles at
+        // 3 e-5 m/s (Stokes), 0.1 m in an hour: smoke stays in the air for hours.
+        particle: Some((diameter_m: 1.0e-6, density_kg_m3: 1000.0)),
     ),
 ]
