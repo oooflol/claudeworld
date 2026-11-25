@@ -7,6 +7,7 @@ mod dyn_demo;
 mod editing;
 mod png;
 mod power;
+mod sim_atmos;
 mod sim_erosion;
 mod sim_fluid3d;
 mod sim_granular;
@@ -59,6 +60,8 @@ claudeworld [options]
   --debug-dig                dig a 2.5 m sphere at the crosshair on the first frame
   --hydro-png PATH           with --screenshot: also save the hydro minimap (x3) as PNG; use with
                              --set hydro_map=0|1|2|3 (depth | speed | moisture | ground)
+  --atmos-png PATH           with --screenshot: also save the atmosphere slice (x3) as PNG; use with
+                             --set atmos_map=1|2|3 (O2 | temperature | pressure)
   --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
 
@@ -103,6 +106,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                 opts.seed = Some(seed as u64);
             }
             "--screenshot" => opts.screenshot = Some(value("--screenshot")?.into()),
+            "--atmos-png" => opts.atmos_png = Some(value("--atmos-png")?.into()),
             "--hydro-png" => opts.hydro_png = Some(value("--hydro-png")?.into()),
             "--camera" => {
                 let [x, y, z, yaw, pitch] = parse_floats::<5>("--camera", &value("--camera")?)?;

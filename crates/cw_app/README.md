@@ -46,3 +46,7 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 
 ## Background speed
 `power::keep_full_speed` opts out of macOS App Nap for the life of the process. Without it the simulation drops to the efficiency cores shortly after the window leaves the front, and scans take over 10× longer. Idle system sleep stays allowed.
+
+## M5 task A: atmosphere
+
+- `sim_atmos.rs`: registers `cw_sim_atmos::Atmos` after the other subsystems, window centred on the camera, `--set atmos=0` turns it off, `--set atmos_map=1|2|3` (O2 | temperature | pressure slice), `--set atmos_xz=N` / `atmos_y=N` window size in cells, `--atmos-png PATH` with `--screenshot`. Debug panel: statistics, ledger state, slice with height slider. The air held outside the window is saved as `atmos_state.bin` next to the world (autosave checkpoints and on exit).

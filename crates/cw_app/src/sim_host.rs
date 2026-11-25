@@ -132,13 +132,13 @@ impl SimHost {
         self.counters.overhead_ms_sum += self.sim.stats().last_overhead_ms;
     }
 
-    /// Mean milliseconds per run of every subsystem, `name=ms ...` (perf logs).
+    /// Mean milliseconds per run of every subsystem (over all runs since the start), `name=ms ...` (perf logs).
     pub fn subsystem_summary(&self) -> String {
         self.sim
             .stats()
             .subsystems
             .iter()
-            .map(|s| format!("{}={:.2}", s.name, s.avg_ms))
+            .map(|s| format!("{}={:.2}", s.name, s.total_ms / s.runs.max(1) as f64))
             .collect::<Vec<_>>()
             .join(" ")
     }

@@ -81,6 +81,10 @@ pub struct SubsystemStats {
     pub avg_ms: f64,
     /// Slowest run since the start.
     pub max_ms: f64,
+    /// Sum of all runs in milliseconds (a true mean is `total_ms / runs`).
+    pub total_ms: f64,
+    /// Number of runs.
+    pub runs: u64,
 }
 
 /// Counters for the debug UI.
@@ -292,6 +296,8 @@ impl Sim {
                     s.avg_ms + AVERAGE_ALPHA * (ms - s.avg_ms)
                 };
                 s.max_ms = s.max_ms.max(ms);
+                s.total_ms += ms;
+                s.runs += 1;
             }
         }
 

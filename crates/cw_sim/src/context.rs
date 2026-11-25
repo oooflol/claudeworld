@@ -124,6 +124,14 @@ impl SimContext<'_> {
         self.active_chunks
     }
 
+    /// The chunks that were woken for *this* subsystem and that it has not settled yet (a subset
+    /// of [`SimContext::active_chunks`], plus chunks woken during this tick by earlier
+    /// subsystems): edits its wake policy asks for and direct wakes. A subsystem whose policy only
+    /// asks for the changes it cares about can restrict its work to these.
+    pub fn pending_chunks(&self) -> Vec<ChunkPos> {
+        self.active.pending_for(self.subsystem)
+    }
+
     /// Reports that this subsystem has nothing left to do in `chunk` (it sleeps once all
     /// subsystems settled it, until an edit wakes it again).
     pub fn settle(&mut self, chunk: ChunkPos) {

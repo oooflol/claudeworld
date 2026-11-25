@@ -1,0 +1,255 @@
+//! App side of the atmosphere (`cw_sim_atmos`): registration, the window that follows the camera,
+//! the debug panel with the O2 / temperature / pressure slice and the save of the air that is
+//! held outside the window.
+
+use anyhow::{Context, Result};
+use cw_data::{GasRegistry, MaterialRegistry};
+use cw_sim_atmos::{Atmos, AtmosConfig, AtmosHandle, MinimapSetting};
+use std::path::{Path, PathBuf};
+
+/// `--set` key: 0 turns the atmosphere off (it is on by default).
+pub const ATMOS_KEY: &str = "atmos";
+/// `--set` key: slice from the start (0 = off, 1 = O2 fraction, 2 = temperature, 3 = pressure
+/// relative to the ambient pressure).
+pub const MAP_KEY: &str = "atmos_map";
+/// `--set` key: window size in cells along x and z.
+pub const XZ_KEY: &str = "atmos_xz";
+/// `--set` key: window size in cells along y.
+pub const Y_KEY: &str = "atmos_y";
+
+/// `--set` key: height of the slice relative to the camera in metres.
+pub const SLICE_KEY: &str = "atmos_slice";
+
+/// All `--set` keys of this module (so the render settings parser skips them).
+pub const KEYS: [&str; 5] = [ATMOS_KEY, MAP_KEY, XZ_KEY, Y_KEY, SLICE_KEY];
+
+/// File name of the air held outside the window inside the save directory.
+const STATE_FILE: &str = "atmos_state.bin";
+/// Pixels per cell of the slice in the panel.
+const MAP_SCALE: f32 = 2.0;
+
+/// What the slice shows, as the panel's buttons name it.
+const MAP_MODES: [(&str, u32); 4] = [("off", 0), ("O2", 1), ("T", 2), ("P", 3)];
+
+fn value(overrides: &[(String, f32)], key: &str) -> Option<f32> {
+    overrides
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| *v)
+}
+
+/// The atmosphere as the app uses it.
+pub struct AtmosTool {
+    /// Thread-safe handle.
+    pub handle: AtmosHandle,
+    state_path: PathBuf,
+    texture: Option<egui::TextureHandle>,
+    texture_tick: u64,
+    /// 0 = no slice, 1 = O2, 2 = T, 3 = P.
+    map_mode: u32,
+    o2_slot: u32,
+    /// Height of the slice relative to the camera in metres.
+    slice_offset_m: f64,
+    camera_y_m: f64,
+}
+
+/// Creates the subsystem for the world in `dir` (`None` with `--set atmos=0`).
+#[allow(clippy::too_many_arguments)]
+pub fn create(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    dir: &Path,
+    registry: &MaterialRegistry,
+    overrides: &[(String, f32)],
+    focus_m: [f64; 3],
+    sea_level_y_m: f64,
+) -> Result<Option<(Atmos, AtmosTool)>> {
+    if value(overrides, ATMOS_KEY).is_some_and(|v| v < 0.5) {
+        return Ok(None);
+    }
+    let mut cfg = AtmosConfig::default();
+    cfg.ambient.sea_level_y_m = sea_level_y_m;
+    if let Some(v) = value(overrides, XZ_KEY) {
+        cfg.window_cells[0] = v as u32;
+        cfg.window_cells[2] = v as u32;
+    }
+    if let Some(v) = value(overrides, Y_KEY) {
+        cfg.window_cells[1] = v as u32;
+    }
+    let gases = GasRegistry::load_bundled().context("cannot load the gas species")?;
+    let (mut atmos, handle) =
+        Atmos::new(device, queue, cfg, &gases, registry).context("cannot create the atmosphere")?;
+    let state_path = dir.join(STATE_FILE);
+    if state_path.exists() {
+        let bytes = std::fs::read(&state_path)
+            .with_context(|| format!("cannot read {}", state_path.display()))?;
+        atmos
+            .load_state(&bytes)
+            .with_context(|| format!("cannot parse {}", state_path.display()))?;
+        tracing::info!(bytes = bytes.len(), "loaded the atmosphere state");
+    }
+    let o2_slot = atmos.tables().index_of("O2").unwrap_or(1) as u32;
+    handle.set_focus(focus_m[0], focus_m[1], focus_m[2]);
+    let map_mode = value(overrides, MAP_KEY).map_or(0, |v| v as u32).min(3);
+    let tool = AtmosTool {
+        handle,
+        state_path,
+        texture: None,
+        texture_tick: u64::MAX,
+        map_mode,
+        o2_slot,
+        slice_offset_m: f64::from(value(overrides, SLICE_KEY).unwrap_or(0.0)),
+        camera_y_m: focus_m[1],
+    };
+    tool.apply_map();
+    Ok(Some((atmos, tool)))
+}
+
+impl AtmosTool {
+    fn apply_map(&self) {
+        let setting = match self.map_mode {
+            1 => Some((0, 0.0, 0.3)),
+            2 => Some((1, 260.0, 380.0)),
+            3 => Some((2, -60.0, 60.0)),
+            _ => None,
+        };
+        self.handle
+            .set_minimap(setting.map(|(mode, lo, hi)| MinimapSetting {
+                mode,
+                species: self.o2_slot,
+                slice_y_m: self.camera_y_m + self.slice_offset_m,
+                lo,
+                hi,
+            }));
+    }
+
+    /// Once per rendered frame: moves the window with the camera and writes checkpoints.
+    pub fn frame(&mut self, camera_m: [f64; 3]) {
+        self.camera_y_m = camera_m[1];
+        self.handle.set_focus(camera_m[0], camera_m[1], camera_m[2]);
+        if self.map_mode != 0 {
+            self.apply_map();
+        }
+        if let Some(bytes) = self.handle.take_checkpoint()
+            && let Err(e) = self.write_state(&bytes)
+        {
+            tracing::error!("cannot save the atmosphere state: {e:#}");
+        }
+    }
+
+    /// Writes the state file atomically (a crash never leaves half a file).
+    fn write_state(&self, bytes: &[u8]) -> Result<()> {
+        let tmp = self.state_path.with_extension("bin.tmp");
+        std::fs::write(&tmp, bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.state_path)
+            .with_context(|| format!("cannot replace {}", self.state_path.display()))
+    }
+
+    /// Writes the final state next to the save (call after `flush_and_stop` and a tick).
+    pub fn save_state(&self) -> Result<()> {
+        let bytes = self
+            .handle
+            .take_checkpoint()
+            .context("the atmosphere produced no final state")?;
+        self.write_state(&bytes)
+    }
+
+    /// The latest slice enlarged by `factor` (nearest neighbour), as `(width, height, RGBA)`.
+    pub fn minimap_rgba(&self, factor: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let m = self.handle.minimap()?;
+        let f = factor.max(1) as usize;
+        let (w, h) = (m.dim.0 as usize, m.dim.1 as usize);
+        let mut out = vec![0u8; w * f * h * f * 4];
+        for y in 0..h * f {
+            for x in 0..w * f {
+                let src = ((y / f) * w + x / f) * 4;
+                let dst = (y * w * f + x) * 4;
+                out[dst..dst + 4].copy_from_slice(&m.rgba[src..src + 4]);
+            }
+        }
+        Some(((w * f) as u32, (h * f) as u32, out))
+    }
+
+    /// The "Atmosphere" section of the debug window.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let s = self.handle.stats();
+        ui.separator();
+        ui.label(format!(
+            "Atmosphere: tick {}  substeps {}  tiles awake {}/{}  gpu {}  cpu {:.2} ms",
+            s.tick,
+            s.substeps,
+            s.awake_tiles,
+            s.tiles,
+            s.gpu_ms.map_or("n/a".to_owned(), |g| format!("{g:.2} ms")),
+            s.cpu_ms
+        ));
+        let total_moles: f64 = s.window_moles.iter().sum();
+        let o2 = s.window_moles[self.o2_slot as usize];
+        ui.label(format!(
+            "  window {:.3e} mol of gas, O2 {:.2} %, {:.3e} J; stored cells {}, backlog {} chunks, {} unloaded; ledger {}{}",
+            total_moles,
+            if total_moles > 0.0 { 100.0 * o2 / total_moles } else { 0.0 },
+            s.window_energy_j,
+            s.store_cells,
+            s.backlog_chunks,
+            s.unloaded_chunks,
+            if s.ledger_ok { "exact" } else { "BROKEN" },
+            if s.capped_substeps > 0 || s.saturations > 0 {
+                format!(" ({} capped, {} saturated)", s.capped_substeps, s.saturations)
+            } else {
+                String::new()
+            }
+        ));
+        ui.horizontal(|ui| {
+            ui.label("Slice:");
+            for (label, mode) in MAP_MODES {
+                if ui.selectable_label(self.map_mode == mode, label).clicked() {
+                    self.map_mode = mode;
+                    self.apply_map();
+                }
+            }
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.slice_offset_m, -30.0..=30.0).text("m from camera"),
+                )
+                .changed()
+            {
+                self.apply_map();
+            }
+        });
+        if self.map_mode != 0
+            && let Some(m) = self.handle.minimap()
+        {
+            let size = [m.dim.0 as usize, m.dim.1 as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &m.rgba);
+            match self.texture.as_mut() {
+                Some(tex) if self.texture_tick != m.tick => {
+                    tex.set(image, egui::TextureOptions::NEAREST);
+                }
+                None => {
+                    self.texture = Some(ui.ctx().load_texture(
+                        "atmos slice",
+                        image,
+                        egui::TextureOptions::NEAREST,
+                    ));
+                }
+                _ => {}
+            }
+            self.texture_tick = m.tick;
+            if let Some(tex) = &self.texture {
+                ui.image((
+                    tex.id(),
+                    egui::vec2(m.dim.0 as f32 * MAP_SCALE, m.dim.1 as f32 * MAP_SCALE),
+                ));
+                ui.label(format!(
+                    "  slice at {:.1} m (cell y {}), window from cell {:?}, tick {}",
+                    (f64::from(m.origin_cell[1]) + f64::from(m.level) + 0.5) * 0.8,
+                    f64::from(m.origin_cell[1]) + f64::from(m.level),
+                    m.origin_cell,
+                    m.tick
+                ));
+            }
+        }
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "cw_sim_atmos"
+description = "Atmosphere: gas mixtures, pressure and convection on a scrolling GPU window of 0.8 m cells"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_sim.workspace = true
+cw_voxel.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cw_gpu.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,77 @@
+// Gas species of the atmosphere (M5). One list; at most 8 species (the cell state has 8 slots).
+// `formula`: element counts of one molecule (the element ledger of M5 task C counts these).
+// `molar_mass_g_mol`: IUPAC standard atomic weights (2021) summed over the formula.
+// `cp_j_molk`: molar isobaric heat capacity at 298 K, 1 bar, NIST Chemistry WebBook (the model
+//   keeps it constant: error below 3 % up to 500 K for diatomics, larger above, noted in ADR 0005).
+// `diffusivity_m2_s`: binary molecular diffusivity in air at 288 K, 1 atm (Cussler, "Diffusion",
+//   table 5.1-2 and Marrero and Mason 1972; scaled from 298 K with T^1.75).
+// `kind`: `Gas` exerts a partial pressure; `Aerosol` is condensed matter carried by the air (soot):
+//   no pressure, its heat capacity counts as a solid (cv = cp).
+[
+    (
+        name: "N2",
+        display_name: "Nitrogen",
+        formula: [("N", 2)],
+        molar_mass_g_mol: 28.014,
+        cp_j_molk: 29.12,
+        diffusivity_m2_s: 1.9e-5,
+        kind: Gas,
+    ),
+    (
+        name: "O2",
+        display_name: "Oxygen",
+        formula: [("O", 2)],
+        molar_mass_g_mol: 31.998,
+        cp_j_molk: 29.38,
+        diffusivity_m2_s: 1.9e-5,
+        kind: Gas,
+    ),
+    (
+        name: "Ar",
+        display_name: "Argon",
+        formula: [("Ar", 1)],
+        molar_mass_g_mol: 39.948,
+        cp_j_molk: 20.79,
+        diffusivity_m2_s: 1.6e-5,
+        kind: Gas,
+    ),
+    (
+        name: "CO2",
+        display_name: "Carbon dioxide",
+        formula: [("C", 1), ("O", 2)],
+        molar_mass_g_mol: 44.009,
+        cp_j_molk: 37.13,
+        diffusivity_m2_s: 1.5e-5,
+        kind: Gas,
+    ),
+    (
+        // Water vapour (the liquid and solid phases are materials, see `water.ron`).
+        name: "H2O",
+        display_name: "Water vapour",
+        formula: [("H", 2), ("O", 1)],
+        molar_mass_g_mol: 18.015,
+        cp_j_molk: 33.58,
+        diffusivity_m2_s: 2.4e-5,
+        kind: Gas,
+    ),
+    (
+        name: "CO",
+        display_name: "Carbon monoxide",
+        formula: [("C", 1), ("O", 1)],
+        molar_mass_g_mol: 28.010,
+        cp_j_molk: 29.14,
+        diffusivity_m2_s: 1.9e-5,
+        kind: Gas,
+    ),
+    (
+        // Smoke: an elemental carbon aerosol (graphite heat capacity 8.52 J/(mol K), NIST).
+        // Brownian diffusivity of a 0.1 um particle (Stokes-Einstein, 288 K): 6e-10 m2/s.
+        name: "soot",
+        display_name: "Soot",
+        formula: [("C", 1)],
+        molar_mass_g_mol: 12.011,
+        cp_j_molk: 8.52,
+        diffusivity_m2_s: 6.0e-10,
+        kind: Aerosol,
+    ),
+]

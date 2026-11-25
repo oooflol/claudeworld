@@ -3,7 +3,7 @@
 use cw_sim::Subsystem;
 
 /// Names accepted by [`build`], for the usage text.
-pub const NAMES: &[&str] = &["granular", "structural", "hydro", "fluid3d"];
+pub const NAMES: &[&str] = &["granular", "structural", "hydro", "fluid3d", "atmos"];
 
 /// Creates the subsystem called `name` with its default tick-rate divisor, `None` if unknown.
 ///
