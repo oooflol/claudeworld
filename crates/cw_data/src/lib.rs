@@ -2,10 +2,14 @@
 //! lives in RON files under `assets/data/` and is loaded and validated here.
 
 pub mod error;
+pub mod gas;
 pub mod material;
 pub mod registry;
 
 pub use error::{DataError, ValidationKind};
+pub use gas::{
+    GAS_CONSTANT_J_MOLK, Gas, GasError, GasId, GasKind, GasRegistry, GasValidation, MAX_GAS_SPECIES,
+};
 pub use material::{Granular, Hydraulic, Material, Phase, Strength, Thermal};
 pub use registry::MaterialRegistry;
 

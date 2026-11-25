@@ -1,0 +1,298 @@
+//! Gas species: schema, validation and the registry (`assets/data/gases.ron`).
+
+use crate::error::DataError;
+use crate::material::Material;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+/// Most gas species a cell can hold (the GPU state has 8 slots).
+pub const MAX_GAS_SPECIES: usize = 8;
+/// Universal gas constant in J/(mol K) (CODATA 2018, exact since the 2019 SI).
+pub const GAS_CONSTANT_J_MOLK: f64 = 8.314_462_618;
+
+/// Atomic weights in g/mol (IUPAC 2021 standard values) of the elements formulas may use.
+const ATOMIC_MASS_G_MOL: &[(&str, f64)] = &[
+    ("H", 1.008),
+    ("He", 4.0026),
+    ("C", 12.011),
+    ("N", 14.007),
+    ("O", 15.999),
+    ("Ne", 20.180),
+    ("S", 32.06),
+    ("Cl", 35.45),
+    ("Ar", 39.948),
+];
+/// Largest relative difference between the stated molar mass and the formula weight.
+const MOLAR_MASS_TOLERANCE: f64 = 0.005;
+
+/// Index of a species in the registry (file order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GasId(pub u8);
+
+impl GasId {
+    /// The index as `usize`.
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// Whether a species exerts a partial pressure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GasKind {
+    /// A real gas: partial pressure `n R T / V`, `cv = cp - R`.
+    Gas,
+    /// Condensed matter carried by the gas (smoke): no pressure, `cv = cp`.
+    Aerosol,
+}
+
+/// A gas species as authored in RON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gas {
+    /// Stable key, alphanumeric starting with a letter (`N2`, `CO2`, `soot`); also the names
+    /// used in material compositions.
+    pub name: String,
+    /// Human-readable name.
+    pub display_name: String,
+    /// Element counts of one molecule.
+    pub formula: Vec<(String, u8)>,
+    /// Molar mass in g/mol.
+    pub molar_mass_g_mol: f32,
+    /// Molar heat capacity at constant pressure in J/(mol K) (held constant by the model).
+    pub cp_j_molk: f32,
+    /// Molecular diffusivity in air in m2/s.
+    pub diffusivity_m2_s: f32,
+    /// Gas or aerosol.
+    pub kind: GasKind,
+}
+
+impl Gas {
+    /// Molar mass in kg/mol.
+    pub fn molar_mass_kg_mol(&self) -> f64 {
+        f64::from(self.molar_mass_g_mol) * 1.0e-3
+    }
+
+    /// Molar heat capacity at constant volume in J/(mol K): `cp - R` for a gas, `cp` for an
+    /// aerosol.
+    pub fn cv_j_molk(&self) -> f64 {
+        match self.kind {
+            GasKind::Gas => f64::from(self.cp_j_molk) - GAS_CONSTANT_J_MOLK,
+            GasKind::Aerosol => f64::from(self.cp_j_molk),
+        }
+    }
+
+    /// Moles of `element` in one mole of the species.
+    pub fn element_count(&self, element: &str) -> u32 {
+        self.formula
+            .iter()
+            .filter(|(e, _)| e == element)
+            .map(|(_, n)| u32::from(*n))
+            .sum()
+    }
+
+    /// Checks the physical and structural constraints.
+    pub fn validate(&self) -> Result<(), GasValidation> {
+        use GasValidation as V;
+        let mut chars = self.name.chars();
+        let name_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !name_ok {
+            return Err(V::BadName);
+        }
+        let positive = |v: f32| v.is_finite() && v > 0.0;
+        if !positive(self.molar_mass_g_mol) {
+            return Err(V::NonPositive("molar_mass_g_mol", self.molar_mass_g_mol));
+        }
+        if !positive(self.diffusivity_m2_s) {
+            return Err(V::NonPositive("diffusivity_m2_s", self.diffusivity_m2_s));
+        }
+        if !positive(self.cp_j_molk) {
+            return Err(V::NonPositive("cp_j_molk", self.cp_j_molk));
+        }
+        if self.kind == GasKind::Gas && f64::from(self.cp_j_molk) <= GAS_CONSTANT_J_MOLK {
+            return Err(V::HeatCapacityBelowR(self.cp_j_molk));
+        }
+        if self.formula.is_empty() || self.formula.iter().any(|(_, n)| *n == 0) {
+            return Err(V::BadFormula(
+                "needs at least one element, counts above 0".into(),
+            ));
+        }
+        let mut weight = 0.0;
+        for (element, count) in &self.formula {
+            let Some((_, mass)) = ATOMIC_MASS_G_MOL.iter().find(|(e, _)| e == element) else {
+                return Err(V::BadFormula(format!("unknown element `{element}`")));
+            };
+            weight += mass * f64::from(*count);
+        }
+        let stated = f64::from(self.molar_mass_g_mol);
+        if ((stated - weight) / weight).abs() > MOLAR_MASS_TOLERANCE {
+            return Err(V::MolarMassMismatch {
+                stated_g_mol: self.molar_mass_g_mol,
+                formula_g_mol: weight as f32,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Why a gas definition was rejected.
+#[derive(Debug, Clone, PartialEq, Error)]
+pub enum GasValidation {
+    /// The name is empty or has characters other than letters, digits and `_`.
+    #[error("name must be alphanumeric and start with a letter")]
+    BadName,
+    /// Another species with the same name exists.
+    #[error("duplicate species name")]
+    DuplicateName,
+    /// A value that must be positive is not.
+    #[error("{0} must be positive and finite, got {1}")]
+    NonPositive(&'static str, f32),
+    /// `cp` of a gas must exceed R so that `cv` is positive.
+    #[error("cp_j_molk {0} must exceed the gas constant (cv would not be positive)")]
+    HeatCapacityBelowR(f32),
+    /// Empty formula, zero counts or an unknown element.
+    #[error("invalid formula: {0}")]
+    BadFormula(String),
+    /// The molar mass differs from the formula weight by more than 0.5 %.
+    #[error(
+        "molar mass {stated_g_mol} g/mol differs from the formula weight {formula_g_mol} g/mol"
+    )]
+    MolarMassMismatch {
+        /// Value in the file.
+        stated_g_mol: f32,
+        /// Sum of the atomic weights.
+        formula_g_mol: f32,
+    },
+}
+
+/// Errors loading gas data.
+#[derive(Debug, Error)]
+pub enum GasError {
+    /// Reading or parsing the file failed.
+    #[error(transparent)]
+    Data(#[from] DataError),
+    /// A species definition failed validation.
+    #[error("{} (gas `{gas}`): {kind}", file.display())]
+    Invalid {
+        /// The file.
+        file: PathBuf,
+        /// The species name.
+        gas: String,
+        /// What is wrong.
+        kind: GasValidation,
+    },
+    /// More species than a cell can hold.
+    #[error("too many gas species ({0}); at most {MAX_GAS_SPECIES} are supported")]
+    TooMany(usize),
+    /// A material composition names something that is not a species.
+    #[error("material `{material}` lists `{name}` in its composition, which is not a gas species")]
+    UnknownSpecies {
+        /// The material (air).
+        material: String,
+        /// The composition entry.
+        name: String,
+    },
+}
+
+/// All gas species.
+#[derive(Debug, Clone)]
+pub struct GasRegistry {
+    gases: Vec<Gas>,
+    by_name: HashMap<String, GasId>,
+}
+
+impl GasRegistry {
+    /// Parses and validates RON text (`origin` only names the file in errors).
+    pub fn parse(text: &str, origin: &Path) -> Result<Self, GasError> {
+        let list: Vec<Gas> = ron::from_str(text).map_err(|source| DataError::Parse {
+            path: origin.to_path_buf(),
+            source: Box::new(source),
+        })?;
+        if list.len() > MAX_GAS_SPECIES {
+            return Err(GasError::TooMany(list.len()));
+        }
+        let mut by_name = HashMap::new();
+        for (i, gas) in list.iter().enumerate() {
+            let invalid = |kind| GasError::Invalid {
+                file: origin.to_path_buf(),
+                gas: gas.name.clone(),
+                kind,
+            };
+            gas.validate().map_err(invalid)?;
+            if by_name.insert(gas.name.clone(), GasId(i as u8)).is_some() {
+                return Err(invalid(GasValidation::DuplicateName));
+            }
+        }
+        Ok(Self {
+            gases: list,
+            by_name,
+        })
+    }
+
+    /// Loads and validates one file.
+    pub fn load_file(path: &Path) -> Result<Self, GasError> {
+        let text = std::fs::read_to_string(path).map_err(|source| DataError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let reg = Self::parse(&text, path)?;
+        tracing::info!(count = reg.len(), file = %path.display(), "loaded gas species");
+        Ok(reg)
+    }
+
+    /// Loads `assets/data/gases.ron`.
+    pub fn load_bundled() -> Result<Self, GasError> {
+        Self::load_file(&crate::assets_dir().join("data").join("gases.ron"))
+    }
+
+    /// Number of species.
+    pub fn len(&self) -> usize {
+        self.gases.len()
+    }
+
+    /// Whether there are no species.
+    pub fn is_empty(&self) -> bool {
+        self.gases.is_empty()
+    }
+
+    /// The species with this id.
+    pub fn get(&self, id: GasId) -> Option<&Gas> {
+        self.gases.get(id.index())
+    }
+
+    /// The id of the species called `name`.
+    pub fn id_of(&self, name: &str) -> Option<GasId> {
+        self.by_name.get(name).copied()
+    }
+
+    /// Species in id order.
+    pub fn iter(&self) -> impl Iterator<Item = (GasId, &Gas)> {
+        self.gases
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (GasId(i as u8), g))
+    }
+
+    /// Checks that every entry of `material`'s composition is a species of this registry and
+    /// returns the **mole fractions** per species (summing to 1) that the mass fractions of the
+    /// composition correspond to. Species not named get 0. This is how the ambient air is
+    /// defined: `air.ron` gives the mass fractions, this gives what the atmosphere holds.
+    pub fn mole_fractions(&self, material: &Material) -> Result<Vec<f64>, GasError> {
+        let mut moles = vec![0.0f64; self.gases.len()];
+        for (name, mass_fraction) in &material.composition {
+            let id = self.id_of(name).ok_or_else(|| GasError::UnknownSpecies {
+                material: material.name.clone(),
+                name: name.clone(),
+            })?;
+            moles[id.index()] +=
+                f64::from(*mass_fraction) / self.gases[id.index()].molar_mass_kg_mol();
+        }
+        let sum: f64 = moles.iter().sum();
+        for m in &mut moles {
+            *m /= sum;
+        }
+        Ok(moles)
+    }
+}
