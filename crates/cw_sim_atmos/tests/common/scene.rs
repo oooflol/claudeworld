@@ -60,13 +60,13 @@ impl Scene {
         Self::build(rate_factor, 1.0e-6, window, plume, carve)
     }
 
-    /// As [`Scene::new`] (the plume is off: these scenes test the burning and the gas model) with smoke particles of the given diameter (larger ones settle fast).
+    /// As [`Scene::new`] with smoke particles of the given diameter (larger ones settle fast).
     pub fn custom(
         rate_factor: f64,
         soot_diameter_m: f64,
         carve: impl FnOnce(&mut VoxelWorld, &MaterialRegistry),
     ) -> Option<Self> {
-        Self::build(rate_factor, soot_diameter_m, [32, 24, 32], false, carve)
+        Self::build(rate_factor, soot_diameter_m, [32, 24, 32], true, carve)
     }
 
     fn build(

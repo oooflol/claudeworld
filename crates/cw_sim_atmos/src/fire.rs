@@ -962,10 +962,16 @@ impl Fire {
         // One row per cell: its own source term, then the plume's, merged by cell.
         let mut rows: Vec<([i32; 3], [i64; SLOTS], i64)> =
             Vec::with_capacity(acc.len() + placed.len());
+        // The radiative share of the heat that the plume left (see `RADIATIVE_VIEW_FACTORS`).
+        let mut radiant: Vec<([i32; 3], i64)> = Vec::new();
         for ((cell, a), &moved) in acc.iter().zip(&moved) {
             let mut delta = a.delta;
             let energy = if moved {
-                a.sens_react_mj + (1.0 - CONVECTIVE_FRACTION) * a.heat_mj
+                radiant.push((
+                    *cell,
+                    ((1.0 - CONVECTIVE_FRACTION) * a.heat_mj).round() as i64,
+                ));
+                a.sens_react_mj
             } else {
                 for (d, &p) in delta.iter_mut().zip(&a.prod) {
                     *d += p;
@@ -975,6 +981,34 @@ impl Fire {
             rows.push((*cell, delta, energy.round() as i64));
         }
         rows.extend(placed.iter().map(|p| (p.cell, p.delta, p.energy_mj)));
+        // Flame radiation heats the fuel around the flame (the way fire spreads along a surface),
+        // not the air of the cell it burns in: each of the six faces of the cell sees one sixth of
+        // the radiation; a face towards a cell that holds fuel gives its sixth to the gas of that
+        // cell (where the ignition looks), and the rest, towards air, stays in the cell.
+        if let Some(env) = plume_env {
+            for (cell, rad) in radiant {
+                let mut targets: [[i32; 3]; 6] = [[0; 3]; 6];
+                let mut n_targets = 0usize;
+                for d in DIRS {
+                    let n = [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]];
+                    if env.writable(n) && Self::cell_has_fuel(&self.tables, world, n) {
+                        targets[n_targets] = n;
+                        n_targets += 1;
+                    }
+                }
+                let mut kept = rad;
+                if n_targets > 0 {
+                    let part = rad / n_targets as i64;
+                    for &n in &targets[..n_targets] {
+                        rows.push((n, [0; SLOTS], part));
+                        kept -= part;
+                    }
+                }
+                rows.push((cell, [0; SLOTS], kept));
+            }
+        } else {
+            debug_assert!(radiant.is_empty());
+        }
         let mut order: Vec<(u64, u32)> = rows
             .iter()
             .enumerate()
@@ -1010,6 +1044,19 @@ impl Fire {
         }
         out.plume_ms = plume_started.elapsed().as_secs_f64() * 1.0e3;
         out
+    }
+
+    /// Whether the brick of a cell holds a material that some reaction burns.
+    fn cell_has_fuel(tables: &FireTables, world: &mut VoxelWorld, cell: [i32; 3]) -> bool {
+        let brick = world.brick(BrickPos::new(cell[0], cell[1], cell[2]));
+        match &*brick {
+            Brick::Uniform(v) => tables.reaction_of(v.material().index()).is_some(),
+            Brick::Palette(p) => p
+                .entries()
+                .iter()
+                .any(|v| tables.reaction_of(v.material().index()).is_some()),
+            Brick::Dense(_) => true,
+        }
     }
 
     /// Lights fuel: voxels that the tool asked for, and fuel whose faces touch hot gas with

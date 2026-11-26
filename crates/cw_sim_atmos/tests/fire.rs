@@ -169,7 +169,10 @@ fn burning_a_pile_conserves_every_element_exactly() {
     // A box of 4 x 4 x 4 cells (33 m3) holds enough oxygen for three voxels of oak to burn
     // away; they become ash and every atom they held is in the gas.
     let fuel = [[44, 64, 44], [45, 64, 44], [44, 65, 44]];
-    let Some(mut s) = box_scene(4.0, [4, 8, 4], [6, 4, 6], &fuel) else {
+    // 40 times the data's rate: with the plume the products and the heat leave the burning cell, the
+    // fire burns at the cold-gas rate of the data (0.15 of the reference), and at 4 times the rate
+    // the last voxel needs more than the 3000 s that the loop below allows.
+    let Some(mut s) = box_scene(40.0, [4, 8, 4], [6, 4, 6], &fuel) else {
         return;
     };
     let focus = [6.0, 7.0, 6.0];

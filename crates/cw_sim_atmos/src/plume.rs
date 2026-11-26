@@ -147,7 +147,9 @@ pub struct PlumeEnv<'a> {
 }
 
 impl PlumeEnv<'_> {
-    fn writable(&self, c: [i32; 3]) -> bool {
+    /// Whether the plume or the radiation may add to the cell this tick (it holds gas and no other
+    /// write is pending).
+    pub fn writable(&self, c: [i32; 3]) -> bool {
         self.statics.gas_voxels(c) > 0 && !(self.pending)(c)
     }
 }
@@ -437,6 +439,15 @@ impl Plume {
                 continue;
             };
             let elapsed_s = elapsed[&col];
+            // The base of the plume is the lowest source cell that has an open face above it: a
+            // cell that is closed on top (the pocket inside a pile of fuel) keeps what it got.
+            let Some(first) = idxs.iter().position(|&i| {
+                let c = sources[i].cell;
+                env.statics.open(c, [0, 1, 0]) > 0
+            }) else {
+                continue;
+            };
+            let idxs = &idxs[first..];
             let base_cell_y = sources[idxs[0]].cell[1];
             let top_acc_level = sources[idxs[idxs.len() - 1]].cell[1] - base_cell_y;
             let base_m = f64::from(base_cell_y) * CELL_SIZE_M;
@@ -476,7 +487,7 @@ impl Plume {
             let mut prod = [0i64; SLOTS];
             let mut heat = 0.0f64;
             let mut any = false;
-            for &i in &idxs {
+            for &i in idxs {
                 let s = &mut sources[i];
                 if s.cell[1] - base_cell_y >= layout.levels {
                     continue;
@@ -739,5 +750,47 @@ mod tests {
         let upper: i64 = soot_by_level[6..=9].iter().sum();
         assert!(upper * 10 > total_out * 5, "{soot_by_level:?}");
         eprintln!("{soot_by_level:?}");
+    }
+
+    #[test]
+    fn the_injection_of_a_square_fire_is_not_hollow() {
+        let words = room(15);
+        let ambient = AmbientConfig::default();
+        let pending = |_: [i32; 3]| false;
+        let env = PlumeEnv {
+            statics: Statics {
+                words: &words,
+                dims: [16, 16, 16],
+                origin: [0, 0, 0],
+            },
+            pending: &pending,
+            ambient: &ambient,
+        };
+        let mut plume = Plume::default();
+        let mut by_column = std::collections::BTreeMap::<[i32; 2], i64>::new();
+        for tick in 0..200u64 {
+            let mut sources = Vec::new();
+            for x in 7..10 {
+                for z in 7..10 {
+                    let mut prod = [0i64; SLOTS];
+                    prod[2] = 1_000;
+                    sources.push(Source {
+                        cell: [x, 2, z],
+                        prod,
+                        heat_mj: 7.0e4,
+                        sens_prod_mj: 0.0,
+                        moved: false,
+                    });
+                }
+            }
+            let (placed, _) = plume.distribute(&env, tick, &mut sources);
+            for p in placed.iter().filter(|p| (4..8).contains(&(p.cell[1] - 2))) {
+                *by_column.entry([p.cell[0], p.cell[2]]).or_default() += p.delta[2];
+            }
+        }
+        let centre = by_column[&[8, 8]];
+        let edge = by_column[&[7, 8]];
+        eprintln!("soot per column at levels 2 to 5 above the base: centre {centre}, edge {edge}");
+        assert!(centre >= edge);
     }
 }

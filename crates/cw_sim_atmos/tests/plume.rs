@@ -288,7 +288,7 @@ fn identical_plumes_are_identical() {
 
 /// Furthest cell (x) that burned along the beam of the spread test (oak from cell 10 to 15, stone
 /// from 16 to 21, oak beyond), 6000 ticks after lighting its end.
-fn beam_reach(rate: f64, plume: bool) -> Option<i32> {
+fn beam_reach(rate: f64, plume: bool) -> Option<(i32, f64)> {
     let mut s = Scene::windowed(rate, [32, 24, 32], plume, |world, reg| {
         let wood = Voxel::from_material(reg.id_of("oak_wood").expect("oak"));
         let stone = Voxel::from_material(reg.id_of("granite").expect("granite"));
@@ -300,13 +300,18 @@ fn beam_reach(rate: f64, plume: bool) -> Option<i32> {
     s.run(focus, 100);
     s.handle.ignite_at([81, GROUND, 160], 1);
     let mut furthest = 10;
-    for _ in 0..120 {
+    let mut heat_first_minute_j = 0.0;
+    for k in 0..120 {
         s.run(focus, 50);
+        if k < 24 {
+            heat_first_minute_j = s.handle.fire_summary().books.heat_j;
+        }
         for (v, _, _) in s.handle.fire_summary().burning {
             furthest = furthest.max(v[0].div_euclid(8));
         }
     }
-    Some(furthest)
+    // Mean heat release of the first 60 s in kW.
+    Some((furthest, heat_first_minute_j / 60.0 * 1.0e-3))
 }
 
 /// Measurement for ADR 0005 (run with `--ignored --nocapture`): how far the fire climbs along the
@@ -316,9 +321,11 @@ fn beam_reach(rate: f64, plume: bool) -> Option<i32> {
 #[ignore = "measurement"]
 fn spread_along_the_beam_against_the_burn_rate() {
     for plume in [false, true] {
-        for rate in [1.0, 2.0, 4.0, 10.0, 20.0, 40.0] {
-            if let Some(r) = beam_reach(rate, plume) {
-                eprintln!("plume {plume} rate x{rate}: furthest cell {r} (pass at 15)");
+        for rate in [1.0, 2.0, 4.0, 5.0, 6.0, 8.0, 10.0, 20.0, 40.0] {
+            if let Some((r, kw)) = beam_reach(rate, plume) {
+                eprintln!(
+                    "plume {plume} rate x{rate}: furthest cell {r} (pass at 15), mean {kw:.1} kW in the first 60 s"
+                );
             }
         }
     }
