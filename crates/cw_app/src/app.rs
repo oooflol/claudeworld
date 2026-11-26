@@ -342,6 +342,8 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
         "sun_intensity" => settings.sun_intensity = value,
         "fog" => settings.fog_density_per_m = value,
         "water" => settings.water = value > 0.5,
+        "smoke" => settings.smoke = value > 0.5,
+        "smoke_phases" => settings.smoke_sweep_phases = value.max(1.0) as u32,
         _ => return false,
     }
     true
@@ -1189,6 +1191,8 @@ impl App {
         if let Some(atmos) = game.atmos.as_mut() {
             let p = game.camera.position_m;
             atmos.frame([p.x, p.y, p.z]);
+            game.renderer
+                .set_smoke_grid(&gfx.gpu.device, atmos.smoke_grid());
             if let Some(at) = atmos.take_fuel_pile() {
                 place_fuel_pile(&mut game.world, &game.registry, at);
             }
@@ -1465,8 +1469,8 @@ impl App {
                     ui.label(format!("FPS: {fps:.0}   frame {frame_ms:.2} ms"));
                     match gpu_timings {
                         Some(t) => ui.label(format!(
-                            "GPU: {:.2} ms (rays {:.2}, shadow {:.2}, light {:.2}, taa {:.2})",
-                            t.total_ms, t.primary_ms, t.shadow_ms, t.lighting_ms, t.taa_ms
+                            "GPU: {:.2} ms (rays {:.2}, shadow {:.2}, light {:.2}, smoke {:.2}, taa {:.2})",
+                            t.total_ms, t.primary_ms, t.shadow_ms, t.lighting_ms, t.smoke_ms, t.taa_ms
                         )),
                         None => ui.label("GPU: n/a (no timestamp queries)"),
                     };
@@ -1779,6 +1783,7 @@ impl App {
                     primary_ms = mean(|t| t.primary_ms),
                     shadow_ms = mean(|t| t.shadow_ms),
                     lighting_ms = mean(|t| t.lighting_ms),
+                    smoke_ms = mean(|t| t.smoke_ms),
                     taa_ms = mean(|t| t.taa_ms),
                     "gpu timings before screenshot (mean)"
                 );
@@ -1823,6 +1828,7 @@ impl App {
                     run.stats.shadow_ms.push(f64::from(t.shadow_ms));
                     run.stats.lighting_ms.push(f64::from(t.lighting_ms));
                     run.stats.taa_ms.push(f64::from(t.taa_ms));
+                    run.stats.smoke_ms.push(f64::from(t.smoke_ms));
                 }
             }
         }
@@ -1973,6 +1979,7 @@ impl App {
         fmt("gpu primary rays", bench::summarize(&run.stats.primary_ms));
         fmt("gpu shadow", bench::summarize(&run.stats.shadow_ms));
         fmt("gpu lighting", bench::summarize(&run.stats.lighting_ms));
+        fmt("gpu smoke", bench::summarize(&run.stats.smoke_ms));
         fmt("gpu taa", bench::summarize(&run.stats.taa_ms));
         println!(
             "startup: scene gen {:.2} s, upload {:.2} s, GPU memory {:.0} MiB",

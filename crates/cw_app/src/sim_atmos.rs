@@ -1,17 +1,25 @@
 //! App side of the atmosphere (`cw_sim_atmos`): registration, the window that follows the camera,
-//! the debug panel with the O2 / temperature / pressure slice and the save of the air that is
-//! held outside the window.
+//! the debug panel (slices of the gas fractions, temperature, pressure and smoke, horizontal or
+//! vertical, and a 3D overlay of one field in the world view), the smoke the renderer draws from
+//! the window's GPU buffers, and the save of the air that is held outside the window.
 
 use anyhow::{Context, Result};
 use cw_data::{GasRegistry, MaterialRegistry};
+use cw_render::{OverlayKind, SmokeGrid, SmokeOverlay, SmokeSpecies};
 use cw_sim_atmos::{Atmos, AtmosConfig, AtmosHandle, MinimapSetting};
 use std::path::{Path, PathBuf};
 
 /// `--set` key: 0 turns the atmosphere off (it is on by default).
 pub const ATMOS_KEY: &str = "atmos";
 /// `--set` key: slice from the start (0 = off, 1 = O2 fraction, 2 = temperature of the gas,
-/// 3 = pressure relative to the ambient pressure, 4 = temperature of the matter).
+/// 3 = pressure relative to the hydrostatic ambient pressure, 4 = temperature of the matter,
+/// 5 = CO2, 6 = H2O, 7 = soot).
 pub const MAP_KEY: &str = "atmos_map";
+/// `--set` key: plane of the slice (0 = horizontal, 1 = vertical across z, 2 = vertical across x).
+pub const AXIS_KEY: &str = "atmos_axis";
+/// `--set` key: 3D overlay in the world view from the start (0 = off, 1 = O2 deficit, 2 = CO2,
+/// 3 = H2O, 4 = temperature of the gas).
+pub const OVERLAY_KEY: &str = "atmos_overlay";
 /// `--set` key: window size in cells along x and z.
 pub const XZ_KEY: &str = "atmos_xz";
 /// `--set` key: window size in cells along y.
@@ -43,7 +51,9 @@ const IGNITE_AFTER_FRAMES: u32 = 300;
 pub const IGNITE_RADIUS_VOXELS: i32 = 4;
 
 /// All `--set` keys of this module (so the render settings parser skips them).
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 13] = [
+    AXIS_KEY,
+    OVERLAY_KEY,
     FUEL_KEY,
     FUEL_Y_KEY,
     FUEL_Z_KEY,
@@ -62,8 +72,44 @@ const STATE_FILE: &str = "atmos_state.bin";
 /// Pixels per cell of the slice in the panel.
 const MAP_SCALE: f32 = 2.0;
 
-/// What the slice shows, as the panel's buttons name it.
-const MAP_MODES: [(&str, u32); 5] = [("off", 0), ("O2", 1), ("T", 2), ("P", 3), ("T matter", 4)];
+/// Smallest extinction cross-section of all the aerosol in the window (m2) for which the smoke is
+/// drawn: 1 m2 is 0.1 g of soot in the whole window, far below what the eye can see. Below it the
+/// renderer gets no grid and the smoke costs nothing.
+const MIN_CROSS_SECTION_M2: f64 = 1.0;
+
+/// One slice of the panel: label, `--set atmos_map` value, minimap mode (0 = fraction of a
+/// species, 1 = gas temperature, 2 = pressure minus the ambient hydrostatic pressure, 3 = matter
+/// temperature), the species of mode 0, and the range of the colour ramp.
+type Slice = (&'static str, u32, u32, Option<&'static str>, f32, f32);
+
+/// The slices, in the order of the panel's buttons.
+const SLICES: [Slice; 7] = [
+    ("O2", 1, 0, Some("O2"), 0.0, 0.3),
+    ("CO2", 5, 0, Some("CO2"), 0.0, 0.05),
+    ("H2O", 6, 0, Some("H2O"), 0.0, 0.05),
+    ("soot", 7, 0, Some("soot"), 0.0, 5.0e-4),
+    ("T", 2, 1, None, 260.0, 380.0),
+    ("P - hydrostatic", 3, 2, None, -60.0, 60.0),
+    ("T matter", 4, 3, None, 250.0, 450.0),
+];
+
+/// Planes of the slice, as the panel's buttons name them.
+const AXES: [&str; 3] = ["horizontal", "vertical (across z)", "vertical (across x)"];
+
+/// A 3D overlay of the panel: label, species of a fraction (`None`: the temperature of the gas),
+/// the show-as-deficit flag, and the difference from the ambient value at which it starts to
+/// show and at which the colour ramp ends (fractions, or K).
+type OverlayDef = (&'static str, Option<&'static str>, bool, f32, f32);
+
+/// The overlays, selected by `--set atmos_overlay` (1 based) and by the panel.
+const OVERLAYS: [OverlayDef; 4] = [
+    ("O2 deficit", Some("O2"), true, 0.003, 0.08),
+    ("CO2 excess", Some("CO2"), false, 0.0005, 0.05),
+    ("H2O excess", Some("H2O"), false, 0.003, 0.05),
+    ("T excess", None, false, 4.0, 150.0),
+];
+/// Ambient temperature the temperature overlay measures from (K, sea level standard).
+const OVERLAY_T_REFERENCE_K: f32 = 288.0;
 
 fn value(overrides: &[(String, f32)], key: &str) -> Option<f32> {
     overrides
@@ -80,12 +126,28 @@ pub struct AtmosTool {
     state_path: PathBuf,
     texture: Option<egui::TextureHandle>,
     texture_tick: u64,
-    /// 0 = no slice, 1 = O2, 2 = T, 3 = P, 4 = T of the matter.
+    /// 0 = no slice, else the `atmos_map` value of the slice.
     map_mode: u32,
+    /// Plane of the slice: 0 horizontal, 1 vertical across z, 2 vertical across x.
+    axis: u32,
     o2_slot: u32,
+    /// Slot of every species by name.
+    slots: Vec<(String, u32)>,
+    /// Ambient mole fraction of every species slot (the air of `air.ron`).
+    ambient_fraction: [f32; 8],
+    /// What the renderer needs to know of every species slot, and the single scattering albedo
+    /// of the smoke.
+    smoke_species: Vec<SmokeSpecies>,
+    smoke_albedo: f32,
+    /// Extinction cross-section per mole of every species slot (m2), for the gate.
+    extinction_m2_per_mol: [f64; 8],
+    /// Overlay in the world view (index into `OVERLAYS`), if any.
+    overlay: Option<usize>,
+    /// Whether the smoke was handed to the renderer in the last frame.
+    smoke_drawn: bool,
+    camera_m: [f64; 3],
     /// Height of the slice relative to the camera in metres.
     slice_offset_m: f64,
-    camera_y_m: f64,
     /// A scripted ignition (world metres) and the frames left until it happens.
     scripted_ignition: Option<([f64; 3], u32)>,
     /// A debug pile of fuel to place (x, y above the ground, z in metres) and the frames left.
@@ -133,9 +195,59 @@ pub fn create(
         tracing::info!(bytes = bytes.len(), "loaded the atmosphere state");
     }
     let o2_slot = atmos.tables().index_of("O2").unwrap_or(1) as u32;
+    let mut slots = Vec::new();
+    let mut smoke_species = vec![SmokeSpecies::default(); gases.len().min(8)];
+    let mut extinction_m2_per_mol = [0.0; 8];
+    let mut ambient_fraction = [0.0f32; 8];
+    let mut smoke_albedo = 0.0f32;
+    let mut best_extinction = 0.0f64;
+    let air = registry
+        .get(cw_core::ids::MaterialId::AIR)
+        .context("the material registry has no air")?;
+    let fractions = gases
+        .mole_fractions(air)
+        .context("cannot compute the mole fractions of the air")?;
+    for (id, gas) in gases.iter() {
+        let i = id.index();
+        let Some(slot) = atmos.tables().index_of(&gas.name) else {
+            continue;
+        };
+        slots.push((gas.name.clone(), slot as u32));
+        if slot >= 8 {
+            continue;
+        }
+        let per_mol = gas.extinction_m2_per_mol();
+        extinction_m2_per_mol[slot] = per_mol;
+        ambient_fraction[slot] = fractions.get(i).copied().unwrap_or(0.0) as f32;
+        smoke_species[slot] = SmokeSpecies {
+            extinction_m2_per_umol: (per_mol * cw_sim_atmos::units::MOLE_UNIT_MOL) as f32,
+            is_gas: gas.kind == cw_data::GasKind::Gas,
+            cv_j_molk: gas.cv_j_molk() as f32,
+        };
+        if per_mol > best_extinction
+            && let Some(p) = gas.particle
+        {
+            best_extinction = per_mol;
+            smoke_albedo = p.single_scattering_albedo;
+        }
+    }
     handle.set_focus(focus_m[0], focus_m[1], focus_m[2]);
-    let map_mode = value(overrides, MAP_KEY).map_or(0, |v| v as u32).min(4);
+    let map_mode = value(overrides, MAP_KEY)
+        .map_or(0, |v| v as u32)
+        .min(SLICES.len() as u32);
     let tool = AtmosTool {
+        axis: value(overrides, AXIS_KEY).map_or(0, |v| v as u32).min(2),
+        slots,
+        ambient_fraction,
+        smoke_species,
+        smoke_albedo,
+        extinction_m2_per_mol,
+        overlay: value(overrides, OVERLAY_KEY)
+            .map(|v| v as usize)
+            .filter(|&v| v >= 1 && v <= OVERLAYS.len())
+            .map(|v| v - 1),
+        smoke_drawn: false,
+        camera_m: focus_m,
         handle,
         state_path,
         texture: None,
@@ -143,7 +255,6 @@ pub fn create(
         map_mode,
         o2_slot,
         slice_offset_m: f64::from(value(overrides, SLICE_KEY).unwrap_or(0.0)),
-        camera_y_m: focus_m[1],
         fuel_pile: match (
             value(overrides, FUEL_KEY),
             value(overrides, FUEL_Y_KEY),
@@ -172,22 +283,89 @@ pub fn create(
 }
 
 impl AtmosTool {
+    /// The slot of a species by name.
+    fn slot_of(&self, name: &str) -> Option<u32> {
+        self.slots.iter().find(|(n, _)| n == name).map(|(_, s)| *s)
+    }
+
     fn apply_map(&self) {
-        let setting = match self.map_mode {
-            1 => Some((0, 0.0, 0.3)),
-            2 => Some((1, 260.0, 380.0)),
-            3 => Some((2, -60.0, 60.0)),
-            4 => Some((3, 250.0, 450.0)),
-            _ => None,
-        };
-        self.handle
-            .set_minimap(setting.map(|(mode, lo, hi)| MinimapSetting {
-                mode,
-                species: self.o2_slot,
-                slice_y_m: self.camera_y_m + self.slice_offset_m,
+        let setting =
+            SLICES
+                .iter()
+                .find(|s| s.1 == self.map_mode)
+                .map(|&(_, _, mode, species, lo, hi)| MinimapSetting {
+                    mode,
+                    species: species
+                        .and_then(|n| self.slot_of(n))
+                        .unwrap_or(self.o2_slot),
+                    slice_m: self.camera_m[[1, 2, 0][self.axis as usize]] + self.slice_offset_m,
+                    axis: self.axis,
+                    lo,
+                    hi,
+                });
+        self.handle.set_minimap(setting);
+    }
+
+    /// The overlay of the world view as the renderer wants it.
+    fn overlay_params(&self) -> Option<SmokeOverlay> {
+        let (_, species, invert, lo, hi) = OVERLAYS[self.overlay?];
+        Some(match species {
+            Some(name) => {
+                let slot = self.slot_of(name)?;
+                SmokeOverlay {
+                    kind: OverlayKind::Fraction,
+                    species_slot: slot,
+                    reference: self.ambient_fraction[slot as usize & 7],
+                    lo,
+                    hi,
+                    invert,
+                }
+            }
+            None => SmokeOverlay {
+                kind: OverlayKind::Temperature,
+                species_slot: 0,
+                reference: OVERLAY_T_REFERENCE_K,
                 lo,
                 hi,
-            }));
+                invert,
+            },
+        })
+    }
+
+    /// The window as the renderer binds it to draw the smoke, or `None` when there is nothing to
+    /// draw: no overlay and less than [`MIN_CROSS_SECTION_M2`] of aerosol in the window (then the
+    /// renderer does no work at all). Call once per frame.
+    pub fn smoke_grid(&mut self) -> Option<SmokeGrid> {
+        let overlay = self.overlay_params();
+        let present = overlay.is_some() || {
+            let s = self.handle.stats();
+            s.window_moles
+                .iter()
+                .zip(&self.extinction_m2_per_mol)
+                .map(|(mol, per_mol)| mol * per_mol)
+                .sum::<f64>()
+                >= MIN_CROSS_SECTION_M2
+        };
+        self.smoke_drawn = false;
+        if !present {
+            return None;
+        }
+        let view = self.handle.grid_view()?;
+        self.smoke_drawn = true;
+        Some(SmokeGrid {
+            moles: view.moles,
+            energy: view.energy,
+            stat: view.stat,
+            dims: view.dims,
+            origin_slot: view.origin_slot,
+            origin_cell: view.origin_cell,
+            cell_size_m: view.cell_size_m,
+            voxel_volume_m3: view.voxel_volume_m3,
+            gas_voxel_mask: view.gas_voxel_mask,
+            species: self.smoke_species.clone(),
+            single_scattering_albedo: self.smoke_albedo,
+            overlay,
+        })
     }
 
     /// The position of the debug fuel pile once it is due (once).
@@ -208,7 +386,7 @@ impl AtmosTool {
 
     /// Once per rendered frame: moves the window with the camera and writes checkpoints.
     pub fn frame(&mut self, camera_m: [f64; 3]) {
-        self.camera_y_m = camera_m[1];
+        self.camera_m = camera_m;
         self.handle.set_focus(camera_m[0], camera_m[1], camera_m[2]);
         if let Some((at, frames)) = self.scripted_ignition.as_mut() {
             if *frames == 0 {
@@ -311,22 +489,57 @@ impl AtmosTool {
                 String::new()
             }
         ));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Slice:");
-            for (label, mode) in MAP_MODES {
-                if ui.selectable_label(self.map_mode == mode, label).clicked() {
-                    self.map_mode = mode;
+            if ui.selectable_label(self.map_mode == 0, "off").clicked() {
+                self.map_mode = 0;
+                self.apply_map();
+            }
+            for (label, id, ..) in SLICES {
+                if ui.selectable_label(self.map_mode == id, label).clicked() {
+                    self.map_mode = id;
+                    self.apply_map();
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Plane:");
+            for (axis, label) in AXES.iter().enumerate() {
+                if ui
+                    .selectable_label(self.axis == axis as u32, *label)
+                    .clicked()
+                {
+                    self.axis = axis as u32;
                     self.apply_map();
                 }
             }
             if ui
                 .add(
-                    egui::Slider::new(&mut self.slice_offset_m, -30.0..=30.0).text("m from camera"),
+                    egui::Slider::new(&mut self.slice_offset_m, -60.0..=60.0).text("m from camera"),
                 )
                 .changed()
             {
                 self.apply_map();
             }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("3D overlay:");
+            if ui.selectable_label(self.overlay.is_none(), "off").clicked() {
+                self.overlay = None;
+            }
+            for (i, (label, ..)) in OVERLAYS.iter().enumerate() {
+                if ui
+                    .selectable_label(self.overlay == Some(i), *label)
+                    .clicked()
+                {
+                    self.overlay = Some(i);
+                }
+            }
+            ui.label(if self.smoke_drawn {
+                "(volume drawn)"
+            } else {
+                "(no smoke in the window)"
+            });
         });
         if self.map_mode != 0
             && let Some(m) = self.handle.minimap()
@@ -352,10 +565,13 @@ impl AtmosTool {
                     tex.id(),
                     egui::vec2(m.dim.0 as f32 * MAP_SCALE, m.dim.1 as f32 * MAP_SCALE),
                 ));
+                let normal = [1usize, 2, 0][m.axis.min(2) as usize];
+                let cell = f64::from(m.origin_cell[normal]) + f64::from(m.level);
                 ui.label(format!(
-                    "  slice at {:.1} m (cell y {}), window from cell {:?}, tick {}",
-                    (f64::from(m.origin_cell[1]) + f64::from(m.level) + 0.5) * 0.8,
-                    f64::from(m.origin_cell[1]) + f64::from(m.level),
+                    "  slice {} = {:.1} m (cell {}), window from cell {:?}, tick {}",
+                    ["y", "z", "x"][m.axis.min(2) as usize],
+                    (cell + 0.5) * 0.8,
+                    cell,
                     m.origin_cell,
                     m.tick
                 ));

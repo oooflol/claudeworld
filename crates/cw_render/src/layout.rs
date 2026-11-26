@@ -9,7 +9,7 @@ use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, UVec3};
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
-use cw_voxel::{Brick, BrickArray, Voxel, VoxelBounds};
+use cw_voxel::{BURNING_STATE_BIT, Brick, BrickArray, Voxel, VoxelBounds};
 
 /// `u32` words of the occupancy bitmask at the start of a pool slot (512 bits).
 pub const SLOT_BITMASK_WORDS: usize = BRICK_VOLUME / 32;
@@ -170,12 +170,19 @@ pub fn fill_code(aux: u8) -> u16 {
     }
 }
 
-/// The 16-bit palette key of a voxel: its material, plus the fill code for liquids.
+/// The fill code (bits 12 to 15 of a palette key) that marks a burning voxel of a solid
+/// material. Fill codes of liquids run from 0 to 14, so 15 is free.
+pub const BURNING_FILL_CODE: u16 = 15;
+
+/// The 16-bit palette key of a voxel: its material, plus the fill code for liquids, or
+/// [`BURNING_FILL_CODE`] for a burning solid (`state` bit [`BURNING_STATE_BIT`]).
 #[inline]
 pub fn palette_key(v: Voxel, table: &OpaqueTable) -> u16 {
     let m = v.material();
     if table.is_liquid(m) {
         m.0 | (fill_code(v.aux()) << FILL_SHIFT)
+    } else if v.state() & BURNING_STATE_BIT != 0 {
+        m.0 | (BURNING_FILL_CODE << FILL_SHIFT)
     } else {
         m.0
     }
@@ -382,8 +389,9 @@ pub fn slot_material(slot: &[u32], index: usize) -> MaterialId {
     MaterialId(slot_key(slot, index) & GRID_MATERIAL_MASK as u16)
 }
 
-/// Reads the fill code of voxel `index` (0 for full voxels and every non-liquid) from a packed
-/// palette slot (CPU mirror of the shader).
+/// Reads the fill code of voxel `index` (0 for full voxels and non-burning solids,
+/// [`BURNING_FILL_CODE`] for a burning solid) from a packed palette slot (CPU mirror of the
+/// shader).
 pub fn slot_fill_code(slot: &[u32], index: usize) -> u16 {
     slot_key(slot, index) >> FILL_SHIFT
 }
@@ -739,6 +747,31 @@ mod tests {
         assert_eq!(classify_brick(&part, &table), BrickClass::Data);
         let full = Brick::Uniform(Voxel::from_material(mat(9)));
         assert_eq!(classify_brick(&full, &table), BrickClass::Solid(mat(9)));
+    }
+
+    #[test]
+    fn burning_solids_carry_a_flag_in_the_palette() {
+        let table = OpaqueTable::from_fn(|m| m.0 != 0).with_liquids(|m| m.0 == 9);
+        let burning = Voxel::from_material(mat(5)).with_state(BURNING_STATE_BIT);
+        let mut voxels = [Voxel::AIR; BRICK_VOLUME];
+        voxels[0] = Voxel::from_material(mat(5));
+        voxels[1] = burning;
+        // Other state bits do not count, and a liquid keeps its fill code.
+        voxels[2] = Voxel::from_material(mat(5)).with_state(1);
+        voxels[3] = Voxel::from_material(mat(9))
+            .with_aux(128)
+            .with_state(BURNING_STATE_BIT);
+        let (out, _, _) = pack(&voxels, &table);
+        assert_eq!(slot_material(&out, 1), mat(5));
+        assert_eq!(slot_fill_code(&out, 0), 0);
+        assert_eq!(slot_fill_code(&out, 1), BURNING_FILL_CODE);
+        assert_eq!(slot_fill_code(&out, 2), 0);
+        assert_eq!(slot_fill_code(&out, 3), 8);
+        // A uniform brick of burning voxels needs its palette; an unlit one stays in the grid.
+        let lit = Brick::Uniform(burning);
+        assert_eq!(classify_brick(&lit, &table), BrickClass::Data);
+        let cold = Brick::Uniform(Voxel::from_material(mat(5)));
+        assert_eq!(classify_brick(&cold, &table), BrickClass::Solid(mat(5)));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::dynamic::{DYN_DEPTH_FORMAT, DynamicBox, DynamicPass, TARGET_FORMAT_MO
 use crate::error::RenderError;
 use crate::far::FarTerrainData;
 use crate::shaders;
+use crate::smoke::{DEFAULT_SWEEP_PHASES, SmokeGrid, SmokePass};
 use crate::timing::{GpuTimer, GpuTimings};
 use crate::uniforms::FrameUniform;
 use crate::uploader::{SyncStats, WindowConfig, WorldUploader};
@@ -21,7 +22,11 @@ const WORKGROUP_Y: u32 = 8;
 const TARGET_FORMAT_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const TARGET_FORMAT_VOXEL: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Sint;
 const TARGET_FORMAT_STEPS: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
-const TARGET_FORMAT_COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const TARGET_FORMAT_COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Smoke march result at reduced resolution: rgb in-scattered radiance (HDR), a = transmittance.
+pub(crate) const TARGET_FORMAT_SMOKE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Distance (m) at which the smoke march of a texel ended (the nearest surface it stands for).
+pub(crate) const TARGET_FORMAT_SMOKE_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// Sun visibility texture: x visibility, y depth, z normal code (all exact enough in f16).
 const TARGET_FORMAT_SHADOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// TAA history: rgb tonemapped colour, a = hit distance in metres.
@@ -33,8 +38,8 @@ const CAMERA_CUT_DISTANCE_M: f64 = 25.0;
 /// Cosine of the view-direction change per frame beyond which the history is discarded.
 const CAMERA_CUT_COS_ANGLE: f32 = 0.5;
 /// Bytes per internal pixel over all internal targets (depth 4, voxel 16, steps 4, shadow 8,
-/// colour 8, depth copy 4, motion 8, box depth 4).
-const TARGET_BYTES_PER_INTERNAL_PIXEL: u64 = 56;
+/// colour 8, depth copy 4, motion 8, box depth 4, smoke colour 8, smoke march 3).
+const TARGET_BYTES_PER_INTERNAL_PIXEL: u64 = 67;
 /// Bytes per output pixel (two history textures of 8 bytes).
 const TARGET_BYTES_PER_OUTPUT_PIXEL: u64 = 16;
 
@@ -145,6 +150,12 @@ pub struct RenderSettings {
     /// Draw the smooth surface of the hydro grid water (see [`Renderer::set_water_grid`]). Off
     /// shows the voxel ground only (a debugging and benchmarking switch).
     pub water: bool,
+    /// Draw the smoke (and the debug field) of the atmosphere window bound with
+    /// [`Renderer::set_smoke_grid`]. Off draws none (a benchmarking switch).
+    pub smoke: bool,
+    /// Frames a full sweep of the smoke over the atmosphere window takes (1 refreshes all of it
+    /// every frame; the default spreads the cost).
+    pub smoke_sweep_phases: u32,
 }
 
 impl Default for RenderSettings {
@@ -170,6 +181,8 @@ impl Default for RenderSettings {
             shadow_half_res: true,
             checkerboard: true,
             water: true,
+            smoke: true,
+            smoke_sweep_phases: DEFAULT_SWEEP_PHASES,
         }
     }
 }
@@ -231,6 +244,13 @@ struct Targets {
     lighting_bind: wgpu::BindGroup,
     /// `taa_bind[i]` reads `history[i]`; the pass renders into `history[1 - i]`.
     taa_bind: [wgpu::BindGroup; 2],
+    /// The same, reading the lit image with the smoke composited over it.
+    taa_bind_smoke: [wgpu::BindGroup; 2],
+    _smoke: wgpu::Texture,
+    _smoke_depth: wgpu::Texture,
+    _color_smoke: wgpu::Texture,
+    smoke_march_bind: wgpu::BindGroup,
+    smoke_composite_bind: wgpu::BindGroup,
 }
 
 /// Camera state of the previous frame, used for temporal reprojection.
@@ -269,6 +289,9 @@ pub struct Renderer {
     water: WaterPass,
     water_grid: Option<WaterGrid>,
     water_state: WaterState,
+    smoke: SmokePass,
+    /// The smoke passes ran in the last recorded frame.
+    smoke_drawn: bool,
 }
 
 fn storage_buffer_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -559,6 +582,7 @@ impl Renderer {
         };
 
         let water = WaterPass::new(device);
+        let smoke = SmokePass::new(device, &scene_bgl);
         let make_compute = |label: &str,
                             source: String,
                             group1: &wgpu::BindGroupLayout,
@@ -658,8 +682,14 @@ impl Renderer {
             .then(|| GpuTimer::new(device, queue));
         tracing::info!(gpu_timing = timer.is_some(), "renderer ready");
 
-        let targets =
-            Self::create_targets(device, &layouts, &sampler, internal_size, internal_size);
+        let targets = Self::create_targets(
+            device,
+            &layouts,
+            &smoke,
+            &sampler,
+            internal_size,
+            internal_size,
+        );
         let dynamic = DynamicPass::new(
             device,
             &scene_bgl,
@@ -690,12 +720,15 @@ impl Renderer {
             water,
             water_grid: None,
             water_state: WaterState::default(),
+            smoke,
+            smoke_drawn: false,
         })
     }
 
     fn create_targets(
         device: &wgpu::Device,
         layouts: &Layouts,
+        smoke: &SmokePass,
         sampler: &wgpu::Sampler,
         (width, height): (u32, u32),
         (out_width, out_height): (u32, u32),
@@ -752,6 +785,22 @@ impl Renderer {
         let steps_tex = create_target(device, "gb steps", width, height, TARGET_FORMAT_STEPS);
         let shadow_tex = create_target(device, "sun shadow", width, height, TARGET_FORMAT_SHADOW);
         let color_tex = create_target(device, "lit color", width, height, TARGET_FORMAT_COLOR);
+        let color_smoke_tex = create_target(
+            device,
+            "lit color with smoke",
+            width,
+            height,
+            TARGET_FORMAT_COLOR,
+        );
+        let (smoke_w, smoke_h) = (width.div_ceil(2), height.div_ceil(2));
+        let smoke_tex = create_target(device, "smoke march", smoke_w, smoke_h, TARGET_FORMAT_SMOKE);
+        let smoke_depth_tex = create_target(
+            device,
+            "smoke march depth",
+            smoke_w,
+            smoke_h,
+            TARGET_FORMAT_SMOKE_DEPTH,
+        );
         let history_target = |label: &str| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -819,17 +868,44 @@ impl Renderer {
                 entry(4, &shadow),
             ],
         });
-        let taa_bind = [0usize, 1].map(|i| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("taa targets"),
-                layout: &layouts.taa,
-                entries: &[
-                    entry(0, &color),
-                    entry(1, &history[i]),
-                    sampler_entry(2),
-                    entry(3, &motion_view),
-                ],
+        let color_smoke = view(&color_smoke_tex);
+        let smoke_view = view(&smoke_tex);
+        let smoke_depth_view = view(&smoke_depth_tex);
+        let taa_bind_for = |lit: &wgpu::TextureView| {
+            [0usize, 1].map(|i| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("taa targets"),
+                    layout: &layouts.taa,
+                    entries: &[
+                        entry(0, lit),
+                        entry(1, &history[i]),
+                        sampler_entry(2),
+                        entry(3, &motion_view),
+                    ],
+                })
             })
+        };
+        let taa_bind = taa_bind_for(&color);
+        let taa_bind_smoke = taa_bind_for(&color_smoke);
+        let smoke_march_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smoke march targets"),
+            layout: smoke.march_layout(),
+            entries: &[
+                entry(0, &depth),
+                entry(1, &smoke_view),
+                entry(2, &smoke_depth_view),
+            ],
+        });
+        let smoke_composite_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smoke composite targets"),
+            layout: smoke.composite_layout(),
+            entries: &[
+                entry(0, &color),
+                entry(1, &depth),
+                entry(2, &smoke_view),
+                entry(3, &smoke_depth_view),
+                entry(4, &color_smoke),
+            ],
         });
         Targets {
             width,
@@ -854,6 +930,12 @@ impl Renderer {
             shadow_bind,
             lighting_bind,
             taa_bind,
+            taa_bind_smoke,
+            _smoke: smoke_tex,
+            _smoke_depth: smoke_depth_tex,
+            _color_smoke: color_smoke_tex,
+            smoke_march_bind,
+            smoke_composite_bind,
         }
     }
 
@@ -888,7 +970,14 @@ impl Renderer {
     }
 
     fn rebuild_targets(&mut self, device: &wgpu::Device, internal: (u32, u32), output: (u32, u32)) {
-        self.targets = Self::create_targets(device, &self.layouts, &self.sampler, internal, output);
+        self.targets = Self::create_targets(
+            device,
+            &self.layouts,
+            &self.smoke,
+            &self.sampler,
+            internal,
+            output,
+        );
         self.history_valid = false;
         self.history_index = 0;
         self.dynamic.rebind(device, &self.targets.depth_copy_view);
@@ -1020,6 +1109,19 @@ impl Renderer {
     pub fn set_water_grid(&mut self, device: &wgpu::Device, grid: Option<WaterGrid>) {
         self.water.set_grid(device, grid.as_ref());
         self.water_grid = grid;
+    }
+
+    /// Sets the atmosphere window whose aerosols (smoke) are drawn as a volume, or a debug field
+    /// of it (call every frame: the placement scrolls and the buffers may be replaced; `None`
+    /// draws nothing and costs nothing). The buffers are bound as they are, nothing is copied.
+    /// Passing `None` while no aerosol is in the window is how the app keeps the cost at zero.
+    pub fn set_smoke_grid(&mut self, device: &wgpu::Device, grid: Option<SmokeGrid>) {
+        self.smoke.set_grid(device, grid);
+    }
+
+    /// Whether the smoke passes ran in the last recorded frame.
+    pub fn smoke_drawn(&self) -> bool {
+        self.smoke_drawn
     }
 
     /// Sets the animation time and rain intensity of the water look.
@@ -1337,6 +1439,39 @@ impl Renderer {
             pass.set_bind_group(2, self.water.light_bind(), &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
+        let smoke_on = settings.view_mode == ViewMode::Lit && self.smoke.wanted(settings.smoke);
+        if smoke_on {
+            let phases = settings.smoke_sweep_phases;
+            self.smoke
+                .prepare(queue, encoder, self.uploader.origin_chunk(), phases);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("smoke"),
+                timestamp_writes: self
+                    .timer
+                    .as_ref()
+                    .map(|t| wgpu::ComputePassTimestampWrites {
+                        query_set: &t.query_set,
+                        beginning_of_pass_write_index: Some(8),
+                        end_of_pass_write_index: Some(9),
+                    }),
+            });
+            self.smoke.record_march(
+                &mut pass,
+                &self.scene_bind,
+                &self.targets.smoke_march_bind,
+                (w, h),
+                phases,
+            );
+            self.smoke.record_composite(
+                &mut pass,
+                &self.scene_bind,
+                &self.targets.smoke_composite_bind,
+                (w, h),
+            );
+        } else {
+            self.smoke.skipped();
+        }
+        self.smoke_drawn = smoke_on;
         let read = self.history_index;
         {
             // Resolve into the other history texture and write the swapchain in the same pass.
@@ -1372,12 +1507,17 @@ impl Renderer {
             });
             pass.set_pipeline(&self.taa_pipeline);
             pass.set_bind_group(0, &self.scene_bind, &[]);
-            pass.set_bind_group(1, &self.targets.taa_bind[read], &[]);
+            let taa_bind = if smoke_on {
+                &self.targets.taa_bind_smoke
+            } else {
+                &self.targets.taa_bind
+            };
+            pass.set_bind_group(1, &taa_bind[read], &[]);
             pass.draw(0..3, 0..1);
         }
         self.history_index = 1 - read;
         if let Some(timer) = self.timer.as_mut() {
-            timer.record(encoder);
+            timer.record(encoder, smoke_on);
         }
 
         // Remember this frame's camera for the next frame's reprojection.

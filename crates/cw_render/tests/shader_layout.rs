@@ -2,6 +2,7 @@
 //! the shaders declare have exactly the size and member offsets of their Rust mirrors.
 
 use cw_render::shaders;
+use cw_render::smoke::SmokeUniform;
 use cw_render::uniforms::{DynamicBoxGpu, FrameUniform, MaterialGpu};
 use cw_render::water::WaterUniform;
 use naga::{Module, TypeInner};
@@ -45,6 +46,33 @@ fn shaders_validate() {
     parse("dynamic", &shaders::dynamic());
     parse("water blocks", &shaders::water_blocks());
     parse("water library", &shaders::water_library());
+    parse("smoke grid", &shaders::smoke_grid());
+    parse("smoke", &shaders::smoke());
+    parse("smoke composite", &shaders::smoke_composite());
+}
+
+#[test]
+fn smoke_params_match_shader() {
+    let module = parse("smoke grid", &shaders::smoke_grid());
+    let (span, members) = struct_layout(&module, "SmokeParams");
+    assert_eq!(span as usize, size_of::<SmokeUniform>());
+    let expected = [
+        ("dims", offset_of!(SmokeUniform, dims)),
+        ("blocks", offset_of!(SmokeUniform, blocks)),
+        ("oslot", offset_of!(SmokeUniform, oslot)),
+        ("sweep", offset_of!(SmokeUniform, sweep)),
+        ("offset", offset_of!(SmokeUniform, offset)),
+        ("optics", offset_of!(SmokeUniform, optics)),
+        ("ov", offset_of!(SmokeUniform, ov)),
+        ("coef", offset_of!(SmokeUniform, coef)),
+        ("gas", offset_of!(SmokeUniform, gas)),
+        ("cv", offset_of!(SmokeUniform, cv)),
+    ];
+    assert_eq!(members.len(), expected.len());
+    for ((name, offset), (want_name, want_offset)) in members.iter().zip(expected) {
+        assert_eq!(name, want_name);
+        assert_eq!(*offset as usize, want_offset, "offset of {name}");
+    }
 }
 
 #[test]

@@ -21,7 +21,7 @@ pub mod scan;
 pub mod units;
 
 pub use atmos::{
-    Atmos, AtmosHandle, AtmosLedger, AtmosStats, FireSummary, Minimap, MinimapSetting,
+    Atmos, AtmosHandle, AtmosLedger, AtmosStats, FireSummary, GridView, Minimap, MinimapSetting,
     TimingSummary, WindowSnapshot,
 };
 pub use config::{AmbientConfig, AtmosConfig, ConfigError};

@@ -119,6 +119,8 @@ pub struct BenchStats {
     pub lighting_ms: Vec<f64>,
     /// GPU time of the temporal resolve pass in ms.
     pub taa_ms: Vec<f64>,
+    /// GPU time of the smoke passes in ms (0 when no smoke is drawn).
+    pub smoke_ms: Vec<f64>,
 }
 
 /// Average and 95th percentile.

@@ -182,9 +182,11 @@ struct GpuParams {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MinimapRequest {
     /// 0 = mole fraction of `species`, 1 = temperature in K, 2 = pressure minus the ambient
-    /// pressure of the level in Pa.
+    /// pressure of the level in Pa, 3 = temperature of the matter in K.
     pub mode: u32,
-    /// Local y level of the slice.
+    /// 0 = horizontal slice (x, z), 1 = vertical slice across z (x, y), 2 = across x (z, y).
+    pub axis: u32,
+    /// Local level of the slice along its normal axis.
     pub level: u32,
     /// Species slot for mode 0.
     pub species: u32,
@@ -467,6 +469,12 @@ pub struct AtmosGpu {
     vapour_params: ([f32; 4], [u32; 4]),
 }
 
+/// Bytes of the largest debug slice (horizontal, or vertical across x or z), RGBA8.
+fn minimap_bytes(dims: [u32; 3]) -> u64 {
+    let d = dims.map(u64::from);
+    (d[0] * d[2]).max(d[0] * d[1]).max(d[2] * d[1]) * 4
+}
+
 fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -640,11 +648,7 @@ impl AtmosGpu {
                 mapped_at_creation: false,
             }),
             nonamb: storage(&device, "atmos checkpoint scan", ck_words * 4),
-            minimap: storage(
-                &device,
-                "atmos minimap",
-                u64::from(dims[0]) * u64::from(dims[2]) * 4,
-            ),
+            minimap: storage(&device, "atmos minimap", minimap_bytes(dims)),
             probes: storage(&device, "atmos probes", (PROBE_CAPACITY * 4) as u64),
             probe_out: storage(
                 &device,
@@ -912,11 +916,7 @@ impl AtmosGpu {
             "atmos gather staging",
             (update_capacity * GATHER_WORDS * 4) as u64,
         );
-        let minimap_staging = staging(
-            &device,
-            "atmos minimap staging",
-            u64::from(dims[0]) * u64::from(dims[2]) * 4,
-        );
+        let minimap_staging = staging(&device, "atmos minimap staging", minimap_bytes(dims));
         let nonamb_staging = staging(&device, "atmos checkpoint staging", ck_words * 4);
         let events_staging = staging(&device, "atmos events staging", EVENT_WORDS as u64 * 4);
         let probe_staging = staging(
@@ -1183,6 +1183,7 @@ impl AtmosGpu {
         if let Some(m) = &t.minimap {
             params.c[2] = m.mode;
             params.c[3] = m.level;
+            params.e[3] = m.axis;
             params.d[0] = m.lo;
             params.d[1] = m.hi;
             params.e[1] = m.species;
@@ -1327,7 +1328,7 @@ impl AtmosGpu {
                 .minimap_state
                 .compare_exchange(MM_IDLE, MM_MAPPING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok();
-        let mm_bytes = u64::from(self.dims[0]) * u64::from(self.dims[2]) * 4;
+        let mm_bytes = minimap_bytes(self.dims);
         if want_minimap {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("atmos minimap"),
@@ -1335,7 +1336,9 @@ impl AtmosGpu {
             });
             pass.set_pipeline(&self.pipes.minimap);
             pass.set_bind_group(0, &self.binds.minimap, &[]);
-            pass.dispatch_workgroups(self.dims[0].div_ceil(8), self.dims[2].div_ceil(8), 1);
+            let wide = self.dims[0].max(self.dims[2]);
+            let high = self.dims[2].max(self.dims[1]);
+            pass.dispatch_workgroups(wide.div_ceil(8), high.div_ceil(8), 1);
             drop(pass);
             enc.copy_buffer_to_buffer(&self.buf.minimap, 0, &self.minimap_staging, 0, mm_bytes);
         }
@@ -1512,7 +1515,7 @@ impl AtmosGpu {
         let pixels = {
             let data = self.minimap_staging.slice(..).get_mapped_range();
             let words: &[u32] = bytemuck::cast_slice(&data);
-            words[..(self.dims[0] * self.dims[2]) as usize].to_vec()
+            words[..(minimap_bytes(self.dims) / 4) as usize].to_vec()
         };
         self.minimap_staging.unmap();
         self.minimap_state.store(MM_IDLE, Ordering::Release);

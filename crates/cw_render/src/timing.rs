@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Query slots written per frame: begin/end of the primary, shadow, lighting and TAA (resolve +
-/// present) passes.
-pub const QUERY_COUNT: u32 = 8;
+/// present) passes, then of the smoke passes (only valid when they ran).
+pub const QUERY_COUNT: u32 = 10;
 const RING: usize = 4;
 const IDLE: u8 = 0;
 const RECORDED: u8 = 1;
@@ -26,11 +26,15 @@ pub struct GpuTimings {
     pub lighting_ms: f32,
     /// Temporal resolve and present pass (TAA / upscale, writes the swapchain).
     pub taa_ms: f32,
+    /// Smoke passes (sweep, sun visibility, march, composite); 0 when the smoke is not drawn.
+    pub smoke_ms: f32,
 }
 
 struct Slot {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
+    /// The smoke passes ran in the frame this slot holds.
+    smoke: Arc<AtomicU8>,
 }
 
 /// Timestamp query set plus read-back ring.
@@ -71,6 +75,7 @@ impl GpuTimer {
                     mapped_at_creation: false,
                 }),
                 state: Arc::new(AtomicU8::new(IDLE)),
+                smoke: Arc::new(AtomicU8::new(0)),
             })
             .collect();
         Self {
@@ -86,7 +91,7 @@ impl GpuTimer {
     }
 
     /// Records the resolve and copy for this frame (call after all timed passes, before submit).
-    pub fn record(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn record(&mut self, encoder: &mut wgpu::CommandEncoder, smoke_ran: bool) {
         let idx = self.frame % RING;
         self.frame += 1;
         let slot = &self.slots[idx];
@@ -95,6 +100,7 @@ impl GpuTimer {
         }
         encoder.resolve_query_set(&self.query_set, 0..QUERY_COUNT, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &slot.buffer, 0, BYTES);
+        slot.smoke.store(u8::from(smoke_ran), Ordering::Release);
         slot.state.store(RECORDED, Ordering::Release);
         self.recorded = Some(idx);
     }
@@ -121,14 +127,20 @@ impl GpuTimer {
                 let ts: &[u64] = bytemuck::cast_slice(&data);
                 let ms =
                     |a: usize, b: usize| ts[b].saturating_sub(ts[a]) as f32 * self.period_ns * 1e-6;
+                let smoke_ms = if slot.smoke.load(Ordering::Acquire) != 0 {
+                    ms(8, 9)
+                } else {
+                    0.0
+                };
                 let timings = GpuTimings {
                     total_ms: ms(0, 7),
                     primary_ms: ms(0, 1),
                     shadow_ms: ms(2, 3),
                     lighting_ms: ms(4, 5),
+                    smoke_ms,
                     // Render-pass timestamps are not reliable on Metal (the begin stamp can precede
                     // earlier compute passes), so the resolve + present pass is the remainder.
-                    taa_ms: (ms(0, 7) - ms(0, 1) - ms(2, 3) - ms(4, 5)).max(0.0),
+                    taa_ms: (ms(0, 7) - ms(0, 1) - ms(2, 3) - ms(4, 5) - smoke_ms).max(0.0),
                 };
                 self.latest = Some(timings);
                 self.fresh.push(timings);

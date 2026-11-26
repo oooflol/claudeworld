@@ -175,8 +175,37 @@ pub struct Minimap {
     pub tick: u64,
     /// Origin of the window then.
     pub origin_cell: [i32; 3],
-    /// Local y level of the slice.
+    /// Local level of the slice along its normal axis (y for a horizontal slice, else z or x).
     pub level: u32,
+    /// The slice plane, see [`MinimapSetting::axis`].
+    pub axis: u32,
+}
+
+/// What a renderer needs to read the grid: the GPU buffers of the shared device (nothing is
+/// copied) and the placement of the window. Layout of the buffers (ADR 0005, `units.rs`): cells
+/// in slot order (`(z * ny + y) * nx + x`, toroidal: local cell `l` is in slot `(l + origin_slot)
+/// mod dims`); `moles` has 8 `u32` per cell (umol of each species slot), `energy` one `u32` (mJ),
+/// `stat` two `u32` of which the low `gas_voxel_mask` bits of the first are the gas voxels.
+#[derive(Clone, Debug)]
+pub struct GridView {
+    /// Amounts per species, 8 `u32` per cell.
+    pub moles: wgpu::Buffer,
+    /// Gas energy, one `u32` per cell.
+    pub energy: wgpu::Buffer,
+    /// Statics of the cells, two `u32` per cell.
+    pub stat: wgpu::Buffer,
+    /// Cells along x, y and z.
+    pub dims: [u32; 3],
+    /// Absolute cell coordinates of local cell (0, 0, 0).
+    pub origin_cell: [i32; 3],
+    /// Slot coordinates of local cell (0, 0, 0).
+    pub origin_slot: [u32; 3],
+    /// Cell edge in metres.
+    pub cell_size_m: f64,
+    /// Volume of one voxel in m3 (the unit of the gas voxel count).
+    pub voxel_volume_m3: f64,
+    /// Mask of the gas voxel count in the first statics word.
+    pub gas_voxel_mask: u32,
 }
 
 /// What the debug slice shows.
@@ -187,8 +216,12 @@ pub struct MinimapSetting {
     pub mode: u32,
     /// Species slot for mode 0.
     pub species: u32,
-    /// World height of the slice in metres.
-    pub slice_y_m: f64,
+    /// World coordinate in metres of the slice plane along its normal: y for a horizontal slice,
+    /// z or x for a vertical one (see `axis`).
+    pub slice_m: f64,
+    /// 0 = horizontal slice (x right, z down), 1 = vertical slice across z (x right, y up),
+    /// 2 = vertical slice across x (z right, y up).
+    pub axis: u32,
     /// Value at the bottom of the colour ramp.
     pub lo: f32,
     /// Value at the top.
@@ -287,6 +320,7 @@ struct Shared {
     focus_m: Option<[f64; 3]>,
     minimap_setting: Option<MinimapSetting>,
     minimap: Option<Minimap>,
+    view: Option<GridView>,
     stats: AtmosStats,
     ledger: AtmosLedger,
     sources: Vec<SourceTerm>,
@@ -327,6 +361,12 @@ impl AtmosHandle {
     /// The latest debug slice.
     pub fn minimap(&self) -> Option<Minimap> {
         lock(&self.shared).minimap.clone()
+    }
+
+    /// The grid buffers and the window placement for rendering, once the window exists (as of
+    /// the last tick).
+    pub fn grid_view(&self) -> Option<GridView> {
+        lock(&self.shared).view.clone()
     }
 
     /// Statistics.
@@ -626,6 +666,7 @@ impl Atmos {
             focus_m: None,
             minimap_setting: None,
             minimap: None,
+            view: None,
             stats: AtmosStats {
                 tiles: gpu.tile_count(),
                 ledger_ok: true,
@@ -756,6 +797,17 @@ impl Atmos {
 
     fn dims_i32(&self) -> [i32; 3] {
         self.cfg.window_cells.map(|n| n as i32)
+    }
+
+    /// The local level of a slice plane: y of a horizontal slice, z or x of a vertical one.
+    fn slice_level(&self, m: &MinimapSetting, origin: [i32; 3]) -> u32 {
+        let axis = match m.axis.min(2) {
+            0 => 1,
+            1 => 2,
+            _ => 0,
+        };
+        (cell_of_m(m.slice_m) - origin[axis]).clamp(0, self.cfg.window_cells[axis] as i32 - 1)
+            as u32
     }
 
     fn slot_of_abs(&self, c: [i32; 3]) -> u32 {
@@ -1298,6 +1350,20 @@ impl Atmos {
         let mut s = lock(&self.shared);
         s.stats.tick = t;
         s.stats.origin_cell = self.origin;
+        s.view = self.origin.map(|origin_cell| {
+            let (moles, energy, stat) = self.gpu.buffers();
+            GridView {
+                moles: moles.clone(),
+                energy: energy.clone(),
+                stat: stat.clone(),
+                dims: self.cfg.window_cells,
+                origin_cell,
+                origin_slot: self.origin_slot(),
+                cell_size_m: crate::units::CELL_SIZE_M,
+                voxel_volume_m3: crate::units::VOXEL_VOLUME_M3,
+                gas_voxel_mask: 1023,
+            }
+        });
         s.stats.substeps = self.substeps;
         s.stats.ledger_ok = self.ledger.is_exact();
         s.stats.store_cells = self.store.len();
@@ -1783,8 +1849,8 @@ impl Subsystem for Atmos {
             .filter(|_| t.is_multiple_of(MINIMAP_INTERVAL_TICKS))
             .map(|m| MinimapRequest {
                 mode: m.mode,
-                level: (cell_of_m(m.slice_y_m) - origin[1])
-                    .clamp(0, self.cfg.window_cells[1] as i32 - 1) as u32,
+                axis: m.axis.min(2),
+                level: self.slice_level(&m, origin),
                 species: m.species,
                 lo: m.lo,
                 hi: m.hi,
@@ -1811,16 +1877,25 @@ impl Subsystem for Atmos {
         });
         if let (Some(pixels), Some(o)) = (self.gpu.take_minimap(), self.origin) {
             let dims = self.cfg.window_cells;
-            let rgba: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
-            let level = minimap_setting.map_or(0, |m| {
-                (cell_of_m(m.slice_y_m) - o[1]).clamp(0, dims[1] as i32 - 1) as u32
-            });
+            let level = minimap_setting.map_or(0, |m| self.slice_level(&m, o));
+            let axis = minimap_setting.map_or(0, |m| m.axis.min(2));
+            let dim = match axis {
+                0 => (dims[0], dims[2]),
+                1 => (dims[0], dims[1]),
+                _ => (dims[2], dims[1]),
+            };
+            let rgba: Vec<u8> = pixels
+                .iter()
+                .take((dim.0 * dim.1) as usize)
+                .flat_map(|p| p.to_le_bytes())
+                .collect();
             lock(&self.shared).minimap = Some(Minimap {
-                dim: (dims[0], dims[2]),
+                dim,
                 rgba,
                 tick: t,
                 origin_cell: o,
                 level,
+                axis,
             });
         }
         self.publish(t);

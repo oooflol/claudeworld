@@ -50,3 +50,8 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 ## M5 task A: atmosphere
 
 - `sim_atmos.rs`: registers `cw_sim_atmos::Atmos` after the other subsystems, window centred on the camera, `--set atmos=0` turns it off, `--set atmos_map=1|2|3` (O2 | temperature | pressure slice), `--set atmos_xz=N` / `atmos_y=N` window size in cells, `--atmos-png PATH` with `--screenshot`. Debug panel: statistics, ledger state, slice with height slider. The air held outside the window is saved as `atmos_state.bin` next to the world (autosave checkpoints and on exit).
+
+## M5 task D: air views and smoke
+
+- `sim_atmos.rs`: the panel has slices of O2, CO2, H2O, soot, gas temperature, pressure minus the hydrostatic ambient pressure and matter temperature, in a horizontal or a vertical plane (across z or across x, offset from the camera), and a **3D overlay** (O2 deficit, CO2, H2O, temperature excess) drawn in the world view. `--set atmos_map=1..7` (1 O2, 2 T, 3 P, 4 T matter, 5 CO2, 6 H2O, 7 soot), `atmos_axis=0|1|2`, `atmos_overlay=1..4`, `atmos_slice=offset_m`.
+- The smoke is drawn from the atmosphere's GPU buffers: `AtmosTool::smoke_grid()` hands them to `Renderer::set_smoke_grid` every frame, and hands over nothing (so the renderer spends nothing) while the aerosol in the window has less than 1 m2 of extinction cross-section. `--set smoke=0` switches the smoke off, `smoke_phases=N` sets the frames of a full sweep. The debug panel and the screenshot log show the GPU time of the smoke passes.

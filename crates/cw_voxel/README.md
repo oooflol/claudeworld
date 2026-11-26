@@ -46,3 +46,5 @@ Sparse voxel storage: the hottest data structure in the project. Depends only on
 - `VoxelWorld::take_edit_log()`: like `take_edited_chunks()` (which now derives from it), with a `ChunkEdit` per chunk: `changed` (`EditBox`, inclusive chunk-local bounding box of every changed voxel) and `material_changed` (box of the voxels whose material changed, `None` when only state/aux/temperature bits did). `EditBox::neighbour_offsets(reach_voxels)` lists the chunk offsets within `reach_voxels` of the box (0 = only the chunk itself, 32 = all 27).
 
 - `VoxelWorld::edits_need_loaded()`: getter for the streamed-world flag.
+
+`BURNING_STATE_BIT` (bit 3 of the voxel `state`) marks a burning voxel; set by the fire of `cw_sim_atmos`, drawn as a glow by `cw_render`.

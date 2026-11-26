@@ -14,15 +14,6 @@ const VIEW_NORMALS: u32 = 2u;
 const VIEW_AO: u32 = 3u;
 const VIEW_STEPS: u32 = 4u;
 
-const SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.93, 0.80);
-const SKY_HORIZON: vec3<f32> = vec3<f32>(0.62, 0.76, 0.93);
-const SKY_ZENITH: vec3<f32> = vec3<f32>(0.10, 0.26, 0.64);
-// Irradiance (as radiance of a white Lambertian surface) from the whole sky onto an upward
-// facing surface: the cosine-weighted mean of the sky gradient above. A surface facing sideways
-// sees half of it; the other half of its hemisphere sees the ground.
-const SKY_IRRADIANCE_UP: vec3<f32> = vec3<f32>(0.45, 0.60, 0.85);
-// Mean albedo of the terrain seen as a bounce light source below the horizon.
-const GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.22, 0.19, 0.15);
 const SHADOW_BIAS_VOXELS: f32 = 0.02;
 const FAR_SHADOW_BIAS_VOXELS: f32 = 4.0;
 // Dynamic boxes can sit in the air at arbitrary orientations; a slightly larger bias keeps the
@@ -36,18 +27,6 @@ const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
 const JITTER: f32 = 0.06;
 const AO_MAX_VOXELS: f32 = 300.0;
 
-// The sky dome is displayed at this fraction of its radiance. The default exposure is raised so
-// that dim terrain albedo and ambient-only faces clear the toe of the tone curve; this keeps the
-// visible sky from washing out. (Ambient light uses SKY_IRRADIANCE_UP, unscaled.)
-const SKY_DISPLAY_SCALE: f32 = 0.62;
-
-fn sky_base(dir: vec3<f32>) -> vec3<f32> {
-    let up = clamp(dir.y, 0.0, 1.0);
-    var col = mix(SKY_HORIZON, SKY_ZENITH, pow(up, 0.5));
-    col = mix(col, SKY_HORIZON * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
-    return col * SKY_DISPLAY_SCALE;
-}
-
 fn sky(dir: vec3<f32>) -> vec3<f32> {
     let sd = max(dot(dir, frame.sun_dir.xyz), 0.0);
     var col = sky_base(dir);
@@ -58,14 +37,25 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     return col;
 }
 
-fn aces(x: vec3<f32>) -> vec3<f32> {
-    // Narkowicz fitted ACES filmic curve.
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+// A burning voxel (palette fill code BURNING_FILL_CODE, from the voxel `state` bit of the fire)
+// glows: an orange to yellow emission that flickers in time and along the height of the flame.
+// The radiance is HDR (the exposure and tone curve of the pass apply), strong enough to stand
+// out against the sunlit day and to read at night.
+const FIRE_RADIANCE: f32 = 1.2;
+// The unlit part of a burning voxel is charred: its lit colour is scaled by this.
+const FIRE_CHAR: f32 = 0.15;
+
+fn fire_emission(voxel: vec3<i32>, time_s: f32) -> vec3<f32> {
+    let h = hash3(voxel);
+    let h2 = hash3(voxel + vec3<i32>(17, 5, 29));
+    // Phases travel upwards (the flame licks up) and differ from voxel to voxel.
+    let rise = 0.7 * f32(voxel.y);
+    let f1 = 0.5 + 0.5 * sin(time_s * (9.0 + 6.0 * h) - rise + 6.2831 * h2);
+    let f2 = 0.5 + 0.5 * sin(time_s * (23.0 + 11.0 * h2) - 1.3 * rise + 40.0 * h);
+    let flicker = 0.55 + 0.30 * f1 + 0.15 * f2;
+    let heat = clamp(0.25 + 0.7 * f1 * f2 + 0.2 * (h - 0.5), 0.0, 1.0);
+    let colour = mix(vec3<f32>(1.0, 0.16, 0.02), vec3<f32>(1.0, 0.50, 0.10), heat);
+    return colour * (FIRE_RADIANCE * flicker);
 }
 
 fn corner_ao(s1: bool, s2: bool, c: bool) -> f32 {
@@ -342,6 +332,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 fog_t = ts / VOXEL_M;
             }
         }
+    }
+
+    if (view == VIEW_LIT && !is_dyn && !is_far && m.albedo_flags.w < 0.5
+        && ((u32(g.w) >> 24u) & 15u) == BURNING_FILL_CODE) {
+        col = col * FIRE_CHAR + fire_emission(abs_voxel, wp.geom.z);
     }
 
     let fog = 1.0 - exp(-fog_t * frame.params.y);
