@@ -513,8 +513,17 @@ impl Plume {
                 let mut nonzero = false;
                 for k in 0..=SLOTS {
                     let total = if k < SLOTS { prod[k] } else { energy };
-                    let cum = ((i128::from(total) * i128::from(cum_w) + i128::from(dither[k]))
-                        >> WEIGHT_BITS) as i64;
+                    if total == 0 {
+                        continue;
+                    }
+                    // Small totals (nearly always) fit 64 bits: `total` below 2^38 times a weight
+                    // of at most 2^24.
+                    let cum = if total.unsigned_abs() < (1 << 38) {
+                        (total * cum_w as i64 + dither[k] as i64) >> WEIGHT_BITS
+                    } else {
+                        ((i128::from(total) * i128::from(cum_w) + i128::from(dither[k]))
+                            >> WEIGHT_BITS) as i64
+                    };
                     let part = cum - prev[k];
                     prev[k] = cum;
                     if k < SLOTS {

@@ -323,3 +323,36 @@ fn spread_along_the_beam_against_the_burn_rate() {
         }
     }
 }
+
+/// Highest cell (y) that burned along a vertical post of oak (2 x 2 voxels, 6 cells = 4.8 m tall
+/// on the ground), 6000 ticks after lighting its foot.
+fn post_reach(rate: f64, plume: bool) -> Option<i32> {
+    let mut s = Scene::windowed(rate, [32, 24, 32], plume, |world, reg| {
+        let wood = Voxel::from_material(reg.id_of("oak_wood").expect("oak"));
+        world.fill_box(p(100, GROUND, 100), p(102, GROUND + 48, 102), wood);
+    })?;
+    let focus = [10.0, 15.0, 10.0];
+    s.run(focus, 100);
+    s.handle.ignite_at([100, GROUND, 100], 1);
+    let mut highest = GROUND / 8;
+    for _ in 0..120 {
+        s.run(focus, 50);
+        for (v, _, _) in s.handle.fire_summary().burning {
+            highest = highest.max(v[1].div_euclid(8));
+        }
+    }
+    Some(highest)
+}
+
+/// Measurement for ADR 0005: how high the fire climbs up a post (cell 20 is the foot, 25 the top).
+#[test]
+#[ignore = "measurement"]
+fn climb_up_a_post_against_the_burn_rate() {
+    for plume in [false, true] {
+        for rate in [1.0, 2.0, 4.0, 10.0, 20.0, 40.0] {
+            if let Some(r) = post_reach(rate, plume) {
+                eprintln!("post: plume {plume} rate x{rate}: highest cell {r} (top at 25)");
+            }
+        }
+    }
+}

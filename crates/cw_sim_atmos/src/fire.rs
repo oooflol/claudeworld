@@ -975,18 +975,31 @@ impl Fire {
             rows.push((*cell, delta, energy.round() as i64));
         }
         rows.extend(placed.iter().map(|p| (p.cell, p.delta, p.energy_mj)));
-        rows.sort_unstable_by_key(|r| r.0);
+        let mut order: Vec<(u64, u32)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                // Packs the cell into one word (21 bits per axis) in the order of its coordinates.
+                let key =
+                    r.0.iter()
+                        .fold(0u64, |k, &c| (k << 21) | (i64::from(c) + (1 << 20)) as u64);
+                (key, i as u32)
+            })
+            .collect();
+        order.sort_unstable();
         let clamp32 = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let mut k = 0;
-        while k < rows.len() {
-            let cell = rows[k].0;
+        while k < order.len() {
+            let key = order[k].0;
+            let cell = rows[order[k].1 as usize].0;
             let mut delta = [0i64; SLOTS];
             let mut energy = 0i64;
-            while k < rows.len() && rows[k].0 == cell {
-                for (d, &v) in delta.iter_mut().zip(&rows[k].1) {
+            while k < order.len() && order[k].0 == key {
+                let row = &rows[order[k].1 as usize];
+                for (d, &v) in delta.iter_mut().zip(&row.1) {
                     *d += v;
                 }
-                energy += rows[k].2;
+                energy += row.2;
                 k += 1;
             }
             out.deltas.push(CellDelta {
