@@ -251,7 +251,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun_light = max(ndl, 0.0) * frame.sun_dir.w * vis;
     let ao = mix(1.0 - frame.params.z, 1.0, ao_f);
     // Hemisphere ambient: sky from above, a bounce off the (sunlit) ground from below.
-    let sky_irr = SKY_IRRADIANCE_UP * frame.params.w;
+    let sky_irr = SKY_IRRADIANCE_UP * frame.params.w * night_scale();
     let sun_horizontal = SUN_COLOR * (sun.y * frame.sun_dir.w);
     let ground_bounce = GROUND_ALBEDO * (sun_horizontal + sky_irr);
     let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * nf.y) * ao;

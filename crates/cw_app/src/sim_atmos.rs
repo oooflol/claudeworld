@@ -42,6 +42,13 @@ pub const FUEL_KEY: &str = "fuel_pile";
 pub const FUEL_Y_KEY: &str = "fuel_pile_y";
 /// See [`FUEL_KEY`].
 pub const FUEL_Z_KEY: &str = "fuel_pile_z";
+/// `--set` keys: like `fuel_pile`, but `y` is an absolute world height in metres (to put the pile
+/// into a cave or a tunnel: `fuel_pile_abs=x,y,z`).
+pub const FUEL_ABS_KEY: &str = "fuel_pile_abs";
+/// See [`FUEL_ABS_KEY`].
+pub const FUEL_ABS_Y_KEY: &str = "fuel_pile_abs_y";
+/// See [`FUEL_ABS_KEY`].
+pub const FUEL_ABS_Z_KEY: &str = "fuel_pile_abs_z";
 /// Frames after the start at which the fuel pile is placed.
 const FUEL_AFTER_FRAMES: u32 = 120;
 /// Frames after the start at which a scripted ignition happens (the terrain and the window need
@@ -51,7 +58,10 @@ const IGNITE_AFTER_FRAMES: u32 = 300;
 pub const IGNITE_RADIUS_VOXELS: i32 = 4;
 
 /// All `--set` keys of this module (so the render settings parser skips them).
-pub const KEYS: [&str; 13] = [
+pub const KEYS: [&str; 16] = [
+    FUEL_ABS_KEY,
+    FUEL_ABS_Y_KEY,
+    FUEL_ABS_Z_KEY,
     AXIS_KEY,
     OVERLAY_KEY,
     FUEL_KEY,
@@ -152,6 +162,8 @@ pub struct AtmosTool {
     scripted_ignition: Option<([f64; 3], u32)>,
     /// A debug pile of fuel to place (x, y above the ground, z in metres) and the frames left.
     fuel_pile: Option<([f64; 3], u32)>,
+    /// The pile's y is an absolute world height, not a height above the ground.
+    fuel_abs: bool,
 }
 
 /// Creates the subsystem for the world in `dir` (`None` with `--set atmos=0`).
@@ -255,10 +267,11 @@ pub fn create(
         map_mode,
         o2_slot,
         slice_offset_m: f64::from(value(overrides, SLICE_KEY).unwrap_or(0.0)),
+        fuel_abs: value(overrides, FUEL_ABS_KEY).is_some(),
         fuel_pile: match (
-            value(overrides, FUEL_KEY),
-            value(overrides, FUEL_Y_KEY),
-            value(overrides, FUEL_Z_KEY),
+            value(overrides, FUEL_KEY).or(value(overrides, FUEL_ABS_KEY)),
+            value(overrides, FUEL_Y_KEY).or(value(overrides, FUEL_ABS_Y_KEY)),
+            value(overrides, FUEL_Z_KEY).or(value(overrides, FUEL_ABS_Z_KEY)),
         ) {
             (Some(x), Some(y), Some(z)) => Some((
                 [f64::from(x), f64::from(y), f64::from(z)],
@@ -368,13 +381,14 @@ impl AtmosTool {
         })
     }
 
-    /// The position of the debug fuel pile once it is due (once).
-    pub fn take_fuel_pile(&mut self) -> Option<[f64; 3]> {
+    /// The position of the debug fuel pile once it is due (once), and whether its y is an
+    /// absolute height.
+    pub fn take_fuel_pile(&mut self) -> Option<([f64; 3], bool)> {
         match self.fuel_pile.as_mut() {
             Some((at, 0)) => {
                 let at = *at;
                 self.fuel_pile = None;
-                Some(at)
+                Some((at, self.fuel_abs))
             }
             Some((_, frames)) => {
                 *frames -= 1;

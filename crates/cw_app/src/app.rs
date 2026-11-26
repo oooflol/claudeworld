@@ -456,11 +456,20 @@ fn chunk_of(position_m: DVec3) -> ChunkPos {
 
 /// Debug tool of the fire tests: a cube of 28 voxels of oak in a checkerboard (10 976 voxels,
 /// each with six free faces) standing on the ground at (x, z) metres, `y_above_m` above it.
-fn place_fuel_pile(world: &mut VoxelWorld, registry: &MaterialRegistry, at_m: [f64; 3]) {
+fn place_fuel_pile(
+    world: &mut VoxelWorld,
+    registry: &MaterialRegistry,
+    at_m: [f64; 3],
+    absolute_y: bool,
+) {
     let Some(oak) = registry.id_of("oak_wood") else {
         return;
     };
-    let ground = terrain_top_m(world, at_m[0], at_m[2]);
+    let ground = if absolute_y {
+        0.0
+    } else {
+        terrain_top_m(world, at_m[0], at_m[2])
+    };
     let v = |m: f64| (m / f64::from(VOXEL_SIZE_M)).floor() as i32;
     let (x0, y0, z0) = (v(at_m[0]), v(ground + at_m[1]), v(at_m[2]));
     let mut placed = 0;
@@ -1193,8 +1202,8 @@ impl App {
             atmos.frame([p.x, p.y, p.z]);
             game.renderer
                 .set_smoke_grid(&gfx.gpu.device, atmos.smoke_grid());
-            if let Some(at) = atmos.take_fuel_pile() {
-                place_fuel_pile(&mut game.world, &game.registry, at);
+            if let Some((at, absolute_y)) = atmos.take_fuel_pile() {
+                place_fuel_pile(&mut game.world, &game.registry, at, absolute_y);
             }
         }
         if game.debug_dig_pending {
@@ -1547,7 +1556,7 @@ impl App {
                             .text("sun azimuth"),
                     );
                     ui.add(
-                        egui::Slider::new(&mut game.settings.sun_elevation_deg, 1.0..=90.0)
+                        egui::Slider::new(&mut game.settings.sun_elevation_deg, -60.0..=90.0)
                             .text("sun elevation"),
                     );
                     ui.add(

@@ -11,6 +11,9 @@
 use bytemuck::{Pod, Zeroable};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::glam::IVec3;
+use cw_core::glam::{DVec3, Vec3};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Species slots of an atmosphere cell.
 pub const SMOKE_SLOTS: usize = 8;
@@ -201,6 +204,13 @@ struct Derived {
     dens: wgpu::Buffer,
     bl: wgpu::Buffer,
     occ: wgpu::Buffer,
+    /// Bounding box of the occupied blocks (6 words, see `smoke_grid.wgsl`).
+    bbox: wgpu::Buffer,
+    /// Ring of read-back buffers of the box (the CPU decides from it, a few frames late, whether
+    /// the smoke can be on screen).
+    staging: [wgpu::Buffer; 3],
+    staging_state: [Arc<AtomicU8>; 3],
+    staging_seq: [u64; 3],
     grid_bind: wgpu::BindGroup,
     view_bind: wgpu::BindGroup,
     dims: [u32; 3],
@@ -228,7 +238,45 @@ pub(crate) struct SmokePass {
     /// The passes ran in the previous frame (the buffers hold current data).
     was_active: bool,
     warned: bool,
+    /// The latest bounding box read back: `None` = unknown (draw), `Some(None)` = no aerosol,
+    /// `Some(Some(b))` = blocks `b[0..3]` to `b[3..6]` (local block coordinates, upper exclusive).
+    bbox: Option<Option<[u32; 6]>>,
+    /// Frames since the last full pass or sweep (the box is refreshed every few frames while the
+    /// smoke is off screen).
+    idle_frames: u32,
+    seq: u64,
 }
+
+/// What the smoke passes do in a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmokeMode {
+    /// Nothing is recorded.
+    Off,
+    /// Sweep, dilation and the bounding box only (the smoke is off screen).
+    Sweep,
+    /// Everything.
+    Full,
+}
+
+/// The camera as the visibility test of the smoke needs it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ViewBasis {
+    pub position_m: DVec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub tan_y: f32,
+    pub tan_x: f32,
+}
+
+/// Frames between the refreshes of the bounding box while the smoke is off screen.
+const IDLE_REFRESH_FRAMES: u32 = 8;
+const BBOX_BYTES: u64 = 32;
+const BBOX_BIG: u32 = 1024;
+const SLOT_IDLE: u8 = 0;
+const SLOT_RECORDED: u8 = 1;
+const SLOT_MAPPING: u8 = 2;
+const SLOT_READY: u8 = 3;
 
 impl SmokePass {
     pub(crate) fn new(device: &wgpu::Device, scene_bgl: &wgpu::BindGroupLayout) -> Self {
@@ -243,6 +291,7 @@ impl SmokePass {
                 storage_entry(4, c, false),
                 storage_entry(5, c, false),
                 storage_entry(6, c, false),
+                storage_entry(7, c, false),
             ],
         });
         let view_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -252,6 +301,7 @@ impl SmokePass {
                 storage_entry(1, c, true),
                 storage_entry(2, c, false),
                 storage_entry(3, c, true),
+                storage_entry(4, c, true),
             ],
         });
         let march_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -342,6 +392,9 @@ impl SmokePass {
             frames: 0,
             was_active: false,
             warned: false,
+            bbox: None,
+            idle_frames: 0,
+            seq: 0,
         }
     }
 
@@ -358,6 +411,7 @@ impl SmokePass {
     pub(crate) fn set_grid(&mut self, device: &wgpu::Device, grid: Option<SmokeGrid>) {
         let Some(grid) = grid else {
             self.grid = None;
+            self.was_active = false;
             return;
         };
         if !grid.is_drawable() {
@@ -392,6 +446,22 @@ impl SmokePass {
             let dens = make("smoke density", cells * 4);
             let bl = make("smoke block lights", blocks * 8);
             let occ = make("smoke occupancy", blocks * 8);
+            let bbox = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smoke bounding box"),
+                size: BBOX_BYTES,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging = [0, 1, 2].map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("smoke bounding box staging"),
+                    size: BBOX_BYTES,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
             let grid_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("smoke grid bind"),
                 layout: &self.grid_bgl,
@@ -403,6 +473,7 @@ impl SmokePass {
                     buffer_entry(4, &dens),
                     buffer_entry(5, &bl),
                     buffer_entry(6, &occ),
+                    buffer_entry(7, &bbox),
                 ],
             });
             let view_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -413,12 +484,17 @@ impl SmokePass {
                     buffer_entry(1, &dens),
                     buffer_entry(2, &bl),
                     buffer_entry(3, &occ),
+                    buffer_entry(4, &bbox),
                 ],
             });
             self.derived = Some(Derived {
                 dens,
                 bl,
                 occ,
+                bbox,
+                staging,
+                staging_state: [0, 1, 2].map(|_| Arc::new(AtomicU8::new(SLOT_IDLE))),
+                staging_seq: [0; 3],
                 grid_bind,
                 view_bind,
                 dims: grid.dims,
@@ -427,13 +503,64 @@ impl SmokePass {
                 stat: grid.stat.clone(),
             });
             self.was_active = false;
+            self.bbox = None;
         }
         self.grid = Some(grid);
     }
 
-    /// Whether the passes run this frame.
-    pub(crate) fn wanted(&self, enabled: bool) -> bool {
-        enabled && self.grid.is_some() && self.derived.is_some()
+    /// What to record this frame: nothing without a window or when switched off, everything
+    /// while the bounding box of the aerosol (read back from an earlier frame) is unknown or can
+    /// be on screen, and only the sweep (every few frames, to follow the smoke) while it is off
+    /// screen or absent.
+    pub(crate) fn plan(&mut self, enabled: bool, view: &ViewBasis) -> SmokeMode {
+        if !enabled || self.grid.is_none() || self.derived.is_none() {
+            self.was_active = false;
+            return SmokeMode::Off;
+        }
+        let visible = match self.bbox {
+            None => true,
+            Some(None) => false,
+            Some(Some(b)) => self.box_in_view(b, view),
+        };
+        if visible {
+            self.idle_frames = 0;
+            return SmokeMode::Full;
+        }
+        self.idle_frames += 1;
+        if self.idle_frames >= IDLE_REFRESH_FRAMES {
+            self.idle_frames = 0;
+            SmokeMode::Sweep
+        } else {
+            SmokeMode::Off
+        }
+    }
+
+    /// Whether the box of blocks may touch the view frustum (conservative: a box is outside only
+    /// when all its corners lie beyond one plane).
+    fn box_in_view(&self, b: [u32; 6], v: &ViewBasis) -> bool {
+        let Some(grid) = &self.grid else {
+            return true;
+        };
+        let cell = grid.cell_size_m;
+        let origin = DVec3::new(
+            f64::from(grid.origin_cell[0]),
+            f64::from(grid.origin_cell[1]),
+            f64::from(grid.origin_cell[2]),
+        );
+        let mut outside = [true; 5];
+        for corner in 0..8u32 {
+            let pick = |a: usize| b[a + 3 * ((corner >> a) & 1) as usize];
+            let local = DVec3::new(f64::from(pick(0)), f64::from(pick(1)), f64::from(pick(2)));
+            let world = (origin + local * f64::from(BLOCK_CELLS)) * cell;
+            let rel = (world - v.position_m).as_vec3();
+            let (x, y, z) = (rel.dot(v.right), rel.dot(v.up), rel.dot(v.forward));
+            outside[0] &= z < 0.0;
+            outside[1] &= x > z * v.tan_x;
+            outside[2] &= -x > z * v.tan_x;
+            outside[3] &= y > z * v.tan_y;
+            outside[4] &= -y > z * v.tan_y;
+        }
+        !outside.iter().any(|&o| o)
     }
 
     /// Writes the uniform and, when the passes start after a pause, clears the derived buffers
@@ -453,6 +580,7 @@ impl SmokePass {
             encoder.clear_buffer(&d.bl, 0, None);
             encoder.clear_buffer(&d.occ, 0, None);
         }
+        encoder.clear_buffer(&d.bbox, 0, None);
         let phases = sweep_phases.clamp(1, 64);
         let blocks = blocks_of(grid.dims);
         let cell_voxels = (grid.cell_size_m / f64::from(VOXEL_SIZE_M)).round() as i64;
@@ -503,9 +631,83 @@ impl SmokePass {
         self.was_active = true;
     }
 
-    /// Marks the passes as not run this frame (the buffers go stale).
-    pub(crate) fn skipped(&mut self) {
-        self.was_active = false;
+    /// Records the sweep and the dilation only (refreshes the density, the block map and the
+    /// bounding box while the smoke is off screen).
+    pub(crate) fn record_sweep(&self, pass: &mut wgpu::ComputePass<'_>, sweep_phases: u32) {
+        let (Some(grid), Some(d)) = (&self.grid, &self.derived) else {
+            return;
+        };
+        let phases = sweep_phases.clamp(1, 64);
+        let b = blocks_of(grid.dims);
+        let total = b[0] * b[1] * b[2];
+        pass.set_bind_group(2, &d.grid_bind, &[]);
+        pass.set_pipeline(&self.sweep);
+        pass.dispatch_workgroups(total.div_ceil(phases), 1, 1);
+        pass.set_pipeline(&self.dilate);
+        pass.dispatch_workgroups(total.div_ceil(GROUP_1D), 1, 1);
+    }
+
+    /// Copies the bounding box to a read-back buffer (call after the pass, before submit).
+    pub(crate) fn copy_bbox(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(d) = self.derived.as_mut() else {
+            return;
+        };
+        if let Some(i) = (0..3).find(|&i| d.staging_state[i].load(Ordering::Acquire) == SLOT_IDLE) {
+            encoder.copy_buffer_to_buffer(&d.bbox, 0, &d.staging[i], 0, BBOX_BYTES);
+            self.seq += 1;
+            d.staging_seq[i] = self.seq;
+            d.staging_state[i].store(SLOT_RECORDED, Ordering::Release);
+        }
+    }
+
+    /// Call after `queue.submit`: starts mapping the new copies and collects finished ones.
+    pub(crate) fn after_submit(&mut self, device: &wgpu::Device) {
+        let Some(d) = self.derived.as_mut() else {
+            return;
+        };
+        for i in 0..3 {
+            if d.staging_state[i].load(Ordering::Acquire) == SLOT_RECORDED {
+                d.staging_state[i].store(SLOT_MAPPING, Ordering::Release);
+                let state = d.staging_state[i].clone();
+                d.staging[i]
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |r| {
+                        state.store(
+                            if r.is_ok() { SLOT_READY } else { SLOT_IDLE },
+                            Ordering::Release,
+                        );
+                    });
+            }
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mut newest: Option<(u64, Option<[u32; 6]>)> = None;
+        for i in 0..3 {
+            if d.staging_state[i].load(Ordering::Acquire) != SLOT_READY {
+                continue;
+            }
+            {
+                let data = d.staging[i].slice(..).get_mapped_range();
+                let w: &[u32] = bytemuck::cast_slice(&data);
+                let parsed = (w[3] != 0).then(|| {
+                    [
+                        BBOX_BIG.saturating_sub(w[0]),
+                        BBOX_BIG.saturating_sub(w[1]),
+                        BBOX_BIG.saturating_sub(w[2]),
+                        w[3],
+                        w[4],
+                        w[5],
+                    ]
+                });
+                if newest.is_none_or(|(s, _)| d.staging_seq[i] > s) {
+                    newest = Some((d.staging_seq[i], parsed));
+                }
+            }
+            d.staging[i].unmap();
+            d.staging_state[i].store(SLOT_IDLE, Ordering::Release);
+        }
+        if let Some((_, b)) = newest {
+            self.bbox = Some(b);
+        }
     }
 
     /// Records the sweep, the sun visibility of the occupied blocks and the march into `pass`.

@@ -1079,11 +1079,21 @@ const GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.22, 0.19, 0.15);
 // visible sky from washing out. (Ambient light uses SKY_IRRADIANCE_UP, unscaled.)
 const SKY_DISPLAY_SCALE: f32 = 0.62;
 
+// Day and night: `frame.lod_mid.w` is 1 with the sun well above the horizon and falls smoothly to
+// 0 below it; the sky and the ambient light fall to NIGHT_FLOOR of their day value (starlight
+// and moon), so the terrain still reads faintly. The sun's own light is switched off with the
+// same horizon fade on the CPU (`frame.sun_dir.w`).
+const NIGHT_FLOOR: f32 = 0.1;
+
+fn night_scale() -> f32 {
+    return mix(NIGHT_FLOOR, 1.0, frame.lod_mid.w);
+}
+
 fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
     var col = mix(SKY_HORIZON, SKY_ZENITH, pow(up, 0.5));
     col = mix(col, SKY_HORIZON * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
-    return col * SKY_DISPLAY_SCALE;
+    return col * (SKY_DISPLAY_SCALE * night_scale());
 }
 
 fn aces(x: vec3<f32>) -> vec3<f32> {

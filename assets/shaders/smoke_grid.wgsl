@@ -8,6 +8,11 @@
 @group(2) @binding(4) var<storage, read_write> sm_dens: array<f32>;
 @group(2) @binding(5) var<storage, read_write> sm_bl: array<f32>;
 @group(2) @binding(6) var<storage, read_write> sm_occ: array<vec2<f32>>;
+// Bounding box of the occupied blocks (after dilation) in LOCAL block coordinates, cleared to 0
+// each frame: words 0..3 hold BBOX_BIG - minimum, words 3..6 hold maximum + 1 (so an empty box
+// has word 3 = 0) and atomicMax finds both.
+@group(2) @binding(7) var<storage, read_write> sm_bbox: array<atomic<u32>>;
+const BBOX_BIG: u32 = 1024u;
 
 // The value of one cell: the extinction coefficient (1/m) of its aerosols, or the overlay field
 // normalised to 0..1.
@@ -106,4 +111,13 @@ fn dilate(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     sm_occ[block] = vec2<f32>(m, vis);
+    if (m > 0.0) {
+        let lb = vec3<u32>((b - vec3<i32>(sp.oslot.xyz >> vec3<u32>(2u)) + nb) % nb);
+        atomicMax(&sm_bbox[0], BBOX_BIG - lb.x);
+        atomicMax(&sm_bbox[1], BBOX_BIG - lb.y);
+        atomicMax(&sm_bbox[2], BBOX_BIG - lb.z);
+        atomicMax(&sm_bbox[3], lb.x + 1u);
+        atomicMax(&sm_bbox[4], lb.y + 1u);
+        atomicMax(&sm_bbox[5], lb.z + 1u);
+    }
 }

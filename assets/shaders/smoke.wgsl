@@ -15,6 +15,9 @@
 @group(2) @binding(1) var<storage, read> sm_dens: array<f32>;
 @group(2) @binding(2) var<storage, read_write> sm_bl: array<f32>;
 @group(2) @binding(3) var<storage, read> sm_occ: array<vec2<f32>>;
+// Bounding box of the occupied blocks, see smoke_grid.wgsl.
+@group(2) @binding(4) var<storage, read> sm_bbox: array<u32>;
+const BBOX_BIG: u32 = 1024u;
 
 const SM_SHADOW_MAX_VOXELS: f32 = 3000.0;
 const SM_SHADOW_LOD_MIN_T_VOXELS: f32 = 32.0;
@@ -134,16 +137,18 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
     let o = (frame.camera_pos.xyz - sp.offset.xyz) * to_cells;
     let t_max = depth_m / VOXEL_M * to_cells;
     let inv = safe_inv(d);
-    let dims = vec3<f32>(sp.dims.xyz);
-    let ta = (vec3<f32>(0.0) - o) * inv;
-    let tb = (dims - o) * inv;
+    // The march only needs the box of the occupied blocks, not the whole window.
+    let box_lo = vec3<f32>(vec3<u32>(BBOX_BIG) - vec3<u32>(sm_bbox[0], sm_bbox[1], sm_bbox[2])) * 4.0;
+    let box_hi = min(vec3<f32>(vec3<u32>(sm_bbox[3], sm_bbox[4], sm_bbox[5])) * 4.0, vec3<f32>(sp.dims.xyz));
+    let ta = (box_lo - o) * inv;
+    let tb = (box_hi - o) * inv;
     let tlo = min(ta, tb);
     let thi = max(ta, tb);
     let t0 = max(max(tlo.x, tlo.y), max(tlo.z, 0.0));
     let t1 = min(min(thi.x, thi.y), min(thi.z, t_max));
     var radiance = vec3<f32>(0.0);
     var trans = 1.0;
-    if (t0 < t1) {
+    if (sm_bbox[3] != 0u && t0 < t1) {
         let overlay = sp.dims.w != 0u;
         let step_cells = sp.optics.z;
         let step_m = step_cells * cell_m;
@@ -153,7 +158,7 @@ fn march(@builtin(global_invocation_id) gid: vec3<u32>) {
         // A volume element scatters a quarter of the sun's radiance that a white surface facing
         // it would (the phase function is normalised to 1 for isotropic scattering).
         let sun_scatter = SUN_COLOR * (frame.sun_dir.w * 0.25 * hg);
-        let sky_irr = SKY_IRRADIANCE_UP * frame.params.w;
+        let sky_irr = SKY_IRRADIANCE_UP * frame.params.w * night_scale();
         let ground = GROUND_ALBEDO * (SUN_COLOR * (max(sun.y, 0.0) * frame.sun_dir.w) + sky_irr);
         let ambient = 0.5 * (sky_irr + ground);
         let omega = sp.optics.x;

@@ -208,6 +208,47 @@ fn a_slab_of_aerosol_darkens_what_is_behind_it() {
 }
 
 #[test]
+fn smoke_that_is_off_screen_costs_nothing() {
+    let Some(mut h) = Harness::new() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let grid = h.grid(6, 10_000, 4, 8, 0.3);
+    h.renderer.set_smoke_grid(&h.device, Some(grid));
+    // Looking at the smoke: drawn, and its bounding box comes back to the CPU.
+    for _ in 0..4 {
+        h.render(&camera());
+    }
+    assert!(h.renderer.smoke_drawn());
+    // Looking away (the window is behind the camera): after the box is known nothing is drawn
+    // in most frames, and the image is the one without smoke.
+    let away = CameraView {
+        position_m: DVec3::new(32.0, 90.0, 10.0),
+        forward: -Vec3::Z,
+    };
+    let mut drawn = 0;
+    for _ in 0..16 {
+        h.render(&away);
+        drawn += u32::from(h.renderer.smoke_drawn());
+    }
+    assert!(
+        drawn <= 1,
+        "the smoke was drawn in {drawn} of 16 frames looking away"
+    );
+    let with = h.render(&away);
+    h.renderer.set_smoke_grid(&h.device, None);
+    let without = h.render(&away);
+    assert_eq!(with, without);
+    // Turning back to it draws it again.
+    h.renderer
+        .set_smoke_grid(&h.device, Some(h.grid(6, 10_000, 4, 8, 0.3)));
+    for _ in 0..3 {
+        h.render(&camera());
+    }
+    assert!(h.renderer.smoke_drawn());
+}
+
+#[test]
 fn an_empty_window_does_not_change_the_image() {
     let Some(mut h) = Harness::new() else {
         eprintln!("no GPU adapter; skipping");

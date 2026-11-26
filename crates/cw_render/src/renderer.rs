@@ -5,7 +5,7 @@ use crate::dynamic::{DYN_DEPTH_FORMAT, DynamicBox, DynamicPass, TARGET_FORMAT_MO
 use crate::error::RenderError;
 use crate::far::FarTerrainData;
 use crate::shaders;
-use crate::smoke::{DEFAULT_SWEEP_PHASES, SmokeGrid, SmokePass};
+use crate::smoke::{DEFAULT_SWEEP_PHASES, SmokeGrid, SmokeMode, SmokePass, ViewBasis};
 use crate::timing::{GpuTimer, GpuTimings};
 use crate::uniforms::FrameUniform;
 use crate::uploader::{SyncStats, WindowConfig, WorldUploader};
@@ -396,6 +396,12 @@ fn create_target_with(
             | extra,
         view_formats: &[],
     })
+}
+
+/// Hermite smoothstep between `e0` and `e1`.
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Halton sequence value of `index` (1-based) in `base`.
@@ -1243,7 +1249,12 @@ impl Renderer {
         FrameUniform {
             inv_view_proj: inv.to_cols_array_2d(),
             camera_pos: [cam_vox.x as f32, cam_vox.y as f32, cam_vox.z as f32, 0.0],
-            sun_dir: [sun.x, sun.y, sun.z, settings.sun_intensity],
+            sun_dir: [
+                sun.x,
+                sun.y,
+                sun.z,
+                settings.sun_intensity * smoothstep(-0.02, 0.05, sun.y),
+            ],
             origin_brick: [o.x, o.y, o.z, 0],
             brick_dims: [
                 layout.dims.x * 4,
@@ -1296,7 +1307,8 @@ impl Renderer {
                 settings.lod_mid_fade_m / VOXEL_SIZE_M,
                 // 1 when the dynamic box pass ran this frame (its motion target is valid).
                 f32::from(u8::from(self.dynamic.count() > 0)),
-                0.0,
+                // Daylight: 1 with the sun above about 7 degrees, 0 below about -9 degrees.
+                smoothstep(-0.15, 0.12, sun.y),
             ],
         }
     }
@@ -1439,37 +1451,52 @@ impl Renderer {
             pass.set_bind_group(2, self.water.light_bind(), &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
-        let smoke_on = settings.view_mode == ViewMode::Lit && self.smoke.wanted(settings.smoke);
-        if smoke_on {
+        let (forward, right, up, tan_y, aspect) = self.camera_basis(camera, settings);
+        let view = ViewBasis {
+            position_m: camera.position_m,
+            forward,
+            right,
+            up,
+            tan_y,
+            tan_x: tan_y * aspect,
+        };
+        let mode = self
+            .smoke
+            .plan(settings.view_mode == ViewMode::Lit && settings.smoke, &view);
+        let smoke_on = mode == SmokeMode::Full;
+        if mode != SmokeMode::Off {
             let phases = settings.smoke_sweep_phases;
             self.smoke
                 .prepare(queue, encoder, self.uploader.origin_chunk(), phases);
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("smoke"),
-                timestamp_writes: self
-                    .timer
-                    .as_ref()
-                    .map(|t| wgpu::ComputePassTimestampWrites {
+                timestamp_writes: self.timer.as_ref().filter(|_| smoke_on).map(|t| {
+                    wgpu::ComputePassTimestampWrites {
                         query_set: &t.query_set,
                         beginning_of_pass_write_index: Some(8),
                         end_of_pass_write_index: Some(9),
-                    }),
+                    }
+                }),
             });
-            self.smoke.record_march(
-                &mut pass,
-                &self.scene_bind,
-                &self.targets.smoke_march_bind,
-                (w, h),
-                phases,
-            );
-            self.smoke.record_composite(
-                &mut pass,
-                &self.scene_bind,
-                &self.targets.smoke_composite_bind,
-                (w, h),
-            );
-        } else {
-            self.smoke.skipped();
+            if smoke_on {
+                self.smoke.record_march(
+                    &mut pass,
+                    &self.scene_bind,
+                    &self.targets.smoke_march_bind,
+                    (w, h),
+                    phases,
+                );
+                self.smoke.record_composite(
+                    &mut pass,
+                    &self.scene_bind,
+                    &self.targets.smoke_composite_bind,
+                    (w, h),
+                );
+            } else {
+                self.smoke.record_sweep(&mut pass, phases);
+            }
+            drop(pass);
+            self.smoke.copy_bbox(encoder);
         }
         self.smoke_drawn = smoke_on;
         let read = self.history_index;
@@ -1545,6 +1572,7 @@ impl Renderer {
 
     /// Call after `queue.submit`: collects finished GPU timings.
     pub fn end_frame(&mut self, device: &wgpu::Device) {
+        self.smoke.after_submit(device);
         if let Some(timer) = self.timer.as_mut() {
             timer.after_submit(device);
         }
