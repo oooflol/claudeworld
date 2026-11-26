@@ -3,6 +3,10 @@
 use cw_core::consts::MAX_MATERIALS;
 use cw_core::ids::MaterialId;
 
+/// Bit of the voxel `state` that marks a burning voxel. Set and cleared by the fire of
+/// `cw_sim_atmos`; the renderer draws a voxel with this bit set as glowing.
+pub const BURNING_STATE_BIT: u8 = 0b1000;
+
 const MATERIAL_MASK: u32 = 0xFFF;
 const STATE_SHIFT: u32 = 12;
 const AUX_SHIFT: u32 = 16;

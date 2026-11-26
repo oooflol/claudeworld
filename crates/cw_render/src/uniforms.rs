@@ -45,7 +45,7 @@ pub struct FrameUniform {
     pub far_origin: [f32; 4],
     /// Offsets of the far max-height mip levels (levels 0..3, then 4..7).
     pub far_levels: [[u32; 4]; 2],
-    /// x: mid-LOD start in voxels. y: its fade width. z: 1 when the dynamic box pass ran. w: unused.
+    /// x: mid-LOD start in voxels. y: its fade width. z: 1 when the dynamic box pass ran. w: daylight (1 by day, 0 at night).
     pub lod_mid: [f32; 4],
 }
 

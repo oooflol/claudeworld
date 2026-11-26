@@ -77,6 +77,19 @@
         // diameter (Seinfeld and Pandis 2006, ch. 8; Bond et al. 2013); 1 um with an effective
         // density of 1000 kg/m3 (open aggregates, graphite itself is 2000) settles at
         // 3 e-5 m/s (Stokes), 0.1 m in an hour: smoke stays in the air for hours.
-        particle: Some((diameter_m: 1.0e-6, density_kg_m3: 1000.0)),
+        //
+        // Optical data (visible light): the mass extinction coefficient of the smoke of flaming
+        // fires is 8.7 +- 1.1 m2/g at 633 nm (Mulholland and Croarkin 2000, Fire and Materials
+        // 24, 227-230), i.e. 8700 m2/kg; uncoated black carbon absorbs 7.5 +- 1.2 m2/g at 550 nm
+        // (Bond and Bergstrom 2006, Aerosol Sci. Technol. 40, 27-67). Fresh flaming smoke
+        // scatters 20 to 30 % of what it extinguishes (single scattering albedo, same source and
+        // Bond et al. 2013, JGR 118, 5380). The renderer draws every aerosol with a non-zero
+        // `mass_extinction_m2_kg`; a cell with 0.1 g of soot in 0.5 m3 is already a dense smoke.
+        particle: Some((
+            diameter_m: 1.0e-6,
+            density_kg_m3: 1000.0,
+            mass_extinction_m2_kg: 8700.0,
+            single_scattering_albedo: 0.25,
+        )),
     ),
 ]

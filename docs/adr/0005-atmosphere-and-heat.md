@@ -110,3 +110,9 @@ Reactions are data (`assets/data/reactions.ron`, `cw_data::reaction`): the fuel 
 - Fire (task C) writes source terms and reads the cell state through the readback with the usual one tick latency.
 - Wind and weather (M7) replace the still reservoir at the border; the border exchange is the only place that needs it.
 - Open: a pressure solve if plumes need to be faster than the relaxation allows; sub-cell detail of partly filled cells (hydrostatic offset of up to 4 Pa in cells that are half rock); a vertical window that does not cover the whole world.
+
+## Smoke and fire rendering (task D)
+
+- The renderer reads the atmosphere's buffers on the shared device and turns them into its own density buffer (extinction coefficient in 1/m per cell, slot order) with a rolling sweep (1/8 of the blocks of 4^3 cells per frame, about 12 MB of reads), because the amounts are integer micromoles of 8 interleaved species and a march that reads them directly would fetch 32 bytes per tap. Optical density comes from the gas data (`mass_extinction_m2_kg` of the aerosol, times the molar mass, per micromole, divided by the gas volume of the cell); every species with a non-zero value is drawn and no shader names a species.
+- Empty air costs nothing: the app hands the renderer no grid while the window holds less than 1 m2 of extinction cross-section (the ledger sums of the stats), and within a drawn window a block map lets the march skip blocks with no aerosol. The activity tiles of the simulation were not used: a quiet smoke layer sleeps, so tile activity says nothing about where smoke is.
+- Burning voxels reach the renderer through the palette key (fill code 15 of a non-liquid voxel), no new material and no material name.

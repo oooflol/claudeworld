@@ -94,7 +94,7 @@ fn water_turbidity(speed: f32) -> f32 {
 fn water_compose(d: vec3<f32>, n: vec3<f32>, path_m: f32, bottom_lit: vec3<f32>, vis: f32, foam: f32, turb: f32) -> vec3<f32> {
     let sun = frame.sun_dir.xyz;
     let trans = exp(-(W_ABSORB + W_SILT_ABSORB * turb) * min(path_m, W_MAX_PATH_M));
-    let sky_irr = SKY_IRRADIANCE_UP * frame.params.w;
+    let sky_irr = SKY_IRRADIANCE_UP * frame.params.w * night_scale();
     let down_light = SUN_COLOR * (max(sun.y, 0.0) * frame.sun_dir.w * vis) + sky_irr;
     var col = bottom_lit * trans + mix(W_BODY, W_SILT_BODY, turb) * down_light * (vec3<f32>(1.0) - trans);
     let cosv = clamp(dot(-d, n), 0.0, 1.0);

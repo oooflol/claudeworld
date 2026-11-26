@@ -22,3 +22,7 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 
 - `GasRegistry::load_bundled` / `load_file` / `parse`, `get(GasId)`, `id_of(name)`, `iter()`, `mole_fractions(&Material)`: the species of `assets/data/gases.ron` (N2, O2, Ar, CO2, H2O, CO, soot). `Gas` carries `formula` (element counts), `molar_mass_g_mol`, `cp_j_molk`, `diffusivity_m2_s` and `kind` (`Gas` has a partial pressure, `Aerosol` such as soot has none and `cv = cp`); `cv_j_molk()` is `cp - R` for gases.
 - Validation (`GasValidation`, `GasError`): at most `MAX_GAS_SPECIES` (8) species, unique alphanumeric names, positive values, `cp > R` for gases, known elements, molar mass within 0.5 % of the formula weight, and every entry of a material composition passed to `mole_fractions` (the ambient air, from `air.ron`) must be a species. `mole_fractions` converts the mass fractions of `air.ron` to the mole fractions the atmosphere holds.
+
+## M5 task D: optical data of aerosols
+
+- `Particle` (the `particle` group of an aerosol in `gases.ron`) also carries `mass_extinction_m2_kg` (m2/kg at visible wavelengths, default 0 = invisible) and `single_scattering_albedo` (0 to 1). Soot has 8700 m2/kg (flaming smoke, Mulholland and Croarkin 2000) and 0.25. Validated (`0..=MAX_MASS_EXTINCTION_M2_KG`, albedo in 0..=1). `Gas::extinction_m2_per_mol()` is `k M`; the smoke renderer draws every aerosol for which it is non-zero and names no species. Tests: `tests/optics.rs`.

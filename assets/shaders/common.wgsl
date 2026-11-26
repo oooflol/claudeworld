@@ -299,14 +299,15 @@ fn trace_brick(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u3
     return false;
 }
 
-// Material of a mid-LOD cell: its palette entry, or the brick's surface material for dense bricks.
+// Palette key (material, plus fill code) of a mid-LOD cell, or the brick's surface material for
+// dense bricks.
 fn mid_material(slot_base: u32, cell: u32) -> u32 {
     let desc = pool[slot_base + DESC_OFFSET];
     if ((desc & DESC_DENSE_FLAG) != 0u) {
         return (desc >> DESC_SURFACE_SHIFT) & MATERIAL_MASK;
     }
     let k = (pool[slot_base + MID_INDEX_OFFSET + (cell >> 3u)] >> ((cell & 7u) * 4u)) & 15u;
-    return (pool[slot_base + PALETTE_OFFSET + (k >> 1u)] >> ((k & 1u) * 16u)) & MATERIAL_MASK;
+    return (pool[slot_base + PALETTE_OFFSET + (k >> 1u)] >> ((k & 1u) * 16u)) & 0xFFFFu;
 }
 
 // Walks the 4x4x4 mid-LOD cells (2x2x2 voxels each, solid when at least half of the voxels are)
@@ -327,7 +328,12 @@ fn trace_brick_mid(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in
         let bit = u32(lc.x + 4 * lc.y + 16 * lc.z);
         let word = select(m_hi, m_lo, bit < 32u);
         if (((word >> (bit & 31u)) & 1u) != 0u) {
-            set_hit(t_cur, cc * 2, axis, mid_material(slot_base, bit) | MID_HIT_FLAG);
+            let key = mid_material(slot_base, bit);
+            set_hit(t_cur, cc * 2, axis, (key & MATERIAL_MASK) | MID_HIT_FLAG);
+            // A burning cell keeps its glow (liquids never carry fill code 15).
+            if ((key >> FILL_SHIFT) == BURNING_FILL_CODE) {
+                r_hit.fill = BURNING_FILL_CODE;
+            }
             r_hit.steps += n;
             return true;
         }
@@ -721,7 +727,8 @@ const SMOOTH_LIFT_VOXELS: f32 = 3.0;
 
 fn terrain_smooth_normal(p_vox: vec3<f32>, n: vec3<i32>) -> vec4<f32> {
     let nf = vec3<f32>(n);
-    if (n.y < 0) {
+    // No plan height field (a renderer without far terrain): nothing to smooth towards.
+    if (n.y < 0 || frame.far_b.x <= 0.0) {
         return vec4<f32>(nf, 0.0);
     }
     let pw = p_vox * VOXEL_M + frame.far_origin.xyz;
@@ -1055,3 +1062,47 @@ fn dyn_bounds(b: DynBox) -> vec4<f32> {
     }
     return vec4<f32>(clamp(lo, vec2<f32>(-1.0), vec2<f32>(1.0)), clamp(hi, vec2<f32>(-1.0), vec2<f32>(1.0)));
 }
+
+// Light constants and tone curve shared by the lighting and smoke passes.
+const SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.93, 0.80);
+const SKY_HORIZON: vec3<f32> = vec3<f32>(0.62, 0.76, 0.93);
+const SKY_ZENITH: vec3<f32> = vec3<f32>(0.10, 0.26, 0.64);
+// Irradiance (as radiance of a white Lambertian surface) from the whole sky onto an upward
+// facing surface: the cosine-weighted mean of the sky gradient above. A surface facing sideways
+// sees half of it; the other half of its hemisphere sees the ground.
+const SKY_IRRADIANCE_UP: vec3<f32> = vec3<f32>(0.45, 0.60, 0.85);
+// Mean albedo of the terrain seen as a bounce light source below the horizon.
+const GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.22, 0.19, 0.15);
+
+// The sky dome is displayed at this fraction of its radiance. The default exposure is raised so
+// that dim terrain albedo and ambient-only faces clear the toe of the tone curve; this keeps the
+// visible sky from washing out. (Ambient light uses SKY_IRRADIANCE_UP, unscaled.)
+const SKY_DISPLAY_SCALE: f32 = 0.62;
+
+// Day and night: `frame.lod_mid.w` is 1 with the sun well above the horizon and falls smoothly to
+// 0 below it; the sky and the ambient light fall to NIGHT_FLOOR of their day value (starlight
+// and moon), so the terrain still reads faintly. The sun's own light is switched off with the
+// same horizon fade on the CPU (`frame.sun_dir.w`).
+const NIGHT_FLOOR: f32 = 0.1;
+
+fn night_scale() -> f32 {
+    return mix(NIGHT_FLOOR, 1.0, frame.lod_mid.w);
+}
+
+fn sky_base(dir: vec3<f32>) -> vec3<f32> {
+    let up = clamp(dir.y, 0.0, 1.0);
+    var col = mix(SKY_HORIZON, SKY_ZENITH, pow(up, 0.5));
+    col = mix(col, SKY_HORIZON * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
+    return col * (SKY_DISPLAY_SCALE * night_scale());
+}
+
+fn aces(x: vec3<f32>) -> vec3<f32> {
+    // Narkowicz fitted ACES filmic curve.
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+

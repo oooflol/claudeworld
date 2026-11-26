@@ -39,7 +39,7 @@ struct Params {
     b: vec4<f32>,     // eddy diffusivity, thermal diffusivity, gamma, virtual cell volume m3
     c: vec4<u32>,     // quiet substeps, update count, minimap mode, minimap level
     d: vec4<f32>,     // minimap low, minimap high, store tolerance, equalisation fraction
-    e: vec4<u32>,     // checkpoint capacity, minimap species, 0, 0
+    e: vec4<u32>,     // checkpoint capacity, minimap species, settling species slot, minimap axis
     f: vec4<f32>,     // heat: dt_s, convective coefficient, radiation threshold K, emissivity-free sigma
     g: vec4<f32>,     // saturation curve of the vapour (Magnus a_pa, b, c_k), 0
     h: vec4<u32>,     // vapour slot, umol per fill step, latent bound J per step, quiet runs
@@ -807,7 +807,8 @@ fn scan_nonambient(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Debug slice: one horizontal layer of the window as RGBA8 pixels (x right, z down).
+// Debug slice: one layer of the window as RGBA8 pixels, horizontal (axis 0: x right, z down) or
+// vertical (axis 1: across z, x right, y up; axis 2: across x, z right, y up).
 
 fn ramp(t: f32) -> vec3<f32> {
     let x = clamp(t, 0.0, 1.0);
@@ -821,15 +822,29 @@ fn ramp(t: f32) -> vec3<f32> {
 @compute @workgroup_size(8, 8, 1)
 fn minimap_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nx = prm.dims.x;
+    let ny = prm.dims.y;
     let nz = prm.dims.z;
-    if (gid.x >= nx || gid.y >= nz) {
+    let axis = prm.e.w;
+    // Size of the picture and the local cell of this pixel.
+    var width = nx;
+    var height = nz;
+    var local = vec3<u32>(gid.x, min(prm.c.w, ny - 1u), gid.y);
+    if (axis == 1u) {
+        height = ny;
+        local = vec3<u32>(gid.x, ny - 1u - min(gid.y, ny - 1u), min(prm.c.w, nz - 1u));
+    } else if (axis == 2u) {
+        width = nz;
+        height = ny;
+        local = vec3<u32>(min(prm.c.w, nx - 1u), ny - 1u - min(gid.y, ny - 1u), gid.x);
+    }
+    if (gid.x >= width || gid.y >= height) {
         return;
     }
-    let ly = min(prm.c.w, prm.dims.y - 1u);
+    let ly = local.y;
     let g = vec3<u32>(
-        (gid.x + prm.oslot.x) % nx,
-        (ly + prm.oslot.y) % prm.dims.y,
-        (gid.y + prm.oslot.z) % nz,
+        (local.x + prm.oslot.x) % nx,
+        (ly + prm.oslot.y) % ny,
+        (local.z + prm.oslot.z) % nz,
     );
     let slot = slot_of(g);
     var c: Cell;
@@ -859,7 +874,7 @@ fn minimap_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
         rgb = ramp((value - prm.d.x) / max(prm.d.y - prm.d.x, 1.0e-9));
     }
     let px = vec3<u32>(vec3<f32>(rgb * 255.0));
-    minimap[gid.y * nx + gid.x] = px.x | (px.y << 8u) | (px.z << 16u) | (255u << 24u);
+    minimap[gid.y * width + gid.x] = px.x | (px.y << 8u) | (px.z << 16u) | (255u << 24u);
 }
 
 // ---------------------------------------------------------------------------------------------

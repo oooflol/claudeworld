@@ -46,8 +46,9 @@ use cw_voxel::{Brick, Voxel, VoxelWorld};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Bit of the voxel `state` that marks a burning voxel (the renderer reads it).
-pub const BURNING_STATE_BIT: u8 = 0b1000;
+/// Bit of the voxel `state` that marks a burning voxel (the renderer reads it; defined in
+/// `cw_voxel`, which the renderer depends on).
+pub use cw_voxel::BURNING_STATE_BIT;
 /// Burn steps of a voxel: the `aux` of a burning voxel counts the steps consumed.
 pub const BURN_STEPS: u32 = 255;
 /// Micro steps per burn step (the resolution of the progress on the CPU).
