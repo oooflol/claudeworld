@@ -189,6 +189,10 @@ pub fn create(
     if let Some(v) = value(overrides, Y_KEY) {
         cfg.window_cells[1] = v as u32;
     }
+    // `--set plume=0` puts the products of fire into the cells at the burning faces (no plume).
+    if value(overrides, "plume").is_some_and(|v| v < 0.5) {
+        cfg.fire_plume = false;
+    }
     let gases = GasRegistry::load_bundled().context("cannot load the gas species")?;
     let (mut atmos, handle) =
         Atmos::new(device, queue, cfg, &gases, registry).context("cannot create the atmosphere")?;
@@ -474,7 +478,7 @@ impl AtmosTool {
             s.melted_voxels, s.boiled_steps, s.condensed_steps, s.water_debt_steps
         ));
         ui.label(format!(
-            "  fire: {} voxels burning in {} cells ({} probed), {} used up, {} lit, {} out for lack of air; {:.2} kg burnt, {:.1} kW, {:.2} ms; smoke deposited {:.2} mol",
+            "  fire: {} voxels burning in {} cells ({} probed), {} used up, {} lit, {} out for lack of air; {:.2} kg burnt, {:.1} kW, {:.2} ms; smoke deposited {:.2} mol; plume {} columns, {} cells, top {:.1} m",
             s.burning_voxels,
             s.burning_cells,
             s.fire_probes,
@@ -484,7 +488,10 @@ impl AtmosTool {
             s.fuel_burnt_kg,
             s.fire_power_w * 1.0e-3,
             s.fire_ms,
-            s.deposited_mol
+            s.deposited_mol,
+            s.plume_columns,
+            s.plume_cells,
+            s.plume_top_m
         ));
         let total_moles: f64 = s.window_moles.iter().sum();
         let o2 = s.window_moles[self.o2_slot as usize];

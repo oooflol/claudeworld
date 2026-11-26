@@ -112,6 +112,9 @@ pub struct AtmosConfig {
     /// Ticks between the runs of the heat pass (conduction, convection, radiation, phase
     /// changes); 0 switches the heat of matter off.
     pub heat_interval_ticks: u32,
+    /// Whether fire places its products and heat along a plume above the burning cells
+    /// ([`crate::plume`]); off puts them all into the cells at the burning faces.
+    pub fire_plume: bool,
 }
 
 impl Default for AtmosConfig {
@@ -133,6 +136,7 @@ impl Default for AtmosConfig {
             max_checkpoint_cells: 262_144,
             ambient: AmbientConfig::default(),
             heat_interval_ticks: crate::heat::HEAT_INTERVAL_TICKS,
+            fire_plume: true,
         }
     }
 }

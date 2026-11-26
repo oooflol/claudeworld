@@ -11,6 +11,8 @@ use cw_sim_atmos::{
     MATTER_ENERGY, MatterStatics, MinimapRequest, QUANTITIES, SLOTS, StepInput, TickOutput,
 };
 
+pub mod scene;
+
 /// A GPU device, or `None` (the test is then skipped with a message).
 pub fn headless() -> Option<HeadlessGpu> {
     match HeadlessGpu::new_blocking(GpuConfig {
