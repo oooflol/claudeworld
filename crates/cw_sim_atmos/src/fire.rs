@@ -38,6 +38,7 @@
 //! at load it is checked against the ultimate analysis (`elements`) of the fuel material.
 
 use crate::gas::{GasTables, SLOTS};
+use crate::plume::{CONVECTIVE_FRACTION, Placed, Plume, PlumeEnv, PlumeStats, Source};
 use crate::units::{CELL_VOXELS, TICK_DT_S};
 use cw_core::coords::{BrickPos, VoxelPos};
 use cw_core::ids::MaterialId;
@@ -512,6 +513,10 @@ pub struct BurnOutput {
     pub fuel_kg: f64,
     /// Heat released in this tick in J.
     pub heat_j: f64,
+    /// What the plume did this tick.
+    pub plume: PlumeStats,
+    /// CPU time of the plume in ms.
+    pub plume_ms: f64,
 }
 
 /// Burning voxels.
@@ -528,13 +533,23 @@ pub struct Fire {
     books: FireBooks,
     /// Voxels waiting to be lit by the tool (absolute voxel coordinates, radius in voxels).
     ignition_requests: Vec<([i32; 3], i32)>,
+    /// The plumes of the cell columns with fire.
+    plume: Plume,
 }
 
 /// Accumulator of the source terms of one cell.
 #[derive(Default)]
 struct Acc {
+    /// Reactants taken (negative micromoles).
     delta: [i64; SLOTS],
-    energy_mj: f64,
+    /// Products released (micromoles).
+    prod: [i64; SLOTS],
+    /// Heat of the reaction in mJ.
+    heat_mj: f64,
+    /// Sensible energy of the reactants taken (negative) in mJ.
+    sens_react_mj: f64,
+    /// Sensible energy of the products at the temperature of the cell in mJ.
+    sens_prod_mj: f64,
     /// Oxidiser taken from the cell so far in this tick, in micromoles.
     o2_taken: f64,
 }
@@ -564,7 +579,13 @@ impl Fire {
                 ..FireBooks::default()
             },
             ignition_requests: Vec::new(),
+            plume: Plume::default(),
         }
+    }
+
+    /// The plumes of the columns with fire.
+    pub fn plume(&self) -> &Plume {
+        &self.plume
     }
 
     /// The tables.
@@ -665,7 +686,12 @@ impl Fire {
     /// One tick of burning: every burning voxel takes the reactants from the cells it touches
     /// and gives them the products and the heat. `views` hold the state of the cells as of the
     /// last readback; cells that are not `usable` are left alone (the voxel waits).
-    pub fn burn(&mut self, world: &mut VoxelWorld, views: &CellViews) -> BurnOutput {
+    pub fn burn(
+        &mut self,
+        world: &mut VoxelWorld,
+        views: &CellViews,
+        plume_env: Option<&PlumeEnv>,
+    ) -> BurnOutput {
         let mut out = BurnOutput::default();
         self.tick += 1;
         let now = self.tick;
@@ -675,6 +701,7 @@ impl Fire {
             self.probes_stale = true;
         }
         if self.burning.is_empty() {
+            self.plume.clear();
             return out;
         }
         let dt = TICK_DT_S;
@@ -813,6 +840,7 @@ impl Fire {
                 let heat_mj = FireTables::released(table.heat_mj, to)
                     - FireTables::released(table.heat_mj, from);
                 let mut share_cells: [[i64; SLOTS]; 6] = [[0; SLOTS]; 6];
+                let mut share_prod: [[i64; SLOTS]; 6] = [[0; SLOTS]; 6];
                 let mut share_heat: [u64; 6] = [0; 6];
                 // `total` split among the cells by weight, the last cell gets the rest.
                 let split = |total: u64, i: usize, given: u64| -> u64 {
@@ -835,7 +863,7 @@ impl Fire {
                 for &(s, n) in &table.products {
                     let d = FireTables::released(n, to) - FireTables::released(n, from);
                     let mut given = 0;
-                    for (i, row) in share_cells.iter_mut().enumerate().take(n_cells) {
+                    for (i, row) in share_prod.iter_mut().enumerate().take(n_cells) {
                         let part = split(d, i, given);
                         given += part;
                         row[s] += part as i64;
@@ -858,15 +886,20 @@ impl Fire {
                         (acc.len() - 1) as u32
                     }) as usize;
                     let a = &mut acc[k].1;
-                    let mut sensible = 0.0;
-                    for (s, &share) in share_cells[i].iter().enumerate() {
-                        a.delta[s] += share;
-                        sensible += share as f64 * tables.cv_j_molk[s];
+                    let mut sens_react = 0.0;
+                    let mut sens_prod = 0.0;
+                    for s in 0..SLOTS {
+                        a.delta[s] += share_cells[i][s];
+                        a.prod[s] += share_prod[i][s];
+                        sens_react += share_cells[i][s] as f64 * tables.cv_j_molk[s];
+                        sens_prod += share_prod[i][s] as f64 * tables.cv_j_molk[s];
                     }
                     // Products and reactants are at the temperature of the cell: their sensible
                     // energy comes and goes with them; the heat of the reaction is added on top.
-                    a.energy_mj +=
-                        share_heat[i] as f64 + sensible * f64::from(view.temperature_k) * 1.0e-3;
+                    let kelvin_mj = f64::from(view.temperature_k) * 1.0e-3;
+                    a.heat_mj += share_heat[i] as f64;
+                    a.sens_react_mj += sens_react * kelvin_mj;
+                    a.sens_prod_mj += sens_prod * kelvin_mj;
                     a.o2_taken += (-share_cells[i][table.oxidiser]).max(0) as f64;
                 }
                 let mass = f64::from(micro) / f64::from(TOTAL_MICRO) * table.voxel_mass_kg;
@@ -903,18 +936,127 @@ impl Fire {
             self.remove_burning(p);
         }
         acc.sort_unstable_by_key(|(cell, _)| *cell);
-        out.deltas = acc
-            .into_iter()
-            .map(|(cell, a)| {
-                let clamp32 = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                CellDelta {
-                    cell,
-                    delta_umol: a.delta.map(clamp32),
-                    energy_mj: clamp32(a.energy_mj.round() as i64),
+        // The plume takes the products and the convective heat of the cells it reaches and
+        // places them along the column above them.
+        let plume_started = std::time::Instant::now();
+        let mut moved = vec![false; acc.len()];
+        let mut placed: &[Placed] = &[];
+        if let Some(env) = plume_env {
+            let mut sources: Vec<Source> = acc
+                .iter()
+                .map(|(cell, a)| Source {
+                    cell: *cell,
+                    prod: a.prod,
+                    heat_mj: a.heat_mj,
+                    sens_prod_mj: a.sens_prod_mj,
+                    moved: false,
+                })
+                .collect();
+            let (p, stats) = self.plume.distribute(env, now, &mut sources);
+            placed = p;
+            out.plume = stats;
+            for (m, s) in moved.iter_mut().zip(&sources) {
+                *m = s.moved;
+            }
+        }
+        // One row per cell: its own source term, then the plume's, merged by cell.
+        let mut rows: Vec<([i32; 3], [i64; SLOTS], i64)> =
+            Vec::with_capacity(acc.len() + placed.len());
+        // The radiative share of the heat that the plume left (see `RADIATIVE_VIEW_FACTORS`).
+        let mut radiant: Vec<([i32; 3], i64)> = Vec::new();
+        for ((cell, a), &moved) in acc.iter().zip(&moved) {
+            let mut delta = a.delta;
+            let energy = if moved {
+                radiant.push((
+                    *cell,
+                    ((1.0 - CONVECTIVE_FRACTION) * a.heat_mj).round() as i64,
+                ));
+                a.sens_react_mj
+            } else {
+                for (d, &p) in delta.iter_mut().zip(&a.prod) {
+                    *d += p;
                 }
+                a.sens_react_mj + a.heat_mj + a.sens_prod_mj
+            };
+            rows.push((*cell, delta, energy.round() as i64));
+        }
+        rows.extend(placed.iter().map(|p| (p.cell, p.delta, p.energy_mj)));
+        // Flame radiation heats the fuel around the flame (the way fire spreads along a surface),
+        // not the air of the cell it burns in: each of the six faces of the cell sees one sixth of
+        // the radiation; a face towards a cell that holds fuel gives its sixth to the gas of that
+        // cell (where the ignition looks), and the rest, towards air, stays in the cell.
+        if let Some(env) = plume_env {
+            for (cell, rad) in radiant {
+                let mut targets: [[i32; 3]; 6] = [[0; 3]; 6];
+                let mut n_targets = 0usize;
+                for d in DIRS {
+                    let n = [cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]];
+                    if env.writable(n) && Self::cell_has_fuel(&self.tables, world, n) {
+                        targets[n_targets] = n;
+                        n_targets += 1;
+                    }
+                }
+                let mut kept = rad;
+                if n_targets > 0 {
+                    let part = rad / n_targets as i64;
+                    for &n in &targets[..n_targets] {
+                        rows.push((n, [0; SLOTS], part));
+                        kept -= part;
+                    }
+                }
+                rows.push((cell, [0; SLOTS], kept));
+            }
+        } else {
+            debug_assert!(radiant.is_empty());
+        }
+        let mut order: Vec<(u64, u32)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                // Packs the cell into one word (21 bits per axis) in the order of its coordinates.
+                let key =
+                    r.0.iter()
+                        .fold(0u64, |k, &c| (k << 21) | (i64::from(c) + (1 << 20)) as u64);
+                (key, i as u32)
             })
             .collect();
+        order.sort_unstable();
+        let clamp32 = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let mut k = 0;
+        while k < order.len() {
+            let key = order[k].0;
+            let cell = rows[order[k].1 as usize].0;
+            let mut delta = [0i64; SLOTS];
+            let mut energy = 0i64;
+            while k < order.len() && order[k].0 == key {
+                let row = &rows[order[k].1 as usize];
+                for (d, &v) in delta.iter_mut().zip(&row.1) {
+                    *d += v;
+                }
+                energy += row.2;
+                k += 1;
+            }
+            out.deltas.push(CellDelta {
+                cell,
+                delta_umol: delta.map(clamp32),
+                energy_mj: clamp32(energy),
+            });
+        }
+        out.plume_ms = plume_started.elapsed().as_secs_f64() * 1.0e3;
         out
+    }
+
+    /// Whether the brick of a cell holds a material that some reaction burns.
+    fn cell_has_fuel(tables: &FireTables, world: &mut VoxelWorld, cell: [i32; 3]) -> bool {
+        let brick = world.brick(BrickPos::new(cell[0], cell[1], cell[2]));
+        match &*brick {
+            Brick::Uniform(v) => tables.reaction_of(v.material().index()).is_some(),
+            Brick::Palette(p) => p
+                .entries()
+                .iter()
+                .any(|v| tables.reaction_of(v.material().index()).is_some()),
+            Brick::Dense(_) => true,
+        }
     }
 
     /// Lights fuel: voxels that the tool asked for, and fuel whose faces touch hot gas with

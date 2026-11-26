@@ -17,6 +17,7 @@ pub mod gpu;
 pub mod heat;
 pub mod persist;
 pub mod phase;
+pub mod plume;
 pub mod scan;
 pub mod units;
 

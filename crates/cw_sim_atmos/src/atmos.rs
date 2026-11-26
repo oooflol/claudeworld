@@ -11,6 +11,7 @@ use crate::gpu::{
 use crate::heat::{HeatTables, MatterStatics, TransitionKind};
 use crate::persist::{AtmosState, CellKey, StateError};
 use crate::phase;
+use crate::plume::{PlumeEnv, Statics};
 use crate::scan::{
     CELLS_PER_CHUNK_VOLUME, CellScan, GasMaterials, ScanTables, chunk_loaded, scan_chunk,
 };
@@ -123,6 +124,15 @@ pub struct AtmosStats {
     pub fire_power_w: f64,
     /// CPU time of the fire in the last tick in ms.
     pub fire_ms: f64,
+    /// Columns with a fire plume, cells the plume wrote to in the last tick, the highest top
+    /// above its base in m, and the CPU time of the plume in ms.
+    pub plume_columns: u32,
+    /// See above.
+    pub plume_cells: u32,
+    /// See above.
+    pub plume_top_m: f32,
+    /// See above.
+    pub plume_ms: f64,
     /// Smoke that settled onto surfaces since the start, in mol.
     pub deposited_mol: f64,
 }
@@ -602,6 +612,7 @@ pub struct Atmos {
     fire_views: CellViews,
     fire_power_w: f64,
     fire_ms: f64,
+    plume_stats: (crate::plume::PlumeStats, f64),
     updates: Updates,
     /// Air outside the window (cells that differ from ambient).
     store: BTreeMap<CellKey, CellState>,
@@ -717,6 +728,7 @@ impl Atmos {
                 fire_views: CellViews::default(),
                 fire_power_w: 0.0,
                 fire_ms: 0.0,
+                plume_stats: Default::default(),
                 updates: Updates::new(cells),
                 store: BTreeMap::new(),
                 ledger: AtmosLedger::default(),
@@ -1390,6 +1402,10 @@ impl Atmos {
             s.stats.fuel_burnt_kg = b.fuel_kg;
             s.stats.fire_power_w = self.fire_power_w;
             s.stats.fire_ms = self.fire_ms;
+            s.stats.plume_columns = self.plume_stats.0.columns;
+            s.stats.plume_cells = self.plume_stats.0.cells;
+            s.stats.plume_top_m = self.plume_stats.0.top_m;
+            s.stats.plume_ms = self.plume_stats.1;
             s.stats.fire_probes = self.fire_views.len();
             if s.fire_wanted_summary {
                 s.fire = FireSummary {
@@ -1797,8 +1813,19 @@ impl Subsystem for Atmos {
                     if fire.ignition_pending() || t.is_multiple_of(IGNITION_INTERVAL_TICKS) {
                         fire.ignite_scan(ctx.world, &self.fire_views);
                     }
-                    let out = fire.burn(ctx.world, &self.fire_views);
+                    let pending = |c: [i32; 3]| updates.contains(slot_of(c));
+                    let env = self.cfg.fire_plume.then(|| PlumeEnv {
+                        statics: Statics {
+                            words: &self.statics,
+                            dims,
+                            origin,
+                        },
+                        pending: &pending,
+                        ambient: &self.cfg.ambient,
+                    });
+                    let out = fire.burn(ctx.world, &self.fire_views, env.as_ref());
                     self.fire_power_w = out.heat_j / TICK_DT_S;
+                    self.plume_stats = (out.plume, out.plume_ms);
                     deltas = out.deltas;
                 } else {
                     self.fire_power_w = 0.0;

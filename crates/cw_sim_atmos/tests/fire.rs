@@ -8,155 +8,12 @@
 
 mod common;
 
-use common::headless;
-use cw_core::coords::VoxelPos;
 use cw_data::{GasRegistry, MaterialRegistry, ReactionRegistry};
-use cw_sim::Sim;
-use cw_sim_atmos::config::AmbientConfig;
 use cw_sim_atmos::fire::{BURNING_STATE_BIT, CellView, CellViews, Fire, FireTables, TOTAL_MICRO};
-use cw_sim_atmos::{Atmos, AtmosConfig, AtmosHandle, GasTables, SLOTS};
+use cw_sim_atmos::{GasTables, SLOTS};
 use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
-use std::path::Path;
 
-const GROUND: i32 = 160;
-
-fn p(x: i32, y: i32, z: i32) -> VoxelPos {
-    VoxelPos::new(x, y, z)
-}
-
-/// The bundled reaction with its burn rate multiplied (a real log burns for hours).
-fn reaction_text(rate_factor: f64) -> String {
-    let text = std::fs::read_to_string(cw_data::assets_dir().join("data").join("reactions.ron"))
-        .expect("reactions.ron");
-    text.replace(
-        "burn_rate_kg_m2s: 0.015",
-        &format!("burn_rate_kg_m2s: {}", 0.015 * rate_factor),
-    )
-}
-
-struct Scene {
-    reg: MaterialRegistry,
-    gases: GasRegistry,
-    reactions: ReactionRegistry,
-    tables: FireTables,
-    world: VoxelWorld,
-    sim: Sim,
-    handle: AtmosHandle,
-    ticks: u64,
-    _gpu: cw_gpu::HeadlessGpu,
-}
-
-impl Scene {
-    /// A granite ground; `carve` edits the world before the simulation starts.
-    fn new(
-        rate_factor: f64,
-        carve: impl FnOnce(&mut VoxelWorld, &MaterialRegistry),
-    ) -> Option<Self> {
-        Self::custom(rate_factor, 1.0e-6, carve)
-    }
-
-    /// As [`Scene::new`] with smoke particles of the given diameter (larger ones settle fast).
-    fn custom(
-        rate_factor: f64,
-        soot_diameter_m: f64,
-        carve: impl FnOnce(&mut VoxelWorld, &MaterialRegistry),
-    ) -> Option<Self> {
-        let gpu = headless()?;
-        let reg = MaterialRegistry::load_bundled().expect("materials");
-        let gas_text =
-            std::fs::read_to_string(cw_data::assets_dir().join("data").join("gases.ron"))
-                .expect("gases.ron")
-                .replace(
-                    "diameter_m: 1.0e-6",
-                    &format!("diameter_m: {soot_diameter_m}"),
-                );
-        let gases = GasRegistry::parse(&gas_text, Path::new("gases-test.ron")).expect("gases");
-        let text = reaction_text(rate_factor);
-        let reactions =
-            ReactionRegistry::parse(&text, Path::new("fire-test.ron"), &reg, &gases).expect("r");
-        let gas_tables = GasTables::new(&gases);
-        let tables = FireTables::new(&reactions, &gases, &reg, &gas_tables).expect("fire tables");
-        let mut world = VoxelWorld::new(VoxelBounds::new(p(0, 0, 0), p(1024, 320, 1024)));
-        let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
-        world.fill_box(p(0, 0, 0), p(1024, GROUND, 1024), granite);
-        carve(&mut world, &reg);
-        let cfg = AtmosConfig {
-            window_cells: [32, 24, 32],
-            ambient: AmbientConfig {
-                sea_level_y_m: 0.0,
-                ..AmbientConfig::default()
-            },
-            ..AtmosConfig::default()
-        };
-        let (mut atmos, handle) =
-            Atmos::new(gpu.device.clone(), gpu.queue.clone(), cfg, &gases, &reg).expect("atmos");
-        atmos
-            .set_reactions(&reactions, &gases, &reg)
-            .expect("reactions");
-        let mut sim = Sim::new(3);
-        sim.add_subsystem(Box::new(atmos), 1);
-        // From now on the handle's summary of the fire is kept up to date.
-        let _ = handle.fire_summary();
-        Some(Self {
-            reg,
-            gases,
-            reactions,
-            tables,
-            world,
-            sim,
-            handle,
-            ticks: 0,
-            _gpu: gpu,
-        })
-    }
-
-    fn run(&mut self, focus_m: [f64; 3], n: u64) {
-        self.handle.set_focus(focus_m[0], focus_m[1], focus_m[2]);
-        for _ in 0..n {
-            self.sim.tick(&mut self.world, &self.reg);
-        }
-        self.ticks += n;
-    }
-
-    fn id(&self, name: &str) -> cw_core::ids::MaterialId {
-        self.reg.id_of(name).expect("material")
-    }
-
-    fn slot(&self, name: &str) -> usize {
-        self.gases.id_of(name).expect("species").index()
-    }
-}
-
-/// Carves a sealed box of `cells` (minimum, size) in the ground and puts fuel voxels in it.
-fn box_scene(rate_factor: f64, min: [i32; 3], size: [i32; 3], fuel: &[[i32; 3]]) -> Option<Scene> {
-    Scene::new(rate_factor, |world, reg| {
-        world.fill_box(
-            p(min[0] * 8, min[1] * 8, min[2] * 8),
-            p(
-                (min[0] + size[0]) * 8,
-                (min[1] + size[1]) * 8,
-                (min[2] + size[2]) * 8,
-            ),
-            Voxel::AIR,
-        );
-        let wood = Voxel::from_material(reg.id_of("oak_wood").expect("oak"));
-        for f in fuel {
-            world.set(p(f[0], f[1], f[2]), wood);
-        }
-    })
-}
-
-/// Atoms of each element (micromoles of atoms) in the gas of the whole window, from a snapshot.
-fn window_atoms(scene: &Scene) -> Vec<u128> {
-    let snap = scene.handle.snapshot().expect("snapshot").expect("window");
-    let mut moles = [0u64; SLOTS];
-    for c in 0..snap.grid.moles.len() / SLOTS {
-        for s in 0..SLOTS {
-            moles[s] += u64::from(snap.grid.moles[c * SLOTS + s]);
-        }
-    }
-    scene.tables.element_umol(&moles)
-}
+use common::scene::{GROUND, Scene, box_scene, p, window_atoms};
 
 #[test]
 fn the_burn_rate_matches_the_data_at_fixed_conditions() {
@@ -190,7 +47,7 @@ fn the_burn_rate_matches_the_data_at_fixed_conditions() {
     assert_eq!(fire.ignite_scan(&mut world, &views), 1);
     let ticks = 2000;
     for _ in 0..ticks {
-        fire.burn(&mut world, &views);
+        fire.burn(&mut world, &views, None);
     }
     let burnt_kg = fire.books().fuel_kg;
     let seconds = f64::from(ticks) * 0.05;
@@ -312,7 +169,10 @@ fn burning_a_pile_conserves_every_element_exactly() {
     // A box of 4 x 4 x 4 cells (33 m3) holds enough oxygen for three voxels of oak to burn
     // away; they become ash and every atom they held is in the gas.
     let fuel = [[44, 64, 44], [45, 64, 44], [44, 65, 44]];
-    let Some(mut s) = box_scene(4.0, [4, 8, 4], [6, 4, 6], &fuel) else {
+    // 40 times the data's rate: with the plume the products and the heat leave the burning cell, the
+    // fire burns at the cold-gas rate of the data (0.15 of the reference), and at 4 times the rate
+    // the last voxel needs more than the 3000 s that the loop below allows.
+    let Some(mut s) = box_scene(40.0, [4, 8, 4], [6, 4, 6], &fuel) else {
         return;
     };
     let focus = [6.0, 7.0, 6.0];
@@ -522,7 +382,7 @@ fn bench_ten_thousand_burning_voxels() {
     let mut times = Vec::new();
     for _ in 0..40 {
         let t = std::time::Instant::now();
-        fire.burn(&mut world, &views);
+        fire.burn(&mut world, &views, None);
         times.push(t.elapsed().as_secs_f64());
     }
     times.sort_by(f64::total_cmp);
@@ -538,5 +398,136 @@ fn bench_ten_thousand_burning_voxels() {
     eprintln!(
         "BENCH ignition scan {:.3} ms",
         t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+/// CPU cost of the plume for the stress pile (a checkerboard cube of 28 x 28 x 28 voxels of oak,
+/// 10 976 voxels, as `--set fuel_pile` places it), with and without the plume, and the number of
+/// source records per tick. Statics are the pile's: the pocket cells inside have no open faces.
+/// `cargo test -p cw_sim_atmos --release --test fire bench_plume -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_plume_of_the_stress_pile() {
+    use cw_sim_atmos::config::AmbientConfig;
+    use cw_sim_atmos::plume::{PlumeEnv, Statics};
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let gases = GasRegistry::load_bundled().expect("gases");
+    let reactions = ReactionRegistry::load_bundled(&reg, &gases).expect("reactions");
+    let gas_tables = GasTables::new(&gases);
+    let tables = FireTables::new(&reactions, &gases, &reg, &gas_tables).expect("tables");
+    let wood = Voxel::from_material(reg.id_of("oak_wood").expect("oak"));
+    let pile_world = || {
+        let mut world = VoxelWorld::new(VoxelBounds::new(p(0, 0, 0), p(256, 640, 256)));
+        for z in 0..28 {
+            for y in 0..28 {
+                for x in 0..28 {
+                    if (x + y + z) % 2 == 0 {
+                        world.set(p(36 + x, 8 + y, 36 + z), wood);
+                    }
+                }
+            }
+        }
+        world
+    };
+    let mut world = pile_world();
+    // Window of 16 x 80 x 16 cells; the pile occupies cells 4..8, 1..5, 4..8.
+    let dims = [16i32, 80, 16];
+    let in_pile =
+        |c: [i32; 3]| (4..8).contains(&c[0]) && (1..5).contains(&c[1]) && (4..8).contains(&c[2]);
+    let mut words = Vec::new();
+    for z in 0..dims[2] {
+        for y in 0..dims[1] {
+            for x in 0..dims[0] {
+                let c = [x, y, z];
+                let area = |d: [i32; 3]| -> u32 {
+                    let n = [c[0] + d[0], c[1] + d[1], c[2] + d[2]];
+                    match (in_pile(c), in_pile(n)) {
+                        (true, true) => 0,
+                        (true, false) | (false, true) => 32,
+                        _ => 64,
+                    }
+                };
+                let gas = if in_pile(c) { 256 } else { 512 };
+                words.push([
+                    gas,
+                    area([1, 0, 0]) | (area([0, 1, 0]) << 8) | (area([0, 0, 1]) << 16),
+                ]);
+            }
+        }
+    }
+    let mut moles = [0u32; SLOTS];
+    moles[gases.id_of("O2").expect("O2").index()] = 4_500_000;
+    moles[gases.id_of("N2").expect("N2").index()] = 17_000_000;
+    let cv: f64 = (0..SLOTS)
+        .map(|s| f64::from(moles[s]) * 1.0e-6 * gas_tables.cv_j_molk[s])
+        .sum();
+    let energy_mj = (400.0 * cv * 1.0e3) as u32;
+    let mut list = Vec::new();
+    for z in 3..9 {
+        for y in 0..6 {
+            for x in 3..9 {
+                list.push(CellView::new(&tables, [x, y, z], 0, 512, moles, energy_mj));
+            }
+        }
+    }
+    let mut views = CellViews::new(list);
+    views.mark_usable(|_| true);
+    let ambient = AmbientConfig::default();
+    let pending = |_: [i32; 3]| false;
+    let env = PlumeEnv {
+        statics: Statics {
+            words: &words,
+            dims,
+            origin: [0, 0, 0],
+        },
+        pending: &pending,
+        ambient: &ambient,
+    };
+    let mut fire = Fire::new(tables.clone());
+    fire.request_ignition([50, 22, 50], 30);
+    fire.ignite_scan(&mut world, &views);
+    let n = fire.burning_voxels();
+    assert!(n > 9000, "{n} burning");
+    let mut with_plume = Vec::new();
+    let mut without = Vec::new();
+    let mut records = (0, 0);
+    for tick in 0..300 {
+        // Same fire for both: the plume does not change what the fire burns.
+        let t = std::time::Instant::now();
+        let out = fire.burn(&mut world, &views, Some(&env));
+        let dt = t.elapsed().as_secs_f64();
+        if tick >= 100 {
+            with_plume.push(dt);
+            records = (out.deltas.len(), out.plume.cells as usize);
+            without.push(out.plume_ms * 1e-3);
+        }
+    }
+    with_plume.sort_by(f64::total_cmp);
+    without.sort_by(f64::total_cmp);
+    eprintln!(
+        "BENCH pile: {n} burning voxels, burn with plume median {:.3} ms; post-processing and plume {:.3} ms; {} source records per tick of which {} placed by the plume; {} columns",
+        with_plume[with_plume.len() / 2] * 1e3,
+        without[without.len() / 2] * 1e3,
+        records.0,
+        records.1,
+        fire.plume().columns()
+    );
+    // The same fire without the plume.
+    let mut plain = Vec::new();
+    let mut fire2 = Fire::new(tables.clone());
+    let mut world2 = pile_world();
+    fire2.request_ignition([50, 22, 50], 30);
+    fire2.ignite_scan(&mut world2, &views);
+    for tick in 0..300 {
+        let t = std::time::Instant::now();
+        fire2.burn(&mut world2, &views, None);
+        if tick >= 100 {
+            plain.push(t.elapsed().as_secs_f64());
+        }
+    }
+    plain.sort_by(f64::total_cmp);
+    eprintln!(
+        "BENCH same fire without the plume: median {:.3} ms per tick",
+        plain[plain.len() / 2] * 1e3
     );
 }
