@@ -70,7 +70,20 @@ pub struct Particle {
     pub diameter_m: f32,
     /// Effective density of a particle in kg/m3 (a soot aggregate is far lighter than graphite).
     pub density_kg_m3: f32,
+    /// Mass extinction coefficient at visible wavelengths in m2/kg: the optical depth of a path
+    /// is `k * (mass per area of the particles along it)`. Zero (the default) makes the aerosol
+    /// invisible. The renderer draws every aerosol with a non-zero value, whatever its name.
+    #[serde(default)]
+    pub mass_extinction_m2_kg: f32,
+    /// Single scattering albedo (0 to 1): the share of the extinction that scatters light rather
+    /// than absorbing it.
+    #[serde(default)]
+    pub single_scattering_albedo: f32,
 }
+
+/// Largest mass extinction coefficient accepted, in m2/kg: sub-micron aerosols reach
+/// 1e4 m2/kg (10 m2/g) at best, a larger value is a unit mistake.
+pub const MAX_MASS_EXTINCTION_M2_KG: f32 = 5.0e4;
 
 /// A gas species as authored in RON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,6 +137,14 @@ impl Gas {
         )
     }
 
+    /// Extinction cross-section per mole of the species in m2/mol (`k M`), 0 for a gas and for
+    /// an aerosol that does not scatter or absorb light.
+    pub fn extinction_m2_per_mol(&self) -> f64 {
+        self.particle.map_or(0.0, |p| {
+            f64::from(p.mass_extinction_m2_kg) * self.molar_mass_kg_mol()
+        })
+    }
+
     /// Moles of `element` in one mole of the species.
     pub fn element_count(&self, element: &str) -> u32 {
         self.formula
@@ -167,6 +188,18 @@ impl Gas {
                     return Err(V::BadParticle(
                         "diameter_m and density_kg_m3 must be positive".into(),
                     ));
+                }
+                let k = p.mass_extinction_m2_kg;
+                if !(k.is_finite() && (0.0..=MAX_MASS_EXTINCTION_M2_KG).contains(&k)) {
+                    return Err(V::BadParticle(format!(
+                        "mass_extinction_m2_kg must be in 0..={MAX_MASS_EXTINCTION_M2_KG}, got {k}"
+                    )));
+                }
+                let w = p.single_scattering_albedo;
+                if !(w.is_finite() && (0.0..=1.0).contains(&w)) {
+                    return Err(V::BadParticle(format!(
+                        "single_scattering_albedo must be in 0..=1, got {w}"
+                    )));
                 }
             }
             (GasKind::Gas, None) => {}
