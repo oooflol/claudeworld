@@ -94,3 +94,29 @@ fn soot_settles_by_stokes() {
     let n2 = gases.get(gases.id_of("N2").expect("N2")).expect("N2");
     assert!(n2.settling_velocity_m_s().is_none());
 }
+
+#[test]
+fn foliage_is_a_fuel_with_its_own_reaction() {
+    let materials = MaterialRegistry::load_bundled().expect("materials");
+    let gases = GasRegistry::load_bundled().expect("gases");
+    let reactions = ReactionRegistry::load_bundled(&materials, &gases).expect("reactions");
+    let foliage = reactions.for_fuel("foliage").expect("foliage burns");
+    let oak = reactions.for_fuel("oak_wood").expect("oak");
+    // Thin, dry fuel: it ignites at a lower temperature and loses mass faster than wood.
+    assert!(foliage.ignition_temperature_k < oak.ignition_temperature_k);
+    assert!(foliage.burn_rate_at(0.21, 1200.0) > oak.burn_rate_at(0.21, 1200.0));
+    // What is left is ash (the mineral matter).
+    assert_eq!(foliage.solid_products[0].0, "ash");
+    // The material carries the data the reaction balances against: an ultimate analysis that
+    // adds up to less than one (the rest is mineral matter), and a bulk density below wood.
+    let m = materials
+        .get(materials.id_of("foliage").expect("foliage"))
+        .expect("material");
+    let sum: f32 = m.elements.iter().map(|(_, f)| f).sum();
+    assert!((0.9..1.0).contains(&sum), "{sum}");
+    let wood = materials
+        .get(materials.id_of("oak_wood").expect("oak"))
+        .expect("material");
+    assert!(m.density_kg_m3 < wood.density_kg_m3 * 0.5);
+    assert!(m.thermal.conductivity_w_mk < wood.thermal.conductivity_w_mk);
+}

@@ -283,9 +283,9 @@ pub struct WindowSnapshot {
 }
 
 impl WindowSnapshot {
-    /// The state and gas voxels of the cell at the absolute cell coordinates `c`, `None` outside
-    /// the window.
-    pub fn cell(&self, c: [i32; 3]) -> Option<(CellState, u32)> {
+    /// The slot (index into the grid arrays of [`WindowSnapshot::grid`]) of the cell at the
+    /// absolute cell coordinates `c`, `None` outside the window.
+    pub fn slot(&self, c: [i32; 3]) -> Option<usize> {
         let mut local = [0usize; 3];
         for a in 0..3 {
             let l = c[a] - self.origin_cell[a];
@@ -294,8 +294,13 @@ impl WindowSnapshot {
             }
             local[a] = c[a].rem_euclid(self.dims[a] as i32) as usize;
         }
-        let slot = (local[2] * self.dims[1] as usize + local[1]) * self.dims[0] as usize + local[0];
-        let g = self.grid.cell(slot);
+        Some((local[2] * self.dims[1] as usize + local[1]) * self.dims[0] as usize + local[0])
+    }
+
+    /// The state and gas voxels of the cell at the absolute cell coordinates `c`, `None` outside
+    /// the window.
+    pub fn cell(&self, c: [i32; 3]) -> Option<(CellState, u32)> {
+        let g = self.grid.cell(self.slot(c)?);
         Some((
             CellState {
                 moles: g.moles,

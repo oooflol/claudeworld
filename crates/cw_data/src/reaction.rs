@@ -314,6 +314,15 @@ impl ReactionRegistry {
         )
     }
 
+    /// Multiplies the reference burn rate of every reaction by `factor` (a demo option, never a
+    /// change of the data files: a fire in 0.8 m cells has no flame, and spread needs the burn
+    /// rates of a larger fire, see the M5 outcome). The caller says so in its log.
+    pub fn scale_burn_rates(&mut self, factor: f32) {
+        for r in &mut self.reactions {
+            r.burn_rate_kg_m2s *= factor;
+        }
+    }
+
     /// Number of reactions.
     pub fn len(&self) -> usize {
         self.reactions.len()
