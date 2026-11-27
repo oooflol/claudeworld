@@ -1,6 +1,7 @@
 //! The water surface march on the real GPU against a CPU reference: rays from above hit the
 //! bilinear water level field of a small hydro grid (with a rotated toroidal slot origin) at the
-//! same distance as a dense CPU sampling of the same field. Skipped when no GPU is available.
+//! same distance as a dense CPU sampling of the same field; across a tall step in the ground the
+//! surface is cut unless water really falls over it. Skipped when no GPU is available.
 
 use cw_render::shaders;
 use cw_render::water::WaterUniform;
@@ -39,6 +40,30 @@ const LEVEL_M: f32 = 1.2;
 
 fn depth_m(i: usize, j: usize) -> f32 {
     (LEVEL_M - ground_m(i, j)).max(0.0)
+}
+
+/// A hydro grid to march through: ground, water depth and face discharges per cell.
+trait Scene {
+    /// Ground height (m) of cell (i, j).
+    fn ground_m(&self, i: usize, j: usize) -> f32;
+    /// Water depth (m) of cell (i, j).
+    fn depth_m(&self, i: usize, j: usize) -> f32;
+    /// Discharge (m^2/s) through the east and the south face of cell (i, j).
+    fn face_q(&self, _i: usize, _j: usize) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+}
+
+/// Hills with a lake in a basin, no flow ([`ground_m`], [`depth_m`]).
+struct Hills;
+
+impl Scene for Hills {
+    fn ground_m(&self, i: usize, j: usize) -> f32 {
+        ground_m(i, j)
+    }
+    fn depth_m(&self, i: usize, j: usize) -> f32 {
+        depth_m(i, j)
+    }
 }
 
 /// Bilinear (level, depth) at hydro-local (x, z) metres, as the shader defines it.
@@ -98,21 +123,27 @@ fn cpu_march(o: [f32; 3], d: [f32; 3], t_max: f32) -> Option<f32> {
     None
 }
 
-#[test]
-fn gpu_water_march_matches_cpu_reference() {
-    let Some((device, queue)) = device() else {
-        eprintln!("no GPU adapter: skipping");
-        return;
-    };
+/// Marches `rays` (origin, t_max, direction, unused) through the water of `scene` with `w_march`
+/// on the GPU: the hit distance per ray, or -1.
+#[allow(clippy::expect_used)] // test helper, not a `#[test]` fn
+fn gpu_march(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene: &dyn Scene,
+    rays: &[[f32; 8]],
+) -> Vec<f32> {
     // Grid buffers in toroidal layout.
     let mut gd = vec![[0i32; 2]; N * N];
+    let mut flux = vec![[0i32; 4]; N * N];
     for j in 0..N {
         for i in 0..N {
             let slot = ((j + ORIGIN_SLOT.1 as usize) % N) * N + (i + ORIGIN_SLOT.0 as usize) % N;
             gd[slot] = [
-                (ground_m(i, j) * 1.0e6).round() as i32,
-                (depth_m(i, j) * 1.0e6).round() as i32,
+                (scene.ground_m(i, j) * 1.0e6).round() as i32,
+                (scene.depth_m(i, j) * 1.0e6).round() as i32,
             ];
+            let (qx, qz) = scene.face_q(i, j);
+            flux[slot] = [qx.to_bits() as i32, qz.to_bits() as i32, 0, 0];
         }
     }
     let nb = (N as u32 - 1).div_ceil(8);
@@ -124,11 +155,10 @@ fn gpu_water_march_matches_cpu_reference() {
         contents: bytemuck::cast_slice(&gd),
         usage: storage,
     });
-    let flux_buf = device.create_buffer(&wgpu::BufferDescriptor {
+    let flux_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("flux"),
-        size: (N * N * 16) as u64,
+        contents: bytemuck::cast_slice(&flux),
         usage: storage,
-        mapped_at_creation: false,
     });
     let blocks_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("blocks"),
@@ -148,51 +178,20 @@ fn gpu_water_march_matches_cpu_reference() {
         usage: wgpu::BufferUsages::UNIFORM,
     });
 
-    // Rays: random start above the water inside the window, random downward / grazing direction.
-    let mut seed = 0x1234_5678_u32;
-    let mut rnd = move || {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (seed >> 8) as f32 / 16_777_216.0
-    };
-    // The march is limited to the ground hit, as in the lighting pass (rays below the ground
-    // never matter).
-    let ground_hit = |o: [f32; 3], d: [f32; 3]| {
-        let mut t = 0.0;
-        while t < 40.0 {
-            let (x, z) = (o[0] + d[0] * t, o[2] + d[2] * t);
-            let (level, depth) = bilinear(x, z);
-            if o[1] + d[1] * t < level - depth {
-                return t;
-            }
-            t += 0.0005;
-        }
-        40.0
-    };
-    let mut rays: Vec<[f32; 8]> = Vec::new();
-    for _ in 0..RAYS {
-        let o = [
-            1.0 + rnd() * (N as f32 * CS - 2.0),
-            1.6 + rnd() * 3.0,
-            1.0 + rnd() * (N as f32 * CS - 2.0),
-        ];
-        let (az, el) = (rnd() * std::f32::consts::TAU, 0.05 + rnd() * 1.4);
-        let d = [el.cos() * az.cos(), -el.sin(), el.cos() * az.sin()];
-        rays.push([o[0], o[1], o[2], ground_hit(o, d), d[0], d[1], d[2], 0.0]);
-    }
     let ray_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("rays"),
-        contents: bytemuck::cast_slice(&rays),
+        contents: bytemuck::cast_slice(rays),
         usage: wgpu::BufferUsages::STORAGE,
     });
     let hit_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("hits"),
-        size: (RAYS * 4) as u64,
+        size: (rays.len() * 4) as u64,
         usage: storage,
         mapped_at_creation: false,
     });
     let read_back = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("read back"),
-        size: (RAYS * 4) as u64,
+        size: (rays.len() * 4) as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -212,7 +211,7 @@ fn gpu_water_march_matches_cpu_reference() {
     let uni = wgpu::BufferBindingType::Uniform;
     let build_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
-        entries: &[entry(0, uni), entry(1, ro), entry(3, rw)],
+        entries: &[entry(0, uni), entry(1, ro), entry(2, ro), entry(3, rw)],
     });
     let trace_g2 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
@@ -236,7 +235,15 @@ fn gpu_water_march_matches_cpu_reference() {
             entries: &e,
         })
     };
-    let build_bind = bind(&build_bgl, &[(0, &uni_buf), (1, &gd_buf), (3, &blocks_buf)]);
+    let build_bind = bind(
+        &build_bgl,
+        &[
+            (0, &uni_buf),
+            (1, &gd_buf),
+            (2, &flux_buf),
+            (3, &blocks_buf),
+        ],
+    );
     let g2 = bind(
         &trace_g2,
         &[
@@ -307,9 +314,9 @@ fn trace(@builtin(global_invocation_id) g: vec3<u32>) {
         pass.set_pipeline(&p_trace);
         pass.set_bind_group(0, &g0, &[]);
         pass.set_bind_group(2, &g2, &[]);
-        pass.dispatch_workgroups((RAYS as u32).div_ceil(64), 1, 1);
+        pass.dispatch_workgroups((rays.len() as u32).div_ceil(64), 1, 1);
     }
-    enc.copy_buffer_to_buffer(&hit_buf, 0, &read_back, 0, (RAYS * 4) as u64);
+    enc.copy_buffer_to_buffer(&hit_buf, 0, &read_back, 0, (rays.len() * 4) as u64);
     queue.submit([enc.finish()]);
     let slice = read_back.slice(..);
     slice.map_async(wgpu::MapMode::Read, |r| r.expect("map"));
@@ -317,6 +324,47 @@ fn trace(@builtin(global_invocation_id) g: vec3<u32>) {
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("poll");
     let hits: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+    hits
+}
+
+#[test]
+fn gpu_water_march_matches_cpu_reference() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter: skipping");
+        return;
+    };
+    // Rays: random start above the water inside the window, random downward / grazing direction.
+    let mut seed = 0x1234_5678_u32;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as f32 / 16_777_216.0
+    };
+    // The march is limited to the ground hit, as in the lighting pass (rays below the ground
+    // never matter).
+    let ground_hit = |o: [f32; 3], d: [f32; 3]| {
+        let mut t = 0.0;
+        while t < 40.0 {
+            let (x, z) = (o[0] + d[0] * t, o[2] + d[2] * t);
+            let (level, depth) = bilinear(x, z);
+            if o[1] + d[1] * t < level - depth {
+                return t;
+            }
+            t += 0.0005;
+        }
+        40.0
+    };
+    let mut rays: Vec<[f32; 8]> = Vec::new();
+    for _ in 0..RAYS {
+        let o = [
+            1.0 + rnd() * (N as f32 * CS - 2.0),
+            1.6 + rnd() * 3.0,
+            1.0 + rnd() * (N as f32 * CS - 2.0),
+        ];
+        let (az, el) = (rnd() * std::f32::consts::TAU, 0.05 + rnd() * 1.4);
+        let d = [el.cos() * az.cos(), -el.sin(), el.cos() * az.sin()];
+        rays.push([o[0], o[1], o[2], ground_hit(o, d), d[0], d[1], d[2], 0.0]);
+    }
+    let hits = gpu_march(&device, &queue, &Hills, &rays);
 
     let (mut both, mut bad, mut miss_gpu, mut miss_cpu) = (0, 0, 0, 0);
     for (r, &gpu) in rays.iter().zip(&hits) {
@@ -345,5 +393,125 @@ fn trace(@builtin(global_invocation_id) g: vec3<u32>) {
     assert!(
         bad + miss_gpu + miss_cpu <= tolerated,
         "bad {bad}, gpu missed {miss_gpu}, cpu missed {miss_cpu}"
+    );
+}
+
+/// Foot ground (m) of the wall scene.
+const FOOT_M: f32 = 1.0;
+/// Water at the foot of the wall (m).
+const FOOT_DEPTH_M: f32 = 0.02;
+/// Wall: cells 20..28 in x, all z, 10 m high, its west face at x = 8 m.
+const WALL: std::ops::Range<usize> = 20..28;
+const WALL_FACE_X_M: f32 = 20.0 * CS;
+
+/// A 10 m wall with a rain film (0.8 mm) on top and a 2 cm pool at its foot. `fall_q` is the
+/// discharge (m^2/s, westwards) over its west edge: ~0 for rain, a river for a waterfall.
+struct Wall {
+    fall_q: f32,
+}
+
+impl Scene for Wall {
+    fn ground_m(&self, i: usize, _j: usize) -> f32 {
+        if WALL.contains(&i) {
+            FOOT_M + 10.0
+        } else {
+            FOOT_M
+        }
+    }
+    fn depth_m(&self, i: usize, _j: usize) -> f32 {
+        if WALL.contains(&i) {
+            0.0008
+        } else {
+            FOOT_DEPTH_M
+        }
+    }
+    fn face_q(&self, i: usize, _j: usize) -> (f32, f32) {
+        // The east face of the cell west of the wall is the wall's west edge.
+        if i + 1 == WALL.start {
+            (-self.fall_q, 0.0)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+}
+
+/// Rays at the west face of the wall: level ones between 2 and 10 m up, limited to the face
+/// (the opaque hit), and vertical ones onto the pool just in front of it.
+fn wall_rays() -> (Vec<[f32; 8]>, Vec<[f32; 8]>) {
+    let mut at_face = Vec::new();
+    let mut onto_pool = Vec::new();
+    for k in 0..256 {
+        let y = 2.0 + 8.0 * (k as f32 + 0.5) / 256.0;
+        let z = 2.0 + 15.0 * ((k * 37 % 256) as f32 + 0.5) / 256.0;
+        let d = [0.995_f32, -0.05, 0.03];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let d = [d[0] / len, d[1] / len, d[2] / len];
+        let t_face = (WALL_FACE_X_M - 4.0) / d[0];
+        at_face.push([4.0, y, z, t_face, d[0], d[1], d[2], 0.0]);
+        // Within 0.2 m of the face: the half patch the cut takes from the wall-top corners.
+        // Exactly vertical, which the march must handle (zero x and z components).
+        let x = WALL_FACE_X_M - 0.4 + 0.39 * (k as f32 + 0.5) / 256.0;
+        onto_pool.push([x, 6.0, z, 6.0 - FOOT_M, 0.0, -1.0, 0.0, 0.0]);
+    }
+    (at_face, onto_pool)
+}
+
+#[test]
+fn thin_film_over_a_tall_step_draws_no_curtain() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter: skipping");
+        return;
+    };
+    let (at_face, onto_pool) = wall_rays();
+    let hits = gpu_march(&device, &queue, &Wall { fall_q: 1.0e-4 }, &at_face);
+    let curtain: Vec<_> = at_face
+        .iter()
+        .zip(&hits)
+        .filter(|(_, t)| **t >= 0.0)
+        .map(|(r, t)| r[1] + r[5] * t)
+        .collect();
+    assert!(
+        curtain.is_empty(),
+        "{} of {} rays hit a sheet down the wall (heights {:?})",
+        curtain.len(),
+        at_face.len(),
+        &curtain[..curtain.len().min(8)]
+    );
+    // The pool still runs flat up to the wall.
+    let hits = gpu_march(&device, &queue, &Wall { fall_q: 1.0e-4 }, &onto_pool);
+    for (r, &t) in onto_pool.iter().zip(&hits) {
+        assert!(t >= 0.0, "ray onto the pool at x = {} missed", r[0]);
+        let y = r[1] - t;
+        assert!(
+            (y - (FOOT_M + FOOT_DEPTH_M)).abs() < 0.001,
+            "pool surface at x = {}: {y} m",
+            r[0]
+        );
+    }
+}
+
+#[test]
+fn water_falling_over_a_tall_step_is_drawn() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter: skipping");
+        return;
+    };
+    let (at_face, _) = wall_rays();
+    // 0.5 m^2/s over the edge: a small river.
+    let hits = gpu_march(&device, &queue, &Wall { fall_q: 0.5 }, &at_face);
+    let heights: Vec<f32> = at_face
+        .iter()
+        .zip(&hits)
+        .filter(|(_, t)| **t >= 0.0)
+        .map(|(r, t)| r[1] + r[5] * t)
+        .collect();
+    // The sheet runs between the cell centres either side of the face, so it meets the face
+    // half way up (6 m): rays below that hit the water, rays above hit the wall.
+    let top = heights.iter().fold(0.0_f32, |a, &b| a.max(b));
+    assert!(
+        heights.len() * 10 >= at_face.len() * 4 && top > 5.5,
+        "{} of {} rays hit the falling water, highest at {top} m",
+        heights.len(),
+        at_face.len()
     );
 }

@@ -3,53 +3,41 @@
 // velocity, and the procedural ripples and foam used by the lighting pass.
 // Needs water_grid.wgsl; does not use the frame uniform (the GPU test includes it alone).
 
-// Flow: per slot qx, qz (f32 bits, m^2/s, east and south face of the cell), then HU moved.
-@group(2) @binding(2) var<storage, read> w_flux: array<vec4<i32>>;
 // Max level per block of 8 x 8 patches (water_blocks.wgsl).
 @group(2) @binding(3) var<storage, read> w_blocks: array<f32>;
 
 const W_MAX_ITERATIONS: i32 = 360;
 
-// Gradient of the water level (dy/dx, dy/dz) at hydro-local (x, z) metres.
-fn w_level_slope(x: f32, z: f32) -> vec2<f32> {
+// Gradient of the water level (dy/dx, dy/dz) of the patch `q` at the fractions `f`.
+fn w_quad_slope(q: WQuad, f: vec2<f32>) -> vec2<f32> {
     let cs = wp.geom.x;
-    let u = x / cs - 0.5;
-    let v = z / cs - 0.5;
-    let fu = floor(u);
-    let fv = floor(v);
-    let i = i32(fu);
-    let j = i32(fv);
-    let f = vec2<f32>(u - fu, v - fv);
-    let a = w_node(i, j);
-    let b = w_node(i + 1, j);
-    let c = w_node(i, j + 1);
-    let d = w_node(i + 1, j + 1);
-    let la = a.x + a.y;
-    let lb = b.x + b.y;
-    let lc = c.x + c.y;
-    let ld = d.x + d.y;
+    let la = q.a.x + q.a.y;
+    let lb = q.b.x + q.b.y;
+    let lc = q.c.x + q.c.y;
+    let ld = q.d.x + q.d.y;
     let dx = mix(lb - la, ld - lc, f.y) / cs;
     let dz = mix(lc - la, ld - lb, f.x) / cs;
     return vec2<f32>(dx, dz);
 }
 
-// First t in [ta, tb] where the ray o + d t is below the water level patch `pi` (the bilinear
-// piece between the cell centres pi, pi + (1, 0), pi + (0, 1), pi + (1, 1)), or -1: an exact
-// quadratic root, no sampling.
-fn w_patch(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32, pi: vec2<i32>) -> f32 {
+// Whether the ray o + d t passes above all four corners of `q` over [ta, tb]: no crossing (the
+// field is bilinear, so its maximum is at a corner).
+fn w_quad_above(q: WQuad, o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32) -> bool {
+    let top = max(max(q.a.x + q.a.y, q.b.x + q.b.y), max(q.c.x + q.c.y, q.d.x + q.d.y));
+    return min(o.y + d.y * ta, o.y + d.y * tb) > top;
+}
+
+// First t in [ta, tb] where the ray o + d t is below the water level of the patch `q` at `pi`
+// (the bilinear piece between the cell centres pi, pi + (1, 0), pi + (0, 1), pi + (1, 1)), or
+// -1: an exact quadratic root, no sampling.
+fn w_patch(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32, pi: vec2<i32>, q: WQuad) -> f32 {
     let cs = wp.geom.x;
-    let n00 = w_node(pi.x, pi.y);
-    let n10 = w_node(pi.x + 1, pi.y);
-    let n01 = w_node(pi.x, pi.y + 1);
-    let n11 = w_node(pi.x + 1, pi.y + 1);
-    let l00 = n00.x + n00.y;
-    let l10 = n10.x + n10.y;
-    let l01 = n01.x + n01.y;
-    let l11 = n11.x + n11.y;
+    let l00 = q.a.x + q.a.y;
+    let l10 = q.b.x + q.b.y;
+    let l01 = q.c.x + q.c.y;
+    let l11 = q.d.x + q.d.y;
     let p0 = o + d * ta;
-    // Above all four corners at both ends of the segment: no crossing (the field is bilinear, so
-    // its maximum is at a corner).
-    if (min(p0.y, p0.y + d.y * (tb - ta)) > max(max(l00, l10), max(l01, l11))) {
+    if (w_quad_above(q, o, d, ta, tb)) {
         return -1.0;
     }
     let s0 = p0.x / cs - 0.5 - f32(pi.x);
@@ -126,7 +114,8 @@ fn w_march(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> f32 {
     if (t_enter >= t_exit) {
         return -1.0;
     }
-    let fwd = vec2<f32>(select(0.0, 1.0, d.x > 0.0), select(0.0, 1.0, d.z > 0.0));
+    // `>=` as in w_inv: a zero component steps towards +1e20, so its boundary is ahead.
+    let fwd = vec2<f32>(select(0.0, 1.0, d.x >= 0.0), select(0.0, 1.0, d.z >= 0.0));
     var t = t_enter;
     for (var it2 = 0; it2 < 96; it2++) {
         if (t >= t_exit) {
@@ -162,6 +151,7 @@ fn w_march(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> f32 {
                 let mx = w_blocks[u32(b.y * nb + b.x)];
                 if (mx > -1.0e29 && min(p1.y, o.y + d.y * t_blk) <= mx) {
                     var tc = t1;
+                    var cut = false;
                     for (var k = 0; k < 24; k++) {
                         let pp = o + d * min(tc + 0.002, t_blk);
                         let pi = clamp(
@@ -170,10 +160,23 @@ fn w_march(o: vec3<f32>, d: vec3<f32>, t_max: f32) -> f32 {
                         let pb = (vec2<f32>(pi) + fwd + vec2<f32>(0.5)) * cs;
                         let tpn = (pb - o2) * inv;
                         let t_end = min(max(min(tpn.x, tpn.y), tc + 0.0005), t_blk);
-                        let th = w_patch(o, d, tc, t_end, pi);
+                        // The raw patch first; a hit on a patch with a step runs this patch
+                        // again with its corners cut (cutting only lowers them, so a miss on the
+                        // raw patch is a miss). One intersection site keeps the loop small.
+                        var q = w_quad_raw(pi.x, pi.y);
+                        if (cut) {
+                            q = w_cut(q, pi.x, pi.y);
+                        }
+                        let th = w_patch(o, d, tc, t_end, pi, q);
+                        if (th >= 0.0 && !cut && w_quad_stepped(q)) {
+                            cut = true;
+                            continue;
+                        }
+                        cut = false;
                         if (th >= 0.0) {
                             let hp = o + d * th;
-                            if (w_bilinear(hp.x, hp.z).y > W_DEPTH_MIN_M) {
+                            let f = vec2<f32>(hp.x, hp.z) / cs - vec2<f32>(0.5) - vec2<f32>(pi);
+                            if (w_quad_eval(q, f).y > W_DEPTH_MIN_M) {
                                 return th;
                             }
                         }
