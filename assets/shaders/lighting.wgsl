@@ -320,8 +320,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             if (ts >= 0.0) {
                 let hp = o_h + d * ts;
-                let wl = w_bilinear(hp.x, hp.z);
-                let sl = w_level_slope(hp.x, hp.z);
+                let pa = w_patch_at(hp.x, hp.z);
+                let wl = w_quad_eval(pa.q, pa.f);
+                let sl = w_quad_slope(pa.q, pa.f);
                 let vel = w_velocity(hp.x, hp.z, wl.y);
                 let pw = vec2<f32>(hp.x + wp.origin.x, hp.z + wp.origin.z);
                 let look = water_surface(normalize(vec3<f32>(-sl.x, 1.0, -sl.y)), pw, vel, wl.y, ts);

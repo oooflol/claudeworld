@@ -119,7 +119,12 @@ impl WaterPass {
         });
         let build_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("water blocks bgl"),
-            entries: &[entry(0, uniform_ty), entry(1, read), entry(3, write)],
+            entries: &[
+                entry(0, uniform_ty),
+                entry(1, read),
+                entry(2, read),
+                entry(3, write),
+            ],
         });
         let source = crate::shaders::water_blocks();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -203,6 +208,7 @@ impl WaterPass {
             entries: &[
                 bind_entry(0, uniform),
                 bind_entry(1, placeholder),
+                bind_entry(2, placeholder),
                 bind_entry(3, &scratch),
             ],
         });
@@ -265,6 +271,7 @@ impl WaterPass {
             entries: &[
                 bind_entry(0, &self.uniform),
                 bind_entry(1, &grid.ground_depth),
+                bind_entry(2, &grid.flux),
                 bind_entry(3, &blocks),
             ],
         });
