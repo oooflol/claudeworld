@@ -2,7 +2,7 @@
 
 Where the project stands, for a new session. Read `CLAUDE.md` and `docs/PLAN.md` first; milestone specs and outcomes live in `docs/milestones/`.
 
-## Where we are (2026-11-27)
+## Where we are (2026-11-28)
 
 - **Done:** M0-M3 (tags up to `v0.3.1`). M4 tasks A (hydro), A2, A3, B (water rendering), C (sediment, bed edits, soil moisture), C follow-up (wake policies), D (voxel water, coupling), E (worldgen stability), F (bank failure and lateral erosion). All merged into `main`; outcomes and measurements are in `docs/milestones/M4.md`.
 - **M4 acceptance** (M4.md, "M4 acceptance"):
@@ -12,7 +12,7 @@ Where the project stands, for a new session. Read `CLAUDE.md` and `docs/PLAN.md`
   - Storm demo in the real world (bank collapse, channel shift): partly met; banks fail, the channel does not shift within one storm. See "Storm demo" below.
   - Budgets: partly missed, see "Known issues".
   - Not started: worldgen pre-ageing of terrain with the erosion model (PLAN section 8, M4 row).
-- **M5 (air and heat): built, accepted with limits** (spec `docs/milestones/M5.md`; the verdict per acceptance sentence is under "M5 acceptance" there, the evidence in "Task E outcome"). Tasks A (atmosphere core), B (heat and phase changes), C (combustion), D (smoke and fire rendering) and the fire plume are merged; task E (demos and acceptance, branch `m5/demos`) awaits review. The three demos run from one command line each (`scripts/demo_m5.sh cave|grove|melt`, output in `target/demo/m5/<demo>/`: screenshots, CSV, plots, books):
+- **M5 (air and heat): done, accepted with limits, tagged `v0.5.0`** (spec `docs/milestones/M5.md`; the verdict per acceptance sentence is under "M5 acceptance" there, the evidence in "Task E outcome"). Tasks A (atmosphere core), B (heat and phase changes), C (combustion), D (smoke and fire rendering), the fire plume and E (demos and acceptance) are merged. The three demos run from one command line each (`scripts/demo_m5.sh cave|grove|melt`, output in `target/demo/m5/<demo>/`: screenshots, CSV, plots, books):
   - **Sealed cave: met.** O2 20.9 % to 14.1 %, the fire dies at the data's limit, CO2 6 % and the soot stay; the rock warms by 5 K and does not cool within the demo (a 0.8 m cell takes days).
   - **Burning grove: met with limits.** Needs `--set burn_rate_scale=10` (an explicit, logged demo option; without it the fire does not spread, task C finding 4); the smoke is a column to the 40 m cap, no drift (no wind before M7); 0.13 % of the voxels turned to ash in 1000 s; runs with `hydro_off=1` because overhanging crowns make water (open issue for the M7 plants: the hydro takes crown tops as ground and the space under a crown becomes a 2D-3D interface).
   - **Melt: met, slowly** (16 of 32 ice voxels in 44 minutes).
@@ -21,6 +21,10 @@ Where the project stands, for a new session. Read `CLAUDE.md` and `docs/PLAN.md`
   - P1, simulation off the main thread: measured, not built. The sim is about 90 % of the frame even in the wet storm, so overlap gains at most about 1.1x. The implementation is kept in main's history as commit 133cb1d (reverted in e567f28). Merged: perf harness (`perf window` logs, `--set perf_from_tick/perf_to_tick` spans).
   - P2, granular scan: merged. Exact-input memo per chunk plus cheaper wedge scan; wet storm 0.63-0.77x → 1.03-1.07x real time, granular 22-27 → 8-9 ms per tick (floor 3-4 ms), proposals unchanged.
   - PLAN section 7 budgets re-baselined with M4 and P1/P2 numbers.
+- **Water fixes after M5** (found in play testing, merged before `v0.5.0`):
+  - Edits keep the water surface: ground raised by a placed block no longer lifts the water onto it; the overflow moves to the nearest lower cells (`Hydro::rescan` / `displace`). Placing into voxel water pushes the water up its column or to the nearest free voxel (`cw_sim_structural::displace_liquid`).
+  - No water sheets across tall dry steps: the water renderer cuts the bilinear blend at steps over 0.3 m unless water flows across (`water_grid.wgsl`). Costs about 0.8 ms of lighting pass at 3200x1800 (about 0.2 ms at render scale 0.5) from register pressure; a separate water pass would win it back.
+  - Sealed soil: a solid block placed on wet soil keeps the soil water buried (held soil capacity per cell, `Hydro::sealed`, saved in the hydro checkpoint) instead of the capacity clamp pushing it onto the block. Released when the ground falls back to its base.
 
 ## Storm demo
 
@@ -35,7 +39,7 @@ Result: **partly met.**
 
 ## Priorities for the next session
 
-1. **M5 review and merge** (task E), then **M6** (survival, PLAN section 8). What M5 leaves open, in M5.md: the awake-tile cost of the atmosphere kernels (3 us per awake tile; a fire keeps 10 to 50 % of the tiles awake), a flame model so that fire spreads at the data's burn rates, plants without the water of the crowns (M7), wind (M7), a sealed cave that leaked once in three runs (not reproduced), the unique burned area of the grove (not counted).
+1. **M6** (survival, PLAN section 8): spec `docs/milestones/M6.md` (being written). What M5 leaves open, in M5.md: the awake-tile cost of the atmosphere kernels (3 us per awake tile; a fire keeps 10 to 50 % of the tiles awake), a flame model so that fire spreads at the data's burn rates, plants without the water of the crowns (M7), wind (M7), a sealed cave that leaked once in three runs (not reproduced), the unique burned area of the grove (not counted).
 2. **Water and terrain look** (rendering only, can run beside task A): river water renders white and rough, lake ring bands, tone change at the hydro window edge; the terrain looks noisy (speckle and banding). A first idea for the water (untested): tint from suspended sediment concentration.
 3. ~~Before task B: move the coupling types between `cw_sim_fluid3d` and `cw_sim_hydro` into `cw_sim`~~ done (`cw_sim::coupling`, `cw_sim::units`; `cw_sim_fluid3d` depends on `cw_sim` only).
 4. **Later, when long storms matter again**: P3 voxel water interface cost (about 20 ms of a 42 ms wet-storm tick, now the largest item); capped-substep (CFL) warnings in storms (a face-velocity limiter, about 0.5 dx/dt); fresh worlds show 20-40 % more granular failures since task F (part unexplained, M4.md task F outcome); sediment state (`S`, `P`) is not saved and diverted rivers are re-fed at the old plan crossing.
@@ -53,4 +57,4 @@ Result: **partly met.**
 - Interleaved benchmark pairs, napkin bound first, check for other running instances (`pgrep -fl 'claudeworld --|cw_headless'`).
 - Scripted demos and screenshots must not wait for the world to go quiet while erosion runs (both have a timeout now).
 - The commit hook runs the workspace tests (several minutes): run long git commands in the background.
-- Housekeeping: delete merged branches and agent worktrees after each merge (cleaned 2026-11-25; `m4/wet-slip-cost` and its worktree are kept: not merged).
+- Housekeeping: delete merged branches and agent worktrees after each merge (cleaned 2026-11-28; `m4/wet-slip-cost` and its worktree are kept: not merged).
