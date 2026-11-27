@@ -49,6 +49,10 @@ pub const FUEL_ABS_KEY: &str = "fuel_pile_abs";
 pub const FUEL_ABS_Y_KEY: &str = "fuel_pile_abs_y";
 /// See [`FUEL_ABS_KEY`].
 pub const FUEL_ABS_Z_KEY: &str = "fuel_pile_abs_z";
+/// `--set` key: multiplies the reference burn rate of every reaction by this factor (default 1,
+/// the data as it is). A demo option, logged at warn level: a fire in 0.8 m cells has no flame
+/// and spreads only at 10 times the burn rate of the data (M5 task C, finding 4).
+pub const BURN_RATE_SCALE_KEY: &str = "burn_rate_scale";
 /// Frames after the start at which the fuel pile is placed.
 const FUEL_AFTER_FRAMES: u32 = 120;
 /// Frames after the start at which a scripted ignition happens (the terrain and the window need
@@ -58,7 +62,8 @@ const IGNITE_AFTER_FRAMES: u32 = 300;
 pub const IGNITE_RADIUS_VOXELS: i32 = 4;
 
 /// All `--set` keys of this module (so the render settings parser skips them).
-pub const KEYS: [&str; 16] = [
+pub const KEYS: [&str; 17] = [
+    BURN_RATE_SCALE_KEY,
     FUEL_ABS_KEY,
     FUEL_ABS_Y_KEY,
     FUEL_ABS_Z_KEY,
@@ -143,6 +148,11 @@ pub struct AtmosTool {
     o2_slot: u32,
     /// Slot of every species by name.
     slots: Vec<(String, u32)>,
+    /// Constants of the species slots (for the demo's temperature and pressure probes).
+    gas_tables: cw_sim_atmos::GasTables,
+    /// Elements of the species formulas, sorted, with the atoms of each per molecule of every
+    /// species slot (for the element books of the demos).
+    elements: Vec<(String, [u32; 8])>,
     /// Ambient mole fraction of every species slot (the air of `air.ron`).
     ambient_fraction: [f32; 8],
     /// What the renderer needs to know of every species slot, and the single scattering albedo
@@ -158,6 +168,8 @@ pub struct AtmosTool {
     camera_m: [f64; 3],
     /// Height of the slice relative to the camera in metres.
     slice_offset_m: f64,
+    /// Absolute plane of the slice in metres (a demo shot), instead of the camera plus the offset.
+    slice_abs_m: Option<f64>,
     /// A scripted ignition (world metres) and the frames left until it happens.
     scripted_ignition: Option<([f64; 3], u32)>,
     /// A debug pile of fuel to place (x, y above the ground, z in metres) and the frames left.
@@ -196,8 +208,15 @@ pub fn create(
     let gases = GasRegistry::load_bundled().context("cannot load the gas species")?;
     let (mut atmos, handle) =
         Atmos::new(device, queue, cfg, &gases, registry).context("cannot create the atmosphere")?;
-    let reactions = cw_data::ReactionRegistry::load_bundled(registry, &gases)
+    let mut reactions = cw_data::ReactionRegistry::load_bundled(registry, &gases)
         .context("cannot load the reactions")?;
+    if let Some(scale) = value(overrides, BURN_RATE_SCALE_KEY).filter(|&f| f > 0.0 && f != 1.0) {
+        reactions.scale_burn_rates(scale);
+        tracing::warn!(
+            scale,
+            "demo option burn_rate_scale: the reference burn rates of every reaction are multiplied; the data files are unchanged"
+        );
+    }
     atmos
         .set_reactions(&reactions, &gases, registry)
         .context("cannot set up the fire")?;
@@ -251,7 +270,30 @@ pub fn create(
     let map_mode = value(overrides, MAP_KEY)
         .map_or(0, |v| v as u32)
         .min(SLICES.len() as u32);
+    let mut elements: Vec<(String, [u32; 8])> = Vec::new();
+    {
+        let mut names: Vec<String> = gases
+            .iter()
+            .flat_map(|(_, g)| g.formula.iter().map(|(e, _)| e.clone()))
+            .collect();
+        names.sort();
+        names.dedup();
+        for e in names {
+            let mut per_slot = [0u32; 8];
+            for (_, gas) in gases.iter() {
+                if let Some(slot) = atmos.tables().index_of(&gas.name)
+                    && slot < 8
+                {
+                    per_slot[slot] = gas.element_count(&e);
+                }
+            }
+            elements.push((e, per_slot));
+        }
+    }
     let tool = AtmosTool {
+        gas_tables: atmos.tables().clone(),
+        elements,
+        slice_abs_m: None,
         axis: value(overrides, AXIS_KEY).map_or(0, |v| v as u32).min(2),
         slots,
         ambient_fraction,
@@ -315,7 +357,9 @@ impl AtmosTool {
                     species: species
                         .and_then(|n| self.slot_of(n))
                         .unwrap_or(self.o2_slot),
-                    slice_m: self.camera_m[[1, 2, 0][self.axis as usize]] + self.slice_offset_m,
+                    slice_m: self.slice_abs_m.unwrap_or(
+                        self.camera_m[[1, 2, 0][self.axis as usize]] + self.slice_offset_m,
+                    ),
                     axis: self.axis,
                     lo,
                     hi,
@@ -383,6 +427,26 @@ impl AtmosTool {
             single_scattering_albedo: self.smoke_albedo,
             overlay,
         })
+    }
+
+    /// Shows a slice from now on (a demo shot): `mode` is an `atmos_map` value (0 = off), `axis`
+    /// the plane (0 = horizontal, 1 = across z, 2 = across x) and `plane_m` its absolute position
+    /// in metres along the normal.
+    pub fn set_slice(&mut self, mode: u32, axis: u32, plane_m: f64) {
+        self.map_mode = mode;
+        self.axis = axis.min(2);
+        self.slice_abs_m = Some(plane_m);
+        self.apply_map();
+    }
+
+    /// Constants of the species slots and the elements, for probes of a snapshot of the window.
+    pub fn probe_tables(&self) -> (&cw_sim_atmos::GasTables, &[(String, [u32; 8])]) {
+        (&self.gas_tables, &self.elements)
+    }
+
+    /// The slot of a species by name (probes).
+    pub fn slot_by_name(&self, name: &str) -> Option<usize> {
+        self.slot_of(name).map(|s| s as usize)
     }
 
     /// The position of the debug fuel pile once it is due (once), and whether its y is an

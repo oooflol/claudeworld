@@ -123,6 +123,8 @@ pub struct Options {
     pub hydro_png: Option<PathBuf>,
     /// With `--screenshot`: also save the atmosphere slice here.
     pub atmos_png: Option<PathBuf>,
+    /// Output directory of the M5 demos (`--demo-out`).
+    pub demo_out: Option<PathBuf>,
 }
 
 /// Everything that exists only while a window is open.
@@ -178,6 +180,8 @@ struct Game {
     atmos: Option<AtmosTool>,
     /// The voxel water and its scripted cave.
     fluid: Option<FluidTool>,
+    /// `--set m5_demo=N`: the scripted M5 demo (cave, grove, melt).
+    demo: Option<crate::m5_demo::M5Demo>,
     /// Scratch for the structural subsystem's boxes.
     body_boxes: Vec<cw_sim_structural::BodyBox>,
 }
@@ -248,6 +252,8 @@ struct App {
     smoke_start: Option<Instant>,
     started: Instant,
     screenshot_done: bool,
+    /// The scripted M5 demo has finished.
+    demo_done: bool,
     /// GPU pass timings of the most recent frames while waiting for a screenshot.
     recent_gpu: std::collections::VecDeque<cw_render::GpuTimings>,
 }
@@ -394,6 +400,7 @@ pub fn run(opts: Options) -> Result<()> {
         smoke_start: None,
         started: Instant::now(),
         screenshot_done: false,
+        demo_done: false,
         recent_gpu: std::collections::VecDeque::new(),
     };
     tracing::info!(
@@ -534,6 +541,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == PERF_TO_TICK_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
+            || crate::m5_demo::KEYS.contains(&key.as_str())
             || sim_fluid3d::KEYS.contains(&key.as_str())
             || sim_erosion::KEYS.contains(&key.as_str())
         {
@@ -741,6 +749,7 @@ impl Game {
             hydro,
             atmos,
             fluid,
+            demo: crate::m5_demo::from_overrides(&opts.overrides, opts.demo_out.as_deref())?,
             body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
@@ -832,6 +841,7 @@ impl Game {
             hydro: None,
             atmos: None,
             fluid: None,
+            demo: None,
             body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
@@ -1025,8 +1035,10 @@ impl App {
     /// Runs the fixed simulation steps the elapsed time requires (see `SimHost::advance`).
     fn advance_simulation(&mut self, dt_s: f64) {
         // Scripted runs step the simulation in fixed 1/60 s frames so they are reproducible.
-        let scripted =
-            self.opts.smoke_test || self.opts.bench_render || self.opts.screenshot.is_some();
+        let scripted = self.opts.smoke_test
+            || self.opts.bench_render
+            || self.opts.screenshot.is_some()
+            || self.game.as_ref().is_some_and(|g| g.demo.is_some());
         let dt_s = if scripted { 1.0 / 60.0 } else { dt_s };
         if let Some(game) = self.game.as_mut() {
             game.sim.advance(dt_s, &mut game.world, &game.registry);
@@ -1086,7 +1098,7 @@ impl App {
                 if self.opts.smoke_test {
                     self.smoke_progress(event_loop);
                 }
-                if self.screenshot_done {
+                if self.screenshot_done || self.demo_done {
                     event_loop.exit();
                 }
                 if self.bench.is_some() {
@@ -1106,12 +1118,16 @@ impl App {
         let grabbed = self.grabbed;
         let bench_info = self.bench.as_ref().map(|b| (b.frame, b.flight_frame));
         // Scripted runs advance the demo in fixed 1/60 s steps so frames are reproducible.
-        let demo_dt_s =
-            if self.opts.smoke_test || self.opts.bench_render || self.opts.screenshot.is_some() {
-                1.0 / 60.0
-            } else {
-                dt_s
-            };
+        let demo_run = self.game.as_ref().is_some_and(|g| g.demo.is_some());
+        let demo_dt_s = if self.opts.smoke_test
+            || self.opts.bench_render
+            || self.opts.screenshot.is_some()
+            || demo_run
+        {
+            1.0 / 60.0
+        } else {
+            dt_s
+        };
         let (Some(gfx), Some(game)) = (self.gfx.as_mut(), self.game.as_mut()) else {
             return Ok(false);
         };
@@ -1327,6 +1343,26 @@ impl App {
                 ready,
                 game.hydro.as_ref().map(|h| &h.handle),
             );
+        }
+        let mut demo_output = None;
+        if let Some(demo) = game.demo.as_mut() {
+            let ready = game.session.as_ref().is_none_or(Session::settled);
+            let mut ctx = crate::m5_demo::DemoCtx {
+                world: &mut game.world,
+                registry: &game.registry,
+                sim: &mut game.sim,
+                atmos: game.atmos.as_mut(),
+                hydro: game.hydro.as_ref().map(|h| &h.handle),
+                camera: &mut game.camera,
+                ready,
+                ground_m: &terrain_top_m,
+            };
+            demo_output = Some(demo.frame(&mut ctx));
+        }
+        if let Some(o) = demo_output.as_ref()
+            && let Some((from, to)) = o.perf_span
+        {
+            self.span = Some(PerfSpan::new(from, to));
         }
         sim_structural::append_boxes(
             game.sim.structural(),
@@ -1641,7 +1677,8 @@ impl App {
         let headless_ok = self.opts.smoke_test
             || self.opts.bench_render
             || self.opts.screenshot.is_some()
-            || self.span.is_some();
+            || self.span.is_some()
+            || demo_run;
         self.phases.egui_ms = egui_started.elapsed().as_secs_f64() * 1000.0;
         let acquire_started = Instant::now();
         let frame = match gfx.gpu.acquire_frame()? {
@@ -1823,6 +1860,22 @@ impl App {
             tracing::info!(path = %path.display(), width = w, height = h, camera = ?game.camera.position_m, yaw = game.camera.yaw.to_degrees(), ground_under_camera_m = terrain_top_m(&game.world, game.camera.position_m.x, game.camera.position_m.z), view_target_m = ?target, "screenshot saved");
             self.screenshot_done = true;
             self.opts.screenshot = None;
+        }
+        if let Some(demo) = game.demo.as_mut() {
+            for t in game.renderer.drain_gpu_timings() {
+                demo.record_gpu(t.total_ms, t.smoke_ms);
+            }
+            if let Some(o) = demo_output.as_ref() {
+                if let Some(req) = o.render.as_ref() {
+                    let (w, h, rgba) = game.renderer.read_lit_image_srgb8(device, queue);
+                    crate::png::write_rgba8(&req.path, w, h, &rgba)
+                        .with_context(|| format!("cannot write {}", req.path.display()))?;
+                    tracing::info!(path = %req.path.display(), "m5 demo screenshot saved");
+                }
+                if o.exit {
+                    self.demo_done = true;
+                }
+            }
         }
         if let Some(run) = self.bench.as_mut() {
             let timings = game.renderer.drain_gpu_timings();

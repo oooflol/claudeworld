@@ -5,6 +5,7 @@ mod bench;
 mod camera;
 mod dyn_demo;
 mod editing;
+mod m5_demo;
 mod png;
 mod power;
 mod sim_atmos;
@@ -67,6 +68,11 @@ claudeworld [options]
                              metres above the ground) places a 2.8 m cube of oak in a checkerboard (10 976 voxels, every
                              one with six free faces: a stress test of the fire) a little after the start
                              --set atmos_map=1|2|3|4 (O2 | gas temperature | pressure | matter temperature)
+  --demo-out DIR             output directory of the M5 demos (default target/demo/m5/<demo>)
+                             --set m5_demo=1|2|3 runs a scripted M5 demo end to end (1 sealed cave, 2 burning grove,
+                             3 melt) and writes screenshots, a CSV time series and the books to the directory;
+                             see crates/cw_app/src/m5_demo.rs for its options (demo_end_s, demo_sample_ticks,
+                             demo_snapshot, demo_shots, demo_perf_from_s, demo_perf_to_s, burn_rate_scale, cave_*)
   --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
 
@@ -113,6 +119,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--screenshot" => opts.screenshot = Some(value("--screenshot")?.into()),
             "--atmos-png" => opts.atmos_png = Some(value("--atmos-png")?.into()),
             "--hydro-png" => opts.hydro_png = Some(value("--hydro-png")?.into()),
+            "--demo-out" => opts.demo_out = Some(value("--demo-out")?.into()),
             "--camera" => {
                 let [x, y, z, yaw, pitch] = parse_floats::<5>("--camera", &value("--camera")?)?;
                 opts.camera = Some(StartCamera {

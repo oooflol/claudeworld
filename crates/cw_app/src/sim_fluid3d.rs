@@ -32,8 +32,13 @@ pub const CAVE_WAIT_KEY: &str = "cave_wait";
 /// from the hydro's `storm_mm_h` and `storm_s`).
 pub const CAVE_STORM_KEY: &str = "cave_storm_at";
 
+/// `--set` key: tunnel width in metres (default 2.4).
+pub const CAVE_W_KEY: &str = "cave_w_m";
+/// `--set` key: tunnel height in metres (default 1.8).
+pub const CAVE_H_KEY: &str = "cave_h_m";
+
 /// All `--set` keys of this module (so the render settings parser skips them).
-pub const KEYS: [&str; 9] = [
+pub const KEYS: [&str; 11] = [
     OFF_KEY,
     CAVE_KEY,
     CAVE_X_KEY,
@@ -43,12 +48,49 @@ pub const KEYS: [&str; 9] = [
     CAVE_LEN_KEY,
     CAVE_WAIT_KEY,
     CAVE_STORM_KEY,
+    CAVE_W_KEY,
+    CAVE_H_KEY,
 ];
 
 /// Tunnel width in metres.
 const CAVE_WIDTH_M: f32 = 2.4;
 /// Tunnel height in metres.
 const CAVE_HEIGHT_M: f32 = 1.8;
+
+/// The box of voxels `(lo, hi)` (hi exclusive) of a tunnel whose mouth floor centre is `mouth_m`
+/// (metres), running into the bank in direction `dir` (0 = +x, 1 = -x, 2 = +z, 3 = -z). It
+/// starts one voxel outside the bank so that its mouth is open.
+pub fn tunnel_box(
+    mouth_m: (f32, f32, f32),
+    dir: u8,
+    len_m: f32,
+    width_m: f32,
+    height_m: f32,
+) -> (IVec3, IVec3) {
+    let to_v = |m: f32| (m / VOXEL_SIZE_M).floor() as i32;
+    let (mx, my, mz) = (to_v(mouth_m.0), to_v(mouth_m.1), to_v(mouth_m.2));
+    let half_w = (width_m / VOXEL_SIZE_M / 2.0) as i32;
+    let h = (height_m / VOXEL_SIZE_M) as i32;
+    let len = (len_m / VOXEL_SIZE_M) as i32;
+    match dir % 4 {
+        0 => (
+            IVec3::new(mx - 1, my, mz - half_w),
+            IVec3::new(mx + len, my + h, mz + half_w),
+        ),
+        1 => (
+            IVec3::new(mx - len, my, mz - half_w),
+            IVec3::new(mx + 2, my + h, mz + half_w),
+        ),
+        2 => (
+            IVec3::new(mx - half_w, my, mz - 1),
+            IVec3::new(mx + half_w, my + h, mz + len),
+        ),
+        _ => (
+            IVec3::new(mx - half_w, my, mz - len),
+            IVec3::new(mx + half_w, my + h, mz + 2),
+        ),
+    }
+}
 
 fn value(overrides: &[(String, f32)], key: &str) -> Option<f32> {
     overrides
@@ -158,6 +200,8 @@ struct CaveScript {
     mouth_m: (f32, f32, f32),
     dir: u8,
     len_m: f32,
+    width_m: f32,
+    height_m: f32,
     wait: u32,
     dug_frames: Option<u32>,
     /// Frames after the dig at which the storm starts.
@@ -180,6 +224,8 @@ impl CaveScript {
             ),
             dir: value(o, CAVE_DIR_KEY).unwrap_or(0.0) as u8 % 4,
             len_m: value(o, CAVE_LEN_KEY).unwrap_or(8.0),
+            width_m: value(o, CAVE_W_KEY).unwrap_or(CAVE_WIDTH_M),
+            height_m: value(o, CAVE_H_KEY).unwrap_or(CAVE_HEIGHT_M),
             wait: value(o, CAVE_WAIT_KEY).unwrap_or(0.0) as u32,
             dug_frames: None,
             storm_after: value(o, CAVE_STORM_KEY)
@@ -244,34 +290,13 @@ impl CaveScript {
         if self.frames_ready < self.at_frame {
             return;
         }
-        let to_v = |m: f32| (m / VOXEL_SIZE_M).floor() as i32;
-        let (mx, my, mz) = (
-            to_v(self.mouth_m.0),
-            to_v(self.mouth_m.1),
-            to_v(self.mouth_m.2),
+        let (lo, hi) = tunnel_box(
+            self.mouth_m,
+            self.dir,
+            self.len_m,
+            self.width_m,
+            self.height_m,
         );
-        let half_w = (CAVE_WIDTH_M / VOXEL_SIZE_M / 2.0) as i32;
-        let h = (CAVE_HEIGHT_M / VOXEL_SIZE_M) as i32;
-        let len = (self.len_m / VOXEL_SIZE_M) as i32;
-        // The tunnel starts one voxel outside the bank so that its mouth is open.
-        let (lo, hi) = match self.dir {
-            0 => (
-                IVec3::new(mx - 1, my, mz - half_w),
-                IVec3::new(mx + len, my + h, mz + half_w),
-            ),
-            1 => (
-                IVec3::new(mx - len, my, mz - half_w),
-                IVec3::new(mx + 2, my + h, mz + half_w),
-            ),
-            2 => (
-                IVec3::new(mx - half_w, my, mz - 1),
-                IVec3::new(mx + half_w, my + h, mz + len),
-            ),
-            _ => (
-                IVec3::new(mx - half_w, my, mz - len),
-                IVec3::new(mx + half_w, my + h, mz + 2),
-            ),
-        };
         world.fill_box(VoxelPos(lo), VoxelPos(hi), Voxel::AIR);
         sim.emit(SimEvent::VoxelsRemoved {
             region: VoxelBox::new(VoxelPos(lo - IVec3::ONE), VoxelPos(hi + IVec3::ONE)),
