@@ -26,6 +26,9 @@ pub struct HydroState {
     pub superseded: BTreeSet<(i32, i32)>,
     /// Soil moisture per chunk column.
     pub soil: BTreeMap<(i32, i32), SoilColumn>,
+    /// Cells under blocks that an edit placed on soil: `(base ground um, held soil capacity
+    /// HU)` (see `Hydro::rescan`). Optional trailing section of the file; absent in old files.
+    pub sealed: BTreeMap<(i32, i32), (i32, u32)>,
 }
 
 /// Errors reading a state file.
@@ -64,6 +67,13 @@ impl HydroState {
                 i += run;
             }
         }
+        out.extend_from_slice(&(self.sealed.len() as u32).to_le_bytes());
+        for (&(x, z), &(base_um, cap_hu)) in &self.sealed {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&z.to_le_bytes());
+            out.extend_from_slice(&base_um.to_le_bytes());
+            out.extend_from_slice(&cap_hu.to_le_bytes());
+        }
         out
     }
 
@@ -96,6 +106,12 @@ impl HydroState {
                 i += run;
             }
             state.soil.insert((x, z), col);
+        }
+        if r.at < r.bytes.len() {
+            for _ in 0..r.u32()? {
+                let (x, z, base_um, cap_hu) = (r.i32()?, r.i32()?, r.i32()?, r.u32()?);
+                state.sealed.insert((x, z), (base_um, cap_hu));
+            }
         }
         Ok(state)
     }
@@ -147,6 +163,7 @@ mod tests {
         col[1] = 5;
         col[63] = 77;
         s.soil.insert((1, 2), col);
+        s.sealed.insert((-3, 4), (-1200, 4000));
         let back = HydroState::decode(&s.encode()).expect("decode");
         assert_eq!(back, s);
         assert!(HydroState::decode(&s.encode()[..10]).is_err());
