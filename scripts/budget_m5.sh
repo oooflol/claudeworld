@@ -15,12 +15,13 @@ to="${4:?to}"
 shift 4 || true
 out=/Users/johannes/dev/claudeworld/target/demo/m5/budget
 mkdir -p "$out"
-if pgrep -f 'release/claudeworld --world|release/cw_headless' >/dev/null; then
-  echo "another claudeworld or cw_headless is running: refusing to measure" >&2
-  exit 1
-fi
 for i in $(seq 1 "$pairs"); do
   for variant in A B; do
+    # Check before every run (someone may start a game in between): the pair is void otherwise.
+    if pgrep -f 'release/claudeworld --world|release/cw_headless' >/dev/null; then
+      echo "another claudeworld or cw_headless is running: stopping before ${demo}_${variant}${i}" >&2
+      exit 1
+    fi
     extra=()
     [ "$variant" = A ] && extra=(--set atmos=0)
     CW_OUT="$out/${demo}_${variant}${i}_out" CW_LOG="$out/${demo}_${variant}${i}.log" \
