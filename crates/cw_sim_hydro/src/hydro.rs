@@ -79,6 +79,9 @@ const BED_RETRY_LIMIT: u32 = 40;
 pub const VOXEL_BU: i64 = 6250;
 /// Largest violation list kept.
 const MAX_VIOLATIONS: usize = 16;
+/// How far (in cells, rings of 4-neighbours) water lifted out of a cell by an edit that raised
+/// its ground looks for cells below its old surface. Beyond this the water stays in its cell.
+const DISPLACE_RADIUS_CELLS: usize = 32;
 
 /// Statistics for the debug UI.
 #[derive(Clone, Debug, Default)]
@@ -1676,6 +1679,8 @@ impl Hydro {
             .map(|&(ccx, ccz)| scan_column(world_ref, &tables, ccx, ccz, soil_cap))
             .collect();
         let scan_ms = rescan_started.elapsed().as_secs_f64() * 1.0e3;
+        // Cells of live columns whose ground rose: (cell, slot, old ground um, rise um).
+        let mut raised: Vec<((i32, i32), u32, i32, i32)> = Vec::new();
         for (profile, &loaded) in profiles.iter().zip(&loaded) {
             let cc = (profile.ccx, profile.ccz);
             let Some(state) = self.columns.get(&cc) else {
@@ -1730,6 +1735,10 @@ impl Hydro {
                         record.added_hu += depth;
                     }
                 }
+                let old_ground = self.ground_um[slot as usize];
+                if was_ready && u.mode & CellUpdate::INIT == 0 && u.ground_um > old_ground {
+                    raised.push(((cx, cz), slot, old_ground, u.ground_um - old_ground));
+                }
                 self.ground_um[slot as usize] = u.ground_um;
                 updates.insert(slot, u);
             }
@@ -1742,6 +1751,7 @@ impl Hydro {
             }
             self.note_versions(world, cc);
         }
+        self.displace(&raised, updates);
         // Columns that became ready leave the watch list, columns that were unloaded join it.
         let mut changed = false;
         for profile in &profiles {
@@ -1763,6 +1773,123 @@ impl Hydro {
             total_ms = rescan_started.elapsed().as_secs_f64() * 1.0e3,
             "hydro rescan"
         );
+    }
+
+    /// Keeps the water surface of cells whose ground an edit raised: the water that no longer
+    /// fits under the old surface (`min(rise, depth)`) moves to the nearest cells whose ground
+    /// is below that surface, split evenly over the nearest ring of them (in cell order, the
+    /// remainder one HU each to the first). A block placed under water thus displaces its
+    /// volume, and water on ground lifted above its surface (a block on a wet film, a crown
+    /// closing over a pond) leaves the cell instead of riding on the new top. The moves are
+    /// `add_depth_hu` pairs that sum to zero, so the ledger is untouched. Water that finds no
+    /// such cell within [`DISPLACE_RADIUS_CELLS`] stays where it is.
+    fn displace(
+        &mut self,
+        raised: &[((i32, i32), u32, i32, i32)],
+        updates: &mut BTreeMap<u32, CellUpdate>,
+    ) {
+        let mut moved_hu: i64 = 0;
+        for batch in raised.chunks(crate::gpu::MAX_READ_CELLS) {
+            let slots: Vec<u32> = batch.iter().map(|r| r.1).collect();
+            let read = match self.gpu.read_cells(&slots) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!("hydro displacement readback failed: {e}");
+                    return;
+                }
+            };
+            for (&(cell, slot, old_ground_um, rise_um), &(_, depth_hu)) in batch.iter().zip(&read) {
+                let depth = i64::from(depth_hu.max(0));
+                let excess = i64::from(rise_um).min(depth);
+                if excess <= 0 {
+                    continue;
+                }
+                let surface_um = i64::from(old_ground_um) + depth;
+                let targets = self.displacement_targets(cell, surface_um, updates);
+                if targets.is_empty() {
+                    continue;
+                }
+                let k = targets.len() as i64;
+                let (share, mut rest) = (excess / k, excess % k);
+                for t in targets {
+                    let amount = share + i64::from(rest > 0);
+                    rest -= i64::from(rest > 0);
+                    if amount > 0 {
+                        let e = updates.entry(t).or_insert_with(|| CellUpdate {
+                            slot: t,
+                            ..CellUpdate::default()
+                        });
+                        e.add_depth_hu += amount as i32;
+                    }
+                }
+                let e = updates.entry(slot).or_insert_with(|| CellUpdate {
+                    slot,
+                    ..CellUpdate::default()
+                });
+                e.add_depth_hu -= excess as i32;
+                moved_hu += excess;
+            }
+        }
+        if moved_hu > 0 {
+            tracing::debug!(cells = raised.len(), moved_hu, "hydro displacement");
+        }
+    }
+
+    /// The slots of the nearest ring (4-neighbour steps from `from`, at most
+    /// [`DISPLACE_RADIUS_CELLS`]) of live window cells whose ground is below `surface_um`, in
+    /// cell order. Cells initialised or blocked by this tick's records do not take water.
+    fn displacement_targets(
+        &self,
+        from: (i32, i32),
+        surface_um: i64,
+        updates: &BTreeMap<u32, CellUpdate>,
+    ) -> Vec<u32> {
+        let Some((ox, oz)) = self.origin else {
+            return Vec::new();
+        };
+        let n = self.n;
+        let live = |c: (i32, i32)| {
+            (ox..ox + n).contains(&c.0)
+                && (oz..oz + n).contains(&c.1)
+                && self
+                    .columns
+                    .get(&(
+                        c.0.div_euclid(CELLS_PER_CHUNK),
+                        c.1.div_euclid(CELLS_PER_CHUNK),
+                    ))
+                    .is_some_and(|s| s.ready)
+        };
+        let mut seen: BTreeSet<(i32, i32)> = BTreeSet::from([from]);
+        let mut ring: BTreeSet<(i32, i32)> = BTreeSet::from([from]);
+        for _ in 0..DISPLACE_RADIUS_CELLS {
+            let mut next: BTreeSet<(i32, i32)> = BTreeSet::new();
+            for &(cx, cz) in &ring {
+                for c in [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)] {
+                    if live(c) && seen.insert(c) {
+                        next.insert(c);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            let targets: Vec<u32> = next
+                .iter()
+                .map(|&(cx, cz)| self.slot(cx, cz))
+                .filter(|&s| {
+                    i64::from(self.ground_um[s as usize]) < surface_um
+                        && updates.get(&s).is_none_or(|u| {
+                            u.mode & CellUpdate::INIT == 0
+                                && u.flags & CellUpdate::FLAG_BLOCKED == 0
+                        })
+                })
+                .collect();
+            if !targets.is_empty() {
+                return targets;
+            }
+            ring = next;
+        }
+        Vec::new()
     }
 
     /// Looks for rivers crossing the border of the current window.
