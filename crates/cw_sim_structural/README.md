@@ -6,6 +6,7 @@ Structural integrity and rigid-body debris (PLAN section 5, subsystems 2 and 10)
 - `Structural::new() -> (Structural, StructuralView)` / `with_config(StructuralConfig)`: register the first with `Sim::add_subsystem(Box::new(..), 1)`, keep the view in the app.
 - `StructuralView`: `stats() -> StructuralStats` (bodies, sleeping, collider chunks/boxes, voxels in flight, detached / re-voxelised totals, disconnected / overload clusters, hard impacts, capped analyses, pending seeds, detection and rapier step times, last overload span / thickness / limit) and `boxes(alpha, &mut Vec<BodyBox>)` (world-space boxes of all bodies, pose interpolated between the last two ticks, with velocities for TAA motion).
 - `cantilever_l_max_m(tensile_pa, thickness_m, density_kg_m3)`.
+- `displace_liquid(world, registry, cells)`: where the liquid in `cells` goes when something is put there (up its column, else to the nearest free voxel; exact), as used for re-voxelised debris; the app's block placement uses it too.
 - `StructuralConfig` (caps and budgets, see below).
 
 **Behaviour**

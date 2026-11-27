@@ -583,3 +583,148 @@ fn scrolling_with_water_in_the_window_keeps_the_ledger() {
         );
     }
 }
+
+/// Slot of the absolute cell `(cx, cz)` in the 64-cell toroidal window of these tests.
+fn slot_of(cx: i32, cz: i32) -> usize {
+    (cz.rem_euclid(64) * 64 + cx.rem_euclid(64)) as usize
+}
+
+/// A one-voxel-deep basin `x 160..352`, `z 160..352` (cells 40..88) with a film of `fill`
+/// steps of water on its floor (`PLATEAU - 1`), promoted into the grid and settled.
+fn wet_basin(fill: u8) -> Option<Scene> {
+    let mut s = scene(config(), 0, None)?;
+    s.world.fill_box(
+        VoxelPos::new(160, PLATEAU - 1, 160),
+        VoxelPos::new(352, PLATEAU, 352),
+        s.water.with_aux(fill),
+    );
+    focus_pond(&s);
+    s.run(30);
+    Some(s)
+}
+
+fn total_depth_hu(s: &Scene) -> i64 {
+    let snap = s.hydro.snapshot().expect("snapshot");
+    snap.depth_hu.iter().map(|&d| i64::from(d)).sum()
+}
+
+/// A block placed on a thin film leaves no water on its top, and no water is lost or made.
+#[test]
+fn a_block_on_a_wet_film_stays_dry_on_top() {
+    let Some(mut s) = wet_basin(64) else {
+        return;
+    };
+    let total0 = total_depth_hu(&s);
+    let d0 = s.hydro.snapshot().expect("snapshot").depth_hu[slot_of(56, 56)];
+    assert!(d0 > 10_000, "the film is wet: {d0} um");
+    // One voxel of granite over the whole cell (56, 56): its top is 10 cm above the floor.
+    let granite = Voxel::from_material(s.reg.id_of("granite").expect("granite"));
+    s.world.fill_box(
+        VoxelPos::new(224, PLATEAU - 1, 224),
+        VoxelPos::new(228, PLATEAU, 228),
+        granite,
+    );
+    for _ in 0..20 {
+        s.run(1);
+        let d = s.hydro.snapshot().expect("snapshot").depth_hu[slot_of(56, 56)];
+        assert_eq!(d, 0, "water on top of the block");
+    }
+    assert_eq!(total_depth_hu(&s), total0, "the grid water is unchanged");
+    assert!(s.hydro.stats().ledger_ok, "{:?}", s.hydro.stats().violation);
+}
+
+/// A 5 m pillar of 3 x 3 cells placed in shallow water carries no water up: no waterfall from
+/// its top, and the water it displaced is next to it.
+#[test]
+fn a_pillar_in_shallow_water_makes_no_waterfall() {
+    let Some(mut s) = wet_basin(128) else {
+        return;
+    };
+    let total0 = total_depth_hu(&s);
+    let granite = Voxel::from_material(s.reg.id_of("granite").expect("granite"));
+    // Cells 60..63 x 60..63, 50 voxels high.
+    s.world.fill_box(
+        VoxelPos::new(240, PLATEAU - 1, 240),
+        VoxelPos::new(252, PLATEAU + 49, 252),
+        granite,
+    );
+    let mut max_speed_m_s: f64 = 0.0;
+    for _ in 0..40 {
+        s.run(1);
+        let snap = s.hydro.snapshot().expect("snapshot");
+        for cz in 60..63 {
+            for cx in 60..63 {
+                assert_eq!(snap.depth_hu[slot_of(cx, cz)], 0, "water on the pillar");
+            }
+        }
+        max_speed_m_s = max_speed_m_s.max(s.hydro.stats().max_speed_m_s);
+    }
+    // Spreading the displaced 5 cm film is slow; water falling off a 5 m top is not.
+    eprintln!("fastest flow {max_speed_m_s} m/s");
+    assert!(max_speed_m_s < 1.5, "fastest flow {max_speed_m_s} m/s");
+    assert_eq!(total_depth_hu(&s), total0, "the grid water is unchanged");
+    assert!(s.hydro.stats().ledger_ok, "{:?}", s.hydro.stats().violation);
+}
+
+/// A block placed fully under water keeps the surface where it was over the block and raises
+/// the pond by the displaced volume.
+#[test]
+fn a_block_under_water_displaces_its_volume() {
+    let Some(mut s) = scene(config(), 0, None) else {
+        return;
+    };
+    // Pond cells 50..70 x 58..68, floor at 90, 7 voxels of water (70 cm).
+    dig_pond(&mut s, (200, 280), (232, 272), 90, 7, 0);
+    focus_pond(&s);
+    s.run(200);
+    let surface = |s: &Scene| {
+        let snap = s.hydro.snapshot().expect("snapshot");
+        let mut sum = 0i64;
+        let mut n = 0i64;
+        for cz in 58..68 {
+            for cx in 50..70 {
+                if (cx, cz) != (60, 62) {
+                    let k = slot_of(cx, cz);
+                    sum += i64::from(snap.ground_um[k]) + i64::from(snap.depth_hu[k]);
+                    n += 1;
+                }
+            }
+        }
+        let k = slot_of(60, 62);
+        (
+            sum / n,
+            i64::from(snap.ground_um[k]) + i64::from(snap.depth_hu[k]),
+            n,
+        )
+    };
+    let (level0, over0, n) = surface(&s);
+    let total0 = total_depth_hu(&s);
+    // A 30 cm block over the whole cell (60, 62).
+    let granite = Voxel::from_material(s.reg.id_of("granite").expect("granite"));
+    s.world.fill_box(
+        VoxelPos::new(240, 90, 248),
+        VoxelPos::new(244, 93, 252),
+        granite,
+    );
+    s.run(1);
+    let (_, over1, _) = surface(&s);
+    assert!(
+        (over1 - over0).abs() < 50_000,
+        "the surface over the block jumped: {over0} -> {over1} um"
+    );
+    s.run(300);
+    let (level1, _, _) = surface(&s);
+    // 300 000 um over one cell, spread over the other n cells.
+    let expected = 300_000 / n;
+    eprintln!(
+        "pond level rose {} um, expected {expected} um",
+        level1 - level0
+    );
+    assert!(
+        ((level1 - level0) - expected).abs() * 5 < expected,
+        "pond level rose {} um, expected {expected} um",
+        level1 - level0
+    );
+    assert_eq!(total_depth_hu(&s), total0, "the grid water is unchanged");
+    assert!(s.hydro.stats().ledger_ok, "{:?}", s.hydro.stats().violation);
+}
