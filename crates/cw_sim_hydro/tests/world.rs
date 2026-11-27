@@ -728,3 +728,124 @@ fn a_block_under_water_displaces_its_volume() {
     assert_eq!(total_depth_hu(&s), total0, "the grid water is unchanged");
     assert!(s.hydro.stats().ledger_ok, "{:?}", s.hydro.stats().violation);
 }
+
+/// A soil scene with soil saturated at entry, focused on the plateau; cell (60, 62) covers
+/// voxels x 240..244, z 248..252.
+fn soaked_soil() -> Option<Scene> {
+    let mut cfg = quiet_weather();
+    cfg.entry_saturation = 1.0;
+    let s = scene(cfg, 4, None)?;
+    focus_pond(&s);
+    Some(s)
+}
+
+const SEALED_CELL: (i32, i32) = (60, 62);
+
+/// Soil capacity, soil water (HU) and surface depth (um) of [`SEALED_CELL`].
+fn soil_of(s: &Scene) -> (u32, u32, i32) {
+    let snap = s.hydro.snapshot().expect("snapshot");
+    let k = slot_of(SEALED_CELL.0, SEALED_CELL.1);
+    (snap.soil_params[k][0], snap.soil_w_hu[k], snap.depth_hu[k])
+}
+
+fn place_block(s: &mut Scene, voxel: Voxel, y: (i32, i32)) {
+    s.world.fill_box(
+        VoxelPos::new(240, y.0, 248),
+        VoxelPos::new(244, y.1, 252),
+        voxel,
+    );
+}
+
+/// A block placed on wet soil seals its water: it stays in the soil under the block (the
+/// capacity is held), nothing surfaces on top, and removing the block restores the scanned
+/// capacity with the water still in the soil.
+#[test]
+fn a_block_on_wet_soil_seals_the_soil_water() {
+    let Some(mut s) = soaked_soil() else {
+        return;
+    };
+    s.run(30);
+    let (cap0, soil0, depth0) = soil_of(&s);
+    assert!(
+        cap0 > 1000 && soil0 > cap0 / 2,
+        "wet soil: {soil0} of {cap0}"
+    );
+    assert_eq!(depth0, 0);
+    let granite = Voxel::from_material(s.reg.id_of("granite").expect("granite"));
+    place_block(&mut s, granite, (PLATEAU, PLATEAU + 3));
+    for _ in 0..40 {
+        s.run(1);
+        let (cap, soil, depth) = soil_of(&s);
+        assert_eq!(depth, 0, "water on top of the block");
+        assert_eq!(cap, cap0, "the capacity is held under the block");
+        assert!(
+            soil <= soil0 && soil + 50 >= soil0,
+            "soil {soil} vs {soil0}"
+        );
+    }
+    assert!(s.hydro.stats().ledger_ok, "{:?}", s.hydro.stats().violation);
+    place_block(&mut s, Voxel::AIR, (PLATEAU, PLATEAU + 3));
+    s.run(30);
+    let (cap, soil, depth) = soil_of(&s);
+    assert_eq!(depth, 0);
+    assert_eq!(cap, cap0, "the scanned capacity is back");
+    assert!(soil + 100 >= soil0, "the soil water is still there: {soil}");
+    assert!(s.hydro.stats().ledger_ok, "{:?}", s.hydro.stats().violation);
+}
+
+/// Digging wet soil away still surfaces the water of the removed soil.
+#[test]
+fn digging_wet_soil_surfaces_its_water() {
+    let Some(mut s) = soaked_soil() else {
+        return;
+    };
+    s.run(30);
+    let (cap0, soil0, _) = soil_of(&s);
+    assert!(cap0 > 1000 && soil0 > cap0 / 2);
+    place_block(&mut s, Voxel::AIR, (PLATEAU - 4, PLATEAU));
+    s.run(3);
+    let (cap, _, depth) = soil_of(&s);
+    assert!(cap < cap0, "capacity fell: {cap} vs {cap0}");
+    assert!(depth > 0, "the water of the removed soil surfaced");
+    assert!(s.hydro.stats().ledger_ok, "{:?}", s.hydro.stats().violation);
+}
+
+/// The sealed map is part of the checkpoint: after a reload the covered soil keeps its water
+/// under the block.
+#[test]
+fn sealed_soil_survives_a_reload() {
+    let mut cfg = quiet_weather();
+    cfg.checkpoint_interval_ticks = 0;
+    cfg.entry_saturation = 1.0;
+    let Some(mut a) = scene(cfg.clone(), 4, None) else {
+        return;
+    };
+    focus_pond(&a);
+    a.run(30);
+    let (cap0, soil0, _) = soil_of(&a);
+    let granite = Voxel::from_material(a.reg.id_of("granite").expect("granite"));
+    place_block(&mut a, granite, (PLATEAU, PLATEAU + 3));
+    a.run(10);
+    a.hydro.request_checkpoint();
+    a.run(1);
+    let bytes = a.hydro.take_checkpoint().expect("checkpoint");
+    drop(a);
+    let state = cw_sim_hydro::persist::HydroState::decode(&bytes).expect("decode");
+    assert!(
+        state.sealed.contains_key(&SEALED_CELL),
+        "{:?}",
+        state.sealed
+    );
+    // Reload on voxels that hold the block.
+    let Some(mut b) = scene_with_state(cfg, 4, None, Some(&bytes)) else {
+        return;
+    };
+    place_block(&mut b, granite, (PLATEAU, PLATEAU + 3));
+    focus_pond(&b);
+    b.run(10);
+    let (cap, soil, depth) = soil_of(&b);
+    assert_eq!(depth, 0, "water on top of the block after the reload");
+    assert_eq!(cap, cap0);
+    assert!(soil + 100 >= soil0, "soil {soil} vs {soil0}");
+    assert!(b.hydro.stats().ledger_ok, "{:?}", b.hydro.stats().violation);
+}

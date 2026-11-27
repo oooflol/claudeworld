@@ -648,6 +648,14 @@ pub struct Hydro {
     last_loaded_total: usize,
     /// Ground height per slot in um (CPU mirror of the GPU).
     ground_um: Vec<i32>,
+    /// Soil capacity per slot in HU as last sent to the GPU (CPU mirror, includes the hold).
+    soil_cap_hu: Vec<u32>,
+    /// Cells whose ground an edit raised over soil that held more water than the new top
+    /// allows: `(ground um before the raise, soil capacity HU before it)`. While the ground
+    /// stays above the base the cell keeps that capacity, so the soil water stays buried
+    /// under the block instead of surfacing on it. Entries survive the cell leaving the window
+    /// and are part of the checkpoint.
+    sealed: BTreeMap<(i32, i32), (i32, u32)>,
     /// Chunk versions at the time their column was scanned.
     versions: FxHashMap<ChunkPos, u64>,
     /// Water outside the grid per cell, in W.
@@ -719,6 +727,8 @@ impl Hydro {
             fresh_grid: true,
             last_loaded_total: usize::MAX,
             ground_um: vec![0; n * n],
+            soil_cap_hu: vec![0; n * n],
+            sealed: BTreeMap::new(),
             versions: FxHashMap::default(),
             store: WaterStore::default(),
             demote_queue: VecDeque::new(),
@@ -778,6 +788,7 @@ impl Hydro {
         }
         self.superseded = state.superseded;
         self.soil_store = state.soil;
+        self.sealed = state.sealed;
         Ok(())
     }
 
@@ -815,6 +826,7 @@ impl Hydro {
             water: self.store.iter().map(|(&c, &w)| (c, w)).collect(),
             superseded: self.superseded.clone(),
             soil: self.soil_store.clone(),
+            sealed: self.sealed.clone(),
         };
         if self.origin.is_some() {
             match self.gpu.snapshot() {
@@ -1433,15 +1445,25 @@ impl Hydro {
         scan: &crate::columns::CellScan,
         blocked: bool,
     ) -> CellUpdate {
+        let ground_um = self.ground_of(cell, scan);
         CellUpdate {
             slot,
             mode: CellUpdate::STATIC,
-            ground_um: self.ground_of(cell, scan),
-            soil_cap_hu: scan.soil_cap_hu,
+            ground_um,
+            soil_cap_hu: self.held_cap(cell, ground_um, scan.soil_cap_hu),
             ks_bits: scan.ks_um_s.to_bits(),
             kb_bits: scan.kb_um_s.to_bits(),
             flags: self.cell_flags(scan, blocked),
             ..CellUpdate::default()
+        }
+    }
+
+    /// Soil capacity of a cell in HU: the scanned one, or the held one while an edit keeps the
+    /// ground above where it was when it sealed the soil (see `sealed`).
+    fn held_cap(&self, cell: (i32, i32), ground_um: i32, scanned_hu: u32) -> u32 {
+        match self.sealed.get(&cell) {
+            Some(&(base_um, held_hu)) if ground_um > base_um => scanned_hu.max(held_hu),
+            _ => scanned_hu,
         }
     }
 
@@ -1577,6 +1599,7 @@ impl Hydro {
             for (cx, cz, _, _) in Self::column_cells(cc.0, cc.1) {
                 let slot = self.slot(cx, cz);
                 self.ground_um[slot as usize] = 0;
+                self.soil_cap_hu[slot as usize] = 0;
                 if fresh {
                     continue;
                 }
@@ -1614,11 +1637,12 @@ impl Hydro {
                         self.store.insert((cx, cz), rem);
                     }
                     u.depth_hu = depth as i32;
-                    u.soil_w_hu = self.entry_soil((cx, cz), scan.soil_cap_hu);
+                    u.soil_w_hu = self.entry_soil((cx, cz), u.soil_cap_hu);
                     record.entered_surface_hu += depth;
                     record.entered_soil_hu += u64::from(u.soil_w_hu);
                 }
                 self.ground_um[slot as usize] = u.ground_um;
+                self.soil_cap_hu[slot as usize] = u.soil_cap_hu;
                 updates.insert(slot, u);
             }
             self.remove_water(world, profile);
@@ -1653,6 +1677,14 @@ impl Hydro {
     }
 
     /// Re-scans the chunk columns whose chunks changed, or whose readiness may have changed.
+    ///
+    /// Sealed soil: when an edit raises the ground of a cell and the scanned soil capacity
+    /// falls (a solid block on soil has no pores), the cell remembers `(ground before, capacity
+    /// before)` in `sealed` and keeps that capacity while its ground stays above the base, so
+    /// the soil water stays buried instead of being pushed up onto the block by the capacity
+    /// clamp of the kernel. Every rescanned cell applies the hold; once the ground is back at
+    /// or below the base the entry goes and the scanned capacity is used. Digging (ground
+    /// falls) is not held: the water of the removed soil surfaces as before.
     fn rescan(
         &mut self,
         world: &mut VoxelWorld,
@@ -1710,13 +1742,21 @@ impl Hydro {
                     .unwrap_or_else(|| self.static_record(slot, (cx, cz), &scan, false));
                 u.mode |= CellUpdate::STATIC;
                 u.ground_um = self.ground_of((cx, cz), &scan);
-                u.soil_cap_hu = scan.soil_cap_hu;
+                if self
+                    .sealed
+                    .get(&(cx, cz))
+                    .is_some_and(|&(base_um, _)| u.ground_um <= base_um)
+                {
+                    // The block is gone: the scanned capacity is the truth again.
+                    self.sealed.remove(&(cx, cz));
+                }
+                u.soil_cap_hu = self.held_cap((cx, cz), u.ground_um, scan.soil_cap_hu);
                 u.ks_bits = scan.ks_um_s.to_bits();
                 u.kb_bits = scan.kb_um_s.to_bits();
                 u.flags = self.cell_flags(&scan, false);
                 if !ever_ready {
                     u.mode |= CellUpdate::INIT;
-                    u.soil_w_hu = self.entry_soil((cx, cz), scan.soil_cap_hu);
+                    u.soil_w_hu = self.entry_soil((cx, cz), u.soil_cap_hu);
                     record.entered_soil_hu += u64::from(u.soil_w_hu);
                 }
                 let voxel_w = if stale { 0 } else { scan.water_w };
@@ -1738,8 +1778,17 @@ impl Hydro {
                 let old_ground = self.ground_um[slot as usize];
                 if was_ready && u.mode & CellUpdate::INIT == 0 && u.ground_um > old_ground {
                     raised.push(((cx, cz), slot, old_ground, u.ground_um - old_ground));
+                    let old_cap = self.soil_cap_hu[slot as usize];
+                    if scan.soil_cap_hu < old_cap {
+                        // Sealed: the soil keeps its capacity under the new top.
+                        let e = self.sealed.entry((cx, cz)).or_insert((old_ground, old_cap));
+                        e.0 = e.0.min(old_ground);
+                        e.1 = e.1.max(old_cap);
+                        u.soil_cap_hu = self.held_cap((cx, cz), u.ground_um, scan.soil_cap_hu);
+                    }
                 }
                 self.ground_um[slot as usize] = u.ground_um;
+                self.soil_cap_hu[slot as usize] = u.soil_cap_hu;
                 updates.insert(slot, u);
             }
             self.remove_water(world, profile);
@@ -1782,7 +1831,8 @@ impl Hydro {
     /// volume, and water on ground lifted above its surface (a block on a wet film, a crown
     /// closing over a pond) leaves the cell instead of riding on the new top. The moves are
     /// `add_depth_hu` pairs that sum to zero, so the ledger is untouched. Water that finds no
-    /// such cell within [`DISPLACE_RADIUS_CELLS`] stays where it is.
+    /// such cell within [`DISPLACE_RADIUS_CELLS`] stays where it is. The soil store under the
+    /// raised ground is not moved: `rescan` holds its capacity (see `sealed`).
     fn displace(
         &mut self,
         raised: &[((i32, i32), u32, i32, i32)],
