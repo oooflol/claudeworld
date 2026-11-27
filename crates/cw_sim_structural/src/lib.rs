@@ -31,6 +31,18 @@ mod terrain;
 mod view;
 
 pub use load::cantilever_l_max_m;
+
+/// Where the liquid in `cells` goes when something is placed into all of them (a voxel edit,
+/// re-voxelised debris): the voxels to write before the cells are overwritten. Water rises up
+/// its column, else goes to the nearest free cell; fill is conserved exactly. `None` when some
+/// of it finds no room (then nothing may be written).
+pub fn displace_liquid(
+    world: &cw_voxel::VoxelWorld,
+    registry: &cw_data::MaterialRegistry,
+    cells: &[cw_core::coords::VoxelPos],
+) -> Option<Vec<(cw_core::coords::VoxelPos, cw_voxel::Voxel)>> {
+    displace::plan_displacement(world, &Props::new(registry), cells)
+}
 pub use view::{BodyBox, BodyInfo, BodyPick, StructuralStats, StructuralView};
 
 use crate::connectivity::find_detached;

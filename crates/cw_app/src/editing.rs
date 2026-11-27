@@ -1,6 +1,7 @@
 //! Voxel picking and brush editing.
 
 use cw_core::consts::VOXEL_SIZE_M;
+use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, Vec3};
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
@@ -125,10 +126,19 @@ pub fn dig_body_event(pick: &BodyPick, brush: &Brush) -> SimEvent {
     }
 }
 
+fn is_liquid(registry: &MaterialRegistry, v: Voxel) -> bool {
+    registry
+        .get(v.material())
+        .is_some_and(|m| m.phase == Phase::Liquid)
+}
+
 /// Places a sphere of the selected material centred on the empty voxel in front of the hit
-/// face. Only gas (air) voxels are replaced, so the sphere grows out of the surface instead of
-/// overwriting it. Returns the number of voxels changed; places nothing when the ray started
-/// inside solid (distance 0 and no normal).
+/// face. Gas (air) voxels are replaced, so the sphere grows out of the surface instead of
+/// overwriting it; liquid voxels are replaced too and their water is pushed aside (up its
+/// column, else to the nearest free voxel, conserved exactly: `cw_sim_structural::
+/// displace_liquid`). When the water finds no room, the liquid voxels are left as they are.
+/// Returns the number of voxels changed; places nothing when the ray started inside solid
+/// (distance 0 and no normal).
 pub fn place(
     world: &mut VoxelWorld,
     registry: &MaterialRegistry,
@@ -139,8 +149,35 @@ pub fn place(
         return 0;
     }
     let value = Voxel::from_material(brush.material());
-    world.edit_sphere(hit.previous.center_world_m(), brush.radius_m, |_, old| {
-        if is_gas(registry, old) { value } else { old }
+    let centre = hit.previous.center_world_m();
+    // The cells the sphere takes, and whether any of them hold liquid.
+    let mut cells: Vec<VoxelPos> = Vec::new();
+    let mut wet = false;
+    world.edit_sphere(centre, brush.radius_m, |pos, old| {
+        if is_gas(registry, old) {
+            cells.push(pos);
+        } else if is_liquid(registry, old) {
+            cells.push(pos);
+            wet = true;
+        }
+        old
+    });
+    let take_liquid = wet
+        && match cw_sim_structural::displace_liquid(world, registry, &cells) {
+            Some(moves) => {
+                for (pos, v) in moves {
+                    world.set(pos, v);
+                }
+                true
+            }
+            None => false,
+        };
+    world.edit_sphere(centre, brush.radius_m, |_, old| {
+        if is_gas(registry, old) || (take_liquid && is_liquid(registry, old)) {
+            value
+        } else {
+            old
+        }
     })
 }
 
@@ -186,6 +223,77 @@ mod tests {
         let placed = place(&mut world, &registry, &hit2, &brush);
         assert!(placed > 0);
         assert!(!world.get(hit2.previous).is_air());
+    }
+
+    /// Water in the voxels of the test world, in fill steps.
+    fn water_fill(world: &VoxelWorld, registry: &MaterialRegistry) -> u64 {
+        let water = registry.id_of("water").expect("water");
+        let mut total = 0;
+        for z in 0..64 {
+            for y in 0..64 {
+                for x in 0..64 {
+                    let v = world.get(VoxelPos::new(x, y, z));
+                    if v.material() == water {
+                        total += u64::from(cw_sim::units::fill_of_aux(v.aux()));
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// A block placed into voxel water pushes the water aside: no liquid stays inside the
+    /// block, and no water is lost or made.
+    #[test]
+    fn place_into_water_displaces_it() {
+        let (mut world, registry) = setup();
+        let water = Voxel::from_material(registry.id_of("water").expect("water"));
+        // A pond 3 voxels deep in a basin 6 deep.
+        world.fill_box(
+            VoxelPos::new(16, 26, 16),
+            VoxelPos::new(48, 32, 48),
+            Voxel::AIR,
+        );
+        world.fill_box(
+            VoxelPos::new(16, 26, 16),
+            VoxelPos::new(48, 29, 48),
+            water.with_aux(255),
+        );
+        let before = water_fill(&world, &registry);
+        let mut brush = Brush::new(&registry);
+        brush.radius_m = 0.5;
+        let eye = DVec3::new(3.2, 5.0, 3.2);
+        let hit = pick(&world, &registry, eye, Vec3::NEG_Y, UnloadedPolicy::Air).expect("hit");
+        assert_eq!(
+            world.get(hit.voxel).material(),
+            water.material(),
+            "aimed at the water"
+        );
+        let placed = place(&mut world, &registry, &hit, &brush);
+        assert!(placed > 0);
+        let centre = hit.previous.center_world_m();
+        let block = brush.material();
+        let mut inside_water = 0;
+        for z in 20..44 {
+            for y in 20..40 {
+                for x in 20..44 {
+                    let pos = VoxelPos::new(x, y, z);
+                    if (pos.center_world_m() - centre).length() <= brush.radius_m {
+                        let m = world.get(pos).material();
+                        assert!(m == block || m == water.material() || y < 26, "{pos:?}");
+                        if m == water.material() {
+                            inside_water += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(inside_water, 0, "water voxels left inside the placed block");
+        assert_eq!(
+            water_fill(&world, &registry),
+            before,
+            "water fill conserved"
+        );
     }
 
     #[test]
