@@ -63,6 +63,37 @@
         tags: ["wood", "combustible", "organic"],
     ),
     (
+        // Dry broadleaf foliage as a fuel: the leaves and twigs of a crown, or a packed layer of leaf
+        // litter. Used by the scripted grove of the M5 demo (real trees come with plants in M7); it
+        // is a bulk material, so the density is the bulk density of the packed leaves and twigs,
+        // not of the leaf tissue.
+        name: "foliage",
+        display_name: "Dry foliage",
+        phase: Solid,
+        density_kg_m3: 100.0, // packed dry leaf litter / crown fuel; forest-floor litter layers are 50-150 (Federer 1982; Keane 2015 for fuel beds)
+        color_srgb: (96, 112, 48),
+        hardness_mohs: 1.0, // nominal, crushes in the hand
+        // Hydraulics: solids are intact-solid by contract (K at most 1e-9 m/s); a litter layer is in
+        // fact permeable, but for the soil water model a foliage voxel is a block that water runs off.
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.8),
+        // Strength: a matted bundle of leaves and twigs holds its own weight and little more; the
+        // values are the lower bound the data accepts for solids (0.5 MPa, a modelling choice like
+        // ash), so that a crown stays on its trunk; at 100 kg/m3 it is far above the real strength.
+        strength: (compressive_pa: 1.0e6, tensile_pa: 5.0e5),
+        thermal: (
+            specific_heat_j_kgk: 1500.0, // dry plant matter 1.3-1.7 kJ/(kg K) (dry wood 1.7 at 300 K, Wood Handbook, FPL-GTR-190); leaf litter in the lower half
+            conductivity_w_mk: 0.06, // loose litter 0.04-0.09 W/(m K) (mostly air between the leaves; dry wood across the grain is 0.12-0.17)
+            // Pyrolyses above ~450 K; no melting point.
+        ),
+        composition: [("cellulose", 0.40), ("hemicellulose", 0.20), ("lignin", 0.25), ("extractives", 0.08), ("H2O", 0.02), ("mineral", 0.05)],
+        // Ultimate analysis of dry broadleaf leaves and litter (typical of the Phyllis2 database and
+        // of Jenkins et al. 1998 for hardwood foliage, mass fractions of the dry fuel): C 48 %,
+        // H 5.8 %, O 40 %, N 1.2 %. The rest, 5 %, is mineral matter (leaf ash is 5-8 %, several
+        // times that of wood) that stays behind as ash.
+        elements: [("C", 0.48), ("H", 0.058), ("O", 0.40), ("N", 0.012)],
+        tags: ["foliage", "combustible", "organic"],
+    ),
+    (
         // What a burnt voxel of wood leaves: a crumbly cake of char and ash that keeps the shape of
         // the voxel until it is touched. A voxel is a 1 dm3 block, so it stands for the residue
         // of a whole voxel of wood, not for its 0.8 % ash mass. Solid, not granular: the sediment

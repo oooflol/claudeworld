@@ -52,4 +52,40 @@
         // fire (above 1100 K) at the reference.
         temperature_factor: [(290.0, 0.15), (600.0, 0.4), (900.0, 0.8), (1200.0, 1.0)],
     ),
+    (
+        // Flaming combustion of dry broadleaf foliage (leaves, twigs, litter); the fuel of the
+        // scripted grove of the M5 demo.
+        //
+        // Elements of the fuel (resources.ron): C 48 %, H 5.8 %, O 40 %, N 1.2 %, mineral matter
+        // 5 % -> per kg: 39.96 mol C, 57.54 mol H, 25.00 mol O, 0.857 mol N.
+        // Products: foliage burns less completely than wood: CO 0.05 kg/kg (1.785 mol) and soot
+        // 0.02 kg/kg (1.665 mol of carbon), within the ranges of flaming vegetation (CO 0.03-0.08
+        // kg/kg, particulate 0.005-0.03 kg/kg; Andreae and Merlet 2001, Akagi et al. 2011 for
+        // savanna and forest fuels, rounded). The rest of the carbon goes to CO2 (36.51 mol), all
+        // hydrogen to water vapour (28.77 mol), the nitrogen to N2 (0.428 mol; the NOx and NH3 of
+        // real fires are neglected). Oxygen needed to balance the atoms: 39.29 mol (1.257 kg/kg).
+        // Ash: the mineral matter, 0.05 kg/kg.
+        name: "foliage_flaming",
+        fuel: "foliage",
+        gas_reactants: [("O2", 39.29)],
+        gas_products: [("CO2", 36.51), ("H2O", 28.77), ("CO", 1.785), ("soot", 1.665), ("N2", 0.4284)],
+        solid_products: [("ash", 0.05)],
+        // Net heat of combustion of dry leaves: higher heating value 18-20 MJ/kg (Phyllis2, Jenkins
+        // et al. 1998) less 1.27 MJ/kg for the vapour of the hydrogen = 17.2 MJ/kg, less the heat
+        // that stays in the CO (10.1 MJ/kg x 0.05) and the soot (32.8 MJ/kg x 0.02) = 16.0 MJ/kg.
+        heat_of_reaction_j_kg: 16.0e6,
+        // Thin, dry fuel with a low thermal inertia ignites sooner than a block of wood: piloted
+        // ignition of dry leaves in prolonged exposure 520-570 K (Babrauskas, Ignition Handbook
+        // 2003, ch. 10, for forest litter and dry grass); as for wood the value is taken below
+        // that range because the gas of a 0.8 m cell is an average of flame and cold air.
+        ignition_temperature_k: 450.0,
+        oxidiser: "O2",
+        min_oxidiser_fraction: 0.14,
+        // Mass loss rate per exposed face area: thin fuels lose mass faster than wood at the same
+        // flux (cone calorimeter tests of dry leaves and needles reach 20-40 g/(m2 s); an
+        // engineering estimate, twice the value of wood, not a fit to a particular measurement).
+        burn_rate_kg_m2s: 0.03,
+        oxidiser_factor: [(0.14, 0.3), (0.21, 1.0)],
+        temperature_factor: [(290.0, 0.15), (600.0, 0.4), (900.0, 0.8), (1200.0, 1.0)],
+    ),
 ]

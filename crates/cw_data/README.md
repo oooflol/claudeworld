@@ -26,3 +26,5 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 ## M5 task D: optical data of aerosols
 
 - `Particle` (the `particle` group of an aerosol in `gases.ron`) also carries `mass_extinction_m2_kg` (m2/kg at visible wavelengths, default 0 = invisible) and `single_scattering_albedo` (0 to 1). Soot has 8700 m2/kg (flaming smoke, Mulholland and Croarkin 2000) and 0.25. Validated (`0..=MAX_MASS_EXTINCTION_M2_KG`, albedo in 0..=1). `Gas::extinction_m2_per_mol()` is `k M`; the smoke renderer draws every aerosol for which it is non-zero and names no species. Tests: `tests/optics.rs`.
+
+**M5 task E addition:** the material `foliage` (dry broadleaf leaves and twigs, a bulk fuel for the grove demo) and its reaction `foliage_flaming`; `ReactionRegistry::scale_burn_rates` (a demo hook, logged by the caller).
