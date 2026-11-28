@@ -843,6 +843,12 @@ impl Game {
             Some((mut subsystem, tool)) => {
                 subsystem.set_air_port(air_port.clone());
                 player.attach_air(air_port.clone());
+                // The fire starter lights the voxel at the crosshair through the same ignition
+                // request as the F key and `--set ignite_at`.
+                let handle = tool.handle.clone();
+                player.attach_ignition(move |v| {
+                    handle.ignite_at(v, sim_atmos::IGNITE_RADIUS_VOXELS);
+                });
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
@@ -2371,6 +2377,16 @@ impl App {
             KeyCode::KeyQ => {
                 if let Some(g) = self.game.as_ref() {
                     g.player.cycle_tool();
+                }
+            }
+            KeyCode::KeyX => {
+                if let Some(g) = self.game.as_ref() {
+                    g.player.eat_first_food();
+                }
+            }
+            KeyCode::KeyB => {
+                if let Some(g) = self.game.as_ref() {
+                    g.player.cancel_craft();
                 }
             }
             KeyCode::KeyP => {

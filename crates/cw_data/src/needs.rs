@@ -181,6 +181,36 @@ pub struct HealthData {
     pub stash_pickup_radius_m: f32,
 }
 
+/// The body's own reserve, which burns when the gut is empty: its elements and its energy per
+/// kg, checked against the same respiration rule as a food (`reactions.ron`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReserveData {
+    /// Ultimate analysis of the reserve as (element, mass fraction).
+    pub elements: Vec<(String, f32)>,
+    /// Energy released per kg of reserve burnt, in J.
+    pub energy_j_kg: f32,
+}
+
+/// Food: the gut, the energy store and starvation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FoodData {
+    /// The most food the gut holds, in kg.
+    pub gut_capacity_kg: f32,
+    /// The mass one eat action moves from the inventory into the gut, in kg.
+    pub bite_kg: f32,
+    /// The energy store when full, in MJ.
+    pub energy_store_mj: f32,
+    /// The most food energy the gut hands to the store, in W of game time (J per second of
+    /// game time); the gut first burns what the metabolism needs.
+    pub absorption_w: f32,
+    /// Damage per second while the energy store is empty, in hp.
+    pub starvation_damage_hp_per_s: f32,
+    /// What the body burns when the gut is empty.
+    pub reserve: ReserveData,
+}
+
 /// The `needs` section of `player.ron`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,6 +225,8 @@ pub struct NeedsData {
     pub water: WaterData,
     /// Health.
     pub health: HealthData,
+    /// Food.
+    pub food: FoodData,
 }
 
 fn positive(name: &str, v: f32) -> Result<(), String> {
@@ -342,6 +374,19 @@ impl NeedsData {
             "water.dehydration_damage_hp_per_s",
             w.dehydration_damage_hp_per_s,
         )?;
+        let f = &self.food;
+        positive("food.gut_capacity_kg", f.gut_capacity_kg)?;
+        positive("food.bite_kg", f.bite_kg)?;
+        positive("food.energy_store_mj", f.energy_store_mj)?;
+        positive("food.absorption_w", f.absorption_w)?;
+        non_negative(
+            "food.starvation_damage_hp_per_s",
+            f.starvation_damage_hp_per_s,
+        )?;
+        positive("food.reserve.energy_j_kg", f.reserve.energy_j_kg)?;
+        if f.bite_kg > f.gut_capacity_kg {
+            return Err("needs.food.bite_kg exceeds the gut capacity".into());
+        }
         positive("health.max_hp", hp.max_hp)?;
         non_negative("health.regen_hp_per_s", hp.regen_hp_per_s)?;
         non_negative("health.crush_hp_per_s", hp.crush_hp_per_s)?;

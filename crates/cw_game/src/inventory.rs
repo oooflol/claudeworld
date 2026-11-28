@@ -4,6 +4,9 @@
 //! (`MaterialRegistry::voxel_mass_mg`, an integer) from the world into the inventory and placing
 //! moves it back, so `voxels x voxel mass + inventory` is conserved exactly per material. A tool
 //! item keeps the masses of the materials it was made of; they count in the inventory's mass.
+//! A crafting job in progress holds the masses it took (see [`CraftJob`]); they count too, in the
+//! mass, in the ledger of a material and in what a death drops, so crafting never makes or loses
+//! mass.
 
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, ToolDef};
@@ -28,6 +31,9 @@ pub enum InventoryError {
     /// The total mass overflowed 64 bits (about 1.8e13 tonnes).
     #[error("the inventory mass overflows")]
     Overflow,
+    /// A crafting job is running already.
+    #[error("a crafting job is already running")]
+    JobRunning,
     /// A saved inventory names a material the registry does not have.
     #[error("the saved inventory names the unknown material `{0}`")]
     UnknownMaterial(String),
@@ -124,11 +130,70 @@ impl ToolItem {
     }
 }
 
+/// An input a crafting job holds: a mass of a material taken from the inventory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldInput {
+    /// The part of the tool it becomes (tool recipes), or none.
+    pub part: Option<PartRole>,
+    /// What it is.
+    pub material: MaterialId,
+    /// Its mass in milligrams.
+    pub mass_mg: u64,
+}
+
+/// What a crafting job makes when it is done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobOutput {
+    /// A tool of that definition, made of the held inputs as its parts.
+    Tool(String),
+    /// A material: the mass of all the held inputs.
+    Material(MaterialId),
+}
+
+/// A crafting job in progress. The inputs were taken out of the inventory's loose materials
+/// when it started and are held here, so the inventory's ledger still holds them. Time is in
+/// whole microseconds, so progress is exact and reproducible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CraftJob {
+    /// Name of the recipe.
+    pub recipe: String,
+    /// What it will make.
+    pub output: JobOutput,
+    /// What it holds.
+    pub held: Vec<HeldInput>,
+    /// Game time the whole job takes, in microseconds.
+    pub total_us: u64,
+    /// Game time done, in microseconds.
+    pub elapsed_us: u64,
+}
+
+impl CraftJob {
+    /// Fraction done, 0 to 1.
+    pub fn progress(&self) -> f32 {
+        (self.elapsed_us as f64 / self.total_us.max(1) as f64).min(1.0) as f32
+    }
+
+    /// Mass held in milligrams.
+    pub fn mass_mg(&self) -> u64 {
+        self.held.iter().map(|h| h.mass_mg).sum()
+    }
+}
+
+/// What a finished job made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Crafted {
+    /// A tool was added to the inventory.
+    Tool(String),
+    /// A mass of a material was added.
+    Material(MaterialId, u64),
+}
+
 /// The player's inventory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Inventory {
     materials: BTreeMap<MaterialId, u64>,
     tools: Vec<ToolItem>,
+    job: Option<CraftJob>,
 }
 
 impl Inventory {
@@ -179,10 +244,95 @@ impl Inventory {
         Ok(())
     }
 
+    /// The crafting job in progress.
+    pub fn job(&self) -> Option<&CraftJob> {
+        self.job.as_ref()
+    }
+
+    /// Starts a job: takes each input's mass out of the loose materials and holds it. Nothing
+    /// happens (and an error says why) when a job is already running or an input is short; the
+    /// inventory is unchanged then.
+    pub fn start_job(&mut self, job: CraftJob) -> Result<(), InventoryError> {
+        if self.job.is_some() {
+            return Err(InventoryError::JobRunning);
+        }
+        let mut need: BTreeMap<MaterialId, u64> = BTreeMap::new();
+        for h in &job.held {
+            *need.entry(h.material).or_insert(0) += h.mass_mg;
+        }
+        for (&id, &mg) in &need {
+            let have_mg = self.material_mg(id);
+            if have_mg < mg {
+                return Err(InventoryError::NotEnough {
+                    have_mg,
+                    wanted_mg: mg,
+                });
+            }
+        }
+        for (id, mg) in need {
+            self.take(id, mg)?;
+        }
+        self.job = Some(job);
+        Ok(())
+    }
+
+    /// Cancels the job: everything it held goes back among the loose materials. Returns the
+    /// job.
+    pub fn cancel_job(&mut self) -> Option<CraftJob> {
+        let job = self.job.take()?;
+        for h in &job.held {
+            // The masses were in this inventory a moment ago, so they cannot overflow it.
+            let _ = self.add(h.material, h.mass_mg);
+        }
+        Some(job)
+    }
+
+    /// Advances the job by `dt_us` microseconds of game time. When it is done its output is
+    /// made: a tool keeps exactly the masses held as its parts (head first), a material is the
+    /// sum of the held masses. Returns what was made.
+    pub fn advance_job(&mut self, dt_us: u64) -> Option<Crafted> {
+        let job = self.job.as_mut()?;
+        job.elapsed_us = job.elapsed_us.saturating_add(dt_us);
+        if job.elapsed_us < job.total_us {
+            return None;
+        }
+        let job = self.job.take()?;
+        match job.output {
+            JobOutput::Tool(name) => {
+                let mut parts: Vec<ToolPart> = job
+                    .held
+                    .iter()
+                    .map(|h| ToolPart {
+                        role: h.part.unwrap_or(PartRole::Handle),
+                        material: h.material,
+                        mass_mg: h.mass_mg,
+                    })
+                    .collect();
+                // Head first (stable: the recipe's order among equals).
+                parts.sort_by_key(|p| p.role != PartRole::Head);
+                self.tools.push(ToolItem {
+                    tool: name.clone(),
+                    parts,
+                });
+                Some(Crafted::Tool(name))
+            }
+            JobOutput::Material(material) => {
+                let mg = job.mass_mg();
+                let _ = self.add(material, mg);
+                Some(Crafted::Material(material, mg))
+            }
+        }
+    }
+
     /// Empties the inventory and returns everything it held as masses per material, tool parts
-    /// included (a death drops the materials of the tools).
+    /// and the inputs of a crafting job included (a death drops the materials of the tools).
     pub fn drain_all(&mut self) -> BTreeMap<MaterialId, u64> {
         let mut all = std::mem::take(&mut self.materials);
+        if let Some(job) = self.job.take() {
+            for h in &job.held {
+                *all.entry(h.material).or_insert(0) += h.mass_mg;
+            }
+        }
         for part in std::mem::take(&mut self.tools)
             .iter()
             .flat_map(|t| &t.parts)
@@ -203,9 +353,12 @@ impl Inventory {
         self.materials.values().sum()
     }
 
-    /// Total mass in milligrams: loose materials and the parts of the tools.
+    /// Total mass in milligrams: loose materials, the parts of the tools and the inputs of a
+    /// crafting job.
     pub fn mass_mg(&self) -> u64 {
-        self.loose_mass_mg() + self.tools.iter().map(ToolItem::mass_mg).sum::<u64>()
+        self.loose_mass_mg()
+            + self.tools.iter().map(ToolItem::mass_mg).sum::<u64>()
+            + self.job.as_ref().map_or(0, CraftJob::mass_mg)
     }
 
     /// Total mass in kilograms.
@@ -213,10 +366,17 @@ impl Inventory {
         self.mass_mg() as f64 / MG_PER_KG
     }
 
-    /// Mass of a material in milligrams counting the parts of tools made of it (the ledger of a
-    /// material: voxels x voxel mass + this is constant).
+    /// Mass of a material in milligrams counting the parts of tools made of it and the inputs of
+    /// a crafting job (the ledger of a material: voxels x voxel mass + this is constant).
     pub fn total_material_mg(&self, id: MaterialId) -> u64 {
         self.material_mg(id)
+            + self
+                .job
+                .iter()
+                .flat_map(|j| j.held.iter())
+                .filter(|h| h.material == id)
+                .map(|h| h.mass_mg)
+                .sum::<u64>()
             + self
                 .tools
                 .iter()
@@ -236,6 +396,20 @@ impl Inventory {
         };
         InventorySave {
             materials: self.materials().map(|(id, mg)| (name(id), mg)).collect(),
+            job: self.job.as_ref().map(|j| JobSave {
+                recipe: j.recipe.clone(),
+                output: match &j.output {
+                    JobOutput::Tool(t) => (true, t.clone()),
+                    JobOutput::Material(m) => (false, name(*m)),
+                },
+                held: j
+                    .held
+                    .iter()
+                    .map(|h| (h.part, name(h.material), h.mass_mg))
+                    .collect(),
+                total_us: j.total_us,
+                elapsed_us: j.elapsed_us,
+            }),
             tools: self
                 .tools
                 .iter()
@@ -288,8 +462,52 @@ impl Inventory {
                 parts,
             });
         }
+        if let Some(j) = &save.job {
+            let output = if j.output.0 {
+                if !known_tool(&j.output.1) {
+                    return Err(InventoryError::UnknownTool(j.output.1.clone()));
+                }
+                JobOutput::Tool(j.output.1.clone())
+            } else {
+                JobOutput::Material(id_of(&j.output.1)?)
+            };
+            let held = j
+                .held
+                .iter()
+                .map(|(part, name, mass_mg)| {
+                    Ok(HeldInput {
+                        part: *part,
+                        material: id_of(name)?,
+                        mass_mg: *mass_mg,
+                    })
+                })
+                .collect::<Result<Vec<_>, InventoryError>>()?;
+            inv.job = Some(CraftJob {
+                recipe: j.recipe.clone(),
+                output,
+                held,
+                total_us: j.total_us,
+                elapsed_us: j.elapsed_us,
+            });
+        }
         Ok(inv)
     }
+}
+
+/// A crafting job in the player file (version 4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobSave {
+    /// Name of the recipe.
+    pub recipe: String,
+    /// `(true, tool name)` or `(false, material name)`.
+    pub output: (bool, String),
+    /// What the job holds: part, material name, mass in milligrams.
+    pub held: Vec<(Option<PartRole>, String, u64)>,
+    /// Game time of the whole job in microseconds.
+    pub total_us: u64,
+    /// Game time done in microseconds.
+    pub elapsed_us: u64,
 }
 
 /// A tool item in the player file.
@@ -312,6 +530,9 @@ pub struct InventorySave {
     /// The tools.
     #[serde(default)]
     pub tools: Vec<ToolSave>,
+    /// The crafting job in progress (version 4; older files have none).
+    #[serde(default)]
+    pub job: Option<JobSave>,
 }
 
 #[cfg(test)]

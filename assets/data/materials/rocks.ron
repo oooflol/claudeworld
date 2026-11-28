@@ -39,7 +39,10 @@
             melting_point_k: 1473.0, // ~1200 C
         ),
         composition: [("SiO2", 0.50), ("Al2O3", 0.14), ("FeO", 0.12), ("CaO", 0.10), ("MgO", 0.08), ("Na2O", 0.03), ("TiO2", 0.02), ("K2O", 0.01)],
-        tags: ["rock", "igneous", "stone"],
+        // Fine-grained and brittle with a conchoidal fracture: basalt was knapped for tools
+        // (Oldowan and Acheulean sites on lava flows: Toth and Schick 2006), so it carries the
+        // tag the stone-tool recipes ask for.
+        tags: ["rock", "igneous", "stone", "knappable"],
     ),
     (
         name: "limestone",

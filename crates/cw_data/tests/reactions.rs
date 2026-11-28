@@ -5,13 +5,25 @@
 use cw_data::{GasRegistry, MaterialRegistry, ReactionRegistry};
 use std::path::Path;
 
+/// The respiration rule of the bundled data (the bundled foods need one to load).
+const RESPIRATION: &str = r#"Respiration((
+    name: "respiration", oxidiser: "O2", carbon_to: "CO2", hydrogen_to: "H2O", residue: "ash",
+    min_j_per_mol_oxidiser: 380000.0, max_j_per_mol_oxidiser: 520000.0,
+))"#;
+
+/// Loads a list of rules; the respiration rule is added unless the text has one.
 fn load(text: &str) -> Result<ReactionRegistry, cw_data::ReactionError> {
     let materials = MaterialRegistry::load_bundled().expect("materials");
     let gases = GasRegistry::load_bundled().expect("gases");
-    ReactionRegistry::parse(text, Path::new("test.ron"), &materials, &gases)
+    let text = if text.contains("Respiration(") {
+        text.to_string()
+    } else {
+        format!("{},{RESPIRATION}]", text.trim_end().trim_end_matches(']'))
+    };
+    ReactionRegistry::parse(&text, Path::new("test.ron"), &materials, &gases)
 }
 
-const GOOD: &str = r#"[(
+const GOOD: &str = r#"[Combustion((
     name: "r", fuel: "oak_wood",
     gas_reactants: [("O2", 41.18)],
     gas_products: [("CO2", 39.82), ("H2O", 29.76), ("CO", 0.1428), ("soot", 1.249), ("N2", 0.0714)],
@@ -20,7 +32,7 @@ const GOOD: &str = r#"[(
     oxidiser: "O2", min_oxidiser_fraction: 0.14, burn_rate_kg_m2s: 0.015,
     oxidiser_factor: [(0.14, 0.3), (0.21, 1.0)],
     temperature_factor: [(290.0, 0.15), (1200.0, 1.0)],
-)]"#;
+))]"#;
 
 #[test]
 fn bundled_reactions_load_and_balance() {

@@ -7,6 +7,7 @@ pub mod material;
 pub mod needs;
 pub mod player;
 pub mod reaction;
+pub mod recipes;
 pub mod registry;
 pub mod tools;
 
@@ -19,15 +20,20 @@ pub use material::{
     DEFAULT_EMISSIVITY, Granular, Hydraulic, Magnus, Material, Phase, Strength, Thermal,
 };
 pub use needs::{
-    ActivityFactors, AirData, HealthData, HeatData, MetabolismData, NeedsData, SmokeData,
-    ToxinData, WaterData,
+    ActivityFactors, AirData, FoodData, HealthData, HeatData, MetabolismData, NeedsData,
+    ReserveData, SmokeData, ToxinData, WaterData,
 };
 pub use player::{
     BodyData, CarryData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError,
 };
-pub use reaction::{Reaction, ReactionError, ReactionRegistry};
+pub use reaction::{Reaction, ReactionError, ReactionRegistry, Respiration, Rule, Stoichiometry};
+pub use recipes::{
+    PartKind, RecipeDef, RecipeInput, RecipeOutput, RecipeTime, RecipesData, RecipesError,
+};
 pub use registry::{MaterialRegistry, voxel_mass_mg};
-pub use tools::{HandDef, MAX_FOOTPRINT_VOXELS, MaterialRole, ToolDef, ToolsData, ToolsError};
+pub use tools::{
+    HandDef, MAX_FOOTPRINT_VOXELS, MaterialRole, ToolAction, ToolDef, ToolsData, ToolsError,
+};
 
 use std::path::PathBuf;
 

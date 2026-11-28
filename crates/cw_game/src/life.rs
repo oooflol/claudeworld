@@ -30,6 +30,7 @@ use crate::needs::{Activity, HAZARDS, Hazard, Needs, NeedsParams, NeedsSave, Ste
 use crate::player::{InjuryCause, PlayerEvent};
 use crate::water::{DrinkStatus, WaterLane, WaterOutput, find_drink_target, touches_burning};
 use cw_core::glam::DVec3;
+use cw_core::ids::MaterialId;
 use cw_data::{InjuryData, MaterialRegistry};
 use cw_physics::{MaterialClasses, StepReport};
 use cw_sim::{AirOutcome, AirPort, CouplingPort, SimEvent, SoilMoisture};
@@ -43,6 +44,21 @@ pub const CONTACT_BURN_INTERVAL_TICKS: u64 = 4;
 pub const CONTACT_BURN_MARGIN_M: f64 = 0.05;
 /// Time constant of the recent-damage display, in s.
 const RECENT_DAMAGE_TAU_S: f64 = 3.0;
+/// Residue the body holds until it is this much (mg), then it is dropped at the feet as waste.
+pub const WASTE_DROP_MG: u64 = 20_000;
+/// Waste lands on a pile of waste within this distance of the feet, in m, else on a new pile.
+const WASTE_PILE_RADIUS_M: f64 = 1.0;
+
+/// Why an eat action moved nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EatError {
+    /// The material has no food energy.
+    NotFood,
+    /// The inventory holds none of it.
+    NoneLeft,
+    /// The gut is full.
+    GutFull,
+}
 
 /// The life of a player: needs, health, the water port, stashes and the spawn point.
 #[derive(Clone, Debug)]
@@ -160,7 +176,7 @@ impl Life {
         registry: &MaterialRegistry,
     ) -> Result<Self, String> {
         let mut life = Self::new(Arc::clone(&params), DVec3::from_array(save.spawn_point_m));
-        life.needs = Needs::from_save(&params, &save.needs);
+        life.needs = Needs::from_save(&params, &save.needs, registry)?;
         life.hp = save
             .health_hp
             .clamp(0.0, f64::from(params.data.health.max_hp));
@@ -176,7 +192,7 @@ impl Life {
     /// The life as written to the player file.
     pub fn to_save(&self, registry: &MaterialRegistry) -> LifeSave {
         LifeSave {
-            needs: self.needs.to_save(&self.params),
+            needs: self.needs.to_save(&self.params, registry),
             health_hp: self.hp,
             spawn_point_m: self.spawn_m.to_array(),
             stashes: self.stashes.iter().map(|s| s.to_save(registry)).collect(),
@@ -237,6 +253,33 @@ impl Life {
     /// What the drinking is doing.
     pub fn drink_status(&self) -> DrinkStatus {
         self.lane.status()
+    }
+
+    /// Eats one bite (`NeedsParams::bite_mg`) of a food from the inventory: moves it into the
+    /// gut, as much as the inventory holds and the gut has room for. Returns the mass moved in
+    /// mg.
+    pub fn eat(
+        &mut self,
+        inventory: &mut Inventory,
+        material: MaterialId,
+    ) -> Result<u64, EatError> {
+        let p = Arc::clone(&self.params);
+        if !p.foods.contains_key(&material) {
+            return Err(EatError::NotFood);
+        }
+        let have = inventory.material_mg(material);
+        if have == 0 {
+            return Err(EatError::NoneLeft);
+        }
+        let take = self.needs.room_for(&p, material, p.bite_mg.min(have));
+        if take == 0 {
+            return Err(EatError::GutFull);
+        }
+        inventory
+            .take(material, take)
+            .map_err(|_| EatError::NoneLeft)?;
+        self.needs.eat(material, take);
+        Ok(take)
     }
 
     /// Damage of the last tick by hazard (hp).
@@ -368,6 +411,10 @@ impl Life {
         let mut i = 0;
         while i < self.stashes.len() {
             if (DVec3::from_array(self.stashes[i].position_m) - centre).length() <= radius {
+                if self.stashes[i].waste {
+                    i += 1;
+                    continue;
+                }
                 let s = self.stashes.remove(i);
                 for (m, mg) in s.materials {
                     if inventory.add(m, mg).is_err() {
@@ -377,6 +424,7 @@ impl Life {
                             Stash {
                                 position_m: s.position_m,
                                 materials: [(m, mg)].into_iter().collect(),
+                                waste: false,
                             },
                         );
                         i += 1;
@@ -385,6 +433,12 @@ impl Life {
             } else {
                 i += 1;
             }
+        }
+
+        // The residue of the food returns to the world at the feet, as waste.
+        if self.needs.residue_mg >= WASTE_DROP_MG {
+            let mg = self.needs.take_residue_mg();
+            self.drop_waste(p.residue_material, mg, input.feet_m);
         }
 
         // 4. The damage events of the tick.
@@ -454,6 +508,22 @@ impl Life {
         out
     }
 
+    /// Puts `mg` of waste on the pile within [`WASTE_PILE_RADIUS_M`] of the feet, or on a new
+    /// pile there.
+    fn drop_waste(&mut self, material: MaterialId, mg: u64, feet_m: DVec3) {
+        let pile = self.stashes.iter_mut().find(|s| {
+            s.waste && (DVec3::from_array(s.position_m) - feet_m).length() <= WASTE_PILE_RADIUS_M
+        });
+        match pile {
+            Some(s) => *s.materials.entry(material).or_insert(0) += mg,
+            None => self.stashes.push(Stash {
+                position_m: feet_m.to_array(),
+                materials: [(material, mg)].into_iter().collect(),
+                waste: true,
+            }),
+        }
+    }
+
     /// Death: the inventory goes back into the world, the water of the body too, and the player
     /// starts again at the spawn point with full stores and an empty inventory.
     ///
@@ -473,6 +543,16 @@ impl Life {
         out: &mut LifeOutput,
     ) {
         let p = Arc::clone(&self.params);
+        // What is in the gut and what the body still owes the world goes back with the rest.
+        for (id, mg) in std::mem::take(&mut self.needs.gut) {
+            if inventory.add(id, mg).is_err() {
+                self.needs.gut.insert(id, mg);
+            }
+        }
+        let residue = self.needs.take_residue_mg();
+        if inventory.add(p.residue_material, residue).is_err() {
+            self.needs.residue_mg = residue;
+        }
         let report = drop_inventory(world, env.registry, inventory, input.feet_m);
         let voxels: u32 = report.voxels.values().sum();
         let stash_mg = report.stash.as_ref().map_or(0, Stash::mass_mg);
@@ -496,6 +576,8 @@ impl Life {
         self.needs.vapour_owed_w = old.vapour_owed_w;
         self.needs.heat_owed_mj = old.heat_owed_mj;
         self.needs.totals.created_w += p.reserve_w;
+        self.needs.totals.discarded_energy_j += old.energy_store_j;
+        self.needs.totals.created_energy_j += p.energy_store_full_j;
         let mut events = Vec::new();
         let left = self.lane.release(
             &p,

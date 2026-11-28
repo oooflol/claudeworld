@@ -71,6 +71,9 @@ pub enum ValidationKind {
     /// The element list names an unknown element, has a fraction outside (0, 1] or sums above 1.
     #[error("invalid elements: {0}")]
     BadElements(String),
+    /// The food energy is not positive, or the material has no elements to burn.
+    #[error("invalid food: {0}")]
+    BadFood(String),
 }
 
 /// Errors from loading data definitions.

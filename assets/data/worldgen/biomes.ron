@@ -123,6 +123,12 @@
             max_soil_slope: 0.85,
             snow_below_temp_k: 272.0,
             snow_depth_m: 0.3,
+            // Bilberry and cowberry carpet the boreal floor (M6 decision 2; M7 grows plants).
+            // Cover: about one bush per 20 m2 of 3 kg of fruit is 0.15 kg/m2, in the range of
+            // wild blueberry stands (0.05-0.3 kg/m2; Yarborough 2012 for lowbush blueberry
+            // yields, recalled from memory, CHECK). Bushes are 0.3 m wide clumps of up to nine
+            // columns (cells of three voxels), a cell holds one with probability 0.4 %.
+            berry_bushes: Some((material: "berries", cover: 0.004, cell_voxels: 3, fill: 0.7, tall: 0.4, max_slope: 0.5)),
         ),
         (
             name: "grassland",
@@ -137,6 +143,9 @@
             conditions: (temperature_k: (283.0, 292.0)),
             surface: [("topsoil", 0.35), ("loam", 1.2), ("clay", 0.8)],
             max_soil_slope: 0.85,
+            // The under-storey of a temperate forest (brambles, blueberry and the like): as in
+            // the boreal forest, at half the cover, shaded by trees that M7 will grow.
+            berry_bushes: Some((material: "berries", cover: 0.002, cell_voxels: 3, fill: 0.7, tall: 0.4, max_slope: 0.5)),
         ),
         (
             name: "rainforest",

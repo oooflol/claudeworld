@@ -1,10 +1,12 @@
-// Reactions (M5 task C): what a material does when it burns. Format: `cw_data::reaction`.
+// Reactions (M5 task C, M6 task D): what a material does when it burns or is eaten. Format:
+// `cw_data::reaction`. The list holds `Combustion` reactions (one per fuel) and one general
+// `Respiration` rule, which burns the food in a body's gut.
 // All amounts are per kilogram of fuel. The systems that run reactions read these fields; they
 // never name a material or a species. Each reaction balances in mass (1 %) and in every element
 // (1.5 %) against the `elements` of its fuel; the simulation rounds the amounts to whole
 // micromoles per voxel and derives the fuel's element inventory from them, so the books are exact.
 [
-    (
+    Combustion((
         // Flaming combustion of dry oak.
         //
         // Elements of the fuel (resources.ron): C 49.5 %, H 6.0 %, O 43.5 %, N 0.2 %, mineral
@@ -51,8 +53,8 @@
         // reference (a log burning in the open, one exposed face), in the hot gas of a room
         // fire (above 1100 K) at the reference.
         temperature_factor: [(290.0, 0.15), (600.0, 0.4), (900.0, 0.8), (1200.0, 1.0)],
-    ),
-    (
+    )),
+    Combustion((
         // Flaming combustion of dry broadleaf foliage (leaves, twigs, litter); the fuel of the
         // scripted grove of the M5 demo.
         //
@@ -87,5 +89,25 @@
         burn_rate_kg_m2s: 0.03,
         oxidiser_factor: [(0.14, 0.3), (0.21, 1.0)],
         temperature_factor: [(290.0, 0.15), (600.0, 0.4), (900.0, 0.8), (1200.0, 1.0)],
-    ),
+    )),
+    // Respiration (M6 task D): how a body burns what it has eaten, one rule for every food.
+    //
+    // The carbon of the food becomes CO2, the hydrogen becomes H2O, and the oxygen needed is
+    // what balances the oxygen atoms (the food's own oxygen and its water count). Nitrogen and
+    // mineral matter are not burnt: they leave as the residue, mass of `ash` (the mineral
+    // matter of the combustion reactions above; a body's own excreta stand in with it).
+    // The heat is the food's `food_energy_j_kg`; it must be 380-520 kJ per mole of O2 that the
+    // elements take. Organic matter gives 435-470 kJ per mole of O2 (carbohydrate 469, fat 436,
+    // protein 441; Weir 1949 and the oxycaloric equivalents of 5.05, 4.69 and 4.8 kcal per litre
+    // of O2: values recalled from memory, CHECK), less for food with fibre the body does not
+    // digest (a berry: 430). The window is wide at the bottom for that.
+    Respiration((
+        name: "respiration",
+        oxidiser: "O2",
+        carbon_to: "CO2",
+        hydrogen_to: "H2O",
+        residue: "ash",
+        min_j_per_mol_oxidiser: 380000.0,
+        max_j_per_mol_oxidiser: 520000.0,
+    )),
 ]

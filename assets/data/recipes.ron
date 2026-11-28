@@ -1,0 +1,62 @@
+// Recipes for crafting by hand (M6 task D). Format: `cw_data::recipes`.
+//
+// A recipe takes masses of materials from the inventory over time and makes a tool or a
+// material. An input names a material or a tag, as the parts of a tool in `tools.ron` do, and a
+// mass in kg. A tool keeps the masses it was made of (they are the parts of the item and stay in
+// the inventory's ledger); the inputs of a tool recipe are its head and its handle, with the
+// roles and masses of its definition in `tools.ron`. A recipe that makes a material gives back
+// exactly the mass of its inputs. Cancelling returns the inputs.
+//
+// TIMES. `time: Physical` says that `time_s` is seconds of real work, which the game runs at
+// game time: a recipe takes `time_s / game_time_factor` seconds (the factor is in `tools.ron`, 36
+// for a 40-minute day). That is how digging and the needs run (M6 decisions 1 and 5): what the
+// body does is fast, the world stays physical. The times below are physical, of the order of
+// ethnographic and experimental reports, **recalled from memory, CHECK**: knapping a handaxe from
+// a cobble takes 15-30 minutes of a practised knapper (Toth and Schick, Oldowan and Acheulean
+// replication experiments), shaping the haft and lashing the head 30 minutes more; a hand drill
+// takes a few minutes to an ember once the board and spindle are made.
+(
+    time: Physical,
+    recipes: [
+        (
+            name: "stone_axe",
+            display_name: "Stone axe",
+            inputs: [
+                (part: Some(Head), what: Tag("knappable"), mass_kg: 1.0),
+                (part: Some(Handle), what: Tag("wood"), mass_kg: 0.3),
+            ],
+            output: Tool("stone_axe"),
+            time_s: 3600.0,
+        ),
+        (
+            name: "stone_pick",
+            display_name: "Stone pick",
+            inputs: [
+                (part: Some(Head), what: Tag("stone"), mass_kg: 0.8),
+                (part: Some(Handle), what: Tag("wood"), mass_kg: 0.6),
+            ],
+            output: Tool("stone_pick"),
+            time_s: 3600.0,
+        ),
+        (
+            name: "wooden_shovel",
+            display_name: "Wooden shovel",
+            inputs: [
+                (part: Some(Head), what: Tag("wood"), mass_kg: 0.5),
+                (part: Some(Handle), what: Tag("wood"), mass_kg: 0.7),
+            ],
+            output: Tool("wooden_shovel"),
+            time_s: 5400.0,
+        ),
+        (
+            name: "fire_starter",
+            display_name: "Fire starter",
+            inputs: [
+                (part: Some(Head), what: Tag("wood"), mass_kg: 0.2),
+                (part: Some(Handle), what: Tag("wood"), mass_kg: 0.1),
+            ],
+            output: Tool("fire_starter"),
+            time_s: 600.0,
+        ),
+    ],
+)

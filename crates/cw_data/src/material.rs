@@ -180,6 +180,13 @@ pub struct Material {
     /// Free-form tags such as `ore` or `soil`.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Metabolisable energy when eaten, in J per kg of the material as it lies in the world
+    /// (water and all). A material that has it is food: it must have `elements` that the
+    /// respiration rule of `reactions.ron` accepts (checked when the reactions load, because
+    /// the rule is data too), and the energy must be consistent with the oxygen that burning
+    /// its elements takes. `None` for everything that cannot be eaten.
+    #[serde(default)]
+    pub food_energy_j_kg: Option<f32>,
 }
 
 const COMPOSITION_TOLERANCE: f32 = 0.01;
@@ -398,6 +405,18 @@ impl Material {
         }
         if element_sum > 1.0 + COMPOSITION_TOLERANCE {
             return Err(V::BadElements(format!("fractions sum to {element_sum}")));
+        }
+        if let Some(e) = self.food_energy_j_kg
+            && !(e.is_finite() && e > 0.0)
+        {
+            return Err(V::BadFood(format!(
+                "food_energy_j_kg must be positive, got {e}"
+            )));
+        }
+        if self.food_energy_j_kg.is_some() && self.elements.is_empty() {
+            return Err(V::BadFood(
+                "food needs `elements` (the respiration reaction burns them)".into(),
+            ));
         }
         match (&self.hydraulic, self.phase == Phase::Solid) {
             (None, true) => return Err(V::MissingHydraulic),

@@ -96,7 +96,9 @@
             critical_shear_stress_pa: 9.0, // Shields: theta_c 0.056 x 1.67 rho g d
         ),
         composition: [("SiO2", 0.65), ("Al2O3", 0.15), ("CaCO3", 0.10), ("Fe2O3", 0.05), ("K2O", 0.05)],
-        tags: ["gravel", "sediment"],
+        // Pebbles and cobbles of hard rock (quartz and feldspar, Mohs 6): the first stone tools
+        // were struck from river cobbles (Oldowan: Toth and Schick 2006), so it is knappable.
+        tags: ["gravel", "sediment", "knappable"],
     ),
     (
         name: "loam",
