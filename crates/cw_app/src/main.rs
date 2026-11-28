@@ -59,7 +59,9 @@ claudeworld [options]
                              hydro: storm_at=F starts a storm F frames after start (storm_mm_h=80,
                              storm_s=600), rain_mm_h=R constant rain, hydro_map=M minimap mode,
                              hydro_off=1, hydro_cells=N window size, sim_speed=X simulation speed,
-                             fps_cap=N limits the frame rate to N (0 = off: the display paces the frames)
+                             fps_cap=N limits the frame rate to N (0 = off: the display paces the frames),
+                             sim_thread=0|1 runs the simulation inline or on its own thread (default: its own thread in
+                             interactive play)
                              voxel water: fluid_off=1, cave_at=F digs a tunnel F frames after the world is
                              ready (cave_x,cave_y,cave_z mouth floor in metres, cave_dir 0..3 = +x -x +z -z,
                              cave_len_m, cave_wait frames a screenshot waits after the dig)

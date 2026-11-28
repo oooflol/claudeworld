@@ -1,6 +1,6 @@
 # ADR 0002: Simulation tick model
 
-Status: accepted (2026-10-31, M3 task A)
+Status: accepted (2026-10-31, M3 task A). The part "the tick runs on the main thread" is superseded by ADR 0004 (2026-11-28): in interactive play the tick runs on its own thread; scripted runs still tick inline.
 
 ## Context
 

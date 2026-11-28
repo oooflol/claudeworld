@@ -17,6 +17,7 @@ use cw_physics::{MaterialClasses, VoxelWater};
 use cw_voxel::VoxelWorld;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use winit::keyboard::KeyCode;
 
 /// Key that switches between survival and fly mode.
@@ -263,5 +264,58 @@ impl PlayerTool {
                 ui.label("  W A S D walk, Ctrl sprint, Space jump / swim up, Shift swim down");
             }
         }
+    }
+}
+
+/// The player, shared between the frame (input, camera, debug window) and the simulation tick,
+/// which may run on its own thread. Every method locks for its own duration only, and none
+/// waits for the world while holding the lock.
+#[derive(Clone)]
+pub struct SharedPlayer(Arc<Mutex<PlayerTool>>);
+
+impl SharedPlayer {
+    /// Shares a player.
+    pub fn new(tool: PlayerTool) -> Self {
+        Self(Arc::new(Mutex::new(tool)))
+    }
+
+    fn tool(&self) -> MutexGuard<'_, PlayerTool> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`PlayerTool::is_fly`].
+    pub fn is_fly(&self) -> bool {
+        self.tool().is_fly()
+    }
+
+    /// See [`PlayerTool::sample_input`].
+    pub fn sample_input(&self, keys: &HashSet<KeyCode>, yaw_rad: f32, grabbed: bool) {
+        self.tool().sample_input(keys, yaw_rad, grabbed);
+    }
+
+    /// See [`PlayerTool::frame`].
+    pub fn frame(&self, camera: &mut FlyCamera, alpha: f32, follow_only: bool) {
+        self.tool().frame(camera, alpha, follow_only);
+    }
+
+    /// See [`PlayerTool::toggle`].
+    pub fn toggle(&self, camera: &FlyCamera) {
+        self.tool().toggle(camera);
+    }
+
+    /// See [`PlayerTool::save`].
+    pub fn save(&self, camera: &FlyCamera) {
+        self.tool().save(camera);
+    }
+
+    /// See [`PlayerTool::ui`].
+    pub fn ui(&self, ui: &mut egui::Ui) {
+        self.tool().ui(ui);
+    }
+
+    /// The hook that ticks the player after every simulation tick.
+    pub fn after_tick(&self) -> crate::sim_host::AfterTick {
+        let player = self.clone();
+        Box::new(move |world: &VoxelWorld| player.tool().tick(world))
     }
 }

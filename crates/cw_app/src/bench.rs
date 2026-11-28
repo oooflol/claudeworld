@@ -420,6 +420,8 @@ pub struct FrameSample<'a> {
     /// nothing paced it except `fps_cap`, so without a cap its time says nothing about
     /// presentation. Counted in the logs as `offscreen_frames`.
     pub offscreen: bool,
+    /// The frame went without the world (a tick was in flight; threaded simulation only).
+    pub world_skipped: bool,
     /// Subsystem names in registration order.
     pub names: &'a [String],
     /// The ticks that finished since the previous frame.
@@ -440,6 +442,8 @@ pub struct PerfWindow {
     tick_stats: TickStats,
     /// Frames drawn without a drawable (also in `frame_ms`).
     offscreen_frames: u32,
+    /// Frames that went without the world.
+    skipped_frames: u32,
 }
 
 impl Default for PerfWindow {
@@ -453,6 +457,7 @@ impl Default for PerfWindow {
             base: None,
             tick_stats: TickStats::default(),
             offscreen_frames: 0,
+            skipped_frames: 0,
         }
     }
 }
@@ -462,6 +467,7 @@ impl PerfWindow {
     pub fn record(&mut self, sample: &FrameSample<'_>) {
         let base = *self.base.get_or_insert(sample.counters);
         self.offscreen_frames += u32::from(sample.offscreen);
+        self.skipped_frames += u32::from(sample.world_skipped);
         self.frame_ms.push(sample.dt_s * 1000.0);
         for (sum, (_, v)) in self.phases_sum.iter_mut().zip(sample.phases.named()) {
             *sum += v;
@@ -484,6 +490,7 @@ impl PerfWindow {
             wall_s = format!("{wall_s:.1}"),
             frames = self.frame_ms.len(),
             offscreen_frames = self.offscreen_frames,
+            world_skipped_frames = self.skipped_frames,
             fps = format!("{:.1}", self.frame_ms.len() as f64 / wall_s),
             frame_p50_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p50)),
             frame_p95_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p95)),
@@ -542,6 +549,7 @@ pub struct PerfSpan {
     sim_ms_sum: f64,
     tick_stats: TickStats,
     offscreen_frames: u32,
+    skipped_frames: u32,
 }
 
 impl PerfSpan {
@@ -557,6 +565,7 @@ impl PerfSpan {
             sim_ms_sum: 0.0,
             tick_stats: TickStats::default(),
             offscreen_frames: 0,
+            skipped_frames: 0,
         }
     }
 
@@ -571,6 +580,7 @@ impl PerfSpan {
             return false;
         }
         self.offscreen_frames += u32::from(sample.offscreen);
+        self.skipped_frames += u32::from(sample.world_skipped);
         self.frame_ms.push(sample.dt_s * 1000.0);
         for (sum, (_, v)) in self.phases_sum.iter_mut().zip(sample.phases.named()) {
             *sum += v;
@@ -607,6 +617,7 @@ impl PerfSpan {
             ),
             frames = self.frame_ms.len(),
             offscreen_frames = self.offscreen_frames,
+            world_skipped_frames = self.skipped_frames,
             fps = format!("{:.2}", self.frame_ms.len() as f64 / wall_s),
             frame_mean_ms = format!("{frame_mean:.2}"),
             frame_p50_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p50)),

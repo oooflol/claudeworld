@@ -18,7 +18,7 @@
 
 use crate::sim_atmos::AtmosTool;
 use crate::sim_fluid3d::tunnel_box;
-use crate::sim_host::SimHost;
+use crate::sim_host::Events;
 use anyhow::{Context, Result};
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
@@ -204,13 +204,13 @@ struct RegionStats {
 }
 
 /// Everything a frame hands to the demo.
-pub struct DemoCtx<'a> {
+pub struct DemoCtx<'a, 'e> {
     /// The voxel world.
     pub world: &'a mut VoxelWorld,
     /// The materials.
     pub registry: &'a MaterialRegistry,
     /// The simulation (events, tick index).
-    pub sim: &'a mut SimHost,
+    pub sim: &'a mut Events<'e>,
     /// The atmosphere. Without it (`--set atmos=0`) the demo only builds its scene, so that the
     /// tick can be timed with and without the atmosphere.
     pub atmos: Option<&'a mut AtmosTool>,
@@ -822,7 +822,7 @@ impl M5Demo {
     }
 
     /// One frame of the script (call before rendering).
-    pub fn frame(&mut self, ctx: &mut DemoCtx<'_>) -> DemoOutput {
+    pub fn frame(&mut self, ctx: &mut DemoCtx<'_, '_>) -> DemoOutput {
         let mut out = DemoOutput::default();
         if self.done {
             out.exit = true;
@@ -1028,7 +1028,7 @@ impl M5Demo {
     }
 
     /// Places the grove or the melt scene.
-    fn place_scene(&mut self, ctx: &mut DemoCtx<'_>) {
+    fn place_scene(&mut self, ctx: &mut DemoCtx<'_, '_>) {
         let (ax, az) = self.scene.at_m;
         let reg = ctx.registry;
         let id = |n: &str| reg.id_of(n);
@@ -1228,7 +1228,7 @@ impl M5Demo {
     }
 
     /// Reads the counters of the moment for the books.
-    fn take_books(&self, ctx: &DemoCtx<'_>, tick: u64) -> Option<Books> {
+    fn take_books(&self, ctx: &DemoCtx<'_, '_>, tick: u64) -> Option<Books> {
         let atmos = ctx.atmos.as_deref()?;
         let mut extra = Vec::new();
         if self.kind == Kind::Melt
@@ -1279,7 +1279,7 @@ impl M5Demo {
     }
 
     /// Voxels and mass of the material called `ice` in a box.
-    fn count_ice(&self, ctx: &DemoCtx<'_>, lo: IVec3, hi: IVec3) -> (u64, f64) {
+    fn count_ice(&self, ctx: &DemoCtx<'_, '_>, lo: IVec3, hi: IVec3) -> (u64, f64) {
         let Some(id) = ctx.registry.id_of("ice") else {
             return (0, 0.0);
         };
@@ -1301,7 +1301,7 @@ impl M5Demo {
     }
 
     /// Voxels of air in a box.
-    fn count_gas_voxels(&self, ctx: &DemoCtx<'_>, lo: IVec3, hi: IVec3) -> u64 {
+    fn count_gas_voxels(&self, ctx: &DemoCtx<'_, '_>, lo: IVec3, hi: IVec3) -> u64 {
         let mut n = 0u64;
         for z in lo.z..hi.z {
             for y in lo.y..hi.y {
@@ -1316,7 +1316,7 @@ impl M5Demo {
     }
 
     /// Voxels of a material (by name) in a box.
-    fn count_material(&self, ctx: &DemoCtx<'_>, name: &str, lo: IVec3, hi: IVec3) -> u64 {
+    fn count_material(&self, ctx: &DemoCtx<'_, '_>, name: &str, lo: IVec3, hi: IVec3) -> u64 {
         let Some(id) = ctx.registry.id_of(name) else {
             return 0;
         };
@@ -1334,7 +1334,7 @@ impl M5Demo {
     }
 
     /// Kilograms of liquid in the voxels of a box (the fill level is the aux byte of a liquid).
-    fn count_liquid_kg(&self, ctx: &DemoCtx<'_>, (lo, hi): (IVec3, IVec3)) -> f64 {
+    fn count_liquid_kg(&self, ctx: &DemoCtx<'_, '_>, (lo, hi): (IVec3, IVec3)) -> f64 {
         let mut kg = 0.0;
         for z in lo.z..hi.z {
             for y in lo.y..hi.y {
@@ -1355,7 +1355,7 @@ impl M5Demo {
     }
 
     /// One CSV row.
-    fn sample(&mut self, ctx: &DemoCtx<'_>, tick: u64, t: u64) {
+    fn sample(&mut self, ctx: &DemoCtx<'_, '_>, tick: u64, t: u64) {
         let Some(atmos) = ctx.atmos.as_deref() else {
             return;
         };
@@ -1499,7 +1499,7 @@ impl M5Demo {
     }
 
     /// The end of the script: the books and the budget numbers.
-    fn finish(&mut self, ctx: &mut DemoCtx<'_>, tick: u64) {
+    fn finish(&mut self, ctx: &mut DemoCtx<'_, '_>, tick: u64) {
         self.done = true;
         let Some(atmos) = ctx.atmos.as_deref() else {
             tracing::info!("m5 demo finished (no atmosphere: nothing to book)");
