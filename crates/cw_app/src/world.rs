@@ -162,9 +162,17 @@ pub fn surface_m(plan: &WorldPlan, x: f64, z: f64) -> f64 {
     f64::from(if w.is_nan() { h } else { h.max(w) })
 }
 
-/// Where a new player starts: above the highest land within 200 m of the world centre (the
-/// search widens until it finds land above sea level), 20 m up.
+/// Where a new world is entered: [`find_spawn_ground`], 20 m up (the free camera).
 pub fn find_spawn(plan: &WorldPlan) -> DVec3 {
+    find_spawn_ground(plan) + DVec3::new(0.0, SPAWN_HEIGHT_M, 0.0)
+}
+
+/// The spawn point of a player on the ground: the highest land within 200 m of the world centre
+/// (the search widens until it finds land above sea level). Dry (above the sea by more than
+/// 2 m in the plan's height field), solid and open to the sky by construction, and
+/// deterministic: it depends on the plan only. The body settles on the real surface once the
+/// chunks have loaded.
+pub fn find_spawn_ground(plan: &WorldPlan) -> DVec3 {
     let cfg = plan.config();
     let (cx, cz) = (cfg.size_m.0 * 0.5, cfg.size_m.1 * 0.5);
     let step = (cfg.plan_cell_m * 2.0).max(1.0);
@@ -191,11 +199,7 @@ pub fn find_spawn(plan: &WorldPlan) -> DVec3 {
         let land = best.0 > cfg.sea_level_m + 2.0;
         if land || radius > cfg.size_m.0.max(cfg.size_m.1) {
             let ground = f64::from(best.0.max(cfg.sea_level_m));
-            return DVec3::new(
-                f64::from(best.1),
-                ground + SPAWN_HEIGHT_M,
-                f64::from(best.2),
-            );
+            return DVec3::new(f64::from(best.1), ground, f64::from(best.2));
         }
         radius *= 2.0;
     }

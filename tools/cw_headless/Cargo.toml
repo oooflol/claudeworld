@@ -14,7 +14,9 @@ path = "src/main.rs"
 [dependencies]
 cw_core.workspace = true
 cw_data.workspace = true
+cw_game.workspace = true
 cw_gpu.workspace = true
+cw_physics.workspace = true
 cw_sim_atmos.workspace = true
 cw_sim_hydro.workspace = true
 cw_sim.workspace = true

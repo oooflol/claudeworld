@@ -8,6 +8,7 @@
 //! Determinism: rapier is built with `enhanced-determinism` and without `parallel`; the world
 //! is single-threaded and iterates bodies and terrain chunks in sorted order.
 
+pub mod character;
 mod error;
 mod greedy;
 mod grid;
@@ -15,6 +16,10 @@ mod placement;
 mod terrain;
 mod world;
 
+pub use character::{
+    CharacterInput, CharacterParams, CharacterState, Immersion, MaterialClass, MaterialClasses,
+    NoWater, StepReport, VoxelWater, WaterPort, step_character,
+};
 pub use error::PhysicsError;
 pub use greedy::{CellBox, greedy_boxes};
 pub use grid::{BodyGrid, BodyRayHit};

@@ -1,6 +1,6 @@
 # cw_physics
 
-Rigid-body debris on rapier3d (PLAN section 5, subsystem 10). Wraps rapier so no other crate sees its types. Depends on `cw_core`, `cw_data`, `cw_voxel`, `rapier3d`, `rustc-hash`, `thiserror`.
+Rigid-body debris on rapier3d (PLAN section 5, subsystem 10) and the character controller of the player (`character` module, M6). Wraps rapier so no other crate sees its types. Depends on `cw_core`, `cw_data`, `cw_voxel`, `rapier3d`, `rustc-hash`, `thiserror`.
 
 **Public API**
 - `PhysicsWorld`: `add_body(voxels, linvel, angvel, registry) -> BodyId`, `step(dt_s)`, `sync_terrain(world, is_solid, wanted_chunks, tick)`, `footprint_chunks(id, lookahead_s, margin_m)`, `state(id)` / `states()` (`BodyState`: pose, previous pose, velocities, sleeping, mass, radius), `local_boxes(id)` (body-local greedy boxes for drawing), `body_voxels(id)`, `plan_revoxelise(id, is_free) -> Placement`, `remove_body(id)`, `set_body_enabled`, `set_velocity`, `take_impacts()` (`Impact`: body, point, energy lost in one step), `stats()`, `state_hash()` (covers voxel content).
@@ -16,3 +16,21 @@ Rigid-body debris on rapier3d (PLAN section 5, subsystem 10). Wraps rapier so no
 - Rapier runs `SUBSTEPS_PER_TICK` steps per tick with CCD, in an anchored frame (positions relative to a 64 m grid point near the first body) to keep f32 precision far from the origin. `enhanced-determinism`, no `parallel`; bodies and chunks are iterated in sorted order.
 
 **Tests:** mass = density x volume, fall / rest / sleep, hull collider for noisy bodies, re-voxelisation places every voxel once in a free cell, determinism (two identical runs hash equally), impact energy and position, greedy merging properties, placement rules.
+
+## Character controller (`cw_physics::character`, M6 task A)
+
+A custom swept-AABB controller against the voxels, not rapier (PLAN section 5): the player is the one body that must never tunnel, stick or fall through the world, and the voxel grid makes the exact sweep cheap. Bodies (task A2) are ignored for now.
+
+**Public API:** `step_character(&mut CharacterState, &CharacterInput, &CharacterParams, world, &MaterialClasses, &dyn WaterPort, dt_s) -> StepReport` (one tick); `CharacterParams::from_data(&PlayerData)`; `CharacterState` (`position_m` of the feet, `velocity_m_s`, `grounded`, `eye_m`, `pose_hash`); `CharacterInput` (world-space `wish`, `sprint`, `jump`, `swim_down`); `StepReport` (`frozen`, `impact_speed_m_s`, `ground_material`, `immersion`, `eye_submerged`, `swimming`, `stepped_up`, `lifted_out`); `MaterialClasses::from_registry` (phase Solid or Granular blocks, Liquid floats, Gas is free; the controller never names a material); the water port `WaterPort::immersion(min_m, max_m) -> Immersion { fraction, density_kg_m3 }` with `VoxelWater` (voxel liquid), `NoWater`, and any closure of that signature. Constants with sources and units in `character.rs`: `MAX_SUBSTEP_M`, `SKIN_M`, `WATER_DRAG_PER_S`, `AIR_ACCEL_M_S2`, `MAX_FALL_SPEED_M_S`.
+
+**Model**
+- The box is `width x height x width` from `player.ron` (0.6 x 1.8 x 0.6 m, eye 1.65 m). One tick is split into substeps that move no axis by more than 0.05 m; each substep moves y, then x, then z. A move enters at most one new layer of voxels (a 6 x 6 slab of reads) and is clamped to the face of a blocking layer exactly.
+- Step-up of 3 voxels (data: `step_up_height_m`) when grounded, or when treading water up at a bank; only if the head room above the start and the layer ahead are free. A 4-voxel step blocks.
+- Vertical motion is exact for constant acceleration in a substep, so the jump apex is that of the continuous parabola (take-off speed `sqrt(2 g h)`). The landing speed is the speed at contact (`v^2 = v0^2 + 2 a d` over the free part of the substep).
+- Water: buoyancy `g f rho_liquid / rho_body` where `f` is the immersed fraction of the body (a prism of uniform effective density, see `player.ron`) and linear drag towards the velocity of the swimmer's own effort. At rest the body floats with 90 % of its height under water. Swimming (more than half immersed) uses the swim speeds of the data; Space swims up, Shift down.
+- Streamed worlds (`VoxelWorld::edits_need_loaded`): a voxel in a chunk that is not loaded is solid, and while the chunks around the body (grown by the longest move of the tick) are not loaded the body is frozen: no gravity, no movement. A fully resident world (the generated test scene) reads missing chunks as air. A body found inside solid ground (a block placed on it) is lifted out, up to 2 m.
+- The water port of the hydro window (water that is not in voxels) is not wired: `VoxelWater` answers from voxel liquid only. Task C gives the app a port that reads the hydro readback.
+
+**Cost** (release, M1 Pro, `cargo test --release -p cw_physics --test character controller_cost -- --ignored --nocapture`): 6 to 8 microseconds per tick standing, walking, on stairs or swimming; a fall from 23 m averages 8 microseconds, worst tick 15 microseconds. Budget 100 microseconds. The standing case is about 650 voxel reads of the penetration check plus about 170 of the immersion query.
+
+**Tests (`tests/character.rs`):** 1, 2 and 3 voxel steps are climbed and a 4-voxel step blocks, walking and sprint speed equal the data, fall heights of 0.5 to 18 m give `sqrt(2 g h)` within 1 %, jump apex within 2 % of the data, floating in 10 m of water (and swimming down and up), climbing out of a pool onto a bank, no fall through unloaded ground (frozen, resumes when the chunk arrives), a fast fall stops above a missing chunk, a block on the body lifts it, the ground material, the same script gives the same pose hash, a resident world has no freeze.

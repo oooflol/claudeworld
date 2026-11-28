@@ -1,0 +1,53 @@
+// The player body and its movement (M6 task A). Format: `cw_data::player`.
+// The sources are given from the literature as remembered by the author of this file; they were
+// not looked up again when the file was written, so check them before a release.
+(
+    body: (
+        // The collision box is wider than a body: the shoulders of an adult are 0.45-0.5 m
+        // across (bideltoid breadth, ANSUR II: mean 0.47 m for men, 0.42 m for women) and the
+        // box adds room for the arms and for the 0.1 m voxel grid.
+        width_m: 0.6,
+        // Stature of an adult: ANSUR II (Gordon et al. 2014) mean 1.756 m for men, 1.629 m for
+        // women. 1.8 m is the box of a tall adult (18 voxels).
+        height_m: 1.8,
+        // Eye height standing is stature minus about 0.12 m (ANSUR II: 1.63 m for men).
+        eye_height_m: 1.65,
+        // Body mass of an adult: ANSUR II mean 85 kg for men, 68 kg for women; 75 kg between.
+        mass_kg: 75.0,
+        // The whole-body density of an adult with full lungs is about 985 kg/m3 (Brozek et
+        // al. 1963; Siri 1961), so a person floats low with the head just above the water. The
+        // controller treats the body as a uniform prism, which cannot place the lungs in the
+        // upper half; with 985 the water would stand at the neck, over the eye. The value here
+        // is the effective density of that prism that puts the water level at the eye (0.9 of
+        // the height): a tuned model parameter, not a measurement.
+        density_kg_m3: 900.0,
+    ),
+    movement: (
+        // Preferred walking speed of adults, 1.3-1.4 m/s (Bohannon 1997: comfortable gait speed
+        // 1.27-1.46 m/s by age and sex; Weidmann 1993 for pedestrians: 1.34 m/s).
+        walk_speed_m_s: 1.4,
+        // 3 m/s is a jog (the walk-run transition is at about 2 m/s, a jog is 2.5-3.5 m/s).
+        // Called sprint because the stamina of a long run is not modelled. (An athlete sprints
+        // at 8-10 m/s.)
+        sprint_speed_m_s: 3.0,
+        // Counter-movement jump height of untrained adults 0.3-0.5 m (the rise of the centre
+        // of mass, measured on a force plate); the data takes the upper end.
+        jump_height_m: 0.5,
+        // Highest ledge the controller steps onto while walking: 0.3 m, three voxels. A stair
+        // riser is 0.15-0.2 m (building codes); 0.3 m is a high step, as on a rocky path.
+        step_up_height_m: 0.3,
+        // Recreational swimming speed 0.4-0.8 m/s (breaststroke at a comfortable pace; front
+        // crawl of a trained swimmer 1.0-1.5 m/s: Pendergast et al. 2006 for the range).
+        swim_speed_m_s: 0.6,
+        // Treading water and diving down are slower than swimming along the surface.
+        swim_vertical_speed_m_s: 0.5,
+    ),
+    injury: (
+        // A fall of about 3 m (landing speed sqrt(2 g h) = 7.7 m/s) is where injuries to the legs
+        // begin on a hard surface; trauma series put the median lethal height of an adult at
+        // 10-15 m (Lapostolle et al. 2005 and Goonetilleke 1980 for the order of magnitude).
+        // Landing on soil or sand is softer than a rigid surface, which this threshold does not
+        // model.
+        fall_injury_speed_m_s: 7.7,
+    ),
+)

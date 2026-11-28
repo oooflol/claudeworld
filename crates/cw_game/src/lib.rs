@@ -1,0 +1,18 @@
+//! Game rules above the simulations (PLAN section 6, M6 `docs/milestones/M6.md`).
+//!
+//! Task A holds the player: the body and its modes ([`Player`]), the per-tick input
+//! ([`PlayerInput`]), the versioned player file ([`PlayerSave`]) and the headless input script
+//! ([`PlayerScript`]). Inventory, needs and crafting follow in later tasks of M6.
+//!
+//! Plain structs, no ECS (M7 brings one if creatures need it). The crate depends on `cw_core`,
+//! `cw_data`, `cw_voxel` and `cw_physics`, never on a `cw_sim_*` crate: what the player needs
+//! from a simulation arrives through a narrow port (today the water port of
+//! `cw_physics::character`). Everything here is headless and tested without a window.
+
+mod player;
+mod save;
+mod script;
+
+pub use player::{LANDING_REPORT_MIN_M_S, Mode, Player, PlayerEvent, PlayerInput};
+pub use save::{PLAYER_FILE, PLAYER_FILE_VERSION, PlayerFileError, PlayerSave};
+pub use script::{PlayerScript, ScriptError};

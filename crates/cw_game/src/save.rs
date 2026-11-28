@@ -1,0 +1,161 @@
+//! The player file: `player.ron` next to the world metadata, versioned.
+
+use crate::player::Mode;
+use cw_core::glam::{DVec3, Vec3};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+/// File name inside the save directory.
+pub const PLAYER_FILE: &str = "player.ron";
+/// The version this build writes and the highest it reads. A new version needs a migration of
+/// the older ones here (later tasks add inventory, needs and health as version 2).
+pub const PLAYER_FILE_VERSION: u32 = 1;
+
+/// Errors reading or writing the player file.
+#[derive(Debug, Error)]
+pub enum PlayerFileError {
+    /// The file could not be read or written.
+    #[error("cannot access {}: {source}", path.display())]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// Underlying error.
+        source: std::io::Error,
+    },
+    /// The file is not valid RON for the schema.
+    #[error("cannot parse {}: {message}", path.display())]
+    Parse {
+        /// The file.
+        path: PathBuf,
+        /// What the parser said.
+        message: String,
+    },
+    /// The file was written by a newer build.
+    #[error("{} has version {found}, this build reads up to {supported}", path.display())]
+    Version {
+        /// The file.
+        path: PathBuf,
+        /// Version found.
+        found: u32,
+        /// Highest version this build reads.
+        supported: u32,
+    },
+    /// A number in the file is not finite.
+    #[error("{} holds a value that is not finite", path.display())]
+    NotFinite {
+        /// The file.
+        path: PathBuf,
+    },
+}
+
+/// Contents of `player.ron`. Position and velocity of the body, the mode, and the view angles.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayerSave {
+    /// Format version, see [`PLAYER_FILE_VERSION`].
+    pub version: u32,
+    /// The mode the player was in.
+    pub mode: Mode,
+    /// Centre of the feet in world metres.
+    pub position_m: [f64; 3],
+    /// Velocity in m/s.
+    pub velocity_m_s: [f32; 3],
+    /// Yaw of the view in degrees.
+    pub yaw_deg: f32,
+    /// Pitch of the view in degrees.
+    pub pitch_deg: f32,
+}
+
+/// Reads only the version, so a newer file with a different layout reports its version instead
+/// of a confusing parse error.
+#[derive(Deserialize)]
+struct VersionProbe {
+    version: u32,
+}
+
+impl PlayerSave {
+    /// A file for the current version.
+    pub fn new(
+        mode: Mode,
+        position_m: DVec3,
+        velocity_m_s: Vec3,
+        yaw_deg: f32,
+        pitch_deg: f32,
+    ) -> Self {
+        Self {
+            version: PLAYER_FILE_VERSION,
+            mode,
+            position_m: position_m.to_array(),
+            velocity_m_s: velocity_m_s.to_array(),
+            yaw_deg,
+            pitch_deg,
+        }
+    }
+
+    /// Path of the player file in a save directory.
+    pub fn path(dir: &Path) -> PathBuf {
+        dir.join(PLAYER_FILE)
+    }
+
+    fn finite(&self) -> bool {
+        self.position_m.iter().all(|v| v.is_finite())
+            && self.velocity_m_s.iter().all(|v| v.is_finite())
+            && self.yaw_deg.is_finite()
+            && self.pitch_deg.is_finite()
+    }
+
+    /// Writes the file atomically (a crash never leaves half a file).
+    pub fn write(&self, dir: &Path) -> Result<(), PlayerFileError> {
+        let path = Self::path(dir);
+        let text =
+            ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()).map_err(|e| {
+                PlayerFileError::Parse {
+                    path: path.clone(),
+                    message: e.to_string(),
+                }
+            })?;
+        let tmp = path.with_extension("ron.tmp");
+        let io = |p: &Path| {
+            let p = p.to_path_buf();
+            move |source| PlayerFileError::Io { path: p, source }
+        };
+        std::fs::write(&tmp, text).map_err(io(&tmp))?;
+        std::fs::rename(&tmp, &path).map_err(io(&path))
+    }
+
+    /// Reads the player file of a save directory. `Ok(None)` when there is none (a world from
+    /// before the player existed: the caller starts a new player at the spawn point).
+    pub fn read(dir: &Path) -> Result<Option<Self>, PlayerFileError> {
+        let path = Self::path(dir);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(PlayerFileError::Io { path, source }),
+        };
+        Self::parse(&text, &path).map(Some)
+    }
+
+    /// Parses the text of a player file (`origin` names it in errors).
+    pub fn parse(text: &str, origin: &Path) -> Result<Self, PlayerFileError> {
+        let parse_error = |e: ron::error::SpannedError| PlayerFileError::Parse {
+            path: origin.to_path_buf(),
+            message: e.to_string(),
+        };
+        let probe: VersionProbe = ron::from_str(text).map_err(parse_error)?;
+        if probe.version > PLAYER_FILE_VERSION {
+            return Err(PlayerFileError::Version {
+                path: origin.to_path_buf(),
+                found: probe.version,
+                supported: PLAYER_FILE_VERSION,
+            });
+        }
+        let save: Self = ron::from_str(text).map_err(parse_error)?;
+        if !save.finite() {
+            return Err(PlayerFileError::NotFinite {
+                path: origin.to_path_buf(),
+            });
+        }
+        Ok(save)
+    }
+}

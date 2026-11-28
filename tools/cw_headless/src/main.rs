@@ -4,6 +4,7 @@
 
 mod bank;
 mod erosion;
+mod player;
 mod script;
 mod subsystems;
 
@@ -36,6 +37,9 @@ cw_headless [options]
                          retreat, wedge failures, thalweg shift and the conservation check;
                          --bank-quick runs the short variant, --png PREFIX writes height maps and
                          cross sections
+  --player-script FILE   a player with the character controller on the scene, driven by the input
+                         script of cw_game::PlayerScript (see tools/cw_headless/README.md); prints
+                         its pose every --print-every ticks and a hash of every pose at the end
   --print-every N        print a line every N ticks (default 10, 0 = only the summary)
   --help                 this text",
         if subsystems::NAMES.is_empty() {
@@ -49,6 +53,7 @@ cw_headless [options]
 struct Options {
     ticks: u64,
     script: Option<String>,
+    player_script: Option<String>,
     subsystems: Vec<String>,
     size_m: (f32, f32),
     seed: u64,
@@ -67,6 +72,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
     let mut o = Options {
         ticks: 100,
         script: None,
+        player_script: None,
         subsystems: Vec::new(),
         size_m: (64.0, 64.0),
         seed: 1,
@@ -86,6 +92,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
         match arg.as_str() {
             "--ticks" => o.ticks = value("--ticks")?.parse().context("--ticks")?,
             "--script" => o.script = Some(value("--script")?),
+            "--player-script" => o.player_script = Some(value("--player-script")?),
             "--subsystems" => {
                 o.subsystems = value("--subsystems")?
                     .split(',')
@@ -274,6 +281,10 @@ fn run(o: &Options) -> Result<()> {
         )?,
         None => Vec::new(),
     };
+    let mut scripted_player = match &o.player_script {
+        Some(path) => Some(player::ScriptedPlayer::new(path, &world, &registry)?),
+        None => None,
+    };
     let mut next_edit = 0;
     let mut tick_ms = Vec::with_capacity(o.ticks as usize);
     println!("hash before: {:016x}", sim.state_hash(&world));
@@ -284,6 +295,12 @@ fn run(o: &Options) -> Result<()> {
             next_edit += 1;
         }
         sim.tick(&mut world, &registry);
+        if let Some(p) = scripted_player.as_mut() {
+            p.tick(t, &world);
+            if o.print_every != 0 && t % o.print_every == 0 {
+                println!("tick {t:5}: {}", p.line());
+            }
+        }
         let s = sim.stats();
         tick_ms.push(s.last_tick_ms);
         if o.print_every != 0 && t % o.print_every == 0 {
@@ -342,6 +359,9 @@ fn run(o: &Options) -> Result<()> {
             s.tiles,
             s.ledger_ok
         );
+    }
+    if let Some(p) = &scripted_player {
+        println!("{}", p.summary());
     }
     println!("state hash: {:016x}", sim.state_hash(&world));
     Ok(())

@@ -1,0 +1,9 @@
+# A player on the generated 64 x 64 m scene: stand, walk east, jump, sprint north-east, turn back.
+# cw_headless --ticks 600 --player-script tools/cw_headless/scripts/player_walk.txt --print-every 50
+0   
+20  forward=1 yaw=90
+100 forward=1 yaw=90 jump=1
+101 forward=1 yaw=90
+200 forward=1 yaw=45 sprint=1
+350 forward=1 yaw=270
+500 right=1 yaw=0

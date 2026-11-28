@@ -28,3 +28,7 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 - `Particle` (the `particle` group of an aerosol in `gases.ron`) also carries `mass_extinction_m2_kg` (m2/kg at visible wavelengths, default 0 = invisible) and `single_scattering_albedo` (0 to 1). Soot has 8700 m2/kg (flaming smoke, Mulholland and Croarkin 2000) and 0.25. Validated (`0..=MAX_MASS_EXTINCTION_M2_KG`, albedo in 0..=1). `Gas::extinction_m2_per_mol()` is `k M`; the smoke renderer draws every aerosol for which it is non-zero and names no species. Tests: `tests/optics.rs`.
 
 **M5 task E addition:** the material `foliage` (dry broadleaf leaves and twigs, a bulk fuel for the grove demo) and its reaction `foliage_flaming`; `ReactionRegistry::scale_burn_rates` (a demo hook, logged by the caller).
+
+## M6 task A: the player
+
+- `PlayerData::load_bundled` / `load_file` / `parse` (`assets/data/player.ron`, with the sources in comments): `body` (`width_m`, `height_m`, `eye_height_m`, `mass_kg`, `density_kg_m3`, the effective density of the uniform prism the controller floats), `movement` (`walk_speed_m_s`, `sprint_speed_m_s`, `jump_height_m`, `step_up_height_m`, `swim_speed_m_s`, `swim_vertical_speed_m_s`) and `injury` (`fall_injury_speed_m_s`). All values are validated (positive and finite, eye below the top of the box, sprint not below walking, step below half the height). `deny_unknown_fields`. Tests: `tests/player.rs`.

@@ -194,13 +194,23 @@ impl SimHost {
 
     /// Runs as many fixed steps as the elapsed render time (times the speed) requires, capped per
     /// frame, or a single step when paused and one was requested.
-    pub fn advance(&mut self, dt_s: f64, world: &mut VoxelWorld, registry: &MaterialRegistry) {
+    ///
+    /// `after_tick` runs after every tick, once the subsystems have edited the world: the player
+    /// ticks there.
+    pub fn advance(
+        &mut self,
+        dt_s: f64,
+        world: &mut VoxelWorld,
+        registry: &MaterialRegistry,
+        after_tick: &mut dyn FnMut(&VoxelWorld),
+    ) {
         let started = Instant::now();
         let mut ticks = 0;
         if self.paused {
             self.accumulator_s = 0.0;
             if std::mem::take(&mut self.step_requested) {
                 self.timed_tick(world, registry);
+                after_tick(world);
                 ticks = 1;
             }
         } else {
@@ -212,6 +222,7 @@ impl SimHost {
                     break;
                 }
                 self.timed_tick(world, registry);
+                after_tick(world);
                 self.probe();
                 self.accumulator_s -= TICK_DT_S;
                 ticks += 1;
