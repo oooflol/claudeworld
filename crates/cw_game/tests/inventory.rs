@@ -257,7 +257,7 @@ fn dig_time_follows_the_formula() {
     // Granular, by hand: mass / rate. (Granular is scooped, whatever the grains' hardness.)
     for soil in granulars(&reg) {
         let mut rig = Rig::new(soil);
-        let rate = f64::from(rig.tools.hand.dig_rate_kg_s);
+        let rate = f64::from(rig.tools.hand.dig_rate_kg_s * rig.tools.game_time_factor);
         let expected_s = reg.voxel_mass_mg(soil) as f64 / 1.0e6 / rate;
         let ticks = rig.dig_until_done(3600.0).expect("digs");
         let dt = f64::from(DT_S);
@@ -274,7 +274,9 @@ fn dig_time_follows_the_formula() {
     let rock = rock_between_hand_and_stone(&rig0, head_probe);
     let mut rig = Rig::new(rock);
     let head = rig.give_tool("stone_pick");
-    let rate = f64::from(rig.tools.tool("stone_pick").expect("pick").dig_rate_kg_s);
+    let rate = f64::from(
+        rig.tools.tool("stone_pick").expect("pick").dig_rate_kg_s * rig.tools.game_time_factor,
+    );
     let ratio = f64::from(hardness(&reg, rock)) / f64::from(hardness(&reg, head));
     let expected_s = reg.voxel_mass_mg(rock) as f64 / 1.0e6 / rate * (1.0 + ratio * ratio);
     let tool = rig.player.resolved_tool(&rig.reg, &rig.tools);

@@ -81,6 +81,9 @@ pub struct ToolDef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolsData {
+    /// Game time factor of digging: the physical dig rates are multiplied by it, as the needs'
+    /// rates are by the day length factor (M6 decision 1: a 40-minute day, factor 36).
+    pub game_time_factor: f32,
     /// The hand.
     pub hand: HandDef,
     /// The tools, in the order of the file.
@@ -119,6 +122,7 @@ impl ToolsData {
     pub fn validate(&self, materials: &MaterialRegistry) -> Result<(), String> {
         let h = &self.hand;
         positive("hand.hardness_mohs", h.hardness_mohs)?;
+        positive("game_time_factor", self.game_time_factor)?;
         positive("hand.dig_rate_kg_s", h.dig_rate_kg_s)?;
         positive("hand.reach_m", h.reach_m)?;
         let mut seen: Vec<&str> = Vec::new();

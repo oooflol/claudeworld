@@ -75,6 +75,8 @@ The first dry, solid, sky-exposed surface near the start, found deterministicall
 - **Carrying.** `player.ron` `carry.limit_kg` (40 kg): the walking and sprinting speed is multiplied by `1 - (m - limit) / limit` clamped to 0..1, so it is zero at twice the limit. It scales the wish vector of the controller, so swimming is slowed too.
 - **The file.** `player.ron` version 2 adds `inventory` (materials by name, tools with parts by name), `active_tool` and `selected_material`; version 1 files load with these empty.
 
+Digging runs at game time: the physical rates of `tools.ron` times its `game_time_factor` (36, the day length factor of the needs; M6 decision 5).
+
 ## Consequences
 
 - Task A2 adds the debris seam above: `StructuralView` grows three methods and the structural subsystem reads one more shared slot; `step_character` gains a `bodies` argument.
