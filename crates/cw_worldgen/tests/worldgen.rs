@@ -398,12 +398,14 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// ground; cliffs, notches and cut banks). Re-recorded for M5 task C: the new `ash` material
 /// shifts the ids of every material after it (the terrain itself is unchanged). Re-recorded for M5
 /// task E: the new `foliage` material shifts the ids after `coal` (the terrain is unchanged).
+/// Re-recorded for M6 task D: the new `berries` material shifts every id after `basalt` and the
+/// forest biomes grow berry bushes on their ground (both recorded hashes changed).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0xacb8_4b7b_92bc_fef5, 0x97f7_94d8_d118_d29f];
+    let expected: [u64; 2] = [0xeb7a_4c35_5077_26d8, 0x5946_f5b8_5239_1106];
     assert_eq!(got, expected);
 }
 
@@ -470,4 +472,127 @@ fn soil_patches_give_biomes_several_surface_materials() {
     }
     let rich = per_biome.iter().filter(|s| s.len() >= 3).count();
     assert!(rich >= 2, "biome surface materials: {per_biome:?}");
+}
+
+/// Berry bushes (M6 task D, decision 2): the forest biomes carry them, they stand on dry ground
+/// (never in the air or on water) and are a pure function of the position, so another
+/// generation of the same chunk gives the same bushes.
+#[test]
+fn berry_bushes_stand_on_the_ground_of_forest_biomes() {
+    let f = fixture();
+    let berries = f.registry.id_of("berries").expect("berries");
+    let water = f.source.water_material();
+    let names = f.plan.biome_names();
+    let forest: Vec<u8> = (0..names.len())
+        .filter(|&i| {
+            f.data
+                .biomes
+                .biomes
+                .iter()
+                .any(|b| b.name == names[i] && b.berry_bushes.is_some())
+        })
+        .map(|i| i as u8)
+        .collect();
+    assert!(!forest.is_empty(), "some biome has bushes in the data");
+    let biomes = f.plan.biome_grid();
+    let (mut berry_voxels, mut samples) = (0usize, 0usize);
+    for cz in (20..460).step_by(7) {
+        for cx in (20..460).step_by(7) {
+            let (xm, zm) = ((cx as f32 + 0.5) * 3.2, (cz as f32 + 0.5) * 3.2);
+            let cell = f.plan.config().plan_cell_m;
+            let b = biomes.at((xm / cell) as usize, (zm / cell) as usize);
+            let top = f.source.surface_height_m(xm, zm);
+            let in_forest = forest.contains(&b) && f.plan.water_level_m(xm, zm).is_nan();
+            let cy = (top / 3.2) as i32;
+            for y in cy - 1..=cy + 1 {
+                let p = ChunkPos::new(cx, y, cz);
+                let ch = f.source.generate_chunk(p);
+                let again = f.source.generate_chunk(p);
+                assert_eq!(chunk_hash(&ch), chunk_hash(&again), "pure function");
+                let Some(ch) = ch else { continue };
+                for lz in 0..32u32 {
+                    for lx in 0..32u32 {
+                        for ly in 0..32u32 {
+                            let v = ch.get(UVec3::new(lx, ly, lz));
+                            if v.material() != berries {
+                                continue;
+                            }
+                            berry_voxels += 1;
+                            // The voxel under it is the ground or another bush voxel, never
+                            // air or water (a bush at the foot of the chunk is checked in its
+                            // neighbour).
+                            if ly > 0 {
+                                let below = ch.get(UVec3::new(lx, ly - 1, lz));
+                                assert!(!below.is_air() && below.material() != water);
+                            }
+                        }
+                    }
+                }
+            }
+            samples += usize::from(in_forest);
+        }
+    }
+    assert!(samples > 50, "{samples} forest samples");
+    println!("{berry_voxels} berry voxels in {samples} forest samples");
+    assert!(berry_voxels > 50, "{berry_voxels} berry voxels");
+}
+
+/// What the berry bushes cost the chunk generator (M6 task D): the same forest chunks generated
+/// with and without them, interleaved pairs, median of the differences.
+/// `cargo test --release -p cw_worldgen --test worldgen -- --ignored --nocapture bush_cost`
+#[test]
+#[ignore = "a measurement"]
+fn bush_cost() {
+    let f = fixture();
+    let mut without = f.data.clone();
+    for b in &mut without.biomes.biomes {
+        b.berry_bushes = None;
+    }
+    let source_without =
+        PlanChunkSource::new(f.plan.clone(), &f.registry, &without).expect("source");
+    let names = f.plan.biome_names();
+    let forest: Vec<u8> = (0..names.len())
+        .filter(|&i| {
+            f.data
+                .biomes
+                .biomes
+                .iter()
+                .any(|b| b.name == names[i] && b.berry_bushes.is_some())
+        })
+        .map(|i| i as u8)
+        .collect();
+    let biomes = f.plan.biome_grid();
+    let cell = f.plan.config().plan_cell_m;
+    let mut chunks = Vec::new();
+    for cz in (20..460).step_by(5) {
+        for cx in (20..460).step_by(5) {
+            let (xm, zm) = ((cx as f32 + 0.5) * 3.2, (cz as f32 + 0.5) * 3.2);
+            if forest.contains(&biomes.at((xm / cell) as usize, (zm / cell) as usize)) {
+                let cy = (f.source.surface_height_m(xm, zm) / 3.2) as i32;
+                chunks.push(ChunkPos::new(cx, cy, cz));
+            }
+        }
+    }
+    let run = |source: &PlanChunkSource| {
+        let t = std::time::Instant::now();
+        let mut n = 0usize;
+        for &p in &chunks {
+            n += usize::from(source.generate_chunk(p).is_some());
+        }
+        assert!(n > 0);
+        t.elapsed().as_secs_f64() / chunks.len() as f64 * 1e6
+    };
+    let mut diffs = Vec::new();
+    for _ in 0..7 {
+        let a = run(&f.source);
+        let b = run(&source_without);
+        println!("with bushes {a:.1} us/chunk, without {b:.1} us/chunk");
+        diffs.push(a - b);
+    }
+    diffs.sort_by(f64::total_cmp);
+    println!(
+        "{} forest chunks; median of the differences {:.2} us per chunk",
+        chunks.len(),
+        diffs[diffs.len() / 2]
+    );
 }

@@ -76,7 +76,23 @@ struct BiomeRt {
     snow_depth_m: f32,
     /// Whether soil patches may replace this biome's surface.
     patchable: bool,
+    /// The berry bushes of this biome.
+    bushes: Option<BushRt>,
 }
+
+/// Berry bushes of a biome, resolved (see [`crate::data::BushData`]).
+struct BushRt {
+    voxel: Voxel,
+    cover: f32,
+    cell_voxels: i32,
+    fill: f32,
+    tall: f32,
+    max_slope: f32,
+}
+
+/// Stream tags of the hashes that place the bushes.
+const BUSH_CELL_TAG: u64 = 0x6275_7368_0001;
+const BUSH_COLUMN_TAG: u64 = 0x6275_7368_0002;
 
 /// A soil patch with its layers resolved to voxels.
 struct PatchRt {
@@ -119,6 +135,10 @@ struct Column {
     layer_count: u8,
     /// `(cumulative depth below the surface in metres, voxel)`, top-down.
     layers: [(f32, Voxel); MAX_LAYERS],
+    /// Voxels of berry bush standing on the surface of this column (0 for none) and their
+    /// material.
+    bush_height: u8,
+    bush: Voxel,
 }
 
 /// The columns of one chunk column plus their strata boundaries (`stride` values each).
@@ -243,6 +263,20 @@ impl PlanChunkSource {
                     snow_depth_m: b.snow_depth_m,
                     patchable: !b.surface.is_empty()
                         && !data.biomes.soil_patches.except_biomes.contains(&b.name),
+                    bushes: b
+                        .berry_bushes
+                        .as_ref()
+                        .map(|bush| {
+                            Ok::<_, WorldgenError>(BushRt {
+                                voxel: voxel_of(registry, "biomes.ron", &bush.material)?,
+                                cover: bush.cover,
+                                cell_voxels: i32::from(bush.cell_voxels),
+                                fill: bush.fill,
+                                tall: bush.tall,
+                                max_slope: bush.max_slope,
+                            })
+                        })
+                        .transpose()?,
                 })
             })
             .collect::<Result<Vec<_>, WorldgenError>>()?;
@@ -636,6 +670,20 @@ impl PlanChunkSource {
                 }
             }
         }
+        // Berry bushes (M6 task D): on dry ground of a biome that has them, not on snow, not
+        // on cliffs or steep ground.
+        let mut bush_height = 0u8;
+        let mut bush = Voxel::AIR;
+        if !wet
+            && n > 0
+            && cliff_clear >= 1.0
+            && layers[0].1 != self.snow
+            && let Some(b) = sf.biome.bushes.as_ref()
+            && slope <= b.max_slope
+        {
+            bush_height = self.bush_height_at(b, vx, vz);
+            bush = b.voxel;
+        }
         let cell = self.plan.config().plan_cell_m;
         let (w, _) = self.plan.cells();
         let ci = ((xm / cell) as usize).min(w - 1);
@@ -653,6 +701,31 @@ impl PlanChunkSource {
             province,
             layer_count: n as u8,
             layers,
+            bush_height,
+            bush,
+        }
+    }
+
+    /// Height in voxels of the berry bush standing in the column of voxel `(vx, vz)`: a hash of
+    /// the seed and the cell the column is in decides whether the cell holds a bush, a hash of
+    /// the column whether it is filled and how tall.
+    fn bush_height_at(&self, b: &BushRt, vx: i32, vz: i32) -> u8 {
+        let seed = self.plan.config().seed;
+        let unit = |h: u64| (h >> 11) as f64 / (1u64 << 53) as f64;
+        let (cx, cz) = (vx.div_euclid(b.cell_voxels), vz.div_euclid(b.cell_voxels));
+        let cell = cw_core::rng::derive_seed(seed, &[BUSH_CELL_TAG, cx as u64, cz as u64]);
+        if unit(cell) >= f64::from(b.cover) {
+            return 0;
+        }
+        let column = cw_core::rng::derive_seed(seed, &[BUSH_COLUMN_TAG, vx as u64, vz as u64]);
+        if unit(column) >= f64::from(b.fill) {
+            return 0;
+        }
+        // The same hash gives the height: its low bits are independent of the high ones.
+        if unit(column.rotate_left(32)) < f64::from(b.tall) {
+            2
+        } else {
+            1
         }
     }
 }
@@ -849,7 +922,14 @@ impl PlanChunkSource {
             .map(|c| c.top_j.max(c.water_j))
             .max()
             .unwrap_or(i32::MIN);
-        if highest < base_j {
+        // A bush stands on the surface and reaches into the chunk above the last solid voxel.
+        let bush_top = columns
+            .iter()
+            .filter(|c| c.bush_height > 0)
+            .map(|c| c.top_j + i32::from(c.bush_height))
+            .max()
+            .unwrap_or(i32::MIN);
+        if highest.max(bush_top) < base_j {
             return None;
         }
         let max_ceiling = columns
@@ -889,6 +969,12 @@ impl PlanChunkSource {
                 self.fill_column(col, base_j, out, &warp, &set.bounds[at..at + n]);
                 if let Some((lo, hi)) = col.notch {
                     self.carve_notch(lo, hi, base_j, out);
+                }
+                for k in 1..=i32::from(col.bush_height) {
+                    let j = col.top_j + k;
+                    if (base_j..base_j + CS as i32).contains(&j) {
+                        out[(j - base_j) as usize] = col.bush;
+                    }
                 }
             }
         }

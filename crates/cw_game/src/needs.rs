@@ -34,24 +34,53 @@
 //!   physical evaporation goes to the air as vapour (air and heat are physical, decision 1);
 //!   the game-time rest of it and the urine go to the bladder as liquid. Drinking and voiding
 //!   are in [`crate::water`].
+//! - **Food** (task D). What the body burns comes from the **gut** (food eaten, per material in
+//!   milligrams) and, when the gut is empty, from the **energy store** (joules; the body's own
+//!   reserve). Both burn through the general respiration rule of `reactions.ron`
+//!   (`cw_data::Respiration`): per kilogram, the food's elements give the CO2, the H2O, the
+//!   oxygen needed and the residue, and the heat is its `food_energy_j_kg`. The energy the
+//!   metabolism draws is the **physical** `M x dt`: food burns at the physical metabolic rate,
+//!   so every mole of oxygen it takes comes from the head cell and every mole of CO2, every drop
+//!   of vapour and every joule of heat goes back through the air port, booked in the
+//!   atmosphere's ledger exactly as breathing is. No gas leaves the books. The gut pays first,
+//!   in id order, then the store. What the gut holds beyond that is absorbed into the store at
+//!   `absorption_w` while the store has room (the food's mass goes to the body, its
+//!   undigestible part to the residue). Starving (store and gut empty) does damage and the
+//!   metabolism, and with it the heat and the oxygen use, stops.
+//! - **The stores are scaled, not the rates** (user decision after the review of task D). To
+//!   keep a game day's hunger at the day length factor `F` (36), the energy store, the gut
+//!   capacity, the absorption rate and the waste-pile threshold of `player.ron` (physical
+//!   values, with their sources) are divided by `F` in [`NeedsParams::new`]: a full store
+//!   lasts as many game days as the physical store lasts real days, and a berry is worth what
+//!   it really is (2.39 MJ/kg) and covers `F` times more of a game day. The water reserve keeps
+//!   its game-time drain (see the water bullet); metabolic water is physical and simply goes to
+//!   the reserve.
 //! - **Damage** per second from data for each hazard; see [`Hazard`].
 //!
 //! # Limits (documented, not hidden)
 //!
-//! Food and the energy store are task D: shivering and activity cost nothing from a store here.
-//! The metabolic water and the carbon of the CO2 do not come from a body mass. The latent heat of
+//! The reserve is a body mass that is burnt and never replaced by anything but absorbed food:
+//! it is booked as `reserve_burnt_mg` (a body mass) and the mass of the food that was absorbed
+//! as `absorbed_mg`, with no element-by-element account of the absorption. The latent heat of
 //! the water the body evaporates is carried off by the vapour and not booked in the cell's
 //! energy (`NeedsTotals::latent_j` counts it). Immersion does not change the heat loss.
 
 use cw_core::ids::MaterialId;
-use cw_data::{GasKind, GasRegistry, MaterialRegistry, NeedsData, Phase, PlayerData};
+use cw_data::{
+    GasKind, GasRegistry, MaterialRegistry, NeedsData, Phase, PlayerData, ReactionRegistry,
+    Stoichiometry,
+};
 use cw_sim::units::{FULL_FILL, VOXEL_SIZE_M64, W_PER_FILL};
 use cw_sim::{AIR_SLOTS, AirOutcome, AirRequest, AirView};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Gas constant in J/(mol K) (CODATA 2018), for the partial pressures of the head cell.
 const GAS_CONSTANT_J_MOLK: f64 = cw_data::GAS_CONSTANT_J_MOLK;
+/// Residue the body holds until it is this much (mg) at physical scale, then it is dropped at
+/// the feet as waste; the threshold of a game is this over the day length factor.
+pub const WASTE_DROP_PHYSICAL_MG: u64 = 20_000;
 /// Seconds in a day.
 const DAY_S: f64 = 86_400.0;
 /// 1 clo in m2 K/W (Gagge 1941).
@@ -78,6 +107,53 @@ pub enum NeedsError {
     /// No liquid material is tagged `water`.
     #[error("no liquid material is tagged `water`")]
     NoWater,
+    /// `reactions.ron` has no respiration rule.
+    #[error("reactions.ron has no respiration rule")]
+    NoRespiration,
+    /// The respiration rule's species are not the ones the lungs exchange.
+    #[error("the respiration rule must use the oxygen, carbon dioxide and vapour of player.ron")]
+    RespirationSpecies,
+    /// A food or the reserve has no stoichiometry (the loader should have caught a food).
+    #[error("`{0}` cannot be burnt by the respiration rule: {1}")]
+    Food(String, String),
+}
+
+/// What burning one milligram of a food (or of the body's reserve) takes and gives, from the
+/// respiration rule and the material's elements. Amounts per milligram: mol per kg is umol per
+/// mg, so the numbers are those of `cw_data::Stoichiometry`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoodSpec {
+    /// Heat released in J per mg.
+    pub energy_j_mg: f64,
+    /// Oxygen taken in umol per mg.
+    pub o2_umol_mg: f64,
+    /// CO2 given in umol per mg.
+    pub co2_umol_mg: f64,
+    /// Water given in umol per mg (the hydrogen of the food, with the water it holds).
+    pub h2o_umol_mg: f64,
+    /// Mass not burnt, returned as residue, in mg per mg.
+    pub residue_mg_mg: f64,
+    /// Carbon in the food in umol per mg.
+    pub carbon_umol_mg: f64,
+    /// Hydrogen in the food in umol per mg.
+    pub hydrogen_umol_mg: f64,
+    /// Oxygen atoms in the food in umol per mg.
+    pub oxygen_umol_mg: f64,
+}
+
+impl From<&Stoichiometry> for FoodSpec {
+    fn from(s: &Stoichiometry) -> Self {
+        Self {
+            energy_j_mg: s.energy_j / 1.0e6,
+            o2_umol_mg: s.oxidiser_mol,
+            co2_umol_mg: s.carbon_product_mol,
+            h2o_umol_mg: s.hydrogen_product_mol,
+            residue_mg_mg: s.residue_kg,
+            carbon_umol_mg: s.carbon_mol,
+            hydrogen_umol_mg: s.hydrogen_mol,
+            oxygen_umol_mg: s.oxygen_mol,
+        }
+    }
 }
 
 /// What the body is doing, which sets the metabolic rate.
@@ -119,10 +195,12 @@ pub enum Hazard {
     Impact,
     /// A body that pins the player.
     Crush,
+    /// The energy store is empty and the gut too.
+    Hunger,
 }
 
 /// Number of [`Hazard`]s.
-pub const HAZARDS: usize = 10;
+pub const HAZARDS: usize = 11;
 
 impl Hazard {
     /// Index into the damage arrays.
@@ -142,6 +220,7 @@ impl Hazard {
         Hazard::Fall,
         Hazard::Impact,
         Hazard::Crush,
+        Hazard::Hunger,
     ];
 
     /// A word for the HUD and the log.
@@ -157,6 +236,7 @@ impl Hazard {
             Hazard::Fall => "a fall",
             Hazard::Impact => "a blow",
             Hazard::Crush => "being crushed",
+            Hazard::Hunger => "hunger",
         }
     }
 }
@@ -203,6 +283,26 @@ pub struct NeedsParams {
     pub heat_capacity_j_k: f64,
     /// Whole-body conductance from the core to the air in W/K.
     pub conductance_w_k: f64,
+    /// The foods: what each food material takes and gives when burnt (by material id).
+    pub foods: BTreeMap<MaterialId, FoodSpec>,
+    /// What the body's own reserve takes and gives when burnt.
+    pub reserve: FoodSpec,
+    /// The material the residue of burning is returned as.
+    pub residue_material: MaterialId,
+    /// The gut holds at most this many mg (the physical capacity over the day length factor).
+    pub gut_capacity_mg: u64,
+    /// The body drops its residue as a pile of waste when it owes this many mg (the physical
+    /// threshold over the day length factor).
+    pub waste_drop_mg: u64,
+    /// One eat action moves this many mg.
+    pub bite_mg: u64,
+    /// The energy store when full, in J (the physical store over the day length factor).
+    pub energy_store_full_j: u64,
+    /// Food energy handed to the store at most, in W (the physical rate over the day length
+    /// factor).
+    pub absorption_w: f64,
+    /// `W` of water per umol of vapour (metabolic water).
+    pub w_per_umol_h2o: f64,
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -216,6 +316,7 @@ impl NeedsParams {
         data: &PlayerData,
         gases: &GasRegistry,
         registry: &MaterialRegistry,
+        reactions: &ReactionRegistry,
         game_time_factor: f64,
     ) -> Result<Self, NeedsError> {
         let n = &data.needs;
@@ -277,6 +378,30 @@ impl NeedsParams {
             * 1.0e6)
             .round() as u64;
         let h = &n.heat;
+        // The stores of food are the physical ones divided by the day length factor.
+        let store_scale = game_time_factor.max(1.0);
+        let rule = reactions.respiration().ok_or(NeedsError::NoRespiration)?;
+        if rule.oxidiser != n.air.oxygen
+            || rule.carbon_to != n.air.carbon_dioxide
+            || rule.hydrogen_to != n.air.vapour
+        {
+            return Err(NeedsError::RespirationSpecies);
+        }
+        let mut foods = BTreeMap::new();
+        for (id, m) in registry.iter() {
+            if m.food_energy_j_kg.is_some() {
+                let st = reactions
+                    .food_stoichiometry(m, gases)
+                    .ok_or_else(|| NeedsError::Food(m.name.clone(), "not accepted".into()))?;
+                foods.insert(id, FoodSpec::from(&st));
+            }
+        }
+        let reserve = rule
+            .stoichiometry(&n.food.reserve.elements, n.food.reserve.energy_j_kg, gases)
+            .map_err(|e| NeedsError::Food("the reserve".into(), e))?;
+        let residue_material = registry
+            .id_of(&rule.residue)
+            .ok_or_else(|| NeedsError::Food(rule.residue.clone(), "no such material".into()))?;
         let r_total = f64::from(h.tissue_resistance_m2k_w)
             + f64::from(h.clothing_insulation_clo) * CLO_M2K_W
             + 1.0 / f64::from(h.convection_w_m2k + h.radiation_w_m2k);
@@ -304,6 +429,19 @@ impl NeedsParams {
             bladder_void_w: (f64::from(n.water.bladder_void_kg) * w_per_kg).round() as u64,
             heat_capacity_j_k: f64::from(h.specific_heat_j_kgk) * f64::from(data.body.mass_kg),
             conductance_w_k: f64::from(h.body_surface_area_m2) / r_total,
+            foods,
+            reserve: FoodSpec::from(&reserve),
+            residue_material,
+            gut_capacity_mg: (f64::from(n.food.gut_capacity_kg) * 1.0e6 / store_scale).round()
+                as u64,
+            waste_drop_mg: (WASTE_DROP_PHYSICAL_MG as f64 / store_scale)
+                .round()
+                .max(1.0) as u64,
+            bite_mg: (f64::from(n.food.bite_kg) * 1.0e6).round() as u64,
+            energy_store_full_j: (f64::from(n.food.energy_store_mj) * 1.0e6 / store_scale).round()
+                as u64,
+            absorption_w: f64::from(n.food.absorption_w) / store_scale,
+            w_per_umol_h2o: molar_mass_kg_mol[slot_vapour] * 1.0e-6 * w_per_kg,
         })
     }
 
@@ -400,6 +538,38 @@ pub struct AirSense {
     pub from_atmosphere: bool,
 }
 
+/// What one tick of burning took and gave, at game time.
+#[derive(Clone, Copy, Debug, Default)]
+struct Products {
+    o2_umol: f64,
+    co2_umol: f64,
+    h2o_umol: f64,
+    residue_mg: f64,
+}
+
+impl Products {
+    /// Burning `mg` milligrams of what `spec` describes.
+    fn add(&mut self, spec: &FoodSpec, mg: f64) {
+        self.o2_umol += spec.o2_umol_mg * mg;
+        self.co2_umol += spec.co2_umol_mg * mg;
+        self.h2o_umol += spec.h2o_umol_mg * mg;
+        self.residue_mg += spec.residue_mg_mg * mg;
+    }
+}
+
+/// The result of the burning of a tick.
+#[derive(Clone, Copy, Debug)]
+struct Burn {
+    /// Oxygen the burning took at game time, in umol (floating point, before banking).
+    o2_umol: f64,
+    /// CO2 it gave at game time, in umol.
+    co2_umol: f64,
+    /// Fraction of the energy the metabolism wanted that was met, 0 to 1.
+    supplied: f64,
+    /// Energy wanted and not met, in J.
+    shortfall_j: f64,
+}
+
 /// What a tick of the needs is given.
 #[derive(Clone, Copy, Debug)]
 pub struct StepInput {
@@ -457,6 +627,47 @@ pub struct NeedsTotals {
     pub discarded_vapour_w: u64,
     /// See above.
     pub discarded_heat_mj: u64,
+    /// Food moved from the inventory into the gut, in mg.
+    #[serde(default)]
+    pub eaten_mg: u64,
+    /// Food burnt from the gut, in mg.
+    #[serde(default)]
+    pub gut_burnt_mg: u64,
+    /// Food absorbed from the gut into the energy store (and the body), in mg.
+    #[serde(default)]
+    pub absorbed_mg: u64,
+    /// Energy the metabolism drew from the gut, in J (the energy of the food burnt).
+    #[serde(default)]
+    pub gut_energy_j: u64,
+    /// Energy the metabolism drew from the store, in J.
+    #[serde(default)]
+    pub reserve_energy_j: u64,
+    /// Energy that the gut handed to the store, in J.
+    #[serde(default)]
+    pub absorbed_energy_j: u64,
+    /// Mass of the body's reserve that was burnt, in mg (a body mass: it is not in any ledger of
+    /// the world).
+    #[serde(default)]
+    pub reserve_burnt_mg: u64,
+    /// Water the burning gave, in umol (the water of the food and its hydrogen).
+    #[serde(default)]
+    pub h2o_umol: u64,
+    /// The water of the burning as water for the body, in `W` (metabolic water).
+    #[serde(default)]
+    pub metabolic_water_w: u64,
+    /// Residue of the burning and of the absorption, in mg.
+    #[serde(default)]
+    pub residue_mg: u64,
+    /// Energy a new body's store is made of at a respawn, in J (the one place the player makes
+    /// energy and body mass).
+    #[serde(default)]
+    pub created_energy_j: u64,
+    /// Energy of a dead body's store, in J.
+    #[serde(default)]
+    pub discarded_energy_j: u64,
+    /// Energy the body was owed and had neither food nor store for, in J.
+    #[serde(default)]
+    pub unmet_energy_j: u64,
 }
 
 /// What a tick of the needs did.
@@ -485,6 +696,13 @@ pub struct Needs {
     pub vapour_owed_w: u64,
     /// Heat owed to the air in mJ (negative: the air owes the body).
     pub heat_owed_mj: i64,
+    /// What is in the gut, per food material in mg.
+    pub gut: BTreeMap<MaterialId, u64>,
+    /// The energy store in J.
+    pub energy_store_j: u64,
+    /// Residue of burning and absorbing that the body has not yet returned to the world, in mg
+    /// (of `NeedsParams::residue_material`).
+    pub residue_mg: u64,
     /// What is in the request that the atmosphere has not answered yet.
     inflight: Option<AirRequest>,
     // Fractions of a unit carried from tick to tick.
@@ -495,6 +713,14 @@ pub struct Needs {
     carry_extra_w: f64,
     carry_urine_w: f64,
     carry_heat_mj: f64,
+    carry_energy_j: f64,
+    carry_gut_j: f64,
+    carry_absorb_j: f64,
+    carry_store_j: f64,
+    carry_h2o_umol: f64,
+    carry_metabolic_w: f64,
+    carry_residue_mg: f64,
+    carry_reserve_mg: f64,
     undelivered_ticks: u32,
     /// Totals.
     pub totals: NeedsTotals,
@@ -511,6 +737,9 @@ impl Needs {
             co2_owed_umol: 0,
             vapour_owed_w: 0,
             heat_owed_mj: 0,
+            gut: BTreeMap::new(),
+            energy_store_j: p.energy_store_full_j,
+            residue_mg: 0,
             inflight: None,
             carry_o2_burnt: 0.0,
             carry_o2_intake: 0.0,
@@ -519,6 +748,14 @@ impl Needs {
             carry_extra_w: 0.0,
             carry_urine_w: 0.0,
             carry_heat_mj: 0.0,
+            carry_energy_j: 0.0,
+            carry_gut_j: 0.0,
+            carry_absorb_j: 0.0,
+            carry_store_j: 0.0,
+            carry_h2o_umol: 0.0,
+            carry_metabolic_w: 0.0,
+            carry_residue_mg: 0.0,
+            carry_reserve_mg: 0.0,
             undelivered_ticks: 0,
             totals: NeedsTotals::default(),
         }
@@ -610,8 +847,16 @@ impl Needs {
         let shiver_w = ((f64::from(d.heat.set_point_k) - self.core_k)
             * f64::from(d.heat.shiver_gain_w_k))
         .clamp(0.0, f64::from(d.heat.shiver_max_w));
-        let metabolic_w = p.activity_w(input.activity) + shiver_w;
-        let o2_f = p.o2_umol_per_s(metabolic_w) * dt;
+        let wanted_w = p.activity_w(input.activity) + shiver_w;
+        // What the body burns: the gut first, then the store (see `Needs::burn`). The oxygen
+        // and the heat that reach the world are the physical part of it.
+        let burn = self.burn(p, wanted_w, dt);
+        if burn.shortfall_j > 0.0 {
+            out.damage_hp[Hazard::Hunger.index()] =
+                f64::from(d.food.starvation_damage_hp_per_s) * dt;
+        }
+        let metabolic_w = wanted_w * burn.supplied;
+        let o2_f = burn.o2_umol;
         self.carry_o2_burnt += o2_f;
         let want = self.carry_o2_burnt.floor();
         self.carry_o2_burnt -= want;
@@ -624,8 +869,13 @@ impl Needs {
             out.damage_hp[Hazard::Hypoxia.index()] =
                 f64::from(d.air.hypoxia_damage_hp_per_s) * dt * (want - burnt) as f64 / want as f64;
         }
-        // CO2 follows the oxygen the body really burnt.
-        self.carry_co2 += burnt as f64 * f64::from(d.metabolism.respiratory_quotient);
+        // CO2 follows the oxygen the body really burnt, in the proportion of what it burns.
+        let co2_per_o2 = if burn.o2_umol > 0.0 {
+            burn.co2_umol / burn.o2_umol
+        } else {
+            f64::from(d.metabolism.respiratory_quotient)
+        };
+        self.carry_co2 += burnt as f64 * co2_per_o2;
         let co2 = self.carry_co2.floor();
         self.carry_co2 -= co2;
         self.co2_owed_umol += co2 as u64;
@@ -768,6 +1018,174 @@ impl Needs {
         (out, Some(req))
     }
 
+    /// Burns what the metabolism needs for one tick. The energy drawn is `wanted_w x dt`, at the
+    /// physical rate (the stores are scaled instead). The gut pays first, material by material in id order, whole
+    /// milligrams; when the gut is empty the store pays, in joules. The products come from the
+    /// respiration rule, per milligram of what was burnt, and are banked as whole units (the
+    /// fractions are carried), so the CO2, the water and the residue are integers whose sum is
+    /// the elements of what was burnt to within the carry. Then the gut hands the store what it
+    /// holds beyond that, up to the absorption rate and the room in the store.
+    fn burn(&mut self, p: &NeedsParams, wanted_w: f64, dt: f64) -> Burn {
+        let demand_j = wanted_w * dt;
+        let mut owed = self.carry_energy_j + demand_j;
+        let mut sum = Products::default();
+        while owed >= 1.0e-9 {
+            let Some((&id, &mg)) = self.gut.iter().next() else {
+                break;
+            };
+            let Some(spec) = p.foods.get(&id) else {
+                // Not a food (the data changed under a save): returned as residue.
+                self.gut.remove(&id);
+                sum.residue_mg += mg as f64;
+                continue;
+            };
+            let n = ((owed / spec.energy_j_mg).floor() as u64).min(mg);
+            if n > 0 {
+                sum.add(spec, n as f64);
+                owed -= n as f64 * spec.energy_j_mg;
+                self.totals.gut_burnt_mg += n;
+                self.carry_gut_j += n as f64 * spec.energy_j_mg;
+                let whole = self.carry_gut_j.floor();
+                self.carry_gut_j -= whole;
+                self.totals.gut_energy_j += whole as u64;
+            }
+            if n == mg {
+                self.gut.remove(&id);
+            } else {
+                if let Some(held) = self.gut.get_mut(&id) {
+                    *held = mg - n;
+                }
+                break;
+            }
+        }
+        let mut shortfall_j = 0.0;
+        if self.gut.is_empty() && owed >= 1.0 {
+            let want = owed.floor();
+            let draw = want.min(self.energy_store_j as f64);
+            self.energy_store_j -= draw as u64;
+            self.totals.reserve_energy_j += draw as u64;
+            owed -= draw;
+            let per_j = 1.0 / p.reserve.energy_j_mg;
+            sum.add(&p.reserve, draw * per_j);
+            self.carry_reserve_mg += draw * per_j;
+            let whole = self.carry_reserve_mg.floor();
+            self.carry_reserve_mg -= whole;
+            self.totals.reserve_burnt_mg += whole as u64;
+            if draw < want {
+                // Nothing left to burn: the rest of what was owed is not met.
+                shortfall_j = want - draw;
+                owed -= shortfall_j;
+                self.totals.unmet_energy_j += shortfall_j.round() as u64;
+            }
+        }
+        self.carry_energy_j = owed.max(0.0);
+        self.absorb(p, dt, &mut sum);
+
+        let bank = |carry: &mut f64, add: f64| -> u64 {
+            *carry += add;
+            let whole = carry.floor();
+            *carry -= whole;
+            whole as u64
+        };
+        let h2o = bank(&mut self.carry_h2o_umol, sum.h2o_umol);
+        let res = bank(&mut self.carry_residue_mg, sum.residue_mg);
+        self.totals.h2o_umol += h2o;
+        self.totals.residue_mg += res;
+        self.residue_mg += res;
+        // Metabolic water: into the reserve while it has room, else the bladder.
+        let w = bank(&mut self.carry_metabolic_w, h2o as f64 * p.w_per_umol_h2o);
+        let into_reserve = w.min(self.water_room_w(p));
+        self.water_w += into_reserve;
+        self.bladder_w += w - into_reserve;
+        self.totals.metabolic_water_w += w;
+        Burn {
+            o2_umol: sum.o2_umol,
+            co2_umol: sum.co2_umol,
+            supplied: if demand_j > 0.0 {
+                (1.0 - shortfall_j / demand_j).clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+            shortfall_j,
+        }
+    }
+
+    /// Hands food from the gut to the energy store: the energy of whole milligrams, up to the
+    /// absorption rate and the room in the store. The residue share of what is absorbed is
+    /// returned as residue.
+    fn absorb(&mut self, p: &NeedsParams, dt: f64, sum: &mut Products) {
+        let room = p.energy_store_full_j.saturating_sub(self.energy_store_j) as f64;
+        if self.gut.is_empty() || room <= 0.0 {
+            self.carry_absorb_j = 0.0;
+            return;
+        }
+        let mut budget = self.carry_absorb_j + (p.absorption_w * dt).min(room);
+        while budget > 0.0 {
+            let Some((&id, &mg)) = self.gut.iter().next() else {
+                break;
+            };
+            let Some(spec) = p.foods.get(&id) else {
+                self.gut.remove(&id);
+                sum.residue_mg += mg as f64;
+                continue;
+            };
+            let n = ((budget / spec.energy_j_mg).floor() as u64).min(mg);
+            if n > 0 {
+                budget -= n as f64 * spec.energy_j_mg;
+                self.carry_store_j += n as f64 * spec.energy_j_mg;
+                let whole = self.carry_store_j.floor();
+                self.carry_store_j -= whole;
+                self.energy_store_j =
+                    (self.energy_store_j + whole as u64).min(p.energy_store_full_j);
+                self.totals.absorbed_mg += n;
+                self.totals.absorbed_energy_j += whole as u64;
+                sum.residue_mg += n as f64 * spec.residue_mg_mg;
+            }
+            if n == mg {
+                self.gut.remove(&id);
+            } else {
+                if let Some(held) = self.gut.get_mut(&id) {
+                    *held = mg - n;
+                }
+                break;
+            }
+        }
+        self.carry_absorb_j = budget.max(0.0);
+    }
+
+    /// Mass in the gut in mg.
+    pub fn gut_mg(&self) -> u64 {
+        self.gut.values().sum()
+    }
+
+    /// The energy store as a fraction of full.
+    pub fn energy_fraction(&self, p: &NeedsParams) -> f64 {
+        self.energy_store_j as f64 / p.energy_store_full_j as f64
+    }
+
+    /// Moves up to `mg` of a food from the caller (who has taken it from the inventory) into
+    /// the gut; returns what fits. Not food, or a full gut, gives zero.
+    pub fn room_for(&self, p: &NeedsParams, id: MaterialId, mg: u64) -> u64 {
+        if !p.foods.contains_key(&id) {
+            return 0;
+        }
+        mg.min(p.gut_capacity_mg.saturating_sub(self.gut_mg()))
+    }
+
+    /// Puts `mg` of food into the gut (the caller took it from the inventory and asked
+    /// [`Needs::room_for`]).
+    pub fn eat(&mut self, id: MaterialId, mg: u64) {
+        if mg > 0 {
+            *self.gut.entry(id).or_insert(0) += mg;
+            self.totals.eaten_mg += mg;
+        }
+    }
+
+    /// Takes the residue the body owes the world, in mg.
+    pub fn take_residue_mg(&mut self) -> u64 {
+        std::mem::take(&mut self.residue_mg)
+    }
+
     fn discard_owed(&mut self, p: &NeedsParams) {
         self.totals.discarded_co2_umol += self.co2_owed_umol;
         self.totals.discarded_vapour_w += self.vapour_owed_w;
@@ -783,6 +1201,7 @@ impl Needs {
         let h = &p.data.heat;
         self.o2_fraction(p) >= 0.5
             && self.water_fraction(p) >= 0.1
+            && self.energy_fraction(p) >= 0.1
             && self.core_k > f64::from(h.hypothermia_k)
             && self.core_k < f64::from(h.hyperthermia_k)
     }
@@ -790,7 +1209,7 @@ impl Needs {
     /// The needs as written to the player file. Amounts in a request that has not been answered
     /// go back into the buffers (a save never loses them; if the atmosphere had already applied
     /// that request the amounts exist twice, by at most one tick of exhaled gas).
-    pub fn to_save(&self, p: &NeedsParams) -> NeedsSave {
+    pub fn to_save(&self, p: &NeedsParams, registry: &MaterialRegistry) -> NeedsSave {
         let mut s = NeedsSave {
             o2_store_umol: self.o2_store_umol,
             core_k: self.core_k,
@@ -800,6 +1219,20 @@ impl Needs {
             vapour_owed_w: self.vapour_owed_w,
             heat_owed_mj: self.heat_owed_mj,
             totals: self.totals,
+            gut: self
+                .gut
+                .iter()
+                .map(|(&id, &mg)| {
+                    (
+                        registry
+                            .get(id)
+                            .map_or_else(|| format!("#{}", id.0), |m| m.name.clone()),
+                        mg,
+                    )
+                })
+                .collect(),
+            energy_store_j: Some(self.energy_store_j),
+            residue_mg: self.residue_mg,
         };
         if let Some(r) = &self.inflight {
             s.co2_owed_umol += u64::from(r.give_umol[p.slot_co2]);
@@ -810,8 +1243,25 @@ impl Needs {
     }
 
     /// Restores the needs from the player file; values outside their range are clamped.
-    pub fn from_save(p: &NeedsParams, s: &NeedsSave) -> Self {
+    ///
+    /// A gut that names a material the registry does not have is an error (the mass is never
+    /// dropped silently). A file without a store (older than the food) has a full one.
+    pub fn from_save(
+        p: &NeedsParams,
+        s: &NeedsSave,
+        registry: &MaterialRegistry,
+    ) -> Result<Self, String> {
         let mut n = Self::new(p);
+        for (name, mg) in &s.gut {
+            let id = registry
+                .id_of(name)
+                .ok_or_else(|| format!("the saved gut holds the unknown material `{name}`"))?;
+            *n.gut.entry(id).or_insert(0) += *mg;
+        }
+        if let Some(j) = s.energy_store_j {
+            n.energy_store_j = j.min(p.energy_store_full_j);
+        }
+        n.residue_mg = s.residue_mg;
         n.o2_store_umol = s.o2_store_umol.min(p.o2_store_full_umol);
         if s.core_k.is_finite() {
             n.core_k = s.core_k.clamp(CORE_BOUNDS_K.0, CORE_BOUNDS_K.1);
@@ -822,12 +1272,13 @@ impl Needs {
         n.vapour_owed_w = s.vapour_owed_w;
         n.heat_owed_mj = s.heat_owed_mj;
         n.totals = s.totals;
-        n
+        Ok(n)
     }
 }
 
-/// The needs in the player file (version 3).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// The needs in the player file (version 3; the gut, the store and the residue are version 4's
+/// and have defaults, so an older file reads with an empty gut and a full store).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NeedsSave {
     /// Oxygen in the store in umol.
@@ -850,4 +1301,13 @@ pub struct NeedsSave {
     /// Totals of the books.
     #[serde(default)]
     pub totals: NeedsTotals,
+    /// The gut: food by material name, in mg (version 4).
+    #[serde(default)]
+    pub gut: Vec<(String, u64)>,
+    /// The energy store in J; none (an older file) is a full store.
+    #[serde(default)]
+    pub energy_store_j: Option<u64>,
+    /// Residue owed to the world, in mg.
+    #[serde(default)]
+    pub residue_mg: u64,
 }

@@ -47,6 +47,38 @@
             reach_m: 2.4,
         ),
         (
+            // A stone axe: a knapped head lashed to a wooden haft; it chops wood and cuts soft
+            // material. Rates of felling with stone axes of a few tenths of a kilogram of green
+            // wood per second at the start of a cut are of the right order (Mathieu and Meyer
+            // 1997 report 20 cm trees felled in 40-90 minutes with replicas of neolithic axes;
+            // 1 m of 20 cm trunk is 30-60 kg of wood). CHECK: 0.1 kg/s is a game parameter.
+            name: "stone_axe",
+            display_name: "Stone axe",
+            head: Tag("knappable"),
+            head_mass_kg: 1.0,
+            handle: Tag("wood"),
+            handle_mass_kg: 0.3,
+            dig_rate_kg_s: 0.1,
+            reach_m: 2.2,
+        ),
+        (
+            // A fire starter: a hearth board and a spindle of dry wood (the hand drill of many
+            // peoples; with tinder a practised user has an ember in a minute or two). It digs
+            // nothing: with it in hand the dig button lights the voxel at the crosshair
+            // through the fire's ignition request, like the F key of fly mode. The dig rate and
+            // footprint are not used. CHECK the masses (a hearth board of 0.2 kg and a
+            // spindle of 0.1 kg).
+            name: "fire_starter",
+            display_name: "Fire starter",
+            head: Tag("wood"),
+            head_mass_kg: 0.2,
+            handle: Tag("wood"),
+            handle_mass_kg: 0.1,
+            dig_rate_kg_s: 0.05,
+            reach_m: 2.0,
+            action: Ignite,
+        ),
+        (
             // A shovel with a wooden blade and a wooden handle: moves soil, not rock (the
             // hardness of oak is a nominal 2.0, below the hand's). Hand shovelling of ordinary
             // soil: a good worker moves 1-2 m3/h (Peurifoy; Caterpillar Performance Handbook

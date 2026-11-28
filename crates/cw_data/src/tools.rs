@@ -24,10 +24,11 @@ pub enum MaterialRole {
 }
 
 impl MaterialRole {
-    /// Whether `material` can fill this role. Only solid materials can: a tool part is a rigid
-    /// piece with a hardness.
+    /// Whether `material` can fill this role. Only solids and loose grains can (a tool part has
+    /// a hardness): a solid is worked as it is, and the grains are the pebbles and cobbles of a
+    /// granular material that is knapped (gravel), whose hardness is that of the stones.
     pub fn matches(&self, material: &Material) -> bool {
-        material.phase == Phase::Solid
+        matches!(material.phase, Phase::Solid | Phase::Granular)
             && match self {
                 Self::Material(name) => &material.name == name,
                 Self::Tag(tag) => material.tags.iter().any(|t| t == tag),
@@ -37,6 +38,17 @@ impl MaterialRole {
 
 fn one_voxel() -> (u8, u8, u8) {
     (1, 1, 1)
+}
+
+/// What using a tool does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolAction {
+    /// The tool digs where the crosshair points (the dig button).
+    #[default]
+    Dig,
+    /// The tool lights the voxel at the crosshair through the fire's ignition request (the dig
+    /// button). It digs nothing: its dig rate and footprint are not used.
+    Ignite,
 }
 
 /// The bare hand: the tool a player has when nothing else is selected.
@@ -75,6 +87,9 @@ pub struct ToolDef {
     /// into the material. `(2, 2, 1)` is a shovel.
     #[serde(default = "one_voxel")]
     pub footprint_voxels: (u8, u8, u8),
+    /// What the dig button does with the tool in hand.
+    #[serde(default)]
+    pub action: ToolAction,
 }
 
 /// Contents of `tools.ron`.
@@ -151,7 +166,9 @@ impl ToolsData {
             for (part, role) in [("head", &t.head), ("handle", &t.handle)] {
                 let mut candidates = materials.iter().filter(|(_, m)| role.matches(m));
                 match candidates.next() {
-                    None => return Err(format!("{n}.{part} {role:?} matches no solid material")),
+                    None => {
+                        return Err(format!("{n}.{part} {role:?} matches no solid material"));
+                    }
                     Some(_) if part == "head" => {
                         if materials
                             .iter()

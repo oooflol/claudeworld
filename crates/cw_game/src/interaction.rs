@@ -34,7 +34,7 @@ use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, IVec3, Vec3};
 use cw_core::ids::MaterialId;
-use cw_data::{MaterialRegistry, Phase, ToolsData};
+use cw_data::{MaterialRegistry, Phase, ToolAction, ToolsData};
 use cw_sim::{SimEvent, VoxelBox};
 use cw_voxel::{RayHit, UnloadedPolicy, Voxel, VoxelWorld, raycast_with};
 
@@ -101,6 +101,8 @@ pub struct ActiveTool {
     pub reach_m: f32,
     /// Footprint of a dig in voxels.
     pub footprint_voxels: (u8, u8, u8),
+    /// What the dig button does with it: dig, or light the voxel under the crosshair.
+    pub action: ToolAction,
 }
 
 impl ActiveTool {
@@ -111,6 +113,7 @@ impl ActiveTool {
             dig_rate_kg_s: tools.hand.dig_rate_kg_s * tools.game_time_factor,
             reach_m: tools.hand.reach_m,
             footprint_voxels: (1, 1, 1),
+            action: ToolAction::Dig,
         }
     }
 
@@ -128,6 +131,7 @@ impl ActiveTool {
             dig_rate_kg_s: def.dig_rate_kg_s * tools.game_time_factor,
             reach_m: def.reach_m,
             footprint_voxels: def.footprint_voxels,
+            action: def.action,
         })
     }
 }
@@ -395,7 +399,11 @@ pub struct Interaction {
     status: DigStatus,
     place_cooldown_s: f32,
     last_place: Option<Result<VoxelPos, PlaceBlock>>,
+    ignite_cooldown_s: f32,
 }
+
+/// Seconds between two lightings while the button is held with a fire starter in hand.
+pub const IGNITE_INTERVAL_S: f32 = 1.0;
 
 impl Interaction {
     /// A fresh interaction.
@@ -411,6 +419,36 @@ impl Interaction {
     /// The result of the last place attempt: the voxel placed or why not.
     pub fn last_place(&self) -> Option<Result<VoxelPos, PlaceBlock>> {
         self.last_place
+    }
+
+    /// One tick of a fire starter in hand: with the button held, the voxel under the crosshair
+    /// within the reach of the tool is the one to light, now and then every
+    /// [`IGNITE_INTERVAL_S`] while held. Returns it (the app passes it to the fire's ignition
+    /// request); nothing is dug, so the dig progress is forgotten.
+    pub fn ignite_tick(
+        &mut self,
+        world: &VoxelWorld,
+        env: &InteractEnv<'_>,
+        tool: &ActiveTool,
+        aim: &Aim,
+        held: bool,
+        dt_s: f32,
+    ) -> Option<VoxelPos> {
+        self.reset_dig();
+        if !held {
+            self.ignite_cooldown_s = 0.0;
+            return None;
+        }
+        self.ignite_cooldown_s -= dt_s;
+        if self.ignite_cooldown_s > 0.0 {
+            return None;
+        }
+        let hit = pick(world, env.registry, aim, tool.reach_m, env.unloaded)?;
+        if !editable(world, hit.voxel) {
+            return None;
+        }
+        self.ignite_cooldown_s = IGNITE_INTERVAL_S;
+        Some(hit.voxel)
     }
 
     /// Forgets the progress (the button was released, the tool changed or the mode switched).

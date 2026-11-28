@@ -41,3 +41,12 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 - Tests: `tests/tools.rs`.
 
 - M6 task C: `NeedsData` (the `needs` section of `player.ron`: metabolism, air, heat, water, health; sources and `CHECK` marks in the file) with validation; `PlayerData` is `Clone`, no longer `Copy`; `injury` unchanged.
+
+## M6 task D: food, respiration, recipes
+
+- `Material::food_energy_j_kg` (optional, validated: positive, and the material needs `elements`): the energy released when the material is eaten, per kg as it lies in the world (water included). The new material `berries` (raw blueberries, USDA values from memory, `CHECK`) is the food of M6 decision 2.
+- `reactions.ron` is a list of `Rule`s: `Combustion(Reaction)` (as before) and one `Respiration(Respiration)`: oxidiser, the species the carbon and the hydrogen become, the residue material, and a window of energy per mole of oxidiser. `Respiration::stoichiometry(elements, energy_j_kg, &GasRegistry)` gives per kg of food the oxidiser it takes, the CO2 and H2O it gives, the residue (nitrogen and minerals) and the heat, and rejects a food whose carbon, hydrogen and oxygen are under 90 % of its mass, that needs no oxidiser, or whose energy per mole of O2 is outside the window (380-520 kJ; organic matter is about 450). `ReactionRegistry::parse` checks that every material with `food_energy_j_kg` is accepted; `respiration()`, `food_stoichiometry(material, gases)`; `iter`/`for_fuel`/`len` are the combustion reactions as before.
+- `NeedsData::food` (`player.ron`): `gut_capacity_kg`, `bite_kg`, `energy_store_mj`, `absorption_w`, `starvation_damage_hp_per_s` and the body's `reserve` (elements and energy per kg, checked against the same rule). The stores are physical values; `cw_game` divides them by the day length factor.
+- `RecipesData` (`assets/data/recipes.ron`): `time` (`Physical`: seconds of work, run at game time over `ToolsData::game_time_factor`, or `Game`) and `recipes` (`RecipeDef`: inputs of a `MaterialRole` and a mass, an output `Tool(name)` or `Material(name)`, a time). A tool recipe has a `Head` and a `Handle` input whose roles and masses are the tool's own (`tools.ron`); a material recipe gives exactly the mass it takes. `game_time_s(recipe, factor)`.
+- `ToolDef::action` (`Dig` by default, `Ignite` for the fire starter). `MaterialRole::matches` accepts solids and granular materials (the pebbles of `gravel`, tagged `knappable` with `basalt`), never liquids or gases. New tools `stone_axe` and `fire_starter`.
+- Tests: `tests/food.rs`.

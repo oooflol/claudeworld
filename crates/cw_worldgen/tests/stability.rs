@@ -478,8 +478,13 @@ fn cliff_columns_are_seamless_across_chunk_borders() {
                     .source
                     .surface_height_m((vx as f32 + 0.5) * 0.1, (vz as f32 + 0.5) * 0.1);
                 let want = (h * 10.0 - 0.5).floor() as i32;
+                // The ground, not the berry bush that may stand on it (M6 task D).
+                let bush = f.registry.id_of("berries").expect("berries");
                 let mut y = hi.0.y - 1;
-                while y > lo.0.y && world.get(VoxelPos::new(vx, y, vz)).is_air() {
+                while y > lo.0.y
+                    && (world.get(VoxelPos::new(vx, y, vz)).is_air()
+                        || world.get(VoxelPos::new(vx, y, vz)).material() == bush)
+                {
                     y -= 1;
                 }
                 let top = world.get(VoxelPos::new(vx, y, vz));

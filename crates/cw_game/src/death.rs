@@ -26,6 +26,9 @@ pub struct Stash {
     pub position_m: [f64; 3],
     /// Mass per material in milligrams.
     pub materials: BTreeMap<MaterialId, u64>,
+    /// What the body returned to the world (the residue of its food): a pile that is not picked
+    /// up again. A stash of a death is not waste.
+    pub waste: bool,
 }
 
 impl Stash {
@@ -43,6 +46,9 @@ pub struct StashSave {
     pub position_m: [f64; 3],
     /// Name and mass in milligrams of each material, in id order.
     pub materials: Vec<(String, u64)>,
+    /// A pile of waste, not picked up (version 4; older files have none).
+    #[serde(default)]
+    pub waste: bool,
 }
 
 impl Stash {
@@ -62,6 +68,7 @@ impl Stash {
                     )
                 })
                 .collect(),
+            waste: self.waste,
         }
     }
 
@@ -75,6 +82,7 @@ impl Stash {
         Some(Self {
             position_m: save.position_m,
             materials,
+            waste: save.waste,
         })
     }
 }
@@ -168,6 +176,7 @@ pub fn drop_inventory(
         report.stash = Some(Stash {
             position_m: at_m.to_array(),
             materials: stash,
+            waste: false,
         });
     }
     report

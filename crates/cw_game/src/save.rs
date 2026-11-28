@@ -14,8 +14,10 @@ pub const PLAYER_FILE: &str = "player.ron";
 /// the older ones here. Version 2 (M6 task B) adds the inventory and the selection; a version 1
 /// file has none of them and reads as an empty inventory (the fields have defaults). Version 3
 /// (M6 task C) adds the life (needs, health, stashes, the spawn point); an older file has none
-/// and starts a new life at the spawn point of the world.
-pub const PLAYER_FILE_VERSION: u32 = 3;
+/// and starts a new life at the spawn point of the world. Version 4 (M6 task D) adds the gut,
+/// the energy store and the residue to the needs, the crafting job to the inventory and the
+/// waste flag to a stash; a version 3 file reads with an empty gut, a full store and no job.
+pub const PLAYER_FILE_VERSION: u32 = 4;
 
 /// Errors reading or writing the player file.
 #[derive(Debug, Error)]

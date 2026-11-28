@@ -61,9 +61,16 @@ mod tests {
         atmos.set_air_port(air.clone());
         let mut sim = Sim::new(3);
         sim.add_subsystem(Box::new(atmos), 1);
+        let reactions = cw_data::ReactionRegistry::load_bundled(&reg, &gases).expect("reactions");
         let params = Arc::new(
-            NeedsParams::new(&data, &gases, &reg, f64::from(tools.game_time_factor))
-                .expect("params"),
+            NeedsParams::new(
+                &data,
+                &gases,
+                &reg,
+                &reactions,
+                f64::from(tools.game_time_factor),
+            )
+            .expect("params"),
         );
         let feet = DVec3::new(4.2, 13.0, 4.2);
         let mut player = Player::new(&data, feet, Mode::Survival);
@@ -338,7 +345,9 @@ mod tests {
         );
         // A pond of 16 x 16 voxels, 3 voxels deep, level with the plateau.
         world.fill_box(p(240, PLATEAU - 3, 240), p(256, PLATEAU, 256), Voxel::AIR);
-        let params = Arc::new(NeedsParams::new(&data, &gases, &reg, 1.0).expect("params"));
+        let reactions = cw_data::ReactionRegistry::load_bundled(&reg, &gases).expect("reactions");
+        let params =
+            Arc::new(NeedsParams::new(&data, &gases, &reg, &reactions, 1.0).expect("params"));
         let water = Voxel::from_material(params.water_material);
         world.fill_box(p(240, PLATEAU - 3, 240), p(256, PLATEAU, 256), water);
         let mut cfg = HydroConfig {

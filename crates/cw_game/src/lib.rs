@@ -12,6 +12,7 @@
 //! from a simulation arrives through a narrow port (today the water port of
 //! `cw_physics::character`). Everything here is headless and tested without a window.
 
+mod crafting;
 mod death;
 mod interaction;
 mod inventory;
@@ -22,24 +23,32 @@ mod save;
 mod script;
 mod water;
 
+pub use crafting::{
+    CraftError, advance as advance_craft, can_craft, cancel as cancel_craft, craftable,
+    pick_inputs, start as start_craft,
+};
 pub use death::{DropReport, Stash, StashSave, drop_inventory};
 pub use interaction::{
     ActiveTool, Aim, BodyBox, DigBlock, DigPlan, DigStatus, DisplaceLiquid, EVENT_MARGIN_VOXELS,
-    Hands, InteractEnv, Interaction, PLACE_INTERVAL_S, PlaceBlock, PlaceRequest, footprint_cells,
-    pick, plan_dig, voxel_dig_time_s,
+    Hands, IGNITE_INTERVAL_S, InteractEnv, Interaction, PLACE_INTERVAL_S, PlaceBlock, PlaceRequest,
+    footprint_cells, pick, plan_dig, voxel_dig_time_s,
 };
 pub use inventory::{
-    Inventory, InventoryError, InventorySave, MG_PER_KG, PartRole, ToolItem, ToolPart, ToolSave,
+    CraftJob, Crafted, HeldInput, Inventory, InventoryError, InventorySave, JobOutput, JobSave,
+    MG_PER_KG, PartRole, ToolItem, ToolPart, ToolSave,
 };
 pub use life::{
-    CONTACT_BURN_INTERVAL_TICKS, CONTACT_BURN_MARGIN_M, Life, LifeInput, LifeOutput, LifeSave,
-    LiveEnv,
+    CONTACT_BURN_INTERVAL_TICKS, CONTACT_BURN_MARGIN_M, EatError, Life, LifeInput, LifeOutput,
+    LifeSave, LiveEnv,
 };
 pub use needs::{
-    Activity, AirSense, HAZARDS, Hazard, Needs, NeedsError, NeedsParams, NeedsSave, NeedsTotals,
-    StepInput, StepOutput,
+    Activity, AirSense, FoodSpec, HAZARDS, Hazard, Needs, NeedsError, NeedsParams, NeedsSave,
+    NeedsTotals, StepInput, StepOutput, WASTE_DROP_PHYSICAL_MG,
 };
-pub use player::{InjuryCause, LANDING_REPORT_MIN_M_S, Mode, Player, PlayerEvent, PlayerInput};
+pub use player::{
+    ActionEnv, InjuryCause, LANDING_REPORT_MIN_M_S, Mode, Player, PlayerAction, PlayerEvent,
+    PlayerInput,
+};
 pub use save::{PLAYER_FILE, PLAYER_FILE_VERSION, PlayerFileError, PlayerSave};
 pub use script::{PlayerScript, ScriptError};
 pub use water::{

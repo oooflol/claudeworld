@@ -1,15 +1,18 @@
 //! The player: body, mode and per-tick input.
 
+use crate::crafting;
 use crate::interaction::{
     ActiveTool, Aim, BodyBox, DigStatus, Hands, InteractEnv, Interaction, PlaceBlock, PlaceRequest,
 };
-use crate::inventory::{Inventory, InventoryError};
-use crate::life::{Life, LifeInput, LiveEnv};
+use crate::inventory::{Crafted, Inventory, InventoryError};
+use crate::life::{EatError, Life, LifeInput, LiveEnv};
 use crate::needs::{Activity, Hazard, NeedsParams};
 use crate::save::PlayerSave;
 use cw_core::glam::{DVec3, Vec2, Vec3};
 use cw_core::ids::MaterialId;
-use cw_data::{CarryData, InjuryData, MaterialRegistry, PlayerData, ToolsData};
+use cw_data::{
+    CarryData, InjuryData, MaterialRegistry, PlayerData, RecipesData, ToolAction, ToolsData,
+};
 use cw_physics::{
     BodyObstacle, CharacterInput, CharacterParams, CharacterState, MaterialClasses, PlayerCapsule,
     PlayerHit, StepReport, WaterPort, step_character,
@@ -17,6 +20,7 @@ use cw_physics::{
 use cw_sim::SimEvent;
 use cw_voxel::VoxelWorld;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// A landing slower than this is not reported as an event, in m/s (stepping off a kerb, a
@@ -128,6 +132,57 @@ pub enum PlayerEvent {
         /// The spawn point in world metres.
         position_m: [f64; 3],
     },
+    /// The player ate: food moved from the inventory into the gut.
+    Ate {
+        /// The food.
+        material: MaterialId,
+        /// Mass moved in milligrams.
+        mass_mg: u64,
+    },
+    /// A crafting job started (index into the recipe list of `recipes.ron`).
+    CraftStarted {
+        /// The recipe.
+        recipe: usize,
+    },
+    /// A crafting job finished and its output is in the inventory.
+    Crafted {
+        /// The recipe.
+        recipe: usize,
+    },
+    /// A crafting job was cancelled and its inputs are back in the inventory.
+    CraftCancelled {
+        /// The recipe.
+        recipe: usize,
+    },
+    /// A fire starter was used on a voxel: the app passes it to the fire's ignition request.
+    Ignite {
+        /// The voxel at the crosshair, in absolute voxel coordinates.
+        voxel: [i32; 3],
+    },
+}
+
+/// Something the player asked for that is not a held key: queued by the interface (a button,
+/// a key press) and carried out at the start of the next tick, so the same inputs give the same
+/// world whatever the frame rate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlayerAction {
+    /// Eat a bite of a food of the inventory.
+    Eat(MaterialId),
+    /// Start the recipe of that name.
+    Craft(String),
+    /// Cancel the crafting job; its inputs come back.
+    CancelCraft,
+}
+
+/// What the actions of a tick need to know besides the player.
+#[derive(Clone, Copy)]
+pub struct ActionEnv<'a> {
+    /// The materials.
+    pub registry: &'a MaterialRegistry,
+    /// The tools.
+    pub tools: &'a ToolsData,
+    /// The recipes.
+    pub recipes: &'a RecipesData,
 }
 
 /// The player: a body, a mode and the data that shaped the body.
@@ -152,6 +207,12 @@ pub struct Player {
     life: Option<Life>,
     /// Damage events of the body since the last life tick (also in `events`, for the app).
     life_events: Vec<PlayerEvent>,
+    /// Actions asked for since the last tick.
+    actions: VecDeque<PlayerAction>,
+    /// How the last eat action went, for the HUD.
+    last_eat: Option<Result<u64, EatError>>,
+    /// Why the last craft action did not start, for the HUD.
+    last_craft_error: Option<String>,
 }
 
 impl Player {
@@ -174,6 +235,9 @@ impl Player {
             interaction: Interaction::new(),
             life: None,
             life_events: Vec::new(),
+            actions: VecDeque::new(),
+            last_eat: None,
+            last_craft_error: None,
         }
     }
 
@@ -320,18 +384,29 @@ impl Player {
             aim,
             body,
         };
+        if tool.action == ToolAction::Ignite
+            && let Some(v) = self
+                .interaction
+                .ignite_tick(world, &env, &tool, &aim, input.dig, dt_s)
+        {
+            self.events.push(PlayerEvent::Ignite {
+                voxel: [v.0.x, v.0.y, v.0.z],
+            });
+        }
         let mut hands = Hands {
             world,
             inventory: &mut self.inventory,
             env,
         };
-        events.extend(self.interaction.dig_tick(
-            &mut hands,
-            &tool,
-            &aim,
-            input.dig,
-            f64::from(dt_s),
-        ));
+        if tool.action == ToolAction::Dig {
+            events.extend(self.interaction.dig_tick(
+                &mut hands,
+                &tool,
+                &aim,
+                input.dig,
+                f64::from(dt_s),
+            ));
+        }
         events.extend(
             self.interaction
                 .place_tick(&mut hands, &request, input.place, dt_s),
@@ -341,6 +416,83 @@ impl Player {
             self.selected_material = self.inventory.materials().next().map(|(id, _)| id);
         }
         events
+    }
+
+    /// Asks for something at the next tick (see [`PlayerAction`]).
+    pub fn queue_action(&mut self, action: PlayerAction) {
+        if self.actions.len() < 16 {
+            self.actions.push_back(action);
+        }
+    }
+
+    /// How the last eat action went: the mass eaten in mg, or why not.
+    pub fn last_eat(&self) -> Option<Result<u64, EatError>> {
+        self.last_eat
+    }
+
+    /// Why the last craft action did not start.
+    pub fn last_craft_error(&self) -> Option<&str> {
+        self.last_craft_error.as_deref()
+    }
+
+    /// One 20 Hz tick of eating and crafting, after [`Player::live`]: carries out the actions
+    /// asked for since the last tick, then runs the crafting job for `dt_s` seconds of game
+    /// time. Nothing happens in fly mode (the queue is emptied) or for a player without
+    /// [`Player::enable_life`] (it cannot eat; it can craft).
+    pub fn act(&mut self, env: &ActionEnv<'_>, dt_s: f32) {
+        if self.mode != Mode::Survival {
+            self.actions.clear();
+            return;
+        }
+        while let Some(action) = self.actions.pop_front() {
+            match action {
+                PlayerAction::Eat(material) => {
+                    self.last_eat = None;
+                    if let Some(life) = self.life.as_mut() {
+                        let r = life.eat(&mut self.inventory, material);
+                        if let Ok(mass_mg) = r {
+                            self.events.push(PlayerEvent::Ate { material, mass_mg });
+                        }
+                        self.last_eat = Some(r);
+                    }
+                }
+                PlayerAction::Craft(name) => {
+                    match crafting::start(
+                        &mut self.inventory,
+                        env.recipes,
+                        env.tools,
+                        env.registry,
+                        &name,
+                    ) {
+                        Ok(()) => {
+                            self.last_craft_error = None;
+                            if let Some(i) = env.recipes.recipes.iter().position(|r| r.name == name)
+                            {
+                                self.events.push(PlayerEvent::CraftStarted { recipe: i });
+                            }
+                        }
+                        Err(e) => self.last_craft_error = Some(e.to_string()),
+                    }
+                }
+                PlayerAction::CancelCraft => {
+                    if let Some(name) = crafting::cancel(&mut self.inventory)
+                        && let Some(i) = env.recipes.recipes.iter().position(|r| r.name == name)
+                    {
+                        self.events.push(PlayerEvent::CraftCancelled { recipe: i });
+                    }
+                }
+            }
+        }
+        if let Some((name, made)) = crafting::advance(&mut self.inventory, f64::from(dt_s)) {
+            if let Some(i) = env.recipes.recipes.iter().position(|r| r.name == name) {
+                self.events.push(PlayerEvent::Crafted { recipe: i });
+            }
+            if let Crafted::Material(id, _) = made
+                && self.selected_material.is_none()
+            {
+                self.selected_material = Some(id);
+            }
+        }
     }
 
     /// The current mode.

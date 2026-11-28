@@ -40,6 +40,41 @@
         tags: ["fuel", "combustible", "ore"],
     ),
     (
+        // The fruiting top of a berry bush (the food of M6 before plants grow in M7; decision 2).
+        // A voxel is 1 dm3 of bush: leaves, twigs and the berries between them, so the density is
+        // the bulk density of the whole bush and the mass is the fruit it yields (0.4 kg per
+        // voxel: a bush of three or four voxels carries 1.2-1.6 kg, in the range of 1-3 kg a
+        // shrub of blueberry or bilberry bears). What the player takes is the berries.
+        name: "berries",
+        display_name: "Berries",
+        phase: Solid,
+        density_kg_m3: 400.0,
+        color_srgb: (70, 60, 140),
+        hardness_mohs: 0.5, // nominal, soft; picked by hand
+        // Strength: a thin shrub that holds its own weight; the lower bound the data accepts for
+        // solids (a modelling choice like foliage and ash).
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.8),
+        strength: (compressive_pa: 1.0e6, tensile_pa: 5.0e5),
+        thermal: (
+            specific_heat_j_kgk: 3600.0, // fresh fruit: mostly water, 3.6-3.8 kJ/(kg K) for berries (ASHRAE Refrigeration Handbook, produce)
+            conductivity_w_mk: 0.45, // fresh berries 0.4-0.5 W/(m K), loose in a bush
+        ),
+        // Raw blueberries per 100 g (USDA FoodData Central, from memory, CHECK): water 84.2 g,
+        // carbohydrate 14.5 g (of which fibre 2.4 g), protein 0.74 g, fat 0.33 g, ash 0.24 g.
+        composition: [("H2O", 0.842), ("carbohydrate", 0.145), ("protein", 0.0074), ("fat", 0.0033), ("mineral", 0.0024)],
+        // Ultimate analysis built from the above: the water (11.19 % H, 88.81 % O of it), the
+        // carbohydrate as (CH2O)n (C 40.0 %, H 6.7 %, O 53.3 %), protein (C 53 %, H 7 %, O 22 %,
+        // N 16 %, rest sulphur), fat (C 77 %, H 12 %, O 11 %): C 6.446 %, H 10.486 %, O 82.71 %,
+        // N 0.118 %; the rest, 0.24 %, is mineral matter (ash). Burning it takes 5.53 mol of O2
+        // per kg.
+        elements: [("C", 0.06446), ("H", 0.10486), ("O", 0.8271), ("N", 0.00118)],
+        // Food energy of raw blueberries: 57 kcal per 100 g = 2.39 MJ/kg (USDA, Atwater general
+        // factors; CHECK). It is 432 kJ per mole of O2 the elements take, a little under the 450
+        // of digestible organic matter because of the fibre. Per kg of the fresh fruit.
+        food_energy_j_kg: 2.39e6,
+        tags: ["food", "berries", "combustible", "organic"],
+    ),
+    (
         name: "oak_wood",
         display_name: "Oak wood",
         phase: Solid,

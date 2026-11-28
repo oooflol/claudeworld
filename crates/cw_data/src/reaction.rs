@@ -1,6 +1,10 @@
-//! Reactions: what a material does when it burns (`assets/data/reactions.ron`).
+//! Reactions: what a material does when it burns or is eaten (`assets/data/reactions.ron`).
 //!
-//! A reaction is data. It names a fuel material, the gas species it consumes and releases per
+//! The file is a list of rules. A [`Rule::Combustion`] is a reaction of one fuel material (below);
+//! a [`Rule::Respiration`] is the one general rule of how a body burns food (see
+//! [`Respiration`]).
+//!
+//! A combustion reaction is data. It names a fuel material, the gas species it consumes and releases per
 //! kilogram of fuel, the solid it leaves, the heat it releases, the temperature at which it
 //! starts, the lowest oxidiser fraction that sustains it and how fast it burns. The systems that
 //! run reactions read these fields and never name a material or a species (M8 extends the
@@ -52,6 +56,212 @@ pub struct Reaction {
     /// Factor of the burn rate against the temperature of the gas at the face in K (piecewise
     /// linear, constant beyond the ends): the heat feedback of the flame.
     pub temperature_factor: Vec<(f32, f32)>,
+}
+
+/// One rule of `reactions.ron`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Rule {
+    /// A material that burns in a gas: the fire's reaction.
+    Combustion(Reaction),
+    /// How a body burns the food in its gut: the general respiration rule.
+    Respiration(Respiration),
+}
+
+/// The respiration rule: a body burns the carbon, hydrogen and oxygen of what it has eaten with
+/// the oxidiser it breathes, as a general rule like combustion, not one reaction per food.
+///
+/// Per kilogram of food, from the food's `elements` (an ultimate analysis, water included):
+/// - the carbon becomes `carbon_to` (one carbon atom per atom the species holds), the hydrogen
+///   becomes `hydrogen_to`;
+/// - the oxidiser needed is whatever balances the oxygen atoms: the oxygen of the two products
+///   less the oxygen the food holds already (so a sugar needs one O2 per CO2 and a fat much
+///   more, and the water a berry holds comes out as water);
+/// - everything the rule does not take (nitrogen and the other elements, and the mineral matter
+///   the analysis leaves out) is the **residue**: it is not burnt, and leaves the body as mass of
+///   the `residue` material;
+/// - the heat is the food's own `food_energy_j_kg`, which must agree with the oxygen the burning
+///   takes: about 450 kJ per mole of O2 for organic matter (the oxycaloric equivalent of 4.7 to
+///   5.05 kcal per litre of O2 for fat to carbohydrate, Weir 1949; Thornton's rule), less for
+///   food that holds fibre the body does not digest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Respiration {
+    /// Stable key.
+    pub name: String,
+    /// The gas species consumed (it holds oxygen only).
+    pub oxidiser: String,
+    /// The gas species the carbon becomes (it holds carbon and oxygen only).
+    pub carbon_to: String,
+    /// The gas species the hydrogen becomes (it holds hydrogen and oxygen only).
+    pub hydrogen_to: String,
+    /// The material that the residue is returned as (by name; it carries no `elements`).
+    pub residue: String,
+    /// Lowest energy per mole of oxidiser that a food may claim, in J/mol.
+    pub min_j_per_mol_oxidiser: f32,
+    /// Highest energy per mole of oxidiser, in J/mol (the most the elements can give).
+    pub max_j_per_mol_oxidiser: f32,
+}
+
+/// What burning one kilogram of a material takes and gives under a [`Respiration`] rule. Every
+/// amount is per kg of the material; the products are derived from the elements, so the element
+/// books close by construction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stoichiometry {
+    /// Oxidiser consumed, in mol.
+    pub oxidiser_mol: f64,
+    /// The carbon product released, in mol.
+    pub carbon_product_mol: f64,
+    /// The hydrogen product released, in mol.
+    pub hydrogen_product_mol: f64,
+    /// Mass not taken by the rule (nitrogen, minerals), in kg.
+    pub residue_kg: f64,
+    /// Carbon in the material, in mol.
+    pub carbon_mol: f64,
+    /// Hydrogen in the material, in mol.
+    pub hydrogen_mol: f64,
+    /// Oxygen in the material, in mol (atoms).
+    pub oxygen_mol: f64,
+    /// Heat released, in J.
+    pub energy_j: f64,
+}
+
+/// Mass of an element in kg/mol.
+fn element_kg_mol(element: &str) -> Option<f64> {
+    atomic_mass_g_mol(element).map(|g| g * 1.0e-3)
+}
+
+impl Respiration {
+    fn species<'a>(
+        &self,
+        name: &str,
+        gases: &'a GasRegistry,
+    ) -> Result<&'a crate::gas::Gas, String> {
+        gases
+            .id_of(name)
+            .and_then(|id| gases.get(id))
+            .ok_or_else(|| format!("`{name}` is not a gas species"))
+    }
+
+    /// Atoms of `element` and of the other elements in one molecule of the species.
+    fn counts(g: &crate::gas::Gas, element: &str) -> (f64, f64) {
+        let this = f64::from(g.element_count(element));
+        let all: f64 = g.formula.iter().map(|(_, n)| f64::from(*n)).sum();
+        (this, all - this)
+    }
+
+    fn validate(&self, materials: &MaterialRegistry, gases: &GasRegistry) -> Result<(), String> {
+        if self.name.is_empty() {
+            return Err("empty name".into());
+        }
+        let (o2, c, h) = (
+            self.species(&self.oxidiser, gases)?,
+            self.species(&self.carbon_to, gases)?,
+            self.species(&self.hydrogen_to, gases)?,
+        );
+        let ok = Self::counts(o2, "O").0 > 0.0
+            && Self::counts(o2, "O").1 == 0.0
+            && Self::counts(c, "C").0 > 0.0
+            && Self::counts(c, "O").0 > 0.0
+            && Self::counts(c, "C").1 == Self::counts(c, "O").0
+            && Self::counts(h, "H").0 > 0.0
+            && Self::counts(h, "O").0 > 0.0
+            && Self::counts(h, "H").1 == Self::counts(h, "O").0;
+        if !ok {
+            return Err(
+                "oxidiser must hold only oxygen, carbon_to only carbon and oxygen, hydrogen_to only hydrogen and oxygen"
+                    .into(),
+            );
+        }
+        if !(self.min_j_per_mol_oxidiser.is_finite()
+            && self.min_j_per_mol_oxidiser > 0.0
+            && self.max_j_per_mol_oxidiser > self.min_j_per_mol_oxidiser)
+        {
+            return Err("energy window per mol of oxidiser must be positive and increasing".into());
+        }
+        let residue = materials
+            .id_of(&self.residue)
+            .and_then(|id| materials.get(id))
+            .ok_or_else(|| format!("residue `{}` is not a material", self.residue))?;
+        if !residue.elements.is_empty() {
+            return Err(format!(
+                "residue `{}` lists elements (it would hold atoms the books count)",
+                self.residue
+            ));
+        }
+        Ok(())
+    }
+
+    /// What burning a kilogram of a material of this ultimate analysis and food energy takes and
+    /// gives, or why the rule does not accept it. The elements must be known, the carbon, the
+    /// hydrogen and the oxygen of a food must be most of its mass (at least 90 %), the oxidiser
+    /// it needs must be positive, and its energy per mole of oxidiser must lie in the window of
+    /// the rule.
+    pub fn stoichiometry(
+        &self,
+        elements: &[(String, f32)],
+        energy_j_kg: f32,
+        gases: &GasRegistry,
+    ) -> Result<Stoichiometry, String> {
+        let (o2, c, h) = (
+            self.species(&self.oxidiser, gases)?,
+            self.species(&self.carbon_to, gases)?,
+            self.species(&self.hydrogen_to, gases)?,
+        );
+        let mut mol = [0.0_f64; 3];
+        let mut taken = 0.0_f64;
+        for (e, f) in elements {
+            let kg_mol = element_kg_mol(e).ok_or_else(|| format!("unknown element `{e}`"))?;
+            let i = match e.as_str() {
+                "C" => 0,
+                "H" => 1,
+                "O" => 2,
+                _ => continue,
+            };
+            mol[i] += f64::from(*f) / kg_mol;
+            taken += f64::from(*f);
+        }
+        let [carbon_mol, hydrogen_mol, oxygen_mol] = mol;
+        if taken < 0.9 {
+            return Err(format!(
+                "carbon, hydrogen and oxygen are {:.0} % of the mass, at least 90 % is needed",
+                taken * 100.0
+            ));
+        }
+        if carbon_mol <= 0.0 || hydrogen_mol <= 0.0 {
+            return Err("needs carbon and hydrogen".into());
+        }
+        let carbon_product_mol = carbon_mol / Self::counts(c, "C").0;
+        let hydrogen_product_mol = hydrogen_mol / Self::counts(h, "H").0;
+        let o_atoms = carbon_product_mol * Self::counts(c, "O").0
+            + hydrogen_product_mol * Self::counts(h, "O").0
+            - oxygen_mol;
+        let oxidiser_mol = o_atoms / Self::counts(o2, "O").0;
+        if oxidiser_mol <= 0.0 {
+            return Err("burning it needs no oxidiser (it is already oxidised)".into());
+        }
+        let per_mol = f64::from(energy_j_kg) / oxidiser_mol;
+        if per_mol < f64::from(self.min_j_per_mol_oxidiser)
+            || per_mol > f64::from(self.max_j_per_mol_oxidiser)
+        {
+            return Err(format!(
+                "food_energy_j_kg {energy_j_kg} is {:.0} kJ per mol of {}, the rule accepts {:.0} to {:.0} kJ",
+                per_mol / 1.0e3,
+                self.oxidiser,
+                self.min_j_per_mol_oxidiser / 1.0e3,
+                self.max_j_per_mol_oxidiser / 1.0e3
+            ));
+        }
+        Ok(Stoichiometry {
+            oxidiser_mol,
+            carbon_product_mol,
+            hydrogen_product_mol,
+            residue_kg: (1.0 - taken).max(0.0),
+            carbon_mol,
+            hydrogen_mol,
+            oxygen_mol,
+            energy_j: f64::from(energy_j_kg),
+        })
+    }
 }
 
 /// Value of a piecewise linear curve (points in increasing `x`, constant beyond the ends).
@@ -253,6 +463,7 @@ pub enum ReactionError {
 #[derive(Clone, Debug)]
 pub struct ReactionRegistry {
     reactions: Vec<Reaction>,
+    respiration: Option<Respiration>,
 }
 
 impl ReactionRegistry {
@@ -264,10 +475,50 @@ impl ReactionRegistry {
         materials: &MaterialRegistry,
         gases: &GasRegistry,
     ) -> Result<Self, ReactionError> {
-        let reactions: Vec<Reaction> = ron::from_str(text).map_err(|source| DataError::Parse {
+        let rules: Vec<Rule> = ron::from_str(text).map_err(|source| DataError::Parse {
             path: origin.to_path_buf(),
             source: Box::new(source),
         })?;
+        let mut reactions = Vec::new();
+        let mut respirations = Vec::new();
+        for rule in rules {
+            match rule {
+                Rule::Combustion(r) => reactions.push(r),
+                Rule::Respiration(r) => respirations.push(r),
+            }
+        }
+        if let Some(r) = respirations.get(1) {
+            return Err(ReactionError::Invalid {
+                file: origin.to_path_buf(),
+                reaction: r.name.clone(),
+                message: "there is more than one respiration rule".into(),
+            });
+        }
+        let respiration = respirations.pop();
+        if let Some(r) = &respiration {
+            r.validate(materials, gases)
+                .map_err(|message| ReactionError::Invalid {
+                    file: origin.to_path_buf(),
+                    reaction: r.name.clone(),
+                    message,
+                })?;
+        }
+        // Every food must be one the rule accepts.
+        for (_, m) in materials.iter() {
+            let Some(energy) = m.food_energy_j_kg else {
+                continue;
+            };
+            let invalid = |message: String| ReactionError::Invalid {
+                file: origin.to_path_buf(),
+                reaction: format!("food `{}`", m.name),
+                message,
+            };
+            let rule = respiration
+                .as_ref()
+                .ok_or_else(|| invalid("there is no respiration rule to burn it".into()))?;
+            rule.stoichiometry(&m.elements, energy, gases)
+                .map_err(invalid)?;
+        }
         for (i, r) in reactions.iter().enumerate() {
             let invalid = |message: String| ReactionError::Invalid {
                 file: origin.to_path_buf(),
@@ -284,7 +535,10 @@ impl ReactionRegistry {
                 ));
             }
         }
-        Ok(Self { reactions })
+        Ok(Self {
+            reactions,
+            respiration,
+        })
     }
 
     /// Loads and validates one file.
@@ -323,7 +577,25 @@ impl ReactionRegistry {
         }
     }
 
-    /// Number of reactions.
+    /// The respiration rule, if the data has one.
+    pub fn respiration(&self) -> Option<&Respiration> {
+        self.respiration.as_ref()
+    }
+
+    /// What burning a kilogram of the food `material` takes and gives under the respiration
+    /// rule; `None` if the material is not food or there is no rule.
+    pub fn food_stoichiometry(
+        &self,
+        material: &crate::Material,
+        gases: &GasRegistry,
+    ) -> Option<Stoichiometry> {
+        self.respiration
+            .as_ref()?
+            .stoichiometry(&material.elements, material.food_energy_j_kg?, gases)
+            .ok()
+    }
+
+    /// Number of combustion reactions.
     pub fn len(&self) -> usize {
         self.reactions.len()
     }

@@ -89,15 +89,23 @@ fn nonsense_is_rejected() {
 }
 
 #[test]
-fn a_role_matches_only_solids() {
+fn a_role_matches_solids_and_loose_grains_but_never_a_liquid_or_a_gas() {
     let reg = materials();
-    let role = MaterialRole::Tag("soil".to_string());
-    // Soils are granular: they cannot be the head of a tool.
+    // The tag of the knappable stones is on a solid rock and on the gravel of a river bed.
+    let role = MaterialRole::Tag("knappable".to_string());
+    let phases: Vec<Phase> = reg
+        .iter()
+        .filter(|(_, m)| role.matches(m))
+        .map(|(_, m)| m.phase)
+        .collect();
+    assert!(phases.contains(&Phase::Solid) && phases.contains(&Phase::Granular));
+    // Liquid water carries the tag `water` and is never a part of a tool.
+    let water = MaterialRole::Tag("water".to_string());
     assert!(
         reg.iter()
-            .all(|(_, m)| !role.matches(m) || m.phase == Phase::Solid)
+            .filter(|(_, m)| m.phase == Phase::Liquid || m.phase == Phase::Gas)
+            .all(|(_, m)| !water.matches(m) && !role.matches(m))
     );
-    assert!(!reg.iter().any(|(_, m)| role.matches(m)));
 }
 
 #[test]

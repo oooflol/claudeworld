@@ -12,10 +12,14 @@ use anyhow::{Context, Result};
 use cw_core::coords::VoxelPos;
 use cw_core::glam::DVec3;
 use cw_core::time::TICK_DT_S;
-use cw_data::{GasRegistry, MaterialRegistry, PlayerData, ToolsData};
+use cw_data::{
+    GasRegistry, MaterialRegistry, MaterialRole, PlayerData, ReactionRegistry, RecipesData,
+    ToolsData,
+};
 use cw_game::{
-    DigBlock, DigStatus, DrinkStatus, InjuryCause, InteractEnv, LiveEnv, Mode, NeedsParams,
-    PlaceBlock, Player, PlayerEvent, PlayerInput, PlayerSave, PlayerScript, SurfaceWater, ToolItem,
+    ActionEnv, DigBlock, DigStatus, DrinkStatus, EatError, InjuryCause, InteractEnv, LiveEnv, Mode,
+    NeedsParams, PlaceBlock, Player, PlayerAction, PlayerEvent, PlayerInput, PlayerSave,
+    PlayerScript, SurfaceWater, ToolItem,
 };
 use cw_physics::{BodyObstacle, MaterialClasses};
 use cw_sim::{AirPort, CouplingPort, SimEvent, SoilMoisture};
@@ -47,6 +51,10 @@ pub struct PlayerTool {
     classes: MaterialClasses,
     registry: Arc<MaterialRegistry>,
     tools: ToolsData,
+    recipes: RecipesData,
+    /// Lights the fuel around a voxel through the fire's ignition request (the fire starter);
+    /// none without an atmosphere.
+    ignite: Option<Box<dyn Fn([i32; 3]) + Send>>,
     input: PlayerInput,
     /// Save directory (`None` for the test scene, which has no player file).
     dir: Option<PathBuf>,
@@ -91,6 +99,8 @@ impl PlayerTool {
     ) -> Result<(Self, FlyCamera)> {
         let data = PlayerData::load_bundled().context("cannot load player.ron")?;
         let tools = ToolsData::load_bundled(registry).context("cannot load tools.ron")?;
+        let recipes =
+            RecipesData::load_bundled(registry, &tools).context("cannot load recipes.ron")?;
         let script = opts
             .player_script
             .as_deref()
@@ -156,9 +166,17 @@ impl PlayerTool {
         }
         // Needs and health: the data, the gas registry and the day length factor of the tools.
         let gases = GasRegistry::load_bundled().context("cannot load gases.ron")?;
+        let reactions = ReactionRegistry::load_bundled(registry, &gases)
+            .context("cannot load reactions.ron")?;
         let params = Arc::new(
-            NeedsParams::new(&data, &gases, registry, f64::from(tools.game_time_factor))
-                .context("cannot build the needs from player.ron")?,
+            NeedsParams::new(
+                &data,
+                &gases,
+                registry,
+                &reactions,
+                f64::from(tools.game_time_factor),
+            )
+            .context("cannot build the needs from player.ron")?,
         );
         let water_density_kg_m3 = registry
             .get(params.water_material)
@@ -177,6 +195,8 @@ impl PlayerTool {
                 classes: MaterialClasses::from_registry(registry),
                 registry: Arc::clone(registry),
                 tools,
+                recipes,
+                ignite: None,
                 input: PlayerInput::default(),
                 dir: dir.map(Path::to_path_buf),
                 frames_since_save: 0,
@@ -203,6 +223,12 @@ impl PlayerTool {
     /// Connects the player to the atmosphere's air port (the one given to `Atmos::set_air_port`).
     pub fn attach_air(&mut self, port: AirPort) {
         self.air = port;
+    }
+
+    /// Connects the fire starter to the fire's ignition request: `ignite` lights the fuel around
+    /// the voxel it is given (absolute voxel coordinates).
+    pub fn attach_ignition(&mut self, ignite: impl Fn([i32; 3]) + Send + 'static) {
+        self.ignite = Some(Box::new(ignite));
     }
 
     /// Connects the player to the hydro: its coupling port and its surface field.
@@ -312,6 +338,15 @@ impl PlayerTool {
             };
             self.player.live(&self.input, world, &env, TICK_DT_S as f32)
         };
+        // Eating and crafting: the actions asked for since the last tick, then the job.
+        self.player.act(
+            &ActionEnv {
+                registry,
+                tools: &self.tools,
+                recipes: &self.recipes,
+            },
+            TICK_DT_S as f32,
+        );
         let displace = |w: &VoxelWorld, cells: &[VoxelPos]| -> Option<Vec<(VoxelPos, Voxel)>> {
             cw_sim_structural::displace_liquid(w, registry, cells)
         };
@@ -362,6 +397,25 @@ impl PlayerTool {
                 ),
                 PlayerEvent::Respawned { position_m } => {
                     tracing::info!(?position_m, "the player starts a new life")
+                }
+                PlayerEvent::Ate { material, mass_mg } => tracing::info!(
+                    food = self.material_name(material),
+                    mass_g = mass_mg as f64 / 1.0e3,
+                    "the player ate"
+                ),
+                PlayerEvent::CraftStarted { recipe } => {
+                    tracing::info!(recipe = self.recipe_name(recipe), "crafting started")
+                }
+                PlayerEvent::Crafted { recipe } => {
+                    tracing::info!(recipe = self.recipe_name(recipe), "crafted")
+                }
+                PlayerEvent::CraftCancelled { recipe } => {
+                    tracing::info!(recipe = self.recipe_name(recipe), "crafting cancelled")
+                }
+                PlayerEvent::Ignite { voxel } => {
+                    if let Some(ignite) = &self.ignite {
+                        ignite(voxel);
+                    }
                 }
                 PlayerEvent::Injured {
                     energy_j,
@@ -447,20 +501,51 @@ impl PlayerTool {
         }
     }
 
+    fn recipe_name(&self, index: usize) -> &str {
+        self.recipes
+            .recipes
+            .get(index)
+            .map_or("?", |r| r.display_name.as_str())
+    }
+
+    /// Eats a bite of the first food of the inventory (the X key).
+    pub fn eat_first_food(&mut self) {
+        let params = self.player.life().map(cw_game::Life::params_arc);
+        let Some(params) = params else {
+            return;
+        };
+        let food = self
+            .player
+            .inventory()
+            .materials()
+            .map(|(id, _)| id)
+            .find(|id| params.foods.contains_key(id));
+        if let Some(id) = food {
+            self.player.queue_action(PlayerAction::Eat(id));
+        }
+    }
+
+    /// Cancels the crafting job (the B key).
+    pub fn cancel_craft(&mut self) {
+        self.player.queue_action(PlayerAction::CancelCraft);
+    }
+
     fn material_name(&self, id: cw_core::ids::MaterialId) -> &str {
         self.registry.get(id).map_or("?", |m| m.name.as_str())
     }
 
     /// The inventory and the dig, drawn over the world in survival mode: the inventory list at
     /// the bottom left, the progress of the dig under the crosshair.
-    pub fn hud(&self, ctx: &egui::Context) {
+    pub fn hud(&mut self, ctx: &egui::Context) {
         if self.is_fly() {
             return;
         }
+        let mut actions: Vec<PlayerAction> = Vec::new();
         let p = &self.player;
         if let Some(life) = p.life() {
             self.needs_hud(ctx, life);
         }
+        let foods = p.life().map(cw_game::Life::params_arc);
         let inv = p.inventory();
         egui::Area::new(egui::Id::new("inventory_hud"))
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
@@ -478,11 +563,24 @@ impl PlayerTool {
                         } else {
                             " "
                         };
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "{mark} {}  {}  {:.2} kg",
+                                slot + 1,
+                                self.material_name(id),
+                                mg as f64 / 1.0e6
+                            ));
+                            if foods.as_ref().is_some_and(|f| f.foods.contains_key(&id))
+                                && ui.small_button("Eat").clicked()
+                            {
+                                actions.push(PlayerAction::Eat(id));
+                            }
+                        });
+                    }
+                    if let Some(job) = inv.job() {
                         ui.label(format!(
-                            "{mark} {}  {}  {:.2} kg",
-                            slot + 1,
-                            self.material_name(id),
-                            mg as f64 / 1.0e6
+                            "Crafting: {} kg held",
+                            job.mass_mg() as f64 / 1.0e6
                         ));
                     }
                     for (i, t) in inv.tools().iter().enumerate() {
@@ -514,6 +612,11 @@ impl PlayerTool {
                     ));
                 });
             });
+        self.crafting_hud(ctx, &mut actions);
+        for a in actions {
+            self.player.queue_action(a);
+        }
+        let p = &self.player;
         let (text, fraction) = match p.dig_status() {
             DigStatus::Idle => match p.last_place() {
                 Some(Err(why)) if self.recent_place_failure(why) => (place_text(why), None),
@@ -548,8 +651,76 @@ impl PlayerTool {
             });
     }
 
-    /// The bars of health, oxygen, core temperature and water (task C), the air at the head and
-    /// what is hurting. The energy bar is task D's (food): it is not drawn.
+    /// The crafting panel (right, bottom): the recipes the inventory can make now with their
+    /// time and inputs and a button to start them; the job in progress with its progress and a
+    /// cancel button. Buttons need the mouse (Tab); X eats and B cancels from the keyboard.
+    fn crafting_hud(&self, ctx: &egui::Context, actions: &mut Vec<PlayerAction>) {
+        let p = &self.player;
+        let inv = p.inventory();
+        let factor = self.tools.game_time_factor;
+        let describe = |r: &cw_data::RecipeDef| {
+            r.inputs
+                .iter()
+                .map(|i| {
+                    let what = match &i.what {
+                        MaterialRole::Material(n) | MaterialRole::Tag(n) => n.as_str(),
+                    };
+                    format!("{:.2} kg {what}", i.mass_kg)
+                })
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+        egui::Area::new(egui::Id::new("crafting_hud"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label("Crafting  (Tab frees the mouse, B cancels)");
+                    if let Some(job) = inv.job() {
+                        let name = self
+                            .recipes
+                            .recipe(&job.recipe)
+                            .map_or(job.recipe.as_str(), |r| r.display_name.as_str());
+                        ui.label(format!(
+                            "{name}  {:.0} s of {:.0} s",
+                            job.elapsed_us as f64 * 1.0e-6,
+                            job.total_us as f64 * 1.0e-6
+                        ));
+                        ui.add(egui::ProgressBar::new(job.progress()).desired_width(220.0));
+                        if ui.button("Cancel (inputs come back)").clicked() {
+                            actions.push(PlayerAction::CancelCraft);
+                        }
+                        return;
+                    }
+                    let can = cw_game::craftable(&self.recipes, inv, &self.registry);
+                    if can.is_empty() {
+                        ui.label("Nothing can be made from what you carry");
+                    }
+                    for &i in &can {
+                        let r = &self.recipes.recipes[i];
+                        ui.horizontal(|ui| {
+                            if ui.button(&r.display_name).clicked() {
+                                actions.push(PlayerAction::Craft(r.name.clone()));
+                            }
+                            ui.label(format!(
+                                "{:.0} s: {}",
+                                self.recipes.game_time_s(r, factor),
+                                describe(r)
+                            ));
+                        });
+                    }
+                    let others = self.recipes.recipes.len() - can.len();
+                    if others > 0 && !can.is_empty() {
+                        ui.label(format!("{others} more need other materials"));
+                    }
+                    if let Some(e) = p.last_craft_error() {
+                        ui.colored_label(egui::Color32::LIGHT_RED, e);
+                    }
+                });
+            });
+    }
+
+    /// The bars of health, oxygen, core temperature, water and energy (tasks C and D), the air
+    /// at the head, the gut and what is hurting.
     fn needs_hud(&self, ctx: &egui::Context, life: &cw_game::Life) {
         let n = life.needs();
         let params = life.params();
@@ -606,6 +777,28 @@ impl PlayerTool {
                         egui::Color32::from_rgb(60, 180, 200),
                         format!("{:.0} %", water * 100.0),
                     );
+                    let energy = n.energy_fraction(params);
+                    bar(
+                        ui,
+                        "Energy",
+                        energy,
+                        egui::Color32::from_rgb(210, 190, 60),
+                        format!("{:.0} %", energy * 100.0),
+                    );
+                    ui.label(format!(
+                        "Gut {:.1} g of {:.0} g  (X eats the first food)",
+                        n.gut_mg() as f64 / 1.0e3,
+                        params.gut_capacity_mg as f64 / 1.0e3
+                    ));
+                    match self.player.last_eat() {
+                        Some(Err(EatError::GutFull)) => {
+                            ui.label("You cannot eat more");
+                        }
+                        Some(Err(EatError::NotFood)) => {
+                            ui.label("That is not food");
+                        }
+                        _ => {}
+                    }
                     ui.label(format!(
                         "Air here: O2 {:.1} kPa, {:.0} C{}",
                         air.o2_pressure_pa / 1000.0,
@@ -730,7 +923,7 @@ impl PlayerTool {
                     r.immersion * 100.0
                 ));
                 ui.label("  W A S D walk, Ctrl sprint, Space jump / swim up, Shift swim down");
-                ui.label("  left button digs (hold), right button places, Q tool, 1-9 material, E drinks");
+                ui.label("  left button digs (hold), right button places, Q tool, 1-9 material, E drinks, X eats, B cancels crafting");
             }
         }
     }
@@ -786,6 +979,21 @@ impl SharedPlayer {
     /// See [`PlayerTool::cycle_tool`].
     pub fn cycle_tool(&self) {
         self.tool().cycle_tool();
+    }
+
+    /// See [`PlayerTool::eat_first_food`].
+    pub fn eat_first_food(&self) {
+        self.tool().eat_first_food();
+    }
+
+    /// See [`PlayerTool::cancel_craft`].
+    pub fn cancel_craft(&self) {
+        self.tool().cancel_craft();
+    }
+
+    /// See [`PlayerTool::attach_ignition`].
+    pub fn attach_ignition(&self, ignite: impl Fn([i32; 3]) + Send + 'static) {
+        self.tool().attach_ignition(ignite);
     }
 
     /// See [`PlayerTool::select_slot`].

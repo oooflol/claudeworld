@@ -582,6 +582,29 @@ impl BiomeConditions {
     }
 }
 
+/// Berry bushes on the ground of a biome (M6 task D, decision 2: the food before plants grow in
+/// M7; the bushes are finite, nothing regrows them). A bush is a small clump of a food material
+/// standing on the ground: the ground is cut into square cells of `cell_voxels` voxels, a
+/// fraction `cover` of the cells holds a bush, and a bush fills each of its columns with
+/// probability `fill`, one voxel high or, with probability `tall`, two. The choice is a hash of
+/// the seed and the position, so every chunk agrees on it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BushData {
+    /// The food material of the bush (by name).
+    pub material: String,
+    /// Fraction of the cells that hold a bush.
+    pub cover: f32,
+    /// Side of a cell in voxels.
+    pub cell_voxels: u8,
+    /// Probability that a column of a bush's cell is filled.
+    pub fill: f32,
+    /// Probability that a filled column is two voxels high instead of one.
+    pub tall: f32,
+    /// Steepest plan slope (rise/run) a bush stands on.
+    pub max_slope: f32,
+}
+
 /// One biome.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -603,6 +626,9 @@ pub struct BiomeData {
     /// Snow depth at the snow-line margin of 5 K below the threshold.
     #[serde(default)]
     pub snow_depth_m: f32,
+    /// Berry bushes on this biome's ground, if any.
+    #[serde(default)]
+    pub berry_bushes: Option<BushData>,
 }
 
 impl BiomesData {
@@ -613,6 +639,30 @@ impl BiomesData {
             && self.stability.min_factor_of_safety.is_finite())
         {
             return Err(invalid(F, "stability.min_factor_of_safety must be >= 1"));
+        }
+        for b in &self.biomes {
+            if let Some(bush) = &b.berry_bushes {
+                check_material(F, registry, &bush.material)?;
+                let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
+                if !(unit(bush.cover) && unit(bush.fill) && unit(bush.tall)) {
+                    return Err(invalid(
+                        F,
+                        format!(
+                            "{}: bush cover, fill and tall must be within [0, 1]",
+                            b.name
+                        ),
+                    ));
+                }
+                if bush.cell_voxels == 0 || !(bush.max_slope.is_finite() && bush.max_slope > 0.0) {
+                    return Err(invalid(
+                        F,
+                        format!(
+                            "{}: bush cell_voxels and max_slope must be positive",
+                            b.name
+                        ),
+                    ));
+                }
+            }
         }
         for (label, layers) in [
             ("river bed", &self.beds.river),
