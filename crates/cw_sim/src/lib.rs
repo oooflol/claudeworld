@@ -22,6 +22,7 @@
 //! retry later. Nothing is ever lost or invented.
 
 mod active;
+pub mod body;
 mod context;
 pub mod coupling;
 mod events;
@@ -31,6 +32,7 @@ mod sim;
 pub mod units;
 
 pub use active::ActiveSet;
+pub use body::{AIR_SLOTS, AirOutcome, AirPort, AirRequest, AirView};
 pub use context::{InvariantReport, SimContext, Subsystem, SubsystemId, WakePolicy};
 pub use coupling::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 pub use events::{SimEvent, VoxelBox};

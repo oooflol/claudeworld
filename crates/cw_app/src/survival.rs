@@ -12,13 +12,13 @@ use anyhow::{Context, Result};
 use cw_core::coords::VoxelPos;
 use cw_core::glam::DVec3;
 use cw_core::time::TICK_DT_S;
-use cw_data::{MaterialRegistry, PlayerData, ToolsData};
+use cw_data::{GasRegistry, MaterialRegistry, PlayerData, ToolsData};
 use cw_game::{
-    DigBlock, DigStatus, InjuryCause, InteractEnv, Mode, PlaceBlock, Player, PlayerEvent,
-    PlayerInput, PlayerSave, PlayerScript, ToolItem,
+    DigBlock, DigStatus, DrinkStatus, InjuryCause, InteractEnv, LiveEnv, Mode, NeedsParams,
+    PlaceBlock, Player, PlayerEvent, PlayerInput, PlayerSave, PlayerScript, SurfaceWater, ToolItem,
 };
-use cw_physics::{BodyObstacle, MaterialClasses, VoxelWater};
-use cw_sim::SimEvent;
+use cw_physics::{BodyObstacle, MaterialClasses};
+use cw_sim::{AirPort, CouplingPort, SimEvent, SoilMoisture};
 use cw_sim_structural::StructuralView;
 use cw_voxel::{UnloadedPolicy, Voxel, VoxelWorld};
 use std::collections::{HashSet, VecDeque};
@@ -61,6 +61,16 @@ pub struct PlayerTool {
     structural: Option<StructuralView>,
     /// Scratch for the bodies near the player.
     bodies: Vec<BodyObstacle>,
+    /// The atmosphere's port: the air at the head in, breath and body heat out.
+    air: AirPort,
+    /// The hydro's coupling port (the player's lane) and its surface field, when there is a
+    /// hydro: drinking, urine and floating in the hydro window.
+    hydro: Option<CouplingPort>,
+    moisture: Option<Arc<dyn SoilMoisture>>,
+    /// Density of the water the player floats in, kg/m3.
+    water_density_kg_m3: f32,
+    /// Injury data of the player (the fall).
+    injury: cw_data::InjuryData,
 }
 
 impl PlayerTool {
@@ -144,6 +154,23 @@ impl PlayerTool {
         {
             tracing::warn!("starting with an empty inventory: {e}");
         }
+        // Needs and health: the data, the gas registry and the day length factor of the tools.
+        let gases = GasRegistry::load_bundled().context("cannot load gases.ron")?;
+        let params = Arc::new(
+            NeedsParams::new(&data, &gases, registry, f64::from(tools.game_time_factor))
+                .context("cannot build the needs from player.ron")?,
+        );
+        let water_density_kg_m3 = registry
+            .get(params.water_material)
+            .map_or(1000.0, |m| m.density_kg_m3);
+        let spawn = spawn_ground_m + DVec3::new(0.0, SPAWN_CLEARANCE_M, 0.0);
+        player.enable_life(Arc::clone(&params), spawn);
+        if script.is_none()
+            && let Some(s) = saved.as_ref()
+            && let Err(e) = player.restore_life(s, registry)
+        {
+            tracing::warn!("starting with new needs: {e}");
+        }
         Ok((
             Self {
                 player,
@@ -157,6 +184,11 @@ impl PlayerTool {
                 eye_history: VecDeque::with_capacity(EYE_HISTORY),
                 structural: None,
                 bodies: Vec::new(),
+                air: AirPort::new(),
+                hydro: None,
+                moisture: None,
+                water_density_kg_m3,
+                injury: data.injury,
             },
             camera,
         ))
@@ -166,6 +198,17 @@ impl PlayerTool {
     /// carries and hurts the player from now on.
     pub fn attach_structural(&mut self, view: StructuralView) {
         self.structural = Some(view);
+    }
+
+    /// Connects the player to the atmosphere's air port (the one given to `Atmos::set_air_port`).
+    pub fn attach_air(&mut self, port: AirPort) {
+        self.air = port;
+    }
+
+    /// Connects the player to the hydro: its coupling port and its surface field.
+    pub fn attach_hydro(&mut self, port: CouplingPort, moisture: Arc<dyn SoilMoisture>) {
+        self.hydro = Some(port);
+        self.moisture = Some(moisture);
     }
 
     /// Whether the player is in fly mode (the camera is free and the debug brush works).
@@ -201,6 +244,7 @@ impl PlayerTool {
                 place,
                 sprint: keys.contains(&KeyCode::ControlLeft)
                     || keys.contains(&KeyCode::ControlRight),
+                drink: keys.contains(&KeyCode::KeyE),
                 jump: keys.contains(&KeyCode::Space),
                 swim_down: keys.contains(&KeyCode::ShiftLeft)
                     || keys.contains(&KeyCode::ShiftRight),
@@ -224,7 +268,6 @@ impl PlayerTool {
     /// and place with the world of the tick; the events of the edits are returned to be emitted
     /// for the next tick.
     pub fn tick(&mut self, world: &mut VoxelWorld, next_tick: u64) -> Vec<SimEvent> {
-        let water = VoxelWater::new(world, &self.classes);
         if let Some((script, tick)) = self.script.as_mut() {
             self.input = script.input_at(*tick);
         }
@@ -234,15 +277,41 @@ impl PlayerTool {
             let hits = view.take_player_hits();
             self.player.apply_hits(&hits);
         }
-        self.player.tick(
-            &self.input,
-            world,
-            &self.classes,
-            &water,
-            &self.bodies,
-            TICK_DT_S as f32,
-        );
+        let unloaded = if world.edits_need_loaded() {
+            UnloadedPolicy::Hit
+        } else {
+            UnloadedPolicy::Air
+        };
+        {
+            let water = SurfaceWater::new(
+                world,
+                &self.classes,
+                self.moisture.as_deref(),
+                self.water_density_kg_m3,
+            );
+            self.player.tick(
+                &self.input,
+                world,
+                &self.classes,
+                &water,
+                &self.bodies,
+                TICK_DT_S as f32,
+            );
+        }
         let registry = &*self.registry;
+        // Needs, health, drinking and death, before the hands (a dead player digs nothing).
+        let mut life_events = {
+            let env = LiveEnv {
+                registry,
+                classes: &self.classes,
+                unloaded,
+                air: &self.air,
+                hydro: self.hydro.as_ref(),
+                moisture: self.moisture.as_deref(),
+                injury: self.injury,
+            };
+            self.player.live(&self.input, world, &env, TICK_DT_S as f32)
+        };
         let displace = |w: &VoxelWorld, cells: &[VoxelPos]| -> Option<Vec<(VoxelPos, Voxel)>> {
             cw_sim_structural::displace_liquid(w, registry, cells)
         };
@@ -250,16 +319,13 @@ impl PlayerTool {
             registry,
             tools: &self.tools,
             // In a streamed world the unloaded is unknown, not air: nothing is dug through it.
-            unloaded: if world.edits_need_loaded() {
-                UnloadedPolicy::Hit
-            } else {
-                UnloadedPolicy::Air
-            },
+            unloaded,
             displace: Some(&displace),
         };
-        let edits = self
+        let mut edits = self
             .player
             .interact(&self.input, world, env, TICK_DT_S as f32);
+        edits.append(&mut life_events);
         if let Some(view) = &self.structural {
             view.set_player_capsule(self.player.capsule());
         }
@@ -282,6 +348,21 @@ impl PlayerTool {
                     impact_speed_m_s,
                     injurious,
                 } => tracing::info!(impact_speed_m_s, injurious, "player landed"),
+                PlayerEvent::Died {
+                    hazard,
+                    position_m,
+                    voxels_dropped,
+                    stash_mg,
+                } => tracing::warn!(
+                    cause = hazard.label(),
+                    ?position_m,
+                    voxels_dropped,
+                    stash_mg,
+                    "the player died"
+                ),
+                PlayerEvent::Respawned { position_m } => {
+                    tracing::info!(?position_m, "the player starts a new life")
+                }
                 PlayerEvent::Injured {
                     energy_j,
                     damage_fraction,
@@ -377,6 +458,9 @@ impl PlayerTool {
             return;
         }
         let p = &self.player;
+        if let Some(life) = p.life() {
+            self.needs_hud(ctx, life);
+        }
         let inv = p.inventory();
         egui::Area::new(egui::Id::new("inventory_hud"))
             .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
@@ -464,6 +548,107 @@ impl PlayerTool {
             });
     }
 
+    /// The bars of health, oxygen, core temperature and water (task C), the air at the head and
+    /// what is hurting. The energy bar is task D's (food): it is not drawn.
+    fn needs_hud(&self, ctx: &egui::Context, life: &cw_game::Life) {
+        let n = life.needs();
+        let params = life.params();
+        let air = params.sense(self.air.view().as_ref().filter(|_| self.air.connected()));
+        egui::Area::new(egui::Id::new("needs_hud"))
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(12.0, 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    let bar = |ui: &mut egui::Ui,
+                               label: &str,
+                               f: f64,
+                               color: egui::Color32,
+                               text: String| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([62.0, 14.0], egui::Label::new(label));
+                            ui.add(
+                                egui::ProgressBar::new(f.clamp(0.0, 1.0) as f32)
+                                    .desired_width(150.0)
+                                    .fill(color)
+                                    .text(text),
+                            );
+                        });
+                    };
+                    let hp = life.health_hp();
+                    bar(
+                        ui,
+                        "Health",
+                        hp / life.max_hp(),
+                        egui::Color32::from_rgb(200, 50, 50),
+                        format!("{hp:.0}"),
+                    );
+                    let o2 = n.o2_fraction(params);
+                    bar(
+                        ui,
+                        "Air",
+                        o2,
+                        egui::Color32::from_rgb(70, 140, 220),
+                        format!("{:.0} %", o2 * 100.0),
+                    );
+                    let h = &params.data.heat;
+                    let span = f64::from(h.hyperthermia_k - h.hypothermia_k);
+                    bar(
+                        ui,
+                        "Body",
+                        (n.core_k - f64::from(h.hypothermia_k) + span) / (3.0 * span),
+                        egui::Color32::from_rgb(220, 150, 50),
+                        format!("{:.1} C", n.core_k - 273.15),
+                    );
+                    let water = n.water_fraction(params);
+                    bar(
+                        ui,
+                        "Water",
+                        water,
+                        egui::Color32::from_rgb(60, 180, 200),
+                        format!("{:.0} %", water * 100.0),
+                    );
+                    ui.label(format!(
+                        "Air here: O2 {:.1} kPa, {:.0} C{}",
+                        air.o2_pressure_pa / 1000.0,
+                        air.temperature_k - 273.15,
+                        if air.from_atmosphere {
+                            ""
+                        } else {
+                            " (standard air)"
+                        }
+                    ));
+                    for hz in cw_game::Hazard::ALL {
+                        let d = life.recent_damage_hp()[hz.index()];
+                        if d > 0.05 {
+                            ui.colored_label(
+                                egui::Color32::LIGHT_RED,
+                                format!("hurting: {}  {d:.1}", hz.label()),
+                            );
+                        }
+                    }
+                    match life.drink_status() {
+                        DrinkStatus::Idle => {
+                            ui.label("E drinks from the water you look at");
+                        }
+                        DrinkStatus::Drinking => {
+                            ui.label("Drinking");
+                        }
+                        DrinkStatus::NoWater => {
+                            ui.label("No water in reach");
+                        }
+                        DrinkStatus::Full => {
+                            ui.label("You cannot drink more");
+                        }
+                    }
+                    if !life.stashes().is_empty() {
+                        ui.label(format!(
+                            "{} stash(es) lie where you died",
+                            life.stashes().len()
+                        ));
+                    }
+                });
+            });
+    }
+
     /// Whether to show why the last place attempt failed (only the ones the player can act on).
     fn recent_place_failure(&self, why: PlaceBlock) -> bool {
         matches!(
@@ -545,7 +730,7 @@ impl PlayerTool {
                     r.immersion * 100.0
                 ));
                 ui.label("  W A S D walk, Ctrl sprint, Space jump / swim up, Shift swim down");
-                ui.label("  left button digs (hold), right button places, Q tool, 1-9 material");
+                ui.label("  left button digs (hold), right button places, Q tool, 1-9 material, E drinks");
             }
         }
     }
@@ -570,6 +755,16 @@ impl SharedPlayer {
     /// See [`PlayerTool::attach_structural`].
     pub fn attach_structural(&self, view: StructuralView) {
         self.tool().attach_structural(view);
+    }
+
+    /// See [`PlayerTool::attach_air`].
+    pub fn attach_air(&self, port: AirPort) {
+        self.tool().attach_air(port);
+    }
+
+    /// See [`PlayerTool::attach_hydro`].
+    pub fn attach_hydro(&self, port: CouplingPort, moisture: Arc<dyn SoilMoisture>) {
+        self.tool().attach_hydro(port, moisture);
     }
 
     /// See [`PlayerTool::is_fly`].

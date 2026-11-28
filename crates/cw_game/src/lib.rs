@@ -12,12 +12,17 @@
 //! from a simulation arrives through a narrow port (today the water port of
 //! `cw_physics::character`). Everything here is headless and tested without a window.
 
+mod death;
 mod interaction;
 mod inventory;
+mod life;
+mod needs;
 mod player;
 mod save;
 mod script;
+mod water;
 
+pub use death::{DropReport, Stash, StashSave, drop_inventory};
 pub use interaction::{
     ActiveTool, Aim, BodyBox, DigBlock, DigPlan, DigStatus, DisplaceLiquid, EVENT_MARGIN_VOXELS,
     Hands, InteractEnv, Interaction, PLACE_INTERVAL_S, PlaceBlock, PlaceRequest, footprint_cells,
@@ -26,6 +31,18 @@ pub use interaction::{
 pub use inventory::{
     Inventory, InventoryError, InventorySave, MG_PER_KG, PartRole, ToolItem, ToolPart, ToolSave,
 };
+pub use life::{
+    CONTACT_BURN_INTERVAL_TICKS, CONTACT_BURN_MARGIN_M, Life, LifeInput, LifeOutput, LifeSave,
+    LiveEnv,
+};
+pub use needs::{
+    Activity, AirSense, HAZARDS, Hazard, Needs, NeedsError, NeedsParams, NeedsSave, NeedsTotals,
+    StepInput, StepOutput,
+};
 pub use player::{InjuryCause, LANDING_REPORT_MIN_M_S, Mode, Player, PlayerEvent, PlayerInput};
 pub use save::{PLAYER_FILE, PLAYER_FILE_VERSION, PlayerFileError, PlayerSave};
 pub use script::{PlayerScript, ScriptError};
+pub use water::{
+    DrinkStatus, DrinkTarget, SurfaceWater, WaterLane, WaterOutput, find_drink_target,
+    touches_burning,
+};

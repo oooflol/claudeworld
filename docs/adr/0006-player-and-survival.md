@@ -1,6 +1,6 @@
 # ADR 0006: The player and survival
 
-Status: accepted (2026-11-28, M6 spec; task A implements the body, the controller, the modes and the player file; task A2 debris; task B the inventory and the tools; needs and crafting follow in tasks C and D)
+Status: accepted (2026-11-28, M6 spec; task A implements the body, the controller, the modes and the player file; task A2 debris; task B the inventory and the tools; task C needs, health and death; crafting follows in task D)
 
 ## Context
 
@@ -76,6 +76,15 @@ The first dry, solid, sky-exposed surface near the start, found deterministicall
 - **The file.** `player.ron` version 2 adds `inventory` (materials by name, tools with parts by name), `active_tool` and `selected_material`; version 1 files load with these empty.
 
 Digging runs at game time: the physical rates of `tools.ron` times its `game_time_factor` (36, the day length factor of the needs; M6 decision 5).
+
+### Needs, health and death (task C)
+
+- **Ports.** `cw_sim::body::AirPort` is the mailbox to the atmosphere: the player posts the head voxel and one request (takes, gives, energy); the atmosphere reads the head cell as the last probe of its existing probe readback, publishes an `AirView`, applies the request in the same tick to the state the probe read (a take cannot exceed the cell; gives and the energy are added exactly, merged with fire's record on the cell) and publishes an `AirOutcome`. Water for the hydro uses the player's lane of `CouplingPort` (exact in the hydro's existing request readback, results one tick later); floating and the drinking target read the soil moisture mirror, so no tick has a new readback. Voxel water is edited on the CPU. `cw_game` depends on no `cw_sim_*` crate.
+- **Exactness.** Everything that crosses is an integer (umol, mJ, `W`) with the fractions carried in the body; a refused request goes back into the buffers; the body's water counts in `W`, vapour moves in lumps of the atmosphere's own fill-step conversion. Per tick the player does: settle outcomes, read the air, step the needs, post a request, drink and void, pick up stashes, apply damage events, regenerate or die.
+- **Time.** Air and heat at physical rates; the mass flows of water (reserve drain, vapour, urine) times the day length factor from `tools.ron`; the heat of evaporation stays physical, so the extra vapour of the factor carries the energy of the cell's own temperature (an import in the atmosphere's ledger).
+- **Damage.** Per source from data (see `Hazard`); landings scale with the speed between the injury and the lethal speed; blows by `damage_fraction`; a crush is one episode (the strongest tick plus a rate while it lasts), because A2 reports it every tick.
+- **Death.** The inventory (tools' parts included) is placed back as voxels at the feet by the re-voxelisation rule; remainders and what has no room are a stash in the save, picked up on approach; the body's water goes to the world; the player respawns with an empty inventory at the spawn point.
+- **The file.** Version 3 adds `life`. Older files start a new life.
 
 ## Consequences
 

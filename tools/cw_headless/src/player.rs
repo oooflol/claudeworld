@@ -96,6 +96,8 @@ impl ScriptedPlayer {
                     self.landings += 1;
                     self.injuries += u32::from(injurious);
                 }
+                // The headless player has no life (needs and health are the app's, task C).
+                PlayerEvent::Died { .. } | PlayerEvent::Respawned { .. } => {}
                 PlayerEvent::Injured {
                     energy_j,
                     damage_fraction,

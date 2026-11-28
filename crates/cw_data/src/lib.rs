@@ -4,6 +4,7 @@
 pub mod error;
 pub mod gas;
 pub mod material;
+pub mod needs;
 pub mod player;
 pub mod reaction;
 pub mod registry;
@@ -16,6 +17,10 @@ pub use gas::{
 };
 pub use material::{
     DEFAULT_EMISSIVITY, Granular, Hydraulic, Magnus, Material, Phase, Strength, Thermal,
+};
+pub use needs::{
+    ActivityFactors, AirData, HealthData, HeatData, MetabolismData, NeedsData, SmokeData,
+    ToxinData, WaterData,
 };
 pub use player::{
     BodyData, CarryData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError,

@@ -179,6 +179,20 @@ impl Inventory {
         Ok(())
     }
 
+    /// Empties the inventory and returns everything it held as masses per material, tool parts
+    /// included (a death drops the materials of the tools).
+    pub fn drain_all(&mut self) -> BTreeMap<MaterialId, u64> {
+        let mut all = std::mem::take(&mut self.materials);
+        for part in std::mem::take(&mut self.tools)
+            .iter()
+            .flat_map(|t| &t.parts)
+        {
+            *all.entry(part.material).or_insert(0) += part.mass_mg;
+        }
+        all.retain(|_, mg| *mg > 0);
+        all
+    }
+
     /// Adds a tool item.
     pub fn add_tool(&mut self, tool: ToolItem) {
         self.tools.push(tool);

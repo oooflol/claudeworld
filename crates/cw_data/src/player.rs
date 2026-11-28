@@ -4,6 +4,7 @@
 //! controller (`cw_physics::character`) reads them; no number of the body is hard-coded there.
 
 use crate::error::DataError;
+use crate::needs::NeedsData;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -101,7 +102,7 @@ impl CarryData {
 }
 
 /// Contents of `player.ron`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlayerData {
     /// The body.
@@ -114,6 +115,8 @@ pub struct PlayerData {
     pub debris: DebrisData,
     /// Carrying.
     pub carry: CarryData,
+    /// Needs, health and death (task C).
+    pub needs: NeedsData,
 }
 
 /// Errors loading the player data.
@@ -173,6 +176,7 @@ impl PlayerData {
         if b.width_m > 2.0 || b.height_m > 3.0 {
             return Err("the body box is larger than 2 m x 3 m".into());
         }
+        self.needs.validate(i.fall_injury_speed_m_s)?;
         if b.eye_height_m >= b.height_m {
             return Err("body.eye_height_m must be below body.height_m".into());
         }

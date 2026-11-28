@@ -819,6 +819,13 @@ impl Game {
             }
             None => None,
         };
+        // The player's lane of the coupling port and the surface of the hydro water: drinking,
+        // urine and floating in the hydro window.
+        if let Some(h) = hydro.as_ref() {
+            player.attach_hydro(port.clone(), h.handle.moisture_source());
+        }
+        // The air at the player's head and its breath go through the atmosphere's air port.
+        let air_port = cw_sim::AirPort::new();
         // The atmosphere only reads the voxels: it runs after everything that edits them.
         let atmos = match sim_atmos::create(
             gpu.device.clone(),
@@ -833,7 +840,9 @@ impl Game {
             ],
             f64::from(setup.plan.config().sea_level_m),
         )? {
-            Some((subsystem, tool)) => {
+            Some((mut subsystem, tool)) => {
+                subsystem.set_air_port(air_port.clone());
+                player.attach_air(air_port.clone());
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }

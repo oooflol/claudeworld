@@ -46,3 +46,27 @@ fn rejects_unknown_fields() {
     let text = text_with("injury: (", "injury: (\n        bogus: 1.0,");
     assert!(PlayerData::parse(&text, Path::new("test.ron")).is_err());
 }
+
+#[test]
+fn the_needs_section_loads_and_the_validation_rejects_nonsense() {
+    let p = PlayerData::load_bundled().expect("bundled player.ron");
+    let n = &p.needs;
+    // 1 MET is 3.5 mL O2 per kg and minute at 20.1 kJ/L.
+    assert!((f64::from(n.metabolism.resting_w_per_kg) - 3.5e-3 * 20100.0 / 60.0).abs() < 0.01);
+    assert!(n.air.o2_pressure_min_pa < n.air.o2_pressure_full_pa);
+    assert!(n.heat.hypothermia_k < n.heat.set_point_k);
+    let origin = Path::new("test.ron");
+    for (from, to) in [
+        ("o2_pressure_min_pa: 8000.0", "o2_pressure_min_pa: 20000.0"),
+        ("fall_lethal_speed_m_s: 16.0", "fall_lethal_speed_m_s: 5.0"),
+        ("hypothermia_k: 308.15", "hypothermia_k: 312.0"),
+        ("respiratory_quotient: 0.85", "respiratory_quotient: 0.0"),
+        ("reserve_kg: 3.0", "reserve_kg: -1.0"),
+        ("oxygen: \"O2\"", "oxygen: \"\""),
+    ] {
+        assert!(
+            PlayerData::parse(&text_with(from, to), origin).is_err(),
+            "{from} -> {to} must be rejected"
+        );
+    }
+}

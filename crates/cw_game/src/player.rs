@@ -4,6 +4,8 @@ use crate::interaction::{
     ActiveTool, Aim, BodyBox, DigStatus, Hands, InteractEnv, Interaction, PlaceBlock, PlaceRequest,
 };
 use crate::inventory::{Inventory, InventoryError};
+use crate::life::{Life, LifeInput, LiveEnv};
+use crate::needs::{Activity, Hazard, NeedsParams};
 use crate::save::PlayerSave;
 use cw_core::glam::{DVec3, Vec2, Vec3};
 use cw_core::ids::MaterialId;
@@ -15,6 +17,7 @@ use cw_physics::{
 use cw_sim::SimEvent;
 use cw_voxel::VoxelWorld;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// A landing slower than this is not reported as an event, in m/s (stepping off a kerb, a
 /// jump of a few centimetres).
@@ -52,6 +55,8 @@ pub struct PlayerInput {
     pub dig: bool,
     /// The place button is held (survival mode).
     pub place: bool,
+    /// The use key is held: drink from the water in reach (survival mode).
+    pub drink: bool,
 }
 
 impl PlayerInput {
@@ -106,6 +111,23 @@ pub enum PlayerEvent {
         /// Above `injury.fall_injury_speed_m_s`.
         injurious: bool,
     },
+    /// Health reached zero (task C). The inventory was put back into the world and the player
+    /// starts a new life at the spawn point (see [`PlayerEvent::Respawned`]).
+    Died {
+        /// What did the most damage in the tick of the death.
+        hazard: Hazard,
+        /// Where the player fell (the feet), in world metres.
+        position_m: [f64; 3],
+        /// Voxels of the inventory placed in the world.
+        voxels_dropped: u32,
+        /// Mass left as a stash in milligrams.
+        stash_mg: u64,
+    },
+    /// The player started a new life.
+    Respawned {
+        /// The spawn point in world metres.
+        position_m: [f64; 3],
+    },
 }
 
 /// The player: a body, a mode and the data that shaped the body.
@@ -125,6 +147,11 @@ pub struct Player {
     active_tool: Option<usize>,
     selected_material: Option<MaterialId>,
     interaction: Interaction,
+    /// Needs, health and the water port; `None` until [`Player::enable_life`] (the tests of the
+    /// body alone, and the app before its first tick, run without).
+    life: Option<Life>,
+    /// Damage events of the body since the last life tick (also in `events`, for the app).
+    life_events: Vec<PlayerEvent>,
 }
 
 impl Player {
@@ -145,6 +172,8 @@ impl Player {
             active_tool: None,
             selected_material: None,
             interaction: Interaction::new(),
+            life: None,
+            life_events: Vec::new(),
         }
     }
 
@@ -165,6 +194,7 @@ impl Player {
             yaw_deg,
             pitch_deg,
         );
+        save.life = self.life.as_ref().map(|l| l.to_save(registry));
         save.inventory = self.inventory.to_save(registry);
         save.active_tool = self.active_tool;
         save.selected_material = self
@@ -389,13 +419,15 @@ impl Player {
         }
         for hit in hits {
             if hit.energy_j >= self.injury.impact_injury_energy_j {
-                self.events.push(PlayerEvent::Injured {
+                let e = PlayerEvent::Injured {
                     energy_j: hit.energy_j,
                     damage_fraction: self.injury.damage_fraction(hit.energy_j),
                     cause: InjuryCause::Impact {
                         body_mass_kg: hit.mass_kg,
                     },
-                });
+                };
+                self.events.push(e);
+                self.life_events.push(e);
             }
         }
     }
@@ -431,22 +463,128 @@ impl Player {
         if let Some(speed) = self.report.impact_speed_m_s
             && speed >= LANDING_REPORT_MIN_M_S
         {
-            self.events.push(PlayerEvent::Landed {
+            let e = PlayerEvent::Landed {
                 impact_speed_m_s: speed,
                 injurious: speed > self.injury.fall_injury_speed_m_s,
-            });
+            };
+            self.events.push(e);
+            self.life_events.push(e);
         }
         if let Some(crush) = self.report.crush
             && crush.energy_j >= self.injury.impact_injury_energy_j
         {
-            self.events.push(PlayerEvent::Injured {
+            let e = PlayerEvent::Injured {
                 energy_j: crush.energy_j,
                 damage_fraction: self.injury.damage_fraction(crush.energy_j),
                 cause: InjuryCause::Crush {
                     body_mass_kg: crush.mass_kg,
                 },
-            });
+            };
+            self.events.push(e);
+            self.life_events.push(e);
         }
+    }
+
+    /// Gives the player needs and health (task C). `spawn_m` is where a new life starts. A
+    /// player without them (the body tests of tasks A to B) neither breathes nor takes damage.
+    pub fn enable_life(&mut self, params: Arc<NeedsParams>, spawn_m: DVec3) {
+        self.life = Some(Life::new(params, spawn_m));
+    }
+
+    /// Restores the life from the player file (a file without one keeps the new life). On an
+    /// error (a stash of a material the data no longer has) nothing is changed and the caller
+    /// reports it.
+    pub fn restore_life(
+        &mut self,
+        save: &PlayerSave,
+        registry: &MaterialRegistry,
+    ) -> Result<(), String> {
+        let (Some(life), Some(saved)) = (self.life.as_ref(), save.life.as_ref()) else {
+            return Ok(());
+        };
+        let restored = Life::from_save(life.params_arc(), saved, registry)?;
+        self.life = Some(restored);
+        Ok(())
+    }
+
+    /// The life: needs, health, the water port and the stashes (`None` without
+    /// [`Player::enable_life`]).
+    pub fn life(&self) -> Option<&Life> {
+        self.life.as_ref()
+    }
+
+    /// The life, for tests and the debug tools.
+    pub fn life_mut(&mut self) -> Option<&mut Life> {
+        self.life.as_mut()
+    }
+
+    /// What the body is doing, for the metabolic rate.
+    pub fn activity(&self, input: &PlayerInput) -> Activity {
+        if self.report.swimming {
+            Activity::Swimming
+        } else if matches!(self.interaction.dig_status(), DigStatus::Digging { .. }) {
+            Activity::Digging
+        } else if input.forward != 0.0 || input.right != 0.0 {
+            if input.sprint {
+                Activity::Sprinting
+            } else {
+                Activity::Walking
+            }
+        } else {
+            Activity::Idle
+        }
+    }
+
+    /// One 20 Hz tick of the needs, after [`Player::tick`] and before [`Player::interact`]:
+    /// breathing, body heat, water, drinking, health and, at zero health, death (the inventory
+    /// goes back into the world and the player starts again at the spawn point). Returns the
+    /// events for the simulations (the voxels the player changed). Nothing happens in fly mode
+    /// (needs and damage are suspended) or without [`Player::enable_life`].
+    pub fn live(
+        &mut self,
+        input: &PlayerInput,
+        world: &mut VoxelWorld,
+        env: &LiveEnv<'_>,
+        dt_s: f32,
+    ) -> Vec<SimEvent> {
+        let events = std::mem::take(&mut self.life_events);
+        let activity = self.activity(input);
+        let body = self.body_box();
+        let eye_m = self.body.eye_m(&self.params);
+        let Some(life) = self.life.as_mut() else {
+            return Vec::new();
+        };
+        if self.mode != Mode::Survival {
+            env.air.set_head(None);
+            return Vec::new();
+        }
+        let out = life.tick(
+            env,
+            &LifeInput {
+                activity,
+                drink: input.drink,
+                report: &self.report,
+                feet_m: self.body.position_m,
+                eye_m,
+                view: (input.yaw_rad, input.pitch_rad),
+                body_box: (body.min_m, body.max_m),
+                events: &events,
+                dt_s: f64::from(dt_s),
+            },
+            world,
+            &mut self.inventory,
+        );
+        self.events.extend(out.events);
+        if let Some(spawn) = out.respawn {
+            // A new life: a body at rest at the spawn point (it waits there for the chunks to
+            // load, like a new player), an empty inventory (already emptied by the drop).
+            self.body = CharacterState::new(spawn);
+            self.previous_position_m = spawn;
+            self.active_tool = None;
+            self.selected_material = None;
+            self.interaction.reset_dig();
+        }
+        out.sim_events
     }
 
     /// The events since the last call, oldest first.
