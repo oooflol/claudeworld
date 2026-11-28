@@ -33,6 +33,15 @@ use std::time::{Duration, Instant};
 
 /// Tick rate multipliers offered by the debug UI (fast-forward of the active zone).
 pub const SPEEDS: [u32; 3] = [1, 4, 16];
+/// How far the drawn moment aims to lie behind the newest finished tick, in ticks: one tick
+/// of states to interpolate between, so a tick that finishes a little late does not stall it.
+const DISPLAY_BEHIND_TICKS: f64 = 1.0;
+/// The drawn moment never lies further behind the newest finished tick than this, in ticks
+/// (users keep that many ticks of states).
+pub const DISPLAY_MAX_BEHIND_TICKS: f64 = 3.0;
+/// Time constant of the pull of the drawn moment towards its aim, in seconds.
+const DISPLAY_PULL_S: f64 = 0.5;
+
 /// Upper bound on owed simulation ticks per rendered frame and unit of speed (prevents a spiral
 /// of death when the simulation is slower than real time).
 const MAX_TICKS_PER_FRAME_PER_SPEED: u32 = 5;
@@ -64,8 +73,9 @@ fn register_subsystems(sim: &mut Sim) -> StructuralView {
 }
 
 /// What runs after every tick, once the subsystems have edited the world (the player ticks
-/// there).
-pub type AfterTick = Box<dyn FnMut(&VoxelWorld) + Send>;
+/// there). The second argument is the index of the next tick: the tick number the state after
+/// this tick belongs to in [`SimHost::display_tick`].
+pub type AfterTick = Box<dyn FnMut(&VoxelWorld, u64) + Send>;
 
 /// The world, the scheduler and what the ticks need, behind the lease mutex.
 struct State {
@@ -83,6 +93,16 @@ struct Timing {
     accumulator_s: f64,
     /// Whole ticks the sim thread still has to run (threaded mode).
     owed: u32,
+    /// The sim thread may run one tick before its time is owed (see [`SimHost::set_lookahead`]).
+    lookahead: bool,
+    /// One tick has run ahead of the owed time; the next whole tick of time pays for it.
+    ahead: bool,
+    /// A tick whose time is already taken out of `owed` (or `ahead`) is running.
+    in_flight: bool,
+    /// Index of the next tick, i.e. the number of ticks finished (published after every tick).
+    finished: u64,
+    /// The moment drawn, in ticks (see [`SimHost::display_tick`]).
+    display_tick: f64,
     paused: bool,
     step_requested: bool,
     speed: u32,
@@ -115,7 +135,7 @@ impl Timing {
         if self.paused {
             self.step_requested
         } else {
-            self.owed > 0
+            self.owed > 0 || (self.lookahead && !self.ahead)
         }
     }
 }
@@ -143,11 +163,13 @@ impl State {
         let tick = self.sim.tick_index().0;
         self.sim.tick(&mut self.world, &self.registry);
         if let Some(hook) = self.after_tick.as_mut() {
-            hook(&self.world);
+            hook(&self.world, self.sim.tick_index().0);
         }
         let stats = self.sim.stats();
         {
             let mut t = lock(&shared.timing);
+            t.in_flight = false;
+            t.finished = self.sim.tick_index().0;
             t.worst_tick_ms = t.worst_tick_ms.max(stats.last_tick_ms);
             t.ticks_since_frame += 1;
         }
@@ -260,8 +282,12 @@ fn sim_thread(shared: &Shared) {
             }
             if t.paused {
                 t.step_requested = false;
-            } else {
+            } else if t.owed > 0 {
                 t.owed -= 1;
+                t.in_flight = true;
+            } else {
+                t.ahead = true;
+                t.in_flight = true;
             }
         }
         // May wait for a lease taken with `try_lease` (the tick starts when it is dropped).
@@ -303,6 +329,7 @@ impl SimHost {
         let granular_handle = granular.handle();
         sim.add_subsystem(Box::new(granular), 1);
         let structural = register_subsystems(&mut sim);
+        let sim_start_tick = sim.tick_index().0;
         let shared = Arc::new(Shared {
             stats: Mutex::new(sim.stats().clone()),
             state: Mutex::new(State {
@@ -315,6 +342,11 @@ impl SimHost {
             timing: Mutex::new(Timing {
                 accumulator_s: 0.0,
                 owed: 0,
+                lookahead: false,
+                ahead: false,
+                in_flight: false,
+                finished: sim_start_tick,
+                display_tick: sim_start_tick as f64 - DISPLAY_BEHIND_TICKS,
                 paused: false,
                 step_requested: false,
                 speed: 1,
@@ -492,18 +524,38 @@ impl SimHost {
         t.last_frame = (t.sim_ms_this_frame, t.ticks_since_frame);
         t.sim_ms_this_frame = 0.0;
         t.ticks_since_frame = 0;
+        // The drawn moment runs at simulated real time and is pulled gently towards one tick
+        // behind the newest state: smooth while the ticks finish unevenly, late or ahead.
+        let rate = if t.paused {
+            0.0
+        } else {
+            f64::from(t.speed) * t.speed_factor
+        };
+        let newest = t.finished as f64;
+        let pull = 1.0 - (-dt_s / DISPLAY_PULL_S).exp();
+        t.display_tick += dt_s * rate / TICK_DT_S;
+        t.display_tick += (newest - DISPLAY_BEHIND_TICKS - t.display_tick) * pull;
+        t.display_tick = t
+            .display_tick
+            .clamp(newest - DISPLAY_MAX_BEHIND_TICKS, newest);
         if t.paused {
             t.accumulator_s = 0.0;
             t.owed = 0;
         } else {
-            t.accumulator_s += dt_s * f64::from(t.speed) * t.speed_factor;
+            t.accumulator_s += dt_s * rate;
             if self.shared.threaded {
                 let cap = (f64::from(MAX_TICKS_PER_FRAME_PER_SPEED * t.speed) * t.speed_factor)
                     .ceil() as u32;
                 let whole = (t.accumulator_s / TICK_DT_S).floor();
                 if whole >= 1.0 {
                     t.accumulator_s -= whole * TICK_DT_S;
-                    t.owed = t.owed.saturating_add(whole as u32).min(cap);
+                    let mut whole = whole as u32;
+                    if t.ahead {
+                        // The tick that ran ahead is paid for by the first whole tick of time.
+                        t.ahead = false;
+                        whole -= 1;
+                    }
+                    t.owed = t.owed.saturating_add(whole).min(cap);
                 }
             }
         }
@@ -521,9 +573,33 @@ impl SimHost {
     }
 
     /// How far simulated time is into the next tick, in `0..1`: the interpolation factor between
-    /// the last two ticks for drawing moving things. A sim thread that lags behind reads as 1.
+    /// the last two ticks for drawing moving things. A sim thread that lags behind reads as 1;
+    /// a tick that ran ahead (lookahead) reads as 0.
     pub fn alpha(&self) -> f32 {
         (self.pending_s() / TICK_DT_S).clamp(0.0, 1.0) as f32
+    }
+
+    /// The moment to draw, as a fractional tick number (the state after tick `n - 1` is at
+    /// `n`), for things that keep the states of the last few ticks and interpolate there (the
+    /// player's camera). It advances at simulated real time with every [`SimHost::advance`]
+    /// and is pulled gently towards one tick behind the newest finished state, so it stays
+    /// smooth while ticks finish unevenly, late or ahead (unlike [`SimHost::alpha`]); it never
+    /// passes the newest state and never lies more than [`DISPLAY_MAX_BEHIND_TICKS`] behind.
+    pub fn display_tick(&self) -> f64 {
+        let t = lock(&self.shared.timing);
+        let newest = t.finished as f64;
+        t.display_tick
+            .clamp(newest - DISPLAY_MAX_BEHIND_TICKS, newest)
+    }
+
+    /// Lets the sim thread run one tick before its time is owed (threaded mode), so the next
+    /// state is ready before the frame needs it and [`SimHost::display_tick`] never waits for a
+    /// tick in flight. Off by default; the interactive app turns it on. Which tick a frame's
+    /// edit lands on depends on timing either way; results for the same events at the same
+    /// ticks do not change.
+    pub fn set_lookahead(&self, on: bool) {
+        lock(&self.shared.timing).lookahead = on;
+        self.shared.wake.notify_all();
     }
 
     /// Simulated time since the last tick in seconds (0 when paused), to extrapolate moving
@@ -536,10 +612,16 @@ impl SimHost {
         }
     }
 
-    /// Simulated time that has not become a finished tick yet (accumulated and owed).
+    /// Simulated time beyond the state of the last finished tick (accumulated, owed and in
+    /// flight, less a tick that ran ahead); negative after a tick ran ahead.
     fn pending_s(&self) -> f64 {
-        let t = lock(&self.shared.timing);
-        t.accumulator_s + f64::from(t.owed) * TICK_DT_S
+        Self::pending_of(&lock(&self.shared.timing))
+    }
+
+    fn pending_of(t: &Timing) -> f64 {
+        let ticks =
+            f64::from(t.owed) + f64::from(u8::from(t.in_flight)) - f64::from(u8::from(t.ahead));
+        t.accumulator_s + ticks * TICK_DT_S
     }
 
     /// Stops the sim thread and joins it. Idempotent. Returns an error if a tick panicked.
@@ -910,6 +992,64 @@ mod tests {
     }
 
     #[test]
+    fn lookahead_runs_at_most_one_tick_ahead_and_the_next_tick_of_time_pays_for_it() {
+        let probe = Probe::default();
+        let host = host(Some(probe.clone()), true);
+        host.set_lookahead(true);
+        // Nothing owed: one tick runs ahead, and no more.
+        assert!(wait_for(|| probe.ticks.load(Ordering::SeqCst) == 1));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            probe.ticks.load(Ordering::SeqCst),
+            1,
+            "ran more than one ahead"
+        );
+        // Five ticks of time: the first pays for the tick ahead, then four owed and one ahead.
+        host.advance(5.2 * TICK_DT_S);
+        assert!(wait_for(|| probe.ticks.load(Ordering::SeqCst) == 6));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(probe.ticks.load(Ordering::SeqCst), 6);
+        assert!(
+            host.alpha() == 0.0,
+            "a tick ahead reads as the start of the interval"
+        );
+    }
+
+    /// The drawn moment advances smoothly at real time between ticks that finish in bursts,
+    /// never passes the newest state and stays within the kept states.
+    #[test]
+    fn the_display_tick_is_smooth_and_bounded() {
+        let host = host(None, false);
+        let frame_s = 1.0 / 60.0;
+        let mut last = host.display_tick();
+        let mut steps = Vec::new();
+        for frame in 0..600 {
+            host.advance(frame_s);
+            // Ticks land in bursts: nothing for a while, then all owed at once.
+            if frame % 9 == 8 {
+                host.lease().expect("lease").run_inline();
+            }
+            let now = host.display_tick();
+            let newest = host.tick_index().0 as f64;
+            assert!(now <= newest + 1e-9, "passed the newest state");
+            assert!(now >= newest - DISPLAY_MAX_BEHIND_TICKS - 1e-9);
+            assert!(now >= last - 1e-9, "went backwards at frame {frame}");
+            if frame >= 120 {
+                steps.push(now - last);
+            }
+            last = now;
+        }
+        // After settling, every frame moves forward by about one frame of time.
+        let per_frame = frame_s / TICK_DT_S;
+        for step in &steps {
+            assert!(
+                (step - per_frame).abs() < 0.5 * per_frame,
+                "uneven step {step} (expected {per_frame})"
+            );
+        }
+    }
+
+    #[test]
     fn pause_owes_nothing_and_step_runs_one_tick() {
         let probe = Probe::default();
         let host = host(Some(probe.clone()), true);
@@ -1031,7 +1171,7 @@ mod tests {
             let player = Arc::clone(player);
             let classes = classes.clone();
             let script = script.clone();
-            Box::new(move |world: &VoxelWorld| {
+            Box::new(move |world: &VoxelWorld, _next_tick: u64| {
                 let mut p = lock(&player);
                 let (body, tick) = &mut *p;
                 let water = VoxelWater::new(world, &classes);

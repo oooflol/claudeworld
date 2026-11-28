@@ -15,7 +15,7 @@ use cw_data::{MaterialRegistry, PlayerData};
 use cw_game::{Mode, Player, PlayerEvent, PlayerInput, PlayerSave, PlayerScript};
 use cw_physics::{MaterialClasses, VoxelWater};
 use cw_voxel::VoxelWorld;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use winit::keyboard::KeyCode;
@@ -28,6 +28,9 @@ const SPAWN_CLEARANCE_M: f64 = 1.0;
 const SAVE_EVERY_FRAMES: u32 = 600;
 /// Initial view of a new survival player, yaw and pitch in degrees.
 const SPAWN_VIEW_DEG: (f32, f32) = (30.0, -12.0);
+/// Eye positions kept from the last ticks for the camera (`SimHost::display_tick` lies up to
+/// two ticks behind the newest state).
+const EYE_HISTORY: usize = 4;
 
 /// The player and everything the app needs to drive it.
 pub struct PlayerTool {
@@ -39,6 +42,9 @@ pub struct PlayerTool {
     frames_since_save: u32,
     /// `--player-script`: the inputs by tick, and the number of ticks run with the world loaded.
     script: Option<(PlayerScript, u64)>,
+    /// The eye after the last few survival ticks, by the tick number of the state (oldest
+    /// first); emptied by a mode switch.
+    eye_history: VecDeque<(u64, DVec3)>,
 }
 
 impl PlayerTool {
@@ -121,6 +127,7 @@ impl PlayerTool {
                 dir: dir.map(Path::to_path_buf),
                 frames_since_save: 0,
                 script: script.map(|s| (s, 0)),
+                eye_history: VecDeque::with_capacity(EYE_HISTORY),
             },
             camera,
         ))
@@ -160,8 +167,9 @@ impl PlayerTool {
         };
     }
 
-    /// One simulation tick of the player (after the subsystems of the tick).
-    pub fn tick(&mut self, world: &VoxelWorld) {
+    /// One simulation tick of the player (after the subsystems of the tick); `next_tick` is the
+    /// tick number of the state it leaves.
+    pub fn tick(&mut self, world: &VoxelWorld, next_tick: u64) {
         let water = VoxelWater::new(world, &self.classes);
         if let Some((script, tick)) = self.script.as_mut() {
             self.input = script.input_at(*tick);
@@ -173,6 +181,14 @@ impl PlayerTool {
         {
             *tick += 1;
         }
+        if self.player.mode() == Mode::Survival {
+            if self.eye_history.len() == EYE_HISTORY {
+                self.eye_history.pop_front();
+            }
+            self.eye_history.push_back((next_tick, self.player.eye_m()));
+        } else {
+            self.eye_history.clear();
+        }
         for event in self.player.take_events() {
             match event {
                 PlayerEvent::Landed {
@@ -183,13 +199,15 @@ impl PlayerTool {
         }
     }
 
-    /// Once per frame: puts the camera at the eye between the last two ticks in survival mode,
-    /// or lets the body follow the camera in fly mode. Saves the player file now and then.
-    pub fn frame(&mut self, camera: &mut FlyCamera, alpha: f32, follow_only: bool) {
+    /// Once per frame: puts the camera at the eye at `display_tick` (see
+    /// `SimHost::display_tick`) in survival mode, or lets the body follow the camera in fly
+    /// mode. Saves the player file now and then.
+    pub fn frame(&mut self, camera: &mut FlyCamera, display_tick: f64, follow_only: bool) {
         if self.is_fly() || follow_only {
             self.player.follow_camera(camera.position_m);
         } else {
-            camera.position_m = self.player.eye_interpolated_m(alpha);
+            camera.position_m =
+                eye_at(&self.eye_history, display_tick).unwrap_or_else(|| self.player.eye_m());
             if self.script.is_some() {
                 camera.yaw = self.input.yaw_rad;
             }
@@ -203,6 +221,7 @@ impl PlayerTool {
     /// Switches between survival and fly mode.
     pub fn toggle(&mut self, camera: &FlyCamera) {
         self.player.toggle_mode(camera.position_m);
+        self.eye_history.clear();
         tracing::info!(mode = ?self.player.mode(), "player mode");
         self.save(camera);
     }
@@ -294,8 +313,8 @@ impl SharedPlayer {
     }
 
     /// See [`PlayerTool::frame`].
-    pub fn frame(&self, camera: &mut FlyCamera, alpha: f32, follow_only: bool) {
-        self.tool().frame(camera, alpha, follow_only);
+    pub fn frame(&self, camera: &mut FlyCamera, display_tick: f64, follow_only: bool) {
+        self.tool().frame(camera, display_tick, follow_only);
     }
 
     /// See [`PlayerTool::toggle`].
@@ -316,6 +335,48 @@ impl SharedPlayer {
     /// The hook that ticks the player after every simulation tick.
     pub fn after_tick(&self) -> crate::sim_host::AfterTick {
         let player = self.clone();
-        Box::new(move |world: &VoxelWorld| player.tool().tick(world))
+        Box::new(move |world: &VoxelWorld, next_tick: u64| player.tool().tick(world, next_tick))
+    }
+}
+
+/// The eye at a fractional tick number, interpolated between the two recorded ticks around it
+/// and held at the oldest or newest outside them; `None` without a record.
+fn eye_at(history: &VecDeque<(u64, DVec3)>, tick: f64) -> Option<DVec3> {
+    let (&(first_tick, first), &(last_tick, last)) = (history.front()?, history.back()?);
+    if tick <= first_tick as f64 {
+        return Some(first);
+    }
+    if tick >= last_tick as f64 {
+        return Some(last);
+    }
+    history
+        .iter()
+        .zip(history.iter().skip(1))
+        .find(|(_, (b, _))| tick <= *b as f64)
+        .map(|(&(ta, a), &(tb, b))| {
+            let span = (tb - ta) as f64;
+            a.lerp(b, (tick - ta as f64) / span)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_eye_is_interpolated_between_recorded_ticks_and_held_outside() {
+        let history: VecDeque<(u64, DVec3)> = [
+            (10, DVec3::new(0.0, 0.0, 0.0)),
+            (11, DVec3::new(1.0, 0.0, 0.0)),
+            (12, DVec3::new(3.0, 0.0, 0.0)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(eye_at(&VecDeque::new(), 5.0), None);
+        assert_eq!(eye_at(&history, 9.0), Some(DVec3::ZERO));
+        assert_eq!(eye_at(&history, 10.5), Some(DVec3::new(0.5, 0.0, 0.0)));
+        assert_eq!(eye_at(&history, 11.5), Some(DVec3::new(2.0, 0.0, 0.0)));
+        assert_eq!(eye_at(&history, 12.0), Some(DVec3::new(3.0, 0.0, 0.0)));
+        assert_eq!(eye_at(&history, 14.0), Some(DVec3::new(3.0, 0.0, 0.0)));
     }
 }
