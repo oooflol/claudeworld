@@ -79,6 +79,8 @@ pub struct StructuralStats {
     pub last_overload_limit_m: f32,
     /// Analyses skipped because of the size caps.
     pub capped: u64,
+    /// Runs visited by the load model's overhang searches since the start (their cost).
+    pub overhang_runs_visited_total: u64,
     /// Re-voxelisation attempts that found no room (retried every tick).
     pub revoxelise_blocked: u64,
     /// Fill steps (1/255 of a voxel) of liquid pushed aside by re-voxelised debris.

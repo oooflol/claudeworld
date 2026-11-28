@@ -150,6 +150,30 @@ fn cave_roof_connected_at_one_side_stays() {
     assert_eq!(st.bodies, 0);
 }
 
+#[test]
+fn a_dig_on_a_thick_roof_over_a_wide_cave_stops_at_the_body_cap() {
+    let mut s = Scene::new(StructuralConfig::default());
+    // A granite block 10 x 10 m with a 9 x 9 m chamber 2 m high under a 4 m roof: 8100 roof
+    // runs of 40 voxels (324 000 voxels, more than a body can hold), held by 0.5 m walls.
+    // L_max of 4 m of granite is 22 m, far above the 4.5 m to the walls: the roof holds.
+    s.build(p(0, GROUND_TOP, 0), p(100, GROUND_TOP + 60, 100), "granite");
+    s.build(p(5, GROUND_TOP, 5), p(95, GROUND_TOP + 20, 95), "air");
+    let top = GROUND_TOP + 60;
+    s.dig(p(50, top - 1, 50), p(51, top, 51));
+    s.tick(1);
+    let st = s.view.stats();
+    assert_eq!(st.detached_voxels_total, 0, "{st:?}");
+    assert_eq!(st.bodies, 0);
+    // The search stops once the roof found exceeds the body cap (200 000 voxels, 5001 runs),
+    // instead of walking all 8100 runs.
+    let cap_runs = (cw_physics::MAX_BODY_VOXELS / 40 + 1) as u64;
+    assert!(
+        st.overhang_runs_visited_total <= cap_runs,
+        "{} runs visited",
+        st.overhang_runs_visited_total
+    );
+}
+
 fn ledge_scene(material: &str, thickness: i32, length: i32) -> Scene {
     let mut s = Scene::new(StructuralConfig::default());
     // A tall granite wall on the ground and a ledge sticking out of it with air below.
