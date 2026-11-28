@@ -2,7 +2,7 @@
 //! debug panel. Subsystems are registered in [`register_subsystems`] (one line per subsystem,
 //! kept here so milestone tasks do not touch the main loop).
 
-use crate::bench::SimCounters;
+use crate::bench::{SimCounters, TickSample};
 use cw_core::time::{SimTick, TICK_DT_S};
 use cw_data::MaterialRegistry;
 use cw_sim::{Sim, SimEvent};
@@ -44,6 +44,8 @@ pub struct SimHost {
     /// Slowest tick executed through this host so far.
     worst_tick_ms: f64,
     counters: SimCounters,
+    /// Ticks finished since the last [`SimHost::take_tick_samples`].
+    tick_samples: Vec<TickSample>,
 }
 
 impl SimHost {
@@ -69,6 +71,7 @@ impl SimHost {
             achieved_speed: 0.0,
             worst_tick_ms: 0.0,
             counters: SimCounters::default(),
+            tick_samples: Vec::new(),
         }
     }
 
@@ -125,7 +128,31 @@ impl SimHost {
     /// One tick, with the counters of the perf logs updated.
     fn timed_tick(&mut self, world: &mut VoxelWorld, registry: &MaterialRegistry) {
         let started = Instant::now();
+        let tick = self.sim.tick_index().0;
         self.sim.tick(world, registry);
+        let stats = self.sim.stats();
+        self.tick_samples.push(TickSample {
+            tick,
+            total_ms: stats.last_tick_ms,
+            overhead_ms: stats.last_overhead_ms,
+            subsystem_ms: stats.subsystems.iter().map(|s| s.last_ms).collect(),
+        });
+        if stats.last_tick_ms > crate::bench::SLOW_TICK_MS {
+            let g = self.granular.stats();
+            tracing::info!(
+                tick,
+                active_chunks = stats.active_chunks,
+                events_in = stats.events_in,
+                granular_scanned = g.scanned_chunks,
+                granular_busy = g.busy_chunks,
+                granular_skipped = g.skipped_chunks,
+                granular_grains = g.grains,
+                grain_ms = format!("{:.1}", g.grain_ms),
+                scan_ms = format!("{:.1}", g.scan_ms),
+                apply_ms = format!("{:.1}", g.apply_ms),
+                "slow tick detail"
+            );
+        }
         self.counters.ticks += 1;
         self.counters.tick_ms_sum += self.sim.stats().last_tick_ms;
         self.counters.tick_wall_ms_sum += started.elapsed().as_secs_f64() * 1e3;
@@ -141,6 +168,21 @@ impl SimHost {
             .map(|s| format!("{}={:.2}", s.name, s.total_ms / s.runs.max(1) as f64))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// The names of the subsystems, in registration order (the order of `TickSample::subsystem_ms`).
+    pub fn subsystem_names(&self) -> Vec<String> {
+        self.sim
+            .stats()
+            .subsystems
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// The ticks that finished since the last call, for the perf logs.
+    pub fn take_tick_samples(&mut self) -> Vec<TickSample> {
+        std::mem::take(&mut self.tick_samples)
     }
 
     /// Cumulative tick counters for the perf logs.

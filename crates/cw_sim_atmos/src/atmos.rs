@@ -29,6 +29,8 @@ use std::time::Instant;
 
 /// Ticks between looks at the chunks of the window that were not loaded.
 const READINESS_INTERVAL_TICKS: u64 = 5;
+/// Ticks slower than this get a line with their sections (milliseconds).
+const SLOW_TICK_MS: f64 = 25.0;
 /// Chunks of the watch list looked at per check.
 const WATCH_PER_CHECK: usize = 2048;
 /// Chunks rescanned per tick at least once the window exists (the rest waits in the backlog, in
@@ -40,6 +42,16 @@ const MIN_SCANS_PER_TICK: usize = 2;
 /// 15 or so chunks that other subsystems edit per tick in a storm the backlog settles near 200
 /// chunks, a lag of about a second.
 const BACKLOG_DRAIN_DIVISOR: usize = 32;
+/// Most chunks rescanned in one tick, however long the backlog. A burst (chunks streamed in as
+/// the player walks, a wake storm after the bed edits) used to be scanned in one or two ticks of
+/// 300 to 500 chunks, 30 to 60 ms of upload; this spreads it over the next ticks, in the same
+/// order.
+const MAX_SCANS_PER_TICK: usize = 48;
+/// Chunks to rescan this tick with `backlog` waiting.
+fn scans_this_tick(backlog: usize) -> usize {
+    (MIN_SCANS_PER_TICK + backlog / BACKLOG_DRAIN_DIVISOR).min(MAX_SCANS_PER_TICK)
+}
+
 /// Ticks between debug slices.
 const MINIMAP_INTERVAL_TICKS: u64 = 4;
 /// Largest violation list kept.
@@ -1737,7 +1749,7 @@ impl Subsystem for Atmos {
         }
         if !self.backlog.is_empty() && !first {
             let mut todo: Vec<ChunkPos> = Vec::new();
-            let cap = MIN_SCANS_PER_TICK + self.backlog.len() / BACKLOG_DRAIN_DIVISOR;
+            let cap = scans_this_tick(self.backlog.len());
             while todo.len() < cap {
                 let next = match self.scan_cursor {
                     Some(c) => self.backlog.range(c..).next().copied(),
@@ -1943,6 +1955,21 @@ impl Subsystem for Atmos {
         for (acc, m) in self.prof.iter_mut().zip(marks) {
             *acc += m;
         }
+        if cpu_ms >= SLOW_TICK_MS {
+            tracing::info!(
+                t,
+                cpu_ms = format!("{cpu_ms:.1}"),
+                settle = format!("{:.1}", marks[0]),
+                collect = format!("{:.1}", marks[1]),
+                window_heat_wet = format!("{:.1}", marks[2]),
+                readiness_rescan_fire = format!("{:.1}", marks[3]),
+                fire = format!("{:.1}", self.fire_ms),
+                upload = format!("{:.1}", marks[4]),
+                step_publish = format!("{:.1}", marks[5]),
+                scanned,
+                "atmos slow tick"
+            );
+        }
         if t.is_multiple_of(100) {
             let mean = self.prof.map(|v| v / 100.0);
             self.prof = [0.0; 6];
@@ -2041,5 +2068,31 @@ impl Subsystem for Atmos {
                 format!("{} VIOLATIONS", l.violations.len())
             }
         ))
+    }
+}
+
+#[cfg(test)]
+mod scan_cap_tests {
+    use super::*;
+
+    /// A burst of chunks (streamed in as the player walks) is rescanned over several ticks, none
+    /// of them with more than the cap, and every chunk once, in order: the same work as one big
+    /// batch, split.
+    #[test]
+    fn a_backlog_is_drained_in_bounded_slices_in_order() {
+        let mut backlog: std::collections::VecDeque<u32> = (0..5000).collect();
+        let mut done = Vec::new();
+        let mut ticks = 0;
+        while !backlog.is_empty() {
+            let n = scans_this_tick(backlog.len());
+            assert!(n <= MAX_SCANS_PER_TICK);
+            for _ in 0..n.min(backlog.len()) {
+                done.extend(backlog.pop_front());
+            }
+            ticks += 1;
+        }
+        assert_eq!(done, (0..5000).collect::<Vec<u32>>());
+        assert!(ticks >= 5000 / MAX_SCANS_PER_TICK);
+        assert!(scans_this_tick(0) >= MIN_SCANS_PER_TICK);
     }
 }

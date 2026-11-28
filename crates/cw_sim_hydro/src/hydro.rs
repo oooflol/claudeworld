@@ -34,6 +34,8 @@ const READINESS_INTERVAL_TICKS: u64 = 5;
 /// Ticks between forced rescans of columns that are loaded in part but not ready (the number of
 /// loaded chunks, which normally triggers the rescan, may stay the same while chunks swap).
 const FORCED_RECHECK_TICKS: u64 = 200;
+/// Ticks slower than this get a line with their sections (milliseconds).
+const SLOW_TICK_MS: f64 = 25.0;
 /// Chunk columns scanned at most per readiness check (nearest to the window centre first), so
 /// that the chunks streaming in at start-up do not make one tick scan the whole window.
 const MAX_RESCANS_PER_CHECK: usize = 128;
@@ -444,6 +446,9 @@ struct BedState {
     /// Chunk columns with debts, FIFO, with the number of attempts that settled nothing.
     queue: VecDeque<((i32, i32), u32)>,
     queued: BTreeSet<(i32, i32)>,
+    /// The round in progress (see [`BED_ROUND_TICKS`]): the columns that were queued when it
+    /// started, the budget it may take, and how many of them were taken so far.
+    round: BedRound,
     ledger: SedimentLedger,
     /// Chunks to wake for the granular simulation (moisture changes).
     wake: BTreeSet<ChunkPos>,
@@ -452,6 +457,36 @@ struct BedState {
     last_origin_slot: (u32, u32),
     /// Surface water elevation of the last published moisture grid (slot order).
     last_surface: Vec<i32>,
+}
+
+/// One round of bed edits, settled in `BED_ROUND_TICKS` slices (one per tick).
+#[derive(Clone, Copy, Debug, Default)]
+struct BedRound {
+    /// Columns queued when the round started: only these are settled in the round.
+    first_len: usize,
+    /// Budget of the whole round, in columns.
+    budget: usize,
+    /// Columns taken so far in the round.
+    taken: usize,
+}
+
+impl BedRound {
+    /// Starts a round over a queue of `queued` columns.
+    fn start(queued: usize) -> Self {
+        Self {
+            first_len: queued,
+            budget: BED_BASE_COLUMNS * BED_ROUND_TICKS as usize + queued / 10,
+            taken: 0,
+        }
+    }
+
+    /// Columns the slice `k` (0-based, below `BED_ROUND_TICKS`) may take: the slices of a round
+    /// add up to the budget exactly.
+    fn slice(&self, k: u64) -> usize {
+        let n = BED_ROUND_TICKS as usize;
+        let k = k as usize;
+        self.budget * (k + 1) / n - self.budget * k / n
+    }
 }
 
 impl BedState {
@@ -578,6 +613,8 @@ impl WaterStore {
 #[derive(Default)]
 struct Prof {
     last: Option<Instant>,
+    /// Sections of the tick in progress.
+    cur_ms: [f64; 10],
     sum_ms: [f64; 10],
     max_ms: [f64; 10],
     ticks: u32,
@@ -596,10 +633,31 @@ impl Prof {
     fn mark(&mut self, section: usize) {
         if let Some(l) = self.last {
             let ms = l.elapsed().as_secs_f64() * 1.0e3;
+            self.cur_ms[section] = ms;
             self.sum_ms[section] += ms;
             self.max_ms[section] = self.max_ms[section].max(ms);
         }
         self.last = Some(Instant::now());
+    }
+
+    /// Logs the sections of the tick just finished when its CPU time was over `SLOW_TICK_MS`
+    /// (the timeline of the spikes in the perf logs).
+    fn report_if_slow(&self, tick: u64, cpu_ms: f64) {
+        if cpu_ms < SLOW_TICK_MS {
+            return;
+        }
+        let text: Vec<String> = Self::NAMES
+            .iter()
+            .zip(&self.cur_ms)
+            .filter(|(_, ms)| **ms >= 0.5)
+            .map(|(name, ms)| format!("{name}={ms:.1}"))
+            .collect();
+        tracing::info!(
+            tick,
+            cpu_ms = format!("{cpu_ms:.1}"),
+            sections = text.join(" "),
+            "hydro slow tick"
+        );
     }
 
     fn report(&mut self) {
@@ -1211,32 +1269,47 @@ impl Hydro {
     /// (all with `all`); the budget depends only on the queue, never on timing. Columns that
     /// are not loaded wait; debts that can never be settled are given up after
     /// `BED_RETRY_LIMIT` attempts.
-    fn process_bed_edits(&mut self, world: &mut VoxelWorld, all: bool) {
+    fn process_bed_edits(&mut self, world: &mut VoxelWorld, all: bool, tick: u64) {
         let Some(tables) = self.tables.clone() else {
             return;
         };
         let Some(bed) = self.bed.as_mut() else {
             return;
         };
-        if bed.queue.is_empty() {
+        // A round starts every `BED_ROUND_TICKS` ticks over the columns queued then; its budget
+        // is taken in equal slices over the ticks of the round, in queue order, so that the same
+        // columns are settled as in one batch, a few per tick (an edit wakes its chunk and the
+        // 26 around it for the granular simulation, and a batch of 120 columns woke hundreds of
+        // chunks at once).
+        let k = tick % BED_ROUND_TICKS;
+        if all {
+            bed.round = BedRound {
+                first_len: bed.queue.len(),
+                budget: usize::MAX,
+                taken: 0,
+            };
+        } else if k == 0 {
+            bed.round = BedRound::start(bed.queue.len());
+        }
+        let (budget, first_len) = if all {
+            (usize::MAX, bed.queue.len())
+        } else {
+            (bed.round.slice(k), bed.round.first_len)
+        };
+        if bed.queue.is_empty() || budget == 0 {
             return;
         }
-        let budget = if all {
-            usize::MAX
-        } else {
-            BED_BASE_COLUMNS * BED_ROUND_TICKS as usize + bed.queue.len() / 10
-        };
         let params = bed.params.clone();
         let started = Instant::now();
-        let first_len = bed.queue.len();
         let mut taken = 0usize;
         let mut settled_voxels = 0u64;
-        while taken < budget && taken < first_len {
+        while taken < budget && (all && taken < first_len || !all && bed.round.taken < first_len) {
             let Some((cc, tries)) = bed.queue.pop_front() else {
                 break;
             };
             bed.queued.remove(&cc);
             taken += 1;
+            bed.round.taken += 1;
             let cells = bed.column_debts(cc);
             if cells.is_empty() {
                 continue;
@@ -2030,7 +2103,7 @@ impl Hydro {
             return;
         }
         self.process_demotions(world, true);
-        self.process_bed_edits(world, true);
+        self.process_bed_edits(world, true, 0);
         let snap = match self.gpu.snapshot() {
             Ok(s) => s,
             Err(e) => {
@@ -2136,6 +2209,7 @@ impl Subsystem for Hydro {
                             debt: BTreeMap::new(),
                             queue: VecDeque::new(),
                             queued: BTreeSet::new(),
+                            round: BedRound::default(),
                             wake: BTreeSet::new(),
                             last_saturation: Vec::new(),
                             last_origin_slot: (0, 0),
@@ -2324,9 +2398,7 @@ impl Subsystem for Hydro {
             self.rescan(ctx.world, &dirty, &mut updates, &mut record);
             self.prof.mark(3);
             self.process_demotions(ctx.world, false);
-            if t.is_multiple_of(BED_ROUND_TICKS) {
-                self.process_bed_edits(ctx.world, false);
-            }
+            self.process_bed_edits(ctx.world, false, t);
             self.prof.mark(9);
         }
         let awake: Vec<ChunkPos> = ctx.active_chunks().to_vec();
@@ -2447,6 +2519,7 @@ impl Subsystem for Hydro {
         self.prof.mark(8);
         self.prof.report();
         let cpu_ms = started.elapsed().as_secs_f64() * 1.0e3;
+        self.prof.report_if_slow(t, cpu_ms);
         self.summary_cpu_ms_max = self.summary_cpu_ms_max.max(cpu_ms);
         let mut s = lock(&self.shared);
         s.stats.cpu_ms = cpu_ms;
@@ -2664,3 +2737,65 @@ impl Hydro {
 }
 
 const _: () = assert!(CELLS_PER_COLUMN == 64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settles a queue the way `process_bed_edits` takes columns from it, round after round, and
+    /// returns the columns in the order they were taken, with the tick each was taken on.
+    fn run_rounds(queue_len: usize, rounds: u64, spread: bool) -> Vec<(i32, u64)> {
+        let mut queue: VecDeque<i32> = (0..queue_len as i32).collect();
+        let mut taken_log = Vec::new();
+        let mut round = BedRound::default();
+        for tick in 0..rounds * BED_ROUND_TICKS {
+            let k = tick % BED_ROUND_TICKS;
+            if k == 0 {
+                round = BedRound::start(queue.len());
+            }
+            // The batch takes the whole budget on the first tick of the round, the spread the
+            // slices of it.
+            let budget = match (spread, k) {
+                (true, _) => round.slice(k),
+                (false, 0) => round.budget,
+                (false, _) => 0,
+            };
+            let mut taken = 0;
+            while taken < budget && round.taken < round.first_len {
+                let Some(c) = queue.pop_front() else { break };
+                taken += 1;
+                round.taken += 1;
+                taken_log.push((c, tick));
+            }
+        }
+        taken_log
+    }
+
+    /// The spread bed round settles the same columns in the same order as the batch it replaced,
+    /// only on different ticks: the slices add up to the round budget, and a hash of the order
+    /// of the columns agrees.
+    #[test]
+    fn spread_bed_round_takes_the_columns_of_the_batch() {
+        let hash = |log: &[(i32, u64)]| {
+            log.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &(c, _)| {
+                (h ^ u64::from(c as u32)).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+        };
+        for queue_len in [0, 1, 7, 119, 120, 121, 500, 2400] {
+            let round = BedRound::start(queue_len);
+            let sum: usize = (0..BED_ROUND_TICKS).map(|k| round.slice(k)).sum();
+            assert_eq!(sum, round.budget);
+            let batch = run_rounds(queue_len, 3, false);
+            let spread = run_rounds(queue_len, 3, true);
+            assert_eq!(batch.len(), spread.len(), "queue of {queue_len}");
+            assert_eq!(hash(&batch), hash(&spread), "queue of {queue_len}");
+            // The spread version takes at most a slice per tick (a few, not all at once).
+            let mut per_tick = std::collections::BTreeMap::new();
+            for &(_, t) in &spread {
+                *per_tick.entry(t).or_insert(0usize) += 1;
+            }
+            let most = per_tick.values().copied().max().unwrap_or(0);
+            assert!(most <= round.slice(0) + 1, "{most}");
+        }
+    }
+}

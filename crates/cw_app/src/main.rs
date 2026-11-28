@@ -37,6 +37,9 @@ claudeworld [options]
                              the free camera; V toggles survival and fly mode (the debug brush works
                              in fly mode only). W A S D walk, Ctrl sprint, Space jump / swim up,
                              Shift swim down. The player is saved in <world>/player.ron
+  --player-script FILE       drive the player from a script instead of the keys (survival; format of
+                             cw_headless --player-script, ticks counted from the first tick the world is
+                             loaded around the body; the view yaw follows the script)
   --test-scene               run the 256 m M1 test scene instead of a world
   --smoke-test               render 120 frames and exit 0
   --bench-render             test scene: scripted lap, 600 frames. World: 2 km flight at 50 m/s,
@@ -55,7 +58,8 @@ claudeworld [options]
                              camera (sand pour | undermined loam embankment slides | sand wall slumps)
                              hydro: storm_at=F starts a storm F frames after start (storm_mm_h=80,
                              storm_s=600), rain_mm_h=R constant rain, hydro_map=M minimap mode,
-                             hydro_off=1, hydro_cells=N window size, sim_speed=X simulation speed
+                             hydro_off=1, hydro_cells=N window size, sim_speed=X simulation speed,
+                             fps_cap=N limits the frame rate to N (0 = off: the display paces the frames)
                              voxel water: fluid_off=1, cave_at=F digs a tunnel F frames after the world is
                              ready (cave_x,cave_y,cave_z mouth floor in metres, cave_dir 0..3 = +x -x +z -z,
                              cave_len_m, cave_wait frames a screenshot waits after the dig)
@@ -117,6 +121,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--debug-dig" => opts.debug_dig = true,
             "--test-scene" => opts.test_scene = true,
             "--survival" => opts.survival = true,
+            "--player-script" => opts.player_script = Some(value("--player-script")?.into()),
             "--world" => opts.world_dir = Some(value("--world")?.into()),
             "--seed" => {
                 let [seed] = parse_floats::<1>("--seed", &value("--seed")?)?;

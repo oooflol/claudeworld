@@ -128,6 +128,9 @@ pub struct Options {
     pub demo_out: Option<PathBuf>,
     /// Start in survival mode (a body with gravity and collision) instead of the free camera.
     pub survival: bool,
+    /// Drive the player from a script (`cw_game::PlayerScript`, ticks counted from the first tick
+    /// the body is not waiting for the world) instead of the keys.
+    pub player_script: Option<PathBuf>,
 }
 
 /// Everything that exists only while a window is open.
@@ -252,6 +255,10 @@ struct App {
     perf: PerfWindow,
     /// `--set perf_from_tick` / `perf_to_tick`: the measured span, if asked for.
     span: Option<PerfSpan>,
+    /// The last frame went to the offscreen target (no drawable).
+    offscreen_frame: bool,
+    /// `--set fps_cap`: minimum time between the starts of two frames.
+    frame_interval: Option<Duration>,
     last_frame: Instant,
     frames_presented: u32,
     smoke_start: Option<Instant>,
@@ -360,6 +367,32 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
     true
 }
 
+/// `--set` key: frame cap in frames per second (0 or absent = none, the display paces the frames).
+const FPS_CAP_KEY: &str = "fps_cap";
+
+/// The frame interval asked for by `--set fps_cap=N`, if any.
+fn fps_cap_interval(overrides: &[(String, f32)]) -> Option<Duration> {
+    let cap = overrides
+        .iter()
+        .rev()
+        .find(|(k, _)| k == FPS_CAP_KEY)
+        .map(|&(_, v)| v)?;
+    (cap >= 1.0).then(|| Duration::from_secs_f64(1.0 / f64::from(cap)))
+}
+
+/// Sleeps until `deadline` (a coarse sleep, then a short spin so the frame starts on time).
+fn sleep_until(deadline: Instant) {
+    const SPIN: Duration = Duration::from_micros(500);
+    if let Some(left) = deadline.checked_duration_since(Instant::now())
+        && left > SPIN
+    {
+        std::thread::sleep(left - SPIN);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// `--set` key: start the perf span when the simulation reaches this tick.
 const PERF_FROM_TICK_KEY: &str = "perf_from_tick";
 /// `--set` key: end the perf span (log and exit) when the simulation reaches this tick.
@@ -400,6 +433,8 @@ pub fn run(opts: Options) -> Result<()> {
         phases: FramePhases::default(),
         perf: PerfWindow::default(),
         span: perf_span(&opts_overrides),
+        offscreen_frame: false,
+        frame_interval: fps_cap_interval(&opts_overrides),
         last_frame: Instant::now(),
         frames_presented: 0,
         smoke_start: None,
@@ -1106,8 +1141,11 @@ impl App {
         match self.draw_frame(dt_s) {
             Ok(true) => {
                 self.frames_presented += 1;
-                if let Some(game) = self.game.as_ref() {
+                if let Some(game) = self.game.as_mut() {
                     let (sim_ms, _) = game.sim.last_frame();
+                    let names = game.sim.subsystem_names();
+                    let ticks = game.sim.take_tick_samples();
+                    bench::log_slow_ticks(&names, &ticks);
                     let subsystems = if self.span.is_some() {
                         game.sim.subsystem_summary()
                     } else {
@@ -1120,6 +1158,9 @@ impl App {
                         phases: &self.phases,
                         sim_ms,
                         counters: game.sim.counters(),
+                        offscreen: self.offscreen_frame,
+                        names: &names,
+                        ticks: &ticks,
                     };
                     self.perf.record(&sample);
                     if self.span.as_mut().is_some_and(|span| span.record(&sample)) {
@@ -1750,6 +1791,7 @@ impl App {
             size_in_pixels: [gfx.gpu.config.width, gfx.gpu.config.height],
             pixels_per_point: output.pixels_per_point,
         };
+        self.offscreen_frame = frame.is_none();
         let view = match frame.as_ref() {
             Some(f) => f
                 .texture
@@ -2308,7 +2350,12 @@ impl ApplicationHandler for App {
                     gfx.gpu.resize(size.width, size.height);
                 }
             }
-            WindowEvent::RedrawRequested => self.draw(event_loop),
+            WindowEvent::RedrawRequested => {
+                self.draw(event_loop);
+                if let Some(interval) = self.frame_interval {
+                    sleep_until(self.last_frame + interval);
+                }
+            }
             _ => {}
         }
     }

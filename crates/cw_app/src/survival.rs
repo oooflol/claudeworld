@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use cw_core::glam::DVec3;
 use cw_core::time::TICK_DT_S;
 use cw_data::{MaterialRegistry, PlayerData};
-use cw_game::{Mode, Player, PlayerEvent, PlayerInput, PlayerSave};
+use cw_game::{Mode, Player, PlayerEvent, PlayerInput, PlayerSave, PlayerScript};
 use cw_physics::{MaterialClasses, VoxelWater};
 use cw_voxel::VoxelWorld;
 use std::collections::HashSet;
@@ -36,6 +36,8 @@ pub struct PlayerTool {
     /// Save directory (`None` for the test scene, which has no player file).
     dir: Option<PathBuf>,
     frames_since_save: u32,
+    /// `--player-script`: the inputs by tick, and the number of ticks run with the world loaded.
+    script: Option<(PlayerScript, u64)>,
 }
 
 impl PlayerTool {
@@ -55,6 +57,15 @@ impl PlayerTool {
         dir: Option<&Path>,
     ) -> Result<(Self, FlyCamera)> {
         let data = PlayerData::load_bundled().context("cannot load player.ron")?;
+        let script = opts
+            .player_script
+            .as_deref()
+            .map(|path| {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                PlayerScript::parse(&text).with_context(|| format!("{}", path.display()))
+            })
+            .transpose()?;
         let saved = dir.and_then(|d| match PlayerSave::read(d) {
             Ok(saved) => saved,
             Err(e) => {
@@ -90,6 +101,17 @@ impl PlayerTool {
             }
         };
         tracing::info!(mode = ?player.mode(), feet = ?player.body().position_m, "player ready");
+        let (player, camera) = match script.as_ref().and_then(PlayerScript::start_m) {
+            Some(feet) => (
+                Player::new(&data, feet, mode),
+                FlyCamera::new(
+                    feet + eye_offset,
+                    camera.yaw.to_degrees(),
+                    camera.pitch.to_degrees(),
+                ),
+            ),
+            None => (player, camera),
+        };
         Ok((
             Self {
                 player,
@@ -97,6 +119,7 @@ impl PlayerTool {
                 input: PlayerInput::default(),
                 dir: dir.map(Path::to_path_buf),
                 frames_since_save: 0,
+                script: script.map(|s| (s, 0)),
             },
             camera,
         ))
@@ -110,6 +133,9 @@ impl PlayerTool {
     /// Samples the keys for the next tick: W/S/A/D walk, Ctrl sprints, Space jumps or swims up,
     /// Shift swims down. Nothing is pressed while the mouse is not grabbed.
     pub fn sample_input(&mut self, keys: &HashSet<KeyCode>, yaw_rad: f32, grabbed: bool) {
+        if self.script.is_some() {
+            return;
+        }
         let axis = |pos: &[KeyCode], neg: &[KeyCode]| {
             let held = |ks: &[KeyCode]| ks.iter().any(|k| keys.contains(k));
             f32::from(u8::from(held(pos))) - f32::from(u8::from(held(neg)))
@@ -136,8 +162,16 @@ impl PlayerTool {
     /// One simulation tick of the player (after the subsystems of the tick).
     pub fn tick(&mut self, world: &VoxelWorld) {
         let water = VoxelWater::new(world, &self.classes);
+        if let Some((script, tick)) = self.script.as_mut() {
+            self.input = script.input_at(*tick);
+        }
         self.player
             .tick(&self.input, world, &self.classes, &water, TICK_DT_S as f32);
+        if let Some((_, tick)) = self.script.as_mut()
+            && !self.player.report().frozen
+        {
+            *tick += 1;
+        }
         for event in self.player.take_events() {
             match event {
                 PlayerEvent::Landed {
@@ -155,6 +189,9 @@ impl PlayerTool {
             self.player.follow_camera(camera.position_m);
         } else {
             camera.position_m = self.player.eye_interpolated_m(alpha);
+            if self.script.is_some() {
+                camera.yaw = self.input.yaw_rad;
+            }
         }
         self.frames_since_save += 1;
         if self.frames_since_save >= SAVE_EVERY_FRAMES {
