@@ -309,6 +309,8 @@ impl Structural {
             }
             seeds.sort_unstable();
             seeds.dedup();
+            let seeds_n = seeds.len();
+            let conn_started = Instant::now();
             let det = find_detached(
                 &t,
                 &seeds,
@@ -316,6 +318,8 @@ impl Structural {
                 self.cfg.visit_budget_per_tick,
             );
             self.pending_seeds = seeds[det.seeds_consumed..].to_vec();
+            let conn_ms = conn_started.elapsed().as_secs_f64() * 1e3;
+            let load_started = Instant::now();
             let load = find_failing_overhangs(
                 &t,
                 &taken,
@@ -324,6 +328,20 @@ impl Structural {
                     max_voxels: MAX_BODY_VOXELS,
                 },
             );
+            let load_ms = load_started.elapsed().as_secs_f64() * 1e3;
+            if det.capped > 0 || load.skipped > 0 {
+                tracing::debug!(
+                    seeds = seeds_n,
+                    visited = det.visited,
+                    connectivity_capped = det.capped,
+                    overhangs_skipped = load.skipped,
+                    connectivity_ms = format!("{conn_ms:.1}"),
+                    overhang_runs = load.runs_visited,
+                    load_ms = format!("{load_ms:.1}"),
+                    "structural analysis skipped (size cap)"
+                );
+            }
+            self.stats.overhang_runs_visited_total += load.runs_visited as u64;
             (
                 det.clusters,
                 load.failing,
@@ -331,9 +349,6 @@ impl Structural {
             )
         };
         self.stats.capped += capped;
-        if capped > 0 {
-            tracing::info!(capped, "structural analysis skipped (size cap)");
-        }
         for c in clusters {
             if self.spawn(ctx, props, &c) {
                 self.stats.disconnected_clusters += 1;

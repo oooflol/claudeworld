@@ -76,7 +76,8 @@ pub(crate) struct Overhang {
 pub(crate) struct LoadLimits {
     /// Overhangs with more runs than this are treated as stable (too large to analyse).
     pub max_runs: usize,
-    /// Failing overhangs with more voxels than this are not detached.
+    /// Overhangs with more voxels than this are not detached (no body can hold them), so their
+    /// search stops as soon as the voxels found exceed it.
     pub max_voxels: usize,
 }
 
@@ -86,6 +87,8 @@ pub(crate) struct LoadResult {
     pub failing: Vec<Overhang>,
     /// Overhangs skipped because of the caps.
     pub skipped: u32,
+    /// Runs visited by the overhang searches (the cost of the pass).
+    pub runs_visited: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -221,13 +224,19 @@ fn analyse_component(
     comp_of.insert(seed, cid);
     queue.push_back(seed);
     let mut too_big = false;
+    let mut voxels = 0usize;
     while let Some(r) = queue.pop_front() {
         comp.push(r);
-        if comp.len() > limits.max_runs {
+        let run = runs.runs[r as usize];
+        voxels += (run.y1 - run.y0) as usize;
+        // An overhang over the body cap is never detached (see the end of this function), so
+        // the search can stop here with the same verdict. Above a cave the roof's runs are as
+        // tall as the rock is thick, and this bounds an edit's cost by the body cap instead of
+        // the run cap.
+        if comp.len() > limits.max_runs || voxels > limits.max_voxels {
             too_big = true;
             break;
         }
-        let run = runs.runs[r as usize];
         let mut touches_root = false;
         for (dx, dz) in ORTHOGONAL {
             found.clear();
@@ -258,6 +267,7 @@ fn analyse_component(
             roots.touching.push(r);
         }
     }
+    result.runs_visited += comp.len();
     if too_big {
         // Too large to analyse: assumed to be a massive structure that holds.
         result.skipped += 1;
