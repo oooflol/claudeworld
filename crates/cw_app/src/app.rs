@@ -15,6 +15,7 @@ use crate::sim_host::SimHost;
 use crate::sim_hydro::{self, HydroTool};
 use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, COLLAPSE_DIG_KEY, CollapseDemo};
 use crate::stats::FrameStats;
+use crate::survival::{self, PlayerTool};
 use crate::world::{self, Flight, WorldSetup};
 use anyhow::{Context, Result, anyhow, bail};
 use cw_core::consts::{CHUNK_SIZE, TICK_RATE_HZ, VOXEL_SIZE_M};
@@ -125,6 +126,8 @@ pub struct Options {
     pub atmos_png: Option<PathBuf>,
     /// Output directory of the M5 demos (`--demo-out`).
     pub demo_out: Option<PathBuf>,
+    /// Start in survival mode (a body with gravity and collision) instead of the free camera.
+    pub survival: bool,
 }
 
 /// Everything that exists only while a window is open.
@@ -145,6 +148,8 @@ struct Game {
     registry: MaterialRegistry,
     renderer: Renderer,
     camera: FlyCamera,
+    /// The player body and its mode; the camera follows its eye in survival mode.
+    player: PlayerTool,
     brush: Brush,
     settings: RenderSettings,
     last_sync: SyncStats,
@@ -435,6 +440,9 @@ pub fn run(opts: Options) -> Result<()> {
             tracing::error!("cannot save the atmosphere state: {e:#}");
         }
     }
+    if let Some(g) = app.game.as_mut() {
+        g.player.save(&g.camera);
+    }
     let saved = app
         .game
         .as_mut()
@@ -648,12 +656,15 @@ impl Game {
         )
         .context("cannot start the chunk streamer")?;
 
+        let spawn_ground = world::find_spawn_ground(&setup.plan);
         let spawn = world::find_spawn(&setup.plan);
         let flight = world::plan_flight(&setup.plan, spawn);
-        let camera = match opts.camera {
+        let fly_camera = match opts.camera {
             Some(c) => FlyCamera::new(DVec3::from_array(c.position_m), c.yaw_deg, c.pitch_deg),
             None => FlyCamera::new(spawn, 30.0, -12.0),
         };
+        let (player, camera) =
+            PlayerTool::start(opts, &registry, spawn_ground, fly_camera, Some(&dir))?;
         renderer.set_window_centre(chunk_of(camera.position_m));
         tracing::info!(
             spawn = ?camera.position_m,
@@ -732,6 +743,7 @@ impl Game {
             registry,
             renderer,
             camera,
+            player,
             brush,
             settings,
             last_sync: SyncStats::default(),
@@ -790,10 +802,10 @@ impl Game {
 
         let bounds = world.bounds();
         let size_m = (bounds.max.0 - bounds.min.0).as_dvec3() * f64::from(VOXEL_SIZE_M);
-        let camera = match opts.camera {
+        let (cx, cz) = (size_m.x * 0.5, size_m.z * 0.5);
+        let fly_camera = match opts.camera {
             Some(c) => FlyCamera::new(DVec3::from_array(c.position_m), c.yaw_deg, c.pitch_deg),
             None => {
-                let (cx, cz) = (size_m.x * 0.5, size_m.z * 0.5);
                 let ground = terrain_top_m(&world, cx, cz).max(26.0);
                 FlyCamera::new(
                     DVec3::new(cx, ground + START_HEIGHT_ABOVE_GROUND_M, cz),
@@ -802,6 +814,8 @@ impl Game {
                 )
             }
         };
+        let spawn_ground = DVec3::new(cx, terrain_top_m(&world, cx, cz), cz);
+        let (player, camera) = PlayerTool::start(opts, &registry, spawn_ground, fly_camera, None)?;
         let ground = terrain_top_m(&world, camera.position_m.x, camera.position_m.z);
         tracing::info!(
             scene_gen_s = format!("{scene_gen_s:.3}"),
@@ -824,6 +838,7 @@ impl Game {
             registry,
             renderer,
             camera,
+            player,
             brush,
             settings,
             last_sync: SyncStats::default(),
@@ -854,6 +869,9 @@ impl Game {
     /// Pour tool: while the button is held, a stream of the selected (granular) material falls
     /// from above the surface under the crosshair.
     fn pour(&mut self) {
+        if !self.player.is_fly() {
+            return;
+        }
         let material = self.brush.material();
         let granular = self
             .registry
@@ -883,6 +901,9 @@ impl Game {
 
     /// Ignite tool: lights the fuel around the voxel under the crosshair (a match held to it).
     fn ignite(&mut self) {
+        if !self.player.is_fly() {
+            return;
+        }
         let hit = editing::pick(
             &self.world,
             &self.registry,
@@ -911,6 +932,11 @@ impl Game {
     /// Dig (`left`) or place (`!left`) at the crosshair. Returns the event describing the change
     /// for the simulation subsystems.
     fn edit(&mut self, left: bool) -> Option<SimEvent> {
+        // The debug brush is a fly-mode tool; survival digging and placing come with the
+        // inventory (M6 task B).
+        if !self.player.is_fly() {
+            return None;
+        }
         if left && self.granular.pour_mode {
             return None; // left click pours (see `Game::pour`)
         }
@@ -1041,7 +1067,12 @@ impl App {
             || self.game.as_ref().is_some_and(|g| g.demo.is_some());
         let dt_s = if scripted { 1.0 / 60.0 } else { dt_s };
         if let Some(game) = self.game.as_mut() {
-            game.sim.advance(dt_s, &mut game.world, &game.registry);
+            // The player ticks after the subsystems of every tick, with the input of this frame.
+            let player = &mut game.player;
+            game.sim
+                .advance(dt_s, &mut game.world, &game.registry, &mut |world| {
+                    player.tick(world);
+                });
         }
     }
 
@@ -1161,9 +1192,11 @@ impl App {
         } else if grabbed {
             let (dx, dy) = std::mem::take(&mut self.input.mouse_delta);
             game.camera.look(dx, dy);
-            game.camera
-                .scroll_speed(std::mem::take(&mut self.input.wheel_notches));
-            game.camera.update(move_input, dt_s);
+            let notches = std::mem::take(&mut self.input.wheel_notches);
+            if game.player.is_fly() {
+                game.camera.scroll_speed(notches);
+                game.camera.update(move_input, dt_s);
+            }
             if self.input.left_held && game.granular.pour_mode {
                 game.pour();
             }
@@ -1187,6 +1220,14 @@ impl App {
             self.input.mouse_delta = (0.0, 0.0);
             self.input.wheel_notches = 0.0;
         }
+        // The player: in survival mode the camera sits at the eye (interpolated between the last
+        // two ticks), the keys of this frame are applied at the next tick; in fly mode the
+        // body follows the camera.
+        game.player
+            .sample_input(&self.input.keys, game.camera.yaw, grabbed);
+        let alpha = game.sim.alpha();
+        game.player
+            .frame(&mut game.camera, alpha, bench_info.is_some());
         // Streaming: load and unload chunks around the camera, move the render window.
         let stream_started = Instant::now();
         if let Some(session) = game.session.as_mut() {
@@ -1538,6 +1579,7 @@ impl App {
                             .map_or("?", String::as_str),
                     );
                     ui.separator();
+                    game.player.ui(ui);
                     let p = game.camera.position_m;
                     ui.label(format!("Camera: {:.1}, {:.1}, {:.1} m", p.x, p.y, p.z));
                     ui.label(format!(
@@ -2107,6 +2149,11 @@ impl App {
             KeyCode::Escape => event_loop.exit(),
             KeyCode::Tab => self.set_grab(false),
             _ if !self.grabbed => {}
+            survival::TOGGLE_KEY => {
+                if let Some(g) = self.game.as_mut() {
+                    g.player.toggle(&g.camera);
+                }
+            }
             KeyCode::KeyP => {
                 if let Some(g) = self.game.as_mut() {
                     g.granular.pour_mode = !g.granular.pour_mode;

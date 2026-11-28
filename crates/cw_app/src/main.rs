@@ -16,6 +16,7 @@ mod sim_host;
 mod sim_hydro;
 mod sim_structural;
 mod stats;
+mod survival;
 mod world;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -32,6 +33,10 @@ const USAGE: &str = "\
 claudeworld [options]
   --world DIR                persistent world: open DIR if it exists, else create it (default saves/default)
   --seed N                   seed of a new world (ignored if the world exists)
+  --survival                 start as a player with a body (gravity, collision, swimming) instead of
+                             the free camera; V toggles survival and fly mode (the debug brush works
+                             in fly mode only). W A S D walk, Ctrl sprint, Space jump / swim up,
+                             Shift swim down. The player is saved in <world>/player.ron
   --test-scene               run the 256 m M1 test scene instead of a world
   --smoke-test               render 120 frames and exit 0
   --bench-render             test scene: scripted lap, 600 frames. World: 2 km flight at 50 m/s,
@@ -111,6 +116,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--bench-render" => opts.bench_render = true,
             "--debug-dig" => opts.debug_dig = true,
             "--test-scene" => opts.test_scene = true,
+            "--survival" => opts.survival = true,
             "--world" => opts.world_dir = Some(value("--world")?.into()),
             "--seed" => {
                 let [seed] = parse_floats::<1>("--seed", &value("--seed")?)?;

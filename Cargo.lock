@@ -607,8 +607,10 @@ dependencies = [
  "anyhow",
  "cw_core",
  "cw_data",
+ "cw_game",
  "cw_gpu",
  "cw_persist",
+ "cw_physics",
  "cw_render",
  "cw_sim",
  "cw_sim_atmos",
@@ -655,6 +657,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cw_game"
+version = "0.1.0"
+dependencies = [
+ "cw_core",
+ "cw_data",
+ "cw_physics",
+ "cw_voxel",
+ "ron",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cw_gpu"
 version = "0.1.0"
 dependencies = [
@@ -671,7 +686,9 @@ dependencies = [
  "anyhow",
  "cw_core",
  "cw_data",
+ "cw_game",
  "cw_gpu",
+ "cw_physics",
  "cw_sim",
  "cw_sim_atmos",
  "cw_sim_fluid3d",

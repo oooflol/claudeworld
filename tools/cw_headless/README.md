@@ -30,3 +30,14 @@ cargo run --release -p cw_headless -- --ticks 200 --script dig.txt --subsystems 
 
 
 - `--subsystems atmos` registers the atmosphere (`--atmos-cells X,Y,Z` sets the window; the focus is the centre of the scene at 90 m).
+
+## M6 task A: the player script
+
+`--player-script FILE` puts a player with the character controller (`cw_game::Player`) on the generated scene and drives it with an input script, after the subsystems of every tick as in the app. It prints the pose every `--print-every` ticks and, at the end, the final pose, the landings (and how many were injurious) and a hash of every pose of the run (`pose hash`): the same script gives the same hash. Format (one line per change of input, `#` comments; a line replaces the whole input):
+
+```
+start X Y Z                       # feet in metres (default: just above the surface in the middle)
+TICK forward=1 right=0 yaw=90 sprint=0 jump=0 down=0
+```
+
+`yaw` is in degrees (0 looks along +z, 90 along +x), `forward` / `right` from -1 to 1. Example: `scripts/player_walk.txt` (`cw_headless --ticks 600 --player-script tools/cw_headless/scripts/player_walk.txt --print-every 100`). The test scene stores no air chunks, so the player treats missing chunks as air here and never freezes. Why a flag of the headless tool rather than only a test harness: the same script then drives the demos of task E and a reviewer can run it, while the tests of `cw_game` and `cw_physics` build their own synthetic worlds.

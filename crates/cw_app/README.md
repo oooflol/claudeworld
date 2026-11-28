@@ -60,3 +60,11 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 ## M5 task E: demos
 
 - `--set m5_demo=1|2|3` (`m5_demo.rs`): the scripted demos of M5 (sealed cave, burning grove, melt) from one command line, each writing screenshots, a CSV time series, atmosphere slices and its books (moles per species and element, energy, water) to `--demo-out`. `scripts/demo_m5.sh cave|grove|melt` runs one on a fresh copy of `target/demo/world_base`; `scripts/plot_demo.py` plots the CSV; `scripts/budget_m5.sh` and `scripts/budget_summary.py` measure the budgets as interleaved pairs against `--set atmos=0`. Options and what they do are in the module documentation and in `docs/milestones/M5.md` (Task E outcome). `--set burn_rate_scale=N` multiplies the reaction rates (a logged demo option, the data files are unchanged).
+
+## M6 task A: the player (`survival.rs`)
+
+- `--survival` starts as a player with a body (`cw_game::Player`, controller in `cw_physics::character`, data in `assets/data/player.ron`); without it the world opens in fly mode as before (or in the mode saved in `<world>/player.ron`). **V** toggles survival and fly mode. In survival: W A S D walk (1.4 m/s), Ctrl sprints (3 m/s), Space jumps (0.5 m) or swims up, Shift swims down, the mouse looks. The debug brush (left and right click, pour, ignite, `P`, `F`) works only in fly mode; survival digging comes with the inventory (task B).
+- The player ticks in `SimHost::advance` through an `after_tick` hook, after the subsystems of every tick, with the input sampled in the frame. The camera sits at the eye, interpolated between the last two ticks (`SimHost::alpha`). In fly mode the body follows the camera.
+- While the chunks around the body are not loaded the body is frozen ("WAITING FOR THE WORLD TO LOAD" in the debug window). The water port is the voxel liquid only (`cw_physics::VoxelWater`); the hydro window's water does not float the player yet (task C).
+- The player file `<world>/player.ron` (pose, velocity, mode, view; versioned) is written on exit, on a mode switch and every 600 frames. A world without it starts a new player at `world::find_spawn_ground` (deterministic from the plan). `--camera` overrides the saved position.
+- Depends additionally on `cw_game`, `cw_physics`.

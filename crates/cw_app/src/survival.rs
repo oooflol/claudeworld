@@ -1,0 +1,230 @@
+//! The player in the app: wiring of `cw_game::Player` to the keyboard, the camera, the
+//! simulation tick and the save directory (M6 task A).
+//!
+//! Input is sampled once per frame and applied at the next tick, so the same inputs give the
+//! same world. The tick runs after the simulation's subsystems (see
+//! `SimHost::advance`), the camera sits at the interpolated eye in survival mode, and in fly
+//! mode the body just follows the camera so that a save or a switch starts from where it is.
+
+use crate::app::Options;
+use crate::camera::FlyCamera;
+use anyhow::{Context, Result};
+use cw_core::glam::DVec3;
+use cw_core::time::TICK_DT_S;
+use cw_data::{MaterialRegistry, PlayerData};
+use cw_game::{Mode, Player, PlayerEvent, PlayerInput, PlayerSave};
+use cw_physics::{MaterialClasses, VoxelWater};
+use cw_voxel::VoxelWorld;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use winit::keyboard::KeyCode;
+
+/// Key that switches between survival and fly mode.
+pub const TOGGLE_KEY: KeyCode = KeyCode::KeyV;
+/// Height above the ground of a new player at the spawn point, in metres (the body settles).
+const SPAWN_CLEARANCE_M: f64 = 1.0;
+/// Frames between saves of the player file while playing (a save is a small file).
+const SAVE_EVERY_FRAMES: u32 = 600;
+/// Initial view of a new survival player, yaw and pitch in degrees.
+const SPAWN_VIEW_DEG: (f32, f32) = (30.0, -12.0);
+
+/// The player and everything the app needs to drive it.
+pub struct PlayerTool {
+    player: Player,
+    classes: MaterialClasses,
+    input: PlayerInput,
+    /// Save directory (`None` for the test scene, which has no player file).
+    dir: Option<PathBuf>,
+    frames_since_save: u32,
+}
+
+impl PlayerTool {
+    /// Starts the player of a world and returns the camera it implies.
+    ///
+    /// - A saved player (`player.ron`) gives position, velocity, mode and view, unless `--camera`
+    ///   says where to be. Old worlds without the file start a new player at the spawn point.
+    /// - `--survival` starts in survival mode; otherwise the saved mode, and fly mode (the
+    ///   free camera of the earlier milestones) for a world without a player file.
+    /// - `spawn_ground_m` is the deterministic spawn point of the world on the ground;
+    ///   `fly_camera` is the free camera the app would start with.
+    pub fn start(
+        opts: &Options,
+        registry: &MaterialRegistry,
+        spawn_ground_m: DVec3,
+        fly_camera: FlyCamera,
+        dir: Option<&Path>,
+    ) -> Result<(Self, FlyCamera)> {
+        let data = PlayerData::load_bundled().context("cannot load player.ron")?;
+        let saved = dir.and_then(|d| match PlayerSave::read(d) {
+            Ok(saved) => saved,
+            Err(e) => {
+                tracing::warn!("ignoring the player file: {e}");
+                None
+            }
+        });
+        let mode = if opts.survival {
+            Mode::Survival
+        } else {
+            saved.map_or(Mode::Fly, |s| s.mode)
+        };
+        let eye_height_m = f64::from(data.body.eye_height_m);
+        let eye_offset = DVec3::new(0.0, eye_height_m, 0.0);
+        let (player, camera) = match (opts.camera, saved) {
+            (None, Some(s)) => {
+                let player = if s.mode == mode {
+                    Player::from_save(&data, &s)
+                } else {
+                    Player::new(&data, DVec3::from_array(s.position_m), mode)
+                };
+                let camera = FlyCamera::new(player.eye_m(), s.yaw_deg, s.pitch_deg);
+                (player, camera)
+            }
+            (None, None) if mode == Mode::Survival => {
+                let feet = spawn_ground_m + DVec3::new(0.0, SPAWN_CLEARANCE_M, 0.0);
+                let camera = FlyCamera::new(feet + eye_offset, SPAWN_VIEW_DEG.0, SPAWN_VIEW_DEG.1);
+                (Player::new(&data, feet, mode), camera)
+            }
+            _ => {
+                let player = Player::new(&data, fly_camera.position_m - eye_offset, mode);
+                (player, fly_camera)
+            }
+        };
+        tracing::info!(mode = ?player.mode(), feet = ?player.body().position_m, "player ready");
+        Ok((
+            Self {
+                player,
+                classes: MaterialClasses::from_registry(registry),
+                input: PlayerInput::default(),
+                dir: dir.map(Path::to_path_buf),
+                frames_since_save: 0,
+            },
+            camera,
+        ))
+    }
+
+    /// Whether the player is in fly mode (the camera is free and the debug brush works).
+    pub fn is_fly(&self) -> bool {
+        self.player.mode() == Mode::Fly
+    }
+
+    /// Samples the keys for the next tick: W/S/A/D walk, Ctrl sprints, Space jumps or swims up,
+    /// Shift swims down. Nothing is pressed while the mouse is not grabbed.
+    pub fn sample_input(&mut self, keys: &HashSet<KeyCode>, yaw_rad: f32, grabbed: bool) {
+        let axis = |pos: &[KeyCode], neg: &[KeyCode]| {
+            let held = |ks: &[KeyCode]| ks.iter().any(|k| keys.contains(k));
+            f32::from(u8::from(held(pos))) - f32::from(u8::from(held(neg)))
+        };
+        self.input = if grabbed {
+            PlayerInput {
+                forward: axis(&[KeyCode::KeyW], &[KeyCode::KeyS]),
+                right: axis(&[KeyCode::KeyD], &[KeyCode::KeyA]),
+                yaw_rad,
+                sprint: keys.contains(&KeyCode::ControlLeft)
+                    || keys.contains(&KeyCode::ControlRight),
+                jump: keys.contains(&KeyCode::Space),
+                swim_down: keys.contains(&KeyCode::ShiftLeft)
+                    || keys.contains(&KeyCode::ShiftRight),
+            }
+        } else {
+            PlayerInput {
+                yaw_rad,
+                ..PlayerInput::default()
+            }
+        };
+    }
+
+    /// One simulation tick of the player (after the subsystems of the tick).
+    pub fn tick(&mut self, world: &VoxelWorld) {
+        let water = VoxelWater::new(world, &self.classes);
+        self.player
+            .tick(&self.input, world, &self.classes, &water, TICK_DT_S as f32);
+        for event in self.player.take_events() {
+            match event {
+                PlayerEvent::Landed {
+                    impact_speed_m_s,
+                    injurious,
+                } => tracing::info!(impact_speed_m_s, injurious, "player landed"),
+            }
+        }
+    }
+
+    /// Once per frame: puts the camera at the eye between the last two ticks in survival mode,
+    /// or lets the body follow the camera in fly mode. Saves the player file now and then.
+    pub fn frame(&mut self, camera: &mut FlyCamera, alpha: f32, follow_only: bool) {
+        if self.is_fly() || follow_only {
+            self.player.follow_camera(camera.position_m);
+        } else {
+            camera.position_m = self.player.eye_interpolated_m(alpha);
+        }
+        self.frames_since_save += 1;
+        if self.frames_since_save >= SAVE_EVERY_FRAMES {
+            self.save(camera);
+        }
+    }
+
+    /// Switches between survival and fly mode.
+    pub fn toggle(&mut self, camera: &FlyCamera) {
+        self.player.toggle_mode(camera.position_m);
+        tracing::info!(mode = ?self.player.mode(), "player mode");
+        self.save(camera);
+    }
+
+    /// Writes the player file (persistent worlds only).
+    pub fn save(&mut self, camera: &FlyCamera) {
+        self.frames_since_save = 0;
+        let Some(dir) = self.dir.as_deref() else {
+            return;
+        };
+        let save = self
+            .player
+            .to_save(camera.yaw.to_degrees(), camera.pitch.to_degrees());
+        if let Err(e) = save.write(dir) {
+            tracing::error!("cannot save the player: {e}");
+        }
+    }
+
+    /// The player section of the debug window.
+    pub fn ui(&self, ui: &mut egui::Ui) {
+        let p = &self.player;
+        match p.mode() {
+            Mode::Fly => {
+                ui.label(format!(
+                    "Mode: FLY (needs and damage suspended, debug brush on). {:?} switches to survival",
+                    TOGGLE_KEY
+                ));
+            }
+            Mode::Survival => {
+                let b = p.body();
+                let r = p.report();
+                ui.label(format!(
+                    "Mode: SURVIVAL ({:?} flies). feet {:.2}, {:.2}, {:.2} m  v {:.2}, {:.2}, {:.2} m/s",
+                    TOGGLE_KEY,
+                    b.position_m.x,
+                    b.position_m.y,
+                    b.position_m.z,
+                    b.velocity_m_s.x,
+                    b.velocity_m_s.y,
+                    b.velocity_m_s.z
+                ));
+                ui.label(format!(
+                    "  {}{}{}  immersed {:.0} %",
+                    if r.frozen {
+                        "WAITING FOR THE WORLD TO LOAD  "
+                    } else if b.grounded {
+                        "on the ground  "
+                    } else {
+                        "in the air  "
+                    },
+                    if r.swimming { "swimming  " } else { "" },
+                    if r.eye_submerged {
+                        "head under water"
+                    } else {
+                        ""
+                    },
+                    r.immersion * 100.0
+                ));
+                ui.label("  W A S D walk, Ctrl sprint, Space jump / swim up, Shift swim down");
+            }
+        }
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "cw_game"
+description = "Game rules above the simulations: the player (body, modes, persistence), later inventory, needs and crafting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_physics.workspace = true
+cw_voxel.workspace = true
+serde.workspace = true
+ron.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
