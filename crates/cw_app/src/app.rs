@@ -766,6 +766,7 @@ impl Game {
             use_sim_thread(opts),
         )?;
         sim.set_after_tick(player.after_tick())?;
+        sim.set_lookahead(true);
         // The voxel water runs before the hydro (see `cw_sim_fluid3d`) and talks to it through a
         // coupling port.
         let port = cw_sim::CouplingPort::new();
@@ -928,6 +929,7 @@ impl Game {
             use_sim_thread(opts),
         )?;
         sim.set_after_tick(player.after_tick())?;
+        sim.set_lookahead(true);
         let granular = GranularTool::new(
             sim.granular().clone(),
             sim_granular::demo_kind(&opts.overrides),
@@ -1358,9 +1360,9 @@ impl App {
         // body follows the camera.
         game.player
             .sample_input(&self.input.keys, game.camera.yaw, grabbed);
-        let alpha = game.sim.alpha();
+        let display_tick = game.sim.display_tick();
         game.player
-            .frame(&mut game.camera, alpha, bench_info.is_some());
+            .frame(&mut game.camera, display_tick, bench_info.is_some());
         // Streaming: load and unload chunks around the camera, move the render window.
         let stream_started = Instant::now();
         if let Some(session) = game.session.as_mut() {
