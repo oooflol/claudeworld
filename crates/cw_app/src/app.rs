@@ -396,27 +396,40 @@ fn use_sim_thread(opts: &Options) -> bool {
     {
         return v >= 0.5;
     }
-    let scripted = opts.smoke_test
+    !is_scripted(opts)
+}
+
+/// Whether this is a scripted run (smoke test, benchmark, screenshot, debug dig, scripted
+/// demo) rather than interactive play.
+fn is_scripted(opts: &Options) -> bool {
+    opts.smoke_test
         || opts.bench_render
         || opts.screenshot.is_some()
         || opts.debug_dig
         || opts
             .overrides
             .iter()
-            .any(|(k, _)| SCRIPTED_KEYS.contains(&k.as_str()));
-    !scripted
+            .any(|(k, _)| SCRIPTED_KEYS.contains(&k.as_str()))
 }
 
-/// `--set` key: frame cap in frames per second (0 or absent = none, the display paces the frames).
+/// `--set` key: frame cap in frames per second (0 = none, the display paces the frames; absent =
+/// [`DEFAULT_FPS_CAP`] in interactive play, none in scripted runs).
 const FPS_CAP_KEY: &str = "fps_cap";
 
-/// The frame interval asked for by `--set fps_cap=N`, if any.
-fn fps_cap_interval(overrides: &[(String, f32)]) -> Option<Duration> {
+/// Frame cap of interactive play when `fps_cap` is not given. The app sleeps before a frame
+/// instead of blocking in the surface acquire: while the main thread waits there (about 9 ms a
+/// frame on the M1 Pro), the simulation thread's GPU calls stall behind it and the simulation
+/// falls to 0.7-0.9x real time (M6, "Frame pacing by the app").
+const DEFAULT_FPS_CAP: f32 = 60.0;
+
+/// The frame interval: `--set fps_cap=N` if given, else [`DEFAULT_FPS_CAP`] unless `scripted`.
+fn fps_cap_interval(overrides: &[(String, f32)], scripted: bool) -> Option<Duration> {
     let cap = overrides
         .iter()
         .rev()
         .find(|(k, _)| k == FPS_CAP_KEY)
-        .map(|&(_, v)| v)?;
+        .map(|&(_, v)| v)
+        .or((!scripted).then_some(DEFAULT_FPS_CAP))?;
     (cap >= 1.0).then(|| Duration::from_secs_f64(1.0 / f64::from(cap)))
 }
 
@@ -451,6 +464,7 @@ pub fn run(opts: Options) -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let (smoke_test, bench_render) = (opts.smoke_test, opts.bench_render);
     let opts_overrides = opts.overrides.clone();
+    let scripted = is_scripted(&opts);
     let mut app = App {
         opts,
         gfx: None,
@@ -475,7 +489,7 @@ pub fn run(opts: Options) -> Result<()> {
         span: perf_span(&opts_overrides),
         world_skip_run: 0,
         offscreen_frame: false,
-        frame_interval: fps_cap_interval(&opts_overrides),
+        frame_interval: fps_cap_interval(&opts_overrides, scripted),
         last_frame: Instant::now(),
         frames_presented: 0,
         smoke_start: None,
@@ -2521,5 +2535,23 @@ impl ApplicationHandler for App {
         if let Some(gfx) = self.gfx.as_ref() {
             gfx.window.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_play_is_capped_by_default_and_scripted_runs_are_not() {
+        let sixty = Some(Duration::from_secs_f64(1.0 / 60.0));
+        assert_eq!(fps_cap_interval(&[], false), sixty);
+        assert_eq!(fps_cap_interval(&[], true), None);
+        let off = [(FPS_CAP_KEY.to_string(), 0.0)];
+        assert_eq!(fps_cap_interval(&off, false), None);
+        let thirty = [(FPS_CAP_KEY.to_string(), 30.0)];
+        let expected = Some(Duration::from_secs_f64(1.0 / 30.0));
+        assert_eq!(fps_cap_interval(&thirty, true), expected);
+        assert_eq!(fps_cap_interval(&thirty, false), expected);
     }
 }
