@@ -29,9 +29,11 @@
 //!   conductance of the tissue, the clothing and the still-air surface in series; shivering and
 //!   sweating are proportional controllers around the set point. Everything the body loses that
 //!   is not latent heat of vapour goes into the head cell's gas, in mJ, through the port.
-//! - **Water.** The reserve drains through breath, sweat and insensible loss (vapour to the
-//!   air) and the basal urine (to the bladder), all at physical rates times the day length
-//!   factor, which a test sets to 1. Drinking and voiding are in [`crate::water`].
+//! - **Water.** The reserve drains through breath, sweat and insensible loss and the basal
+//!   urine, all at physical rates times the day length factor, which a test sets to 1. Only the
+//!   physical evaporation goes to the air as vapour (air and heat are physical, decision 1);
+//!   the game-time rest of it and the urine go to the bladder as liquid. Drinking and voiding
+//!   are in [`crate::water`].
 //! - **Damage** per second from data for each hazard; see [`Hazard`].
 //!
 //! # Limits (documented, not hidden)
@@ -428,8 +430,12 @@ pub struct NeedsTotals {
     pub co2_produced_umol: u64,
     /// CO2 delivered to the air in umol.
     pub co2_given_umol: u64,
-    /// Water that left the reserve as vapour, in W.
+    /// Water that left the reserve as vapour (the physical evaporation), in W.
     pub vapour_produced_w: u64,
+    /// The rest of the game-time evaporation (`factor - 1` times the physical), moved from the
+    /// reserve to the bladder as liquid, in W.
+    #[serde(default)]
+    pub time_scale_liquid_w: u64,
     /// Vapour delivered to the air in umol.
     pub vapour_given_umol: u64,
     /// Heat delivered to the air in mJ (negative: taken out of it).
@@ -486,6 +492,7 @@ pub struct Needs {
     carry_o2_intake: f64,
     carry_co2: f64,
     carry_vapour_w: f64,
+    carry_extra_w: f64,
     carry_urine_w: f64,
     carry_heat_mj: f64,
     undelivered_ticks: u32,
@@ -509,6 +516,7 @@ impl Needs {
             carry_o2_intake: 0.0,
             carry_co2: 0.0,
             carry_vapour_w: 0.0,
+            carry_extra_w: 0.0,
             carry_urine_w: 0.0,
             carry_heat_mj: 0.0,
             undelivered_ticks: 0,
@@ -634,14 +642,26 @@ impl Needs {
             * o2_mol_s
             * p.molar_mass_kg_mol[p.slot_vapour];
         let evaporated_kg_s = sweat_kg_s + insensible_kg_s + breath_kg_s;
-        // The reserve pays at game time; the heat at physical rates.
-        self.carry_vapour_w += evaporated_kg_s * dt * p.game_time_factor * p.w_per_kg;
+        // The reserve pays at game time, the air and the heat at physical rates (decision 1):
+        // only the physical evaporation goes to the air as vapour. The rest of the game-time
+        // loss, `(factor - 1)` times as much, leaves as liquid with the urine (bladder), so the
+        // air of a sealed room gets the humidity (and, when it condenses, the latent heat) of a
+        // real body and the water is still conserved exactly.
+        self.carry_vapour_w += evaporated_kg_s * dt * p.w_per_kg;
         let loss = self.carry_vapour_w.floor();
         self.carry_vapour_w -= loss;
         let paid = (loss as u64).min(self.water_w);
         self.water_w -= paid;
         self.vapour_owed_w += paid;
         self.totals.vapour_produced_w += paid;
+        self.carry_extra_w +=
+            evaporated_kg_s * dt * (p.game_time_factor - 1.0).max(0.0) * p.w_per_kg;
+        let extra = self.carry_extra_w.floor();
+        self.carry_extra_w -= extra;
+        let paid = (extra as u64).min(self.water_w);
+        self.water_w -= paid;
+        self.bladder_w += paid;
+        self.totals.time_scale_liquid_w += paid;
         // Urine: reserve to bladder.
         self.carry_urine_w +=
             f64::from(d.water.urine_kg_day) / DAY_S * dt * p.game_time_factor * p.w_per_kg;
@@ -658,17 +678,15 @@ impl Needs {
         // ---- heat ------------------------------------------------------------------------
         let q_dry_w = p.conductance_w_k * (self.core_k - air.temperature_k);
         let latent_w = f64::from(heat.latent_heat_j_kg) * evaporated_kg_s;
-        // Sensible energy of what is exhaled: the CO2 and the physical share of the vapour leave
-        // at the exhaled temperature; the extra vapour of the day length factor at the temperature
-        // of the cell (it costs the body nothing).
+        // Sensible energy of what is exhaled: the CO2 and the vapour (only the physical
+        // evaporation goes to the air) leave at the exhaled temperature, debited from the body.
         let t_exh = f64::from(d.air.exhaled_air_temperature_k);
         let co2_mol = co2 * 1.0e-6;
-        let vapour_mol_phys = evaporated_kg_s * dt / p.molar_mass_kg_mol[p.slot_vapour];
-        let vapour_mol = vapour_mol_phys * p.game_time_factor;
+        let vapour_mol = evaporated_kg_s * dt / p.molar_mass_kg_mol[p.slot_vapour];
         let cv_co2 = p.cv_j_molk[p.slot_co2];
         let cv_vap = p.cv_j_molk[p.slot_vapour];
-        let body_gas_j = co2_mol * cv_co2 * t_exh + vapour_mol_phys * cv_vap * t_exh;
-        let cell_gas_j = body_gas_j + (vapour_mol - vapour_mol_phys) * cv_vap * air.temperature_k;
+        let body_gas_j = co2_mol * cv_co2 * t_exh + vapour_mol * cv_vap * t_exh;
+        let cell_gas_j = body_gas_j;
         self.core_k +=
             (metabolic_w * dt - q_dry_w * dt - latent_w * dt - body_gas_j) / p.heat_capacity_j_k;
         self.core_k = self.core_k.clamp(CORE_BOUNDS_K.0, CORE_BOUNDS_K.1);

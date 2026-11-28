@@ -236,6 +236,41 @@ fn a_sealed_cell_loses_oxygen_at_the_rate_of_the_data_and_every_book_is_exact() 
 }
 
 #[test]
+fn the_air_gets_the_physical_vapour_and_the_game_time_rest_leaves_as_liquid() {
+    // Decision 1: air and heat are physical, the water store drains at game time. The vapour
+    // given to a sealed cell must not depend on the day length factor.
+    let ticks = 6000u64;
+    let mut fast = rig(36.0, 1.0, 288.15, false);
+    let mut slow = rig(1.0, 1.0, 288.15, false);
+    fast.run(ticks);
+    slow.run(ticks);
+    let tf = fast.player.life().expect("life").needs().totals;
+    let ts = slow.player.life().expect("life").needs().totals;
+    let lump = fast.params.lump_umol as i64;
+    assert!(
+        (tf.vapour_given_umol as i64 - ts.vapour_given_umol as i64).abs() <= 2 * lump,
+        "vapour to the air: factor 36 {} umol, factor 1 {} umol",
+        tf.vapour_given_umol,
+        ts.vapour_given_umol
+    );
+    assert_eq!(ts.time_scale_liquid_w, 0);
+    // The body still loses 36 times the physical evaporation.
+    let lost = (tf.vapour_produced_w + tf.time_scale_liquid_w) as f64;
+    assert!(
+        (lost / (36.0 * tf.vapour_produced_w as f64) - 1.0).abs() < 0.01,
+        "evaporation at game time {lost} W, physical {} W",
+        tf.vapour_produced_w
+    );
+    // The air's temperature rise does not depend on the factor either.
+    let rise_f = fast.mock.temperature_k() - 288.15;
+    let rise_s = slow.mock.temperature_k() - 288.15;
+    assert!(
+        (rise_f - rise_s).abs() <= 0.02 * rise_s.abs().max(1e-3),
+        "rise {rise_f} K at factor 36, {rise_s} K at factor 1"
+    );
+}
+
+#[test]
 fn in_an_open_field_the_oxygen_stays_at_ambient_and_nothing_hurts() {
     let mut r = rig(36.0, 1.0, 288.15, true);
     r.run(4000);
