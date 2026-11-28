@@ -1,6 +1,7 @@
 //! The player file: `player.ron` next to the world metadata, versioned.
 
 use crate::inventory::InventorySave;
+use crate::life::LifeSave;
 use crate::player::Mode;
 use cw_core::glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
@@ -11,8 +12,10 @@ use thiserror::Error;
 pub const PLAYER_FILE: &str = "player.ron";
 /// The version this build writes and the highest it reads. A new version needs a migration of
 /// the older ones here. Version 2 (M6 task B) adds the inventory and the selection; a version 1
-/// file has none of them and reads as an empty inventory (the fields have defaults).
-pub const PLAYER_FILE_VERSION: u32 = 2;
+/// file has none of them and reads as an empty inventory (the fields have defaults). Version 3
+/// (M6 task C) adds the life (needs, health, stashes, the spawn point); an older file has none
+/// and starts a new life at the spawn point of the world.
+pub const PLAYER_FILE_VERSION: u32 = 3;
 
 /// Errors reading or writing the player file.
 #[derive(Debug, Error)]
@@ -76,6 +79,9 @@ pub struct PlayerSave {
     /// Name of the material that placing uses.
     #[serde(default)]
     pub selected_material: Option<String>,
+    /// Needs, health, stashes and the spawn point (version 3; absent in older files).
+    #[serde(default)]
+    pub life: Option<LifeSave>,
 }
 
 /// Reads only the version, so a newer file with a different layout reports its version instead
@@ -104,6 +110,7 @@ impl PlayerSave {
             inventory: InventorySave::default(),
             active_tool: None,
             selected_material: None,
+            life: None,
         }
     }
 
@@ -117,6 +124,14 @@ impl PlayerSave {
             && self.velocity_m_s.iter().all(|v| v.is_finite())
             && self.yaw_deg.is_finite()
             && self.pitch_deg.is_finite()
+            && self.life.as_ref().is_none_or(|l| {
+                l.needs.core_k.is_finite()
+                    && l.health_hp.is_finite()
+                    && l.spawn_point_m.iter().all(|v| v.is_finite())
+                    && l.stashes
+                        .iter()
+                        .all(|s| s.position_m.iter().all(|v| v.is_finite()))
+            })
     }
 
     /// Writes the file atomically (a crash never leaves half a file).

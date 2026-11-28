@@ -415,7 +415,9 @@ fn injuries_from_a_drop(n: i32) -> Vec<(f32, f32, cw_game::InjuryCause)> {
                 damage_fraction,
                 cause,
             } => Some((energy_j, damage_fraction, cause)),
-            PlayerEvent::Landed { .. } => None,
+            PlayerEvent::Landed { .. }
+            | PlayerEvent::Died { .. }
+            | PlayerEvent::Respawned { .. } => None,
         })
         .collect()
 }

@@ -6,7 +6,7 @@
 //! TICK forward=1 yaw=90 sprint=1    from this tick on, until the next line
 //! ```
 //! Keys: `forward` and `right` (-1 to 1), `yaw` (degrees, 0 looks along +z, positive towards
-//! +x), `pitch` (degrees, positive looks up), `sprint`, `jump`, `down`, `dig`, `place` (0 or 1). Keys left out are 0; a line replaces the whole input.
+//! +x), `pitch` (degrees, positive looks up), `sprint`, `jump`, `down`, `dig`, `place`, `drink` (0 or 1). Keys left out are 0; a line replaces the whole input.
 
 use crate::player::PlayerInput;
 use cw_core::glam::DVec3;
@@ -71,6 +71,7 @@ impl PlayerScript {
                     "pitch" => input.pitch_rad = num.to_radians(),
                     "dig" => input.dig = num != 0.0,
                     "place" => input.place = num != 0.0,
+                    "drink" => input.drink = num != 0.0,
                     "sprint" => input.sprint = num != 0.0,
                     "jump" => input.jump = num != 0.0,
                     "down" => input.swim_down = num != 0.0,

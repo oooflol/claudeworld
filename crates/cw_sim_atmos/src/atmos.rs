@@ -19,7 +19,9 @@ use crate::units::{CELL_SIZE_M, CELLS_PER_CHUNK, TICK_DT_S, cell_of_m};
 use cw_core::coords::ChunkPos;
 use cw_core::ids::MaterialId;
 use cw_data::{GasKind, GasRegistry, MaterialRegistry, ReactionRegistry};
-use cw_sim::{InvariantReport, SimContext, Subsystem, WakePolicy};
+use cw_sim::{
+    AirOutcome, AirPort, AirRequest, AirView, InvariantReport, SimContext, Subsystem, WakePolicy,
+};
 use cw_voxel::{ChunkSlot, VoxelWorld};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -555,6 +557,13 @@ impl Updates {
         self.index[slot as usize] != u32::MAX
     }
 
+    fn get(&self, slot: u32) -> Option<&Update> {
+        match self.index[slot as usize] {
+            u32::MAX => None,
+            at => self.list.get(at as usize),
+        }
+    }
+
     fn take(&mut self) -> Vec<Update> {
         for u in &self.list {
             self.index[u.rec.slot as usize] = u32::MAX;
@@ -566,6 +575,8 @@ impl Updates {
 struct InFlight {
     /// The cells (absolute) whose state the tick reads back for fire, in order.
     probe_cells: Vec<[i32; 3]>,
+    /// The cell of the player's head, read back after the fire's cells (the last probe).
+    body_cell: Option<[i32; 3]>,
     pending: PendingTick,
     substeps: u32,
     /// Origin of the window when the tick was submitted (to name the cells of its events).
@@ -627,6 +638,11 @@ pub struct Atmos {
     heat_gpu_ms: Option<f32>,
     fire: Option<Fire>,
     fire_views: CellViews,
+    /// The player's air port (M6 task C), the state of the head cell as the last probe read it,
+    /// and the number of requests applied.
+    air_port: Option<AirPort>,
+    body_view: Option<AirView>,
+    body_exchanges: u64,
     fire_power_w: f64,
     fire_ms: f64,
     plume_stats: (crate::plume::PlumeStats, f64),
@@ -743,6 +759,9 @@ impl Atmos {
                 heat_gpu_ms: None,
                 fire: None,
                 fire_views: CellViews::default(),
+                air_port: None,
+                body_view: None,
+                body_exchanges: 0,
                 fire_power_w: 0.0,
                 fire_ms: 0.0,
                 plume_stats: Default::default(),
@@ -782,6 +801,89 @@ impl Atmos {
         let tables = FireTables::new(reactions, gases, materials, &self.tables)?;
         self.fire = (!tables.reactions.is_empty()).then(|| Fire::new(tables));
         Ok(())
+    }
+
+    /// Connects the player's air port (M6 task C): the head cell is read back with the probes of
+    /// the fire (one more cell, no new readback), its state is published through the port and
+    /// the requests of the body are applied to it exactly, in integers, booked in the ledger.
+    pub fn set_air_port(&mut self, port: AirPort) {
+        port.attach();
+        self.air_port = Some(port);
+    }
+
+    /// Applies a request of the body to the head cell as the last probe read it. The state that
+    /// the read gave is the state the update lands on (this tick's uploads come before the next
+    /// step), so what a take removes is really there. Merges with an add record that fire or a
+    /// source term wrote to the same cell this tick, and refuses (nothing happens, `applied`
+    /// false) when the cell is outside the window, holds no gas, has other pending writes or
+    /// would overflow its range.
+    fn apply_body_request(&mut self, req: &AirRequest, t: u64, origin: [i32; 3]) -> AirOutcome {
+        let mut out = AirOutcome {
+            tick: t,
+            ..AirOutcome::default()
+        };
+        let Some(view) = self.body_view else {
+            return out;
+        };
+        if !self.in_window(origin, view.cell) {
+            return out;
+        }
+        let slot = self.slot_of_abs(view.cell);
+        if self.statics[slot as usize][0] & 1023 == 0 {
+            return out;
+        }
+        let mut base = CellRecord::add(slot, [0; SLOTS], 0);
+        match self.updates.get(slot) {
+            None => {}
+            Some(u) if u.rec.mode == CellRecord::ADD && !u.leaving => base = u.rec,
+            Some(_) => return out,
+        }
+        let base_n: [i64; SLOTS] = base.n.map(|w| i64::from(w as i32));
+        let base_energy = i64::from(base.energy as i32);
+        let mut delta = [0i64; SLOTS];
+        let mut taken = [0u32; SLOTS];
+        for i in 0..SLOTS {
+            let available = (i64::from(view.umol[i]) + base_n[i]).max(0);
+            let take = i64::from(req.take_umol[i]).min(available);
+            taken[i] = take as u32;
+            delta[i] = base_n[i] - take + i64::from(req.give_umol[i]);
+            let after = i64::from(view.umol[i]) + delta[i];
+            if !(0..=i64::from(u32::MAX)).contains(&after) || delta[i].abs() > i64::from(i32::MAX) {
+                return out;
+            }
+        }
+        // Every mole taken carries its sensible energy cv T out of the cell.
+        let cv_total: f64 = (0..SLOTS)
+            .map(|i| f64::from(view.umol[i]) * 1.0e-6 * self.tables.cv_j_molk[i])
+            .sum();
+        let taken_energy_mj = if cv_total > 0.0 {
+            let t_k = f64::from(view.energy_mj) * 1.0e-3 / cv_total;
+            let j: f64 = (0..SLOTS)
+                .map(|i| f64::from(taken[i]) * 1.0e-6 * self.tables.cv_j_molk[i] * t_k)
+                .sum();
+            ((j * 1.0e3).round() as i64).clamp(0, i64::from(view.energy_mj))
+        } else {
+            0
+        };
+        let held = i64::from(view.energy_mj) + base_energy - taken_energy_mj;
+        let energy = i64::from(req.energy_mj).max(-held.max(0));
+        let total_energy = base_energy + energy - taken_energy_mj;
+        if !(0..=i64::from(i32::MAX)).contains(&(i64::from(view.energy_mj) + total_energy))
+            || total_energy.abs() > i64::from(i32::MAX)
+        {
+            return out;
+        }
+        base.n = delta.map(|d| d as i32 as u32);
+        base.energy = total_energy as i32 as u32;
+        base.mode |= CellRecord::ADD;
+        self.updates.entry(slot).rec = base;
+        out.applied = true;
+        out.cell = view.cell;
+        out.taken_umol = taken;
+        out.given_umol = req.give_umol;
+        out.energy_mj = energy as i32;
+        out.taken_energy_mj = taken_energy_mj as u32;
+        out
     }
 
     /// The fire, if reactions were set.
@@ -1247,8 +1349,34 @@ impl Atmos {
             }
         };
         self.choose_substeps(&out, f.substeps);
+        let n_body = usize::from(f.body_cell.is_some());
+        self.body_view = None;
+        if let Some(cell) = f.body_cell
+            && out.probes.len() == f.probe_cells.len() + n_body
+            && let Some(g) = out.probes.last()
+        {
+            let cv: f64 = (0..SLOTS)
+                .map(|i| f64::from(g.moles[i]) * 1.0e-6 * self.tables.cv_j_molk[i])
+                .sum();
+            let temperature_k = if cv > 0.0 {
+                f64::from(g.energy) * 1.0e-3 / cv
+            } else {
+                0.0
+            };
+            self.body_view = Some(AirView {
+                tick: t,
+                cell,
+                gas_voxels: g.s0 & 1023,
+                umol: g.moles,
+                energy_mj: g.energy,
+                temperature_k: temperature_k as f32,
+            });
+        }
+        if let Some(port) = &self.air_port {
+            port.publish_view(self.body_view);
+        }
         if let Some(fire) = &self.fire {
-            if out.probes.is_empty() || out.probes.len() != f.probe_cells.len() {
+            if out.probes.is_empty() || out.probes.len() != f.probe_cells.len() + n_body {
                 self.fire_views = CellViews::default();
             } else {
                 let list: Vec<CellView> = f
@@ -1861,6 +1989,27 @@ impl Subsystem for Atmos {
         }
         self.fire_ms = fire_started.elapsed().as_secs_f64() * 1.0e3;
 
+        // The player's body: its request is applied to the head cell as this tick's probe read
+        // it (after the fire, which may have written to the cell: the two merge), and the head
+        // cell of the player is read back with this tick's step.
+        let mut body_cell: Option<[i32; 3]> = None;
+        if let Some(port) = self.air_port.clone() {
+            if let Some(request) = port.take_request() {
+                let outcome = self.apply_body_request(&request, t, origin);
+                if outcome.applied {
+                    self.body_exchanges += 1;
+                }
+                port.publish_outcome(outcome);
+            }
+            if let Some(h) = port.head_voxel() {
+                let cell = h.map(|v| v.div_euclid(crate::units::CELL_VOXELS));
+                if self.in_window(origin, cell) {
+                    probe_slots.push(self.slot_of_abs(cell));
+                    body_cell = Some(cell);
+                }
+            }
+        }
+
         // Upload (gathering what is overwritten first).
         let t_scan = started.elapsed().as_secs_f64() * 1.0e3;
         let records = self.updates.take();
@@ -1915,6 +2064,7 @@ impl Subsystem for Atmos {
 
         self.in_flight = Some(InFlight {
             probe_cells,
+            body_cell,
             pending,
             substeps,
             origin,

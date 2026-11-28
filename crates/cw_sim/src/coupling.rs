@@ -76,6 +76,13 @@ struct PortState {
     window: Option<WindowInfo>,
     /// Hydro tick that produced `states` (`u64::MAX`: none yet).
     state_tick: u64,
+    /// The player's lane (M6 task C): requests of the body (drinking, urine), applied by the
+    /// hydro in the same readback as the voxel water's, after them.
+    body_requests: Vec<Exchange>,
+    body_results: Vec<ExchangeResult>,
+    /// Requests of the last drain that came from the voxel side (the rest are the body's), so
+    /// that [`CouplingPort::publish`] can split the results, which come in request order.
+    last_voxel_requests: usize,
 }
 
 /// Shared mailbox between a the hydro and a voxel water simulation. Cheap to clone.
@@ -141,12 +148,50 @@ impl CouplingPort {
         self.lock().window
     }
 
+    // ---- player side ------------------------------------------------------------------------
+
+    /// The player's lane: queues requests for the next hydro tick. They are applied exactly
+    /// like the voxel side's (a take is limited to what the cell holds; a request for a cell
+    /// outside the window, not ready or being rewritten is rejected with applied 0), after the
+    /// voxel side's requests of the tick, and cost the hydro a readback only on the ticks that
+    /// have a request.
+    pub fn submit_body(&self, requests: impl IntoIterator<Item = Exchange>) {
+        self.lock().body_requests.extend(requests);
+    }
+
+    /// The player's lane: takes the results of its requests since the last call, in request
+    /// order.
+    pub fn take_body_results(&self) -> Vec<ExchangeResult> {
+        std::mem::take(&mut self.lock().body_results)
+    }
+
+    /// The player's lane: requests not yet applied and results not yet taken (accounting in
+    /// tests and tools; consumes nothing).
+    pub fn pending_body(&self) -> (Vec<Exchange>, Vec<ExchangeResult>) {
+        let s = self.lock();
+        (s.body_requests.clone(), s.body_results.clone())
+    }
+
+    /// The state of a cell published by the last hydro tick, if the cell was read (the cells
+    /// that were watched or had a request).
+    pub fn cell_state(&self, cell: (i32, i32)) -> Option<CellState> {
+        let s = self.lock();
+        s.states
+            .binary_search_by_key(&cell, |c| c.cell)
+            .ok()
+            .map(|i| s.states[i])
+    }
+
     // ---- hydro side -------------------------------------------------------------------------
 
-    /// Hydro side: the cells to report, and the requests to apply (drained).
+    /// Hydro side: the cells to report, and the requests to apply (drained): the voxel side's,
+    /// then the player's. Results are published in the same order.
     pub fn drain_for_tick(&self) -> (Vec<(i32, i32)>, Vec<Exchange>) {
         let mut s = self.lock();
-        (s.watch.clone(), std::mem::take(&mut s.requests))
+        let mut requests = std::mem::take(&mut s.requests);
+        s.last_voxel_requests = requests.len();
+        requests.append(&mut s.body_requests);
+        (s.watch.clone(), requests)
     }
 
     /// Hydro side: publishes the outcome of a hydro tick.
@@ -161,6 +206,12 @@ impl CouplingPort {
         s.window = window;
         s.states = Arc::new(states);
         s.state_tick = tick;
+        // Results come in request order: the voxel side's first, then the player's.
+        let split = s.last_voxel_requests.min(results.len());
+        s.last_voxel_requests = 0;
+        let mut results = results;
+        let body = results.split_off(split);
         s.results.extend(results);
+        s.body_results.extend(body);
     }
 }

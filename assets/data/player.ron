@@ -92,4 +92,179 @@
         // recalled from memory and not looked up again, so check it before a release.
         limit_kg: 40.0,
     ),
+    // Needs, health and death (M6 task C, ADR 0006). Every source below is recalled from memory
+    // of the literature and was not looked up again: check them before a release (the values
+    // marked CHECK are the least certain). Air and heat run at physical rates; the mass flows of
+    // water (and later food) are multiplied by the day length factor (`tools.ron`
+    // `game_time_factor`, 86400 s / day length), which is not part of this file.
+    needs: (
+        metabolism: (
+            // 1 MET is an oxygen uptake of 3.5 mL/(kg min) (Jette, Sidney and Bluemchen 1990),
+            // which at 20.1 kJ per litre is 3.5e-3 L/(kg min) x 20100 J/L / 60 s = 1.17 W/kg:
+            // 88 W for 75 kg, in line with the basal rate of an adult man (Mifflin et al. 1990
+            // give 1700 kcal/day = 82 W for 75 kg, 175 cm, 30 y).
+            resting_w_per_kg: 1.17,
+            // Energy per litre of O2 consumed, dry gas at 0 C and 101.325 kPa: 4.8 kcal/L = 20.1
+            // kJ/L for a mixed diet (Weir 1949, Lusk 1928; 4.69 for fat to 5.05 for carbohydrate).
+            oxycaloric_j_per_l: 20100.0,
+            // Molar volume of an ideal gas at 0 C and 101.325 kPa (CODATA).
+            molar_volume_stp_l_mol: 22.414,
+            // Respiratory quotient of a mixed diet at rest: 0.82-0.87 (CO2 produced per O2).
+            respiratory_quotient: 0.85,
+            // Multiples of the resting rate (METs, Ainsworth et al. 2011, Compendium of Physical
+            // Activities; CHECK the codes): standing quietly 1.3, walking 4.8 km/h 3.3, running
+            // 10.8 km/h 10.5, digging and spading soil 5-6 (CHECK), leisurely swimming 6.0.
+            activity: (
+                idle: 1.3,
+                walking: 3.3,
+                sprinting: 10.5,
+                digging: 6.0,
+                swimming: 6.0,
+            ),
+        ),
+        air: (
+            // The gas species of `gases.ron` the lungs exchange.
+            oxygen: "O2",
+            carbon_dioxide: "CO2",
+            vapour: "H2O",
+            // Oxygen stored in lungs (functional residual capacity 2.5 L at 14-16 % = 0.35-0.4
+            // L), blood (about 0.8 L at rest, arterial plus venous) and myoglobin and tissue
+            // (0.2-0.3 L): about 1.5 L at rest (Kooyman 1989 for humans; Lindholm and Lundgren
+            // 2009 on breath-holding). CHECK.
+            o2_store_l_stp: 1.5,
+            // The store refills at this time constant from its deficit, when the air allows it
+            // (a design constant: a recovery breath takes tens of seconds).
+            refill_time_s: 30.0,
+            // Uptake is complete above the first partial pressure of inspired O2 and zero below
+            // the second, linear in between. 16 kPa is 16 % at sea level: the first effects of
+            // hypoxia (reduced night vision, faster breathing) appear below about 17 %; 8 kPa
+            // (8 %) is where consciousness is lost within minutes, and a few % lower (6 %) is
+            // fatal within minutes (Jacquet 1999; NASA STD-3001 hypoxia limits). CHECK.
+            o2_pressure_full_pa: 16000.0,
+            o2_pressure_min_pa: 8000.0,
+            // Water vapour that leaves with the breath, in mol per mol of O2 consumed: expired air
+            // is saturated at 34 C (37 mg/L) and inspired air is drier; at rest (6 L/min of air for
+            // 0.26 L/min of O2) the net loss is about 0.26-0.35 L/day (Mitchell 1972; Sawka
+            // 2005): 0.85 mol/mol is 0.26 L/day at 88 W. CHECK.
+            exhaled_vapour_mol_per_mol_o2: 0.85,
+            // Temperature of the air as it leaves the lungs: 34 C (Ferrus et al. 1980), CHECK.
+            exhaled_air_temperature_k: 307.15,
+            // Damage while the O2 store is empty: 100 hp in 120 s, brain damage begins after
+            // 4-6 minutes of anoxia and the store is not zero at that point (a design value;
+            // drowning is lethal in 3-10 minutes, Szpilman 2012).
+            hypoxia_damage_hp_per_s: 0.8,
+            // What the air is when nothing has been read from the atmosphere yet or there is none
+            // (a world without the atmosphere subsystem): the standard atmosphere at sea level,
+            // 20.95 % of 101.325 kPa, at 15 C (ISA).
+            ambient_o2_pressure_pa: 21228.0,
+            ambient_temperature_k: 288.15,
+            // Inspired gases that harm above a partial pressure; damage per second is the rate
+            // times the excess in kPa. CO2: headache and laboured breathing at 3-5 %, loss of
+            // consciousness at 10 % within minutes (NIOSH: 40000 ppm is IDLH, 4 %); the rate is
+            // set so that 10 % kills in about 10 minutes (0.17 hp/s at 5 kPa excess). CO: 1200
+            // ppm is IDLH (NIOSH), 12800 ppm (1.28 %) is fatal in 1-3 minutes; threshold 100 Pa
+            // (1000 ppm), rate set for 0.55 hp/s at 1.28 %. CHECK both.
+            toxins: [
+                (species: "CO2", threshold_pa: 4000.0, damage_hp_per_s_per_kpa: 0.033),
+                (species: "CO", threshold_pa: 100.0, damage_hp_per_s_per_kpa: 0.47),
+            ],
+            // Smoke (an aerosol): damage per second per g/m3 of the aerosol above the threshold.
+            // A smoke layer that cuts the view to 3 m is about 0.5 g/m3 of soot; the damage rate
+            // is a design value (smoke inhalation is lethal in tens of minutes at that density).
+            smoke: (species: "soot", threshold_kg_m3: 1.0e-4, damage_hp_per_s_per_g_m3: 0.05),
+        ),
+        heat: (
+            // Body surface area of 75 kg, 175 cm (Du Bois 1916: 0.007184 W^0.425 H^0.725 = 1.9).
+            body_surface_area_m2: 1.9,
+            // Specific heat of the human body: 3.47 kJ/(kg K) (Gagge et al. 1971; 3.5 usual).
+            specific_heat_j_kgk: 3470.0,
+            // Set point of the core temperature: 37 C.
+            set_point_k: 310.15,
+            // Resistance of the tissue from the core to the skin with minimal blood flow:
+            // 1 / 5.28 W/(m2 K) (Gagge's two-node model, K_min). CHECK.
+            tissue_resistance_m2k_w: 0.19,
+            // Insulation of the clothing: 1 clo = 0.155 m2 K/W (Gagge 1941). 1.0 clo is a
+            // business suit; with the other numbers a person sitting is neutral at about 22 C
+            // (ISO 7730). A single value now, an item later.
+            clothing_insulation_clo: 1.0,
+            // Surface coefficients in still air: convection 3.1 W/(m2 K) (natural convection
+            // from a standing person, 2.7-3.5 in ASHRAE Fundamentals), radiation 4.7 W/(m2 K)
+            // (linearised at 20 C, emissivity 0.95; the radiant temperature is taken as the air
+            // temperature, which the head cell gives). CHECK.
+            convection_w_m2k: 3.1,
+            radiation_w_m2k: 4.7,
+            // Shivering adds heat in proportion to the fall of the core below the set point, up
+            // to a maximum (2-5 times the resting rate in cold; the maximum is below the
+            // sustained rate of a fit person because of fatigue; Eyolfson 2001). CHECK.
+            shiver_gain_w_k: 100.0,
+            shiver_max_w: 150.0,
+            // Sweating in proportion to the rise of the core above the set point: 0.1 g/s per K
+            // (Gagge's 2-node model gives about 0.5-1 g/s per K at full strength), at most 0.4
+            // g/s (1.5 L/h; an acclimatised worker can reach 1-2 L/h). Latent heat of
+            // evaporation of sweat 2.43 MJ/kg at 33 C (ASHRAE). Evaporation efficiency is taken
+            // as one (the humidity of the head cell is not used). CHECK the gain.
+            sweat_gain_kg_s_k: 1.0e-4,
+            sweat_max_kg_s: 4.0e-4,
+            latent_heat_j_kg: 2.43e6,
+            // Insensible loss through the skin: 0.3-0.5 L/day at neutral temperature (Sawka 2005,
+            // Dietary Reference Intakes for water). CHECK.
+            insensible_water_kg_day: 0.4,
+            // Core temperature below 35 C is hypothermia (WHO, mild 32-35 C) and above 40 C is
+            // hyperthermia (heat stroke at 40-41 C). Damage per second is the rate times the
+            // excess in K; design values: at 32 C (3 K) 0.03 hp/s kills in about an hour, at 42 C
+            // (2 K) 0.1 hp/s in 17 minutes. CHECK against the survival times of immersion and
+            // heat stroke.
+            hypothermia_k: 308.15,
+            hypothermia_damage_hp_per_s_k: 0.01,
+            hyperthermia_k: 313.15,
+            hyperthermia_damage_hp_per_s_k: 0.05,
+            // Breathing hot air: the pain threshold of skin is 44-45 C on contact, but dry air
+            // is tolerated much hotter (saunas at 80-100 C for minutes; air above 60 C for long
+            // exposure injures the airway and skin, Moritz and Henriques 1947 for burns). Above
+            // 333 K the damage per second is the rate times the excess in K (200 C air kills in
+            // about 70 s). CHECK.
+            burn_air_temperature_k: 333.15,
+            burn_damage_hp_per_s_k: 0.01,
+            // Touching a burning voxel (state bit of the voxel): severe, 20 hp/s, a design value.
+            contact_burn_damage_hp_per_s: 20.0,
+        ),
+        water: (
+            // The reserve is the water the body can lose between normal hydration and serious
+            // dehydration: about 6-7 % of the 42 L of body water, 3 kg (a loss of 4 % of body
+            // mass is the onset of impaired performance, 10 % is life-threatening; Sawka 2007).
+            reserve_kg: 3.0,
+            // Obligatory urine output of 0.5 L/day (solute load) up to 1.5 L/day with normal
+            // intake; 1.0 kg/day taken (DRI water 2005). Physical rate: the day length factor
+            // multiplies it.
+            urine_kg_day: 1.0,
+            // The bladder is emptied at 0.3 kg (capacity 0.4-0.6 L, urge at 0.3).
+            bladder_void_kg: 0.3,
+            // Drinking: 0.1 kg/s (250 mL in 2.5 s from cupped hands or a bottle). Physical, not
+            // scaled by the day length factor.
+            drink_rate_kg_s: 0.1,
+            // How far the player reaches to drink, in m: the eye is 1.65 m above the feet, so the
+            // water at the bank is about 1.7 m from the eye; the arm and bending give 2 m, as the
+            // bare hand's reach of `tools.ron`.
+            drink_reach_m: 2.0,
+            // Damage when the reserve is empty: death after 3 days without water in the
+            // game's days (Kallas 2010: 3-5 days) is 100 hp in 3 x 2400 s: 0.014 hp/s.
+            dehydration_damage_hp_per_s: 0.014,
+        ),
+        health: (
+            max_hp: 100.0,
+            // Regeneration while every need is above its comfort threshold (a design value:
+            // full health in 17 minutes).
+            regen_hp_per_s: 0.1,
+            // Landing speed at which a fall is lethal: 16 m/s is a fall of 13 m, around the
+            // median lethal height of an adult (10-15 m, Lapostolle et al. 2005; Goonetilleke
+            // 1980). The damage grows linearly from zero at `injury.fall_injury_speed_m_s`.
+            fall_lethal_speed_m_s: 16.0,
+            // A body that pins the player keeps compressing the chest: the damage of an episode
+            // is that of its strongest tick (as an impact) plus this rate while it lasts
+            // (traumatic asphyxia is fatal in minutes: 100 hp in 20 s is 5 hp/s). CHECK.
+            crush_hp_per_s: 5.0,
+            // Distance at which a stash left at a death is picked up, in m.
+            stash_pickup_radius_m: 1.5,
+        ),
+    ),
 )
