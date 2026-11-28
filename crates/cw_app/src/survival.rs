@@ -9,13 +9,18 @@
 use crate::app::Options;
 use crate::camera::FlyCamera;
 use anyhow::{Context, Result};
+use cw_core::coords::VoxelPos;
 use cw_core::glam::DVec3;
 use cw_core::time::TICK_DT_S;
-use cw_data::{MaterialRegistry, PlayerData};
-use cw_game::{InjuryCause, Mode, Player, PlayerEvent, PlayerInput, PlayerSave, PlayerScript};
+use cw_data::{MaterialRegistry, PlayerData, ToolsData};
+use cw_game::{
+    DigBlock, DigStatus, InjuryCause, InteractEnv, Mode, PlaceBlock, Player, PlayerEvent,
+    PlayerInput, PlayerSave, PlayerScript, ToolItem,
+};
 use cw_physics::{BodyObstacle, MaterialClasses, VoxelWater};
+use cw_sim::SimEvent;
 use cw_sim_structural::StructuralView;
-use cw_voxel::VoxelWorld;
+use cw_voxel::{UnloadedPolicy, Voxel, VoxelWorld};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -40,6 +45,8 @@ const NEAR_BODIES_M: f64 = 5.0;
 pub struct PlayerTool {
     player: Player,
     classes: MaterialClasses,
+    registry: Arc<MaterialRegistry>,
+    tools: ToolsData,
     input: PlayerInput,
     /// Save directory (`None` for the test scene, which has no player file).
     dir: Option<PathBuf>,
@@ -67,12 +74,13 @@ impl PlayerTool {
     ///   `fly_camera` is the free camera the app would start with.
     pub fn start(
         opts: &Options,
-        registry: &MaterialRegistry,
+        registry: &Arc<MaterialRegistry>,
         spawn_ground_m: DVec3,
         fly_camera: FlyCamera,
         dir: Option<&Path>,
     ) -> Result<(Self, FlyCamera)> {
         let data = PlayerData::load_bundled().context("cannot load player.ron")?;
+        let tools = ToolsData::load_bundled(registry).context("cannot load tools.ron")?;
         let script = opts
             .player_script
             .as_deref()
@@ -92,14 +100,14 @@ impl PlayerTool {
         let mode = if opts.survival {
             Mode::Survival
         } else {
-            saved.map_or(Mode::Fly, |s| s.mode)
+            saved.as_ref().map_or(Mode::Fly, |s| s.mode)
         };
         let eye_height_m = f64::from(data.body.eye_height_m);
         let eye_offset = DVec3::new(0.0, eye_height_m, 0.0);
-        let (player, camera) = match (opts.camera, saved) {
+        let (player, camera) = match (opts.camera, saved.as_ref()) {
             (None, Some(s)) => {
                 let player = if s.mode == mode {
-                    Player::from_save(&data, &s)
+                    Player::from_save(&data, s)
                 } else {
                     Player::new(&data, DVec3::from_array(s.position_m), mode)
                 };
@@ -128,10 +136,20 @@ impl PlayerTool {
             ),
             None => (player, camera),
         };
+        // The inventory comes with the player file (not into a scripted run, which starts clean).
+        let mut player = player;
+        if script.is_none()
+            && let Some(s) = saved.as_ref()
+            && let Err(e) = player.restore_inventory(s, registry, &tools)
+        {
+            tracing::warn!("starting with an empty inventory: {e}");
+        }
         Ok((
             Self {
                 player,
                 classes: MaterialClasses::from_registry(registry),
+                registry: Arc::clone(registry),
+                tools,
                 input: PlayerInput::default(),
                 dir: dir.map(Path::to_path_buf),
                 frames_since_save: 0,
@@ -157,7 +175,15 @@ impl PlayerTool {
 
     /// Samples the keys for the next tick: W/S/A/D walk, Ctrl sprints, Space jumps or swims up,
     /// Shift swims down. Nothing is pressed while the mouse is not grabbed.
-    pub fn sample_input(&mut self, keys: &HashSet<KeyCode>, yaw_rad: f32, grabbed: bool) {
+    pub fn sample_input(
+        &mut self,
+        keys: &HashSet<KeyCode>,
+        view: (f32, f32),
+        buttons: (bool, bool),
+        grabbed: bool,
+    ) {
+        let (yaw_rad, pitch_rad) = view;
+        let (dig, place) = buttons;
         if self.script.is_some() {
             return;
         }
@@ -170,6 +196,9 @@ impl PlayerTool {
                 forward: axis(&[KeyCode::KeyW], &[KeyCode::KeyS]),
                 right: axis(&[KeyCode::KeyD], &[KeyCode::KeyA]),
                 yaw_rad,
+                pitch_rad,
+                dig,
+                place,
                 sprint: keys.contains(&KeyCode::ControlLeft)
                     || keys.contains(&KeyCode::ControlRight),
                 jump: keys.contains(&KeyCode::Space),
@@ -179,6 +208,7 @@ impl PlayerTool {
         } else {
             PlayerInput {
                 yaw_rad,
+                pitch_rad,
                 ..PlayerInput::default()
             }
         };
@@ -190,8 +220,10 @@ impl PlayerTool {
     /// The structural subsystem has stepped the bodies just before (tick N). The controller
     /// moves against the bodies as they are now, then publishes the capsule at the pose it
     /// resolved, which the physics world puts into rapier in tick N + 1 (one tick late), and
-    /// takes the hits of tick N's bodies on the capsule it had been given.
-    pub fn tick(&mut self, world: &VoxelWorld, next_tick: u64) {
+    /// takes the hits of tick N's bodies on the capsule it had been given. Then the hands: dig
+    /// and place with the world of the tick; the events of the edits are returned to be emitted
+    /// for the next tick.
+    pub fn tick(&mut self, world: &mut VoxelWorld, next_tick: u64) -> Vec<SimEvent> {
         let water = VoxelWater::new(world, &self.classes);
         if let Some((script, tick)) = self.script.as_mut() {
             self.input = script.input_at(*tick);
@@ -210,6 +242,24 @@ impl PlayerTool {
             &self.bodies,
             TICK_DT_S as f32,
         );
+        let registry = &*self.registry;
+        let displace = |w: &VoxelWorld, cells: &[VoxelPos]| -> Option<Vec<(VoxelPos, Voxel)>> {
+            cw_sim_structural::displace_liquid(w, registry, cells)
+        };
+        let env = InteractEnv {
+            registry,
+            tools: &self.tools,
+            // In a streamed world the unloaded is unknown, not air: nothing is dug through it.
+            unloaded: if world.edits_need_loaded() {
+                UnloadedPolicy::Hit
+            } else {
+                UnloadedPolicy::Air
+            },
+            displace: Some(&displace),
+        };
+        let edits = self
+            .player
+            .interact(&self.input, world, env, TICK_DT_S as f32);
         if let Some(view) = &self.structural {
             view.set_player_capsule(self.player.capsule());
         }
@@ -252,6 +302,7 @@ impl PlayerTool {
                 },
             }
         }
+        edits
     }
 
     /// Once per frame: puts the camera at the eye at `display_tick` (see
@@ -287,25 +338,183 @@ impl PlayerTool {
         let Some(dir) = self.dir.as_deref() else {
             return;
         };
-        let save = self
-            .player
-            .to_save(camera.yaw.to_degrees(), camera.pitch.to_degrees());
+        let save = self.player.to_save(
+            camera.yaw.to_degrees(),
+            camera.pitch.to_degrees(),
+            &self.registry,
+        );
         if let Err(e) = save.write(dir) {
             tracing::error!("cannot save the player: {e}");
         }
     }
 
-    /// The player section of the debug window.
-    pub fn ui(&self, ui: &mut egui::Ui) {
+    /// Takes the tool in hand: hand, then the tools of the inventory in turn.
+    pub fn cycle_tool(&mut self) {
+        self.player.cycle_tool();
+    }
+
+    /// Selects the `slot`-th material of the inventory (in id order) for placing.
+    pub fn select_slot(&mut self, slot: usize) {
+        let id = self
+            .player
+            .inventory()
+            .materials()
+            .nth(slot)
+            .map(|(id, _)| id);
+        if id.is_some() {
+            self.player.select_material(id);
+        }
+    }
+
+    fn material_name(&self, id: cw_core::ids::MaterialId) -> &str {
+        self.registry.get(id).map_or("?", |m| m.name.as_str())
+    }
+
+    /// The inventory and the dig, drawn over the world in survival mode: the inventory list at
+    /// the bottom left, the progress of the dig under the crosshair.
+    pub fn hud(&self, ctx: &egui::Context) {
+        if self.is_fly() {
+            return;
+        }
         let p = &self.player;
-        match p.mode() {
+        let inv = p.inventory();
+        egui::Area::new(egui::Id::new("inventory_hud"))
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    let factor = p.carry_speed_factor();
+                    ui.label(format!(
+                        "Inventory  {:.2} kg  (walking speed x{:.2})",
+                        inv.mass_kg(),
+                        factor
+                    ));
+                    for (slot, (id, mg)) in inv.materials().enumerate() {
+                        let mark = if p.selected_material() == Some(id) {
+                            ">"
+                        } else {
+                            " "
+                        };
+                        ui.label(format!(
+                            "{mark} {}  {}  {:.2} kg",
+                            slot + 1,
+                            self.material_name(id),
+                            mg as f64 / 1.0e6
+                        ));
+                    }
+                    for (i, t) in inv.tools().iter().enumerate() {
+                        let mark = if p.active_tool() == Some(i) { ">" } else { " " };
+                        let head = t.head_material().map_or("?", |m| self.material_name(m));
+                        let name = self
+                            .tools
+                            .tool(&t.tool)
+                            .map_or(t.tool.as_str(), |d| d.display_name.as_str());
+                        ui.label(format!("{mark} {name} (head: {head})"));
+                    }
+                    let tool = p.resolved_tool(&self.registry, &self.tools);
+                    ui.label(format!(
+                        "In hand: {}  hardness {:.1}, {:.2} kg/s, {}x{}x{}  (Q changes)",
+                        match p.active_tool().and_then(|i| inv.tools().get(i)) {
+                            Some(t) => t.tool.as_str(),
+                            None => "hand",
+                        },
+                        tool.hardness_mohs,
+                        tool.dig_rate_kg_s,
+                        tool.footprint_voxels.0,
+                        tool.footprint_voxels.1,
+                        tool.footprint_voxels.2
+                    ));
+                    ui.label(format!(
+                        "Place: {}  (1-9 selects, right button places)",
+                        p.selected_material()
+                            .map_or("nothing selected", |m| self.material_name(m))
+                    ));
+                });
+            });
+        let (text, fraction) = match p.dig_status() {
+            DigStatus::Idle => match p.last_place() {
+                Some(Err(why)) if self.recent_place_failure(why) => (place_text(why), None),
+                _ => return,
+            },
+            DigStatus::Blocked(block) => (self.block_text(block), None),
+            DigStatus::Digging {
+                progress,
+                time_s,
+                material,
+                voxels,
+                ..
+            } => (
+                format!(
+                    "Digging {}  {:.0} %  ({voxels} voxel{}, {time_s:.1} s)",
+                    self.material_name(material),
+                    progress * 100.0,
+                    if voxels == 1 { "" } else { "s" }
+                ),
+                Some(progress),
+            ),
+        };
+        egui::Area::new(egui::Id::new("dig_hud"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 40.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(text);
+                    if let Some(f) = fraction {
+                        ui.add(egui::ProgressBar::new(f).desired_width(180.0));
+                    }
+                });
+            });
+    }
+
+    /// Whether to show why the last place attempt failed (only the ones the player can act on).
+    fn recent_place_failure(&self, why: PlaceBlock) -> bool {
+        matches!(
+            why,
+            PlaceBlock::NotEnough { .. } | PlaceBlock::InsideBody | PlaceBlock::NoRoomForLiquid
+        )
+    }
+
+    fn block_text(&self, block: DigBlock) -> String {
+        match block {
+            DigBlock::NothingThere => "Nothing in reach".to_string(),
+            DigBlock::NotLoaded => "Not loaded yet".to_string(),
+            DigBlock::NotDiggable(m) => format!("{} cannot be dug", self.material_name(m)),
+            DigBlock::TooHard {
+                material,
+                voxel_hardness,
+                tool_hardness,
+            } => format!(
+                "{} is too hard: hardness {voxel_hardness:.1}, the tool has {tool_hardness:.1}",
+                self.material_name(material)
+            ),
+        }
+    }
+
+    /// The player section of the debug window.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        match self.player.mode() {
             Mode::Fly => {
                 ui.label(format!(
                     "Mode: FLY (needs and damage suspended, debug brush on). {:?} switches to survival",
                     TOGGLE_KEY
                 ));
+                ui.collapsing("Give a tool (debug: makes mass from nothing)", |ui| {
+                    let defs: Vec<_> = self
+                        .tools
+                        .tools
+                        .iter()
+                        .map(|d| (d.name.clone(), d.display_name.clone()))
+                        .collect();
+                    for (name, display) in defs {
+                        if ui.button(display).clicked()
+                            && let Some(def) = self.tools.tool(&name)
+                            && let Some(item) = ToolItem::with_hardest_head(def, &self.registry)
+                        {
+                            self.player.inventory_mut().add_tool(item);
+                        }
+                    }
+                });
             }
             Mode::Survival => {
+                let p = &self.player;
                 let b = p.body();
                 let r = p.report();
                 ui.label(format!(
@@ -336,6 +545,7 @@ impl PlayerTool {
                     r.immersion * 100.0
                 ));
                 ui.label("  W A S D walk, Ctrl sprint, Space jump / swim up, Shift swim down");
+                ui.label("  left button digs (hold), right button places, Q tool, 1-9 material");
             }
         }
     }
@@ -368,8 +578,29 @@ impl SharedPlayer {
     }
 
     /// See [`PlayerTool::sample_input`].
-    pub fn sample_input(&self, keys: &HashSet<KeyCode>, yaw_rad: f32, grabbed: bool) {
-        self.tool().sample_input(keys, yaw_rad, grabbed);
+    pub fn sample_input(
+        &self,
+        keys: &HashSet<KeyCode>,
+        view: (f32, f32),
+        buttons: (bool, bool),
+        grabbed: bool,
+    ) {
+        self.tool().sample_input(keys, view, buttons, grabbed);
+    }
+
+    /// See [`PlayerTool::cycle_tool`].
+    pub fn cycle_tool(&self) {
+        self.tool().cycle_tool();
+    }
+
+    /// See [`PlayerTool::select_slot`].
+    pub fn select_slot(&self, slot: usize) {
+        self.tool().select_slot(slot);
+    }
+
+    /// See [`PlayerTool::hud`].
+    pub fn hud(&self, ctx: &egui::Context) {
+        self.tool().hud(ctx);
     }
 
     /// See [`PlayerTool::frame`].
@@ -395,7 +626,22 @@ impl SharedPlayer {
     /// The hook that ticks the player after every simulation tick.
     pub fn after_tick(&self) -> crate::sim_host::AfterTick {
         let player = self.clone();
-        Box::new(move |world: &VoxelWorld, next_tick: u64| player.tool().tick(world, next_tick))
+        Box::new(move |world: &mut VoxelWorld, next_tick: u64| player.tool().tick(world, next_tick))
+    }
+}
+
+/// What to tell the player when a place attempt failed.
+fn place_text(why: PlaceBlock) -> String {
+    match why {
+        PlaceBlock::NotEnough { have_mg, need_mg } => format!(
+            "Not enough to place: {:.2} kg of {:.2} kg for a voxel",
+            have_mg as f64 / 1.0e6,
+            need_mg as f64 / 1.0e6
+        ),
+        PlaceBlock::InsideBody => "Not into your own body".to_string(),
+        PlaceBlock::NoRoomForLiquid => "The water has nowhere to go".to_string(),
+        PlaceBlock::NoSelection => "Nothing selected (1-9)".to_string(),
+        other => format!("{other:?}"),
     }
 }
 

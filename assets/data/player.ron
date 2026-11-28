@@ -82,4 +82,14 @@
         // (0.3 m in one tick is 6 m/s) or a push-out cannot fling a body. A design constant.
         capsule_max_speed_m_s: 4.0,
     ),
+    carry: (
+        // Total carried mass (inventory materials and tools) above which walking slows; the
+        // speed falls linearly to zero at twice this mass. Load-carriage guidelines for
+        // walking adults put a sustainable load at about 30 % of body mass (22 kg for 75 kg;
+        // US Army FM 21-18 recommends 30 % for the approach march and 45 kg as the emergency
+        // maximum; Knapik, Harman and Reynolds 1996 and 2004 reviews of soldier loads). 40 kg
+        // is the figure of the M6 spec, between the two: a heavy hiking pack. All of this is
+        // recalled from memory and not looked up again, so check it before a release.
+        limit_kg: 40.0,
+    ),
 )

@@ -82,6 +82,24 @@ pub struct DebrisData {
     pub capsule_max_speed_m_s: f32,
 }
 
+/// What the player can carry (inventory, M6 task B).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarryData {
+    /// Total carried mass (materials and tools) above which walking slows, in kg. The speed
+    /// falls linearly from full at this mass to zero at twice it.
+    pub limit_kg: f32,
+}
+
+impl CarryData {
+    /// The factor on the walking speed for a carried mass of `mass_kg`: 1 up to the limit,
+    /// falling linearly to 0 at twice the limit.
+    pub fn speed_factor(&self, mass_kg: f64) -> f32 {
+        let limit = f64::from(self.limit_kg);
+        (1.0 - (mass_kg - limit) / limit).clamp(0.0, 1.0) as f32
+    }
+}
+
 /// Contents of `player.ron`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +112,8 @@ pub struct PlayerData {
     pub injury: InjuryData,
     /// Debris.
     pub debris: DebrisData,
+    /// Carrying.
+    pub carry: CarryData,
 }
 
 /// Errors loading the player data.
@@ -143,6 +163,7 @@ impl PlayerData {
         positive("injury.impact_lethal_energy_j", i.impact_lethal_energy_j)?;
         positive("debris.max_push_mass_kg", d.max_push_mass_kg)?;
         positive("debris.capsule_max_speed_m_s", d.capsule_max_speed_m_s)?;
+        positive("carry.limit_kg", self.carry.limit_kg)?;
         if i.impact_lethal_energy_j <= i.impact_injury_energy_j {
             return Err("injury.impact_lethal_energy_j must exceed the injury energy".into());
         }

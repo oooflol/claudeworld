@@ -663,6 +663,7 @@ dependencies = [
  "cw_core",
  "cw_data",
  "cw_physics",
+ "cw_sim",
  "cw_voxel",
  "ron",
  "serde",

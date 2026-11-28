@@ -7,6 +7,7 @@ pub mod material;
 pub mod player;
 pub mod reaction;
 pub mod registry;
+pub mod tools;
 
 pub use error::{DataError, ValidationKind};
 pub use gas::{
@@ -16,9 +17,12 @@ pub use gas::{
 pub use material::{
     DEFAULT_EMISSIVITY, Granular, Hydraulic, Magnus, Material, Phase, Strength, Thermal,
 };
-pub use player::{BodyData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError};
+pub use player::{
+    BodyData, CarryData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError,
+};
 pub use reaction::{Reaction, ReactionError, ReactionRegistry};
-pub use registry::MaterialRegistry;
+pub use registry::{MaterialRegistry, voxel_mass_mg};
+pub use tools::{HandDef, MAX_FOOTPRINT_VOXELS, MaterialRole, ToolDef, ToolsData, ToolsError};
 
 use std::path::PathBuf;
 

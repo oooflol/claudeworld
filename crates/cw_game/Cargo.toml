@@ -11,6 +11,7 @@ publish.workspace = true
 cw_core.workspace = true
 cw_data.workspace = true
 cw_physics.workspace = true
+cw_sim.workspace = true
 cw_voxel.workspace = true
 serde.workspace = true
 ron.workspace = true

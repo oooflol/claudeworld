@@ -1374,8 +1374,15 @@ impl App {
         // The player: in survival mode the camera sits at the eye (interpolated between the last
         // two ticks), the keys of this frame are applied at the next tick; in fly mode the
         // body follows the camera.
-        game.player
-            .sample_input(&self.input.keys, game.camera.yaw, grabbed);
+        game.player.sample_input(
+            &self.input.keys,
+            (game.camera.yaw, game.camera.pitch),
+            (
+                grabbed && self.input.left_held,
+                grabbed && self.input.right_held,
+            ),
+            grabbed,
+        );
         let display_tick = game.sim.display_tick();
         game.player
             .frame(&mut game.camera, display_tick, bench_info.is_some());
@@ -1738,6 +1745,7 @@ impl App {
         let output = gfx.egui_ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             draw_crosshair(&ctx);
+            game.player.hud(&ctx);
             egui::Window::new("Debug")
                 .resizable(false)
                 .show(&ctx, |ui| {
@@ -2351,6 +2359,11 @@ impl App {
                     g.player.toggle(&g.camera);
                 }
             }
+            KeyCode::KeyQ => {
+                if let Some(g) = self.game.as_ref() {
+                    g.player.cycle_tool();
+                }
+            }
             KeyCode::KeyP => {
                 if let Some(g) = self.game.as_mut() {
                     g.granular.pour_mode = !g.granular.pour_mode;
@@ -2388,7 +2401,11 @@ impl App {
                     _ => None,
                 };
                 if let (Some(i), Some(g)) = (digit, self.game.as_mut()) {
-                    g.brush.select(i);
+                    if g.player.is_fly() {
+                        g.brush.select(i);
+                    } else {
+                        g.player.select_slot(i);
+                    }
                 }
             }
         }

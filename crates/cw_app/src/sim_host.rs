@@ -73,9 +73,11 @@ fn register_subsystems(sim: &mut Sim) -> StructuralView {
 }
 
 /// What runs after every tick, once the subsystems have edited the world (the player ticks
-/// there). The second argument is the index of the next tick: the tick number the state after
-/// this tick belongs to in [`SimHost::display_tick`].
-pub type AfterTick = Box<dyn FnMut(&VoxelWorld, u64) + Send>;
+/// there, and digs and places with the world it gets). The second argument is the index of the
+/// next tick: the tick number the state after this tick belongs to in
+/// [`SimHost::display_tick`]. The events it returns are emitted for the next tick, like the
+/// events of an edit of the frame.
+pub type AfterTick = Box<dyn FnMut(&mut VoxelWorld, u64) -> Vec<SimEvent> + Send>;
 
 /// The world, the scheduler and what the ticks need, behind the lease mutex.
 struct State {
@@ -163,7 +165,9 @@ impl State {
         let tick = self.sim.tick_index().0;
         self.sim.tick(&mut self.world, &self.registry);
         if let Some(hook) = self.after_tick.as_mut() {
-            hook(&self.world, self.sim.tick_index().0);
+            for event in hook(&mut self.world, self.sim.tick_index().0) {
+                self.sim.emit(event);
+            }
         }
         let stats = self.sim.stats();
         {
@@ -1183,7 +1187,8 @@ mod tests {
             let mut bodies = Vec::new();
             let classes = classes.clone();
             let script = script.clone();
-            Box::new(move |world: &VoxelWorld, _next_tick: u64| {
+            Box::new(move |world: &mut VoxelWorld, _next_tick: u64| {
+                let world = &*world;
                 let mut p = lock(&player);
                 let (body, tick) = &mut *p;
                 let water = VoxelWater::new(world, &classes);
@@ -1200,6 +1205,7 @@ mod tests {
                 );
                 view.set_player_capsule(body.capsule());
                 *tick += 1;
+                Vec::new()
             })
         };
 

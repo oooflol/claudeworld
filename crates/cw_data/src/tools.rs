@@ -1,0 +1,217 @@
+//! Tools and the hand (`assets/data/tools.ron`, M6 task B).
+//!
+//! A tool is made of a head and a handle, each a material named either directly or by a tag
+//! (`Tag("stone")`: any solid material that carries the tag). The hardness of a tool is the
+//! `hardness_mohs` of its head material, so one tool definition gives a harder or softer tool
+//! depending on the material it is made of. The code never names a material: it reads the
+//! role, the tags and the properties.
+
+use crate::error::DataError;
+use crate::material::{Material, Phase};
+use crate::registry::MaterialRegistry;
+use cw_core::ids::MaterialId;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+/// Which materials may fill a part of a tool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaterialRole {
+    /// Exactly this material (by name).
+    Material(String),
+    /// Any solid material that carries this tag.
+    Tag(String),
+}
+
+impl MaterialRole {
+    /// Whether `material` can fill this role. Only solid materials can: a tool part is a rigid
+    /// piece with a hardness.
+    pub fn matches(&self, material: &Material) -> bool {
+        material.phase == Phase::Solid
+            && match self {
+                Self::Material(name) => &material.name == name,
+                Self::Tag(tag) => material.tags.iter().any(|t| t == tag),
+            }
+    }
+}
+
+fn one_voxel() -> (u8, u8, u8) {
+    (1, 1, 1)
+}
+
+/// The bare hand: the tool a player has when nothing else is selected.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandDef {
+    /// Hardness on the Mohs scale: a solid harder than this cannot be dug by hand.
+    pub hardness_mohs: f32,
+    /// Dig rate on soft material in kg/s.
+    pub dig_rate_kg_s: f32,
+    /// Reach from the eye in metres.
+    pub reach_m: f32,
+}
+
+/// A tool definition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDef {
+    /// Stable snake_case key.
+    pub name: String,
+    /// Name shown to the player.
+    pub display_name: String,
+    /// What the head may be made of; its `hardness_mohs` is the hardness of the tool.
+    pub head: MaterialRole,
+    /// Mass of the head in kg.
+    pub head_mass_kg: f32,
+    /// What the handle may be made of.
+    pub handle: MaterialRole,
+    /// Mass of the handle in kg.
+    pub handle_mass_kg: f32,
+    /// Dig rate on soft material (granular, or a solid of hardness near zero) in kg/s.
+    pub dig_rate_kg_s: f32,
+    /// Reach from the eye in metres.
+    pub reach_m: f32,
+    /// Voxels taken by one dig: two sides in the plane of the face that was hit and the depth
+    /// into the material. `(2, 2, 1)` is a shovel.
+    #[serde(default = "one_voxel")]
+    pub footprint_voxels: (u8, u8, u8),
+}
+
+/// Contents of `tools.ron`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolsData {
+    /// The hand.
+    pub hand: HandDef,
+    /// The tools, in the order of the file.
+    pub tools: Vec<ToolDef>,
+}
+
+/// Errors loading the tool data.
+#[derive(Debug, Error)]
+pub enum ToolsError {
+    /// Reading or parsing the file failed.
+    #[error(transparent)]
+    Data(#[from] DataError),
+    /// A value is out of its range or a role matches nothing.
+    #[error("{} (tools): {message}", file.display())]
+    Invalid {
+        /// The file.
+        file: PathBuf,
+        /// What is wrong.
+        message: String,
+    },
+}
+
+fn positive(name: &str, v: f32) -> Result<(), String> {
+    if v.is_finite() && v > 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{name} must be positive and finite, got {v}"))
+    }
+}
+
+/// Largest footprint side or depth in voxels (a shovel is 2).
+pub const MAX_FOOTPRINT_VOXELS: u8 = 8;
+
+impl ToolsData {
+    /// Checks every value, and that each role matches at least one material of `materials`.
+    pub fn validate(&self, materials: &MaterialRegistry) -> Result<(), String> {
+        let h = &self.hand;
+        positive("hand.hardness_mohs", h.hardness_mohs)?;
+        positive("hand.dig_rate_kg_s", h.dig_rate_kg_s)?;
+        positive("hand.reach_m", h.reach_m)?;
+        let mut seen: Vec<&str> = Vec::new();
+        for t in &self.tools {
+            let n = &t.name;
+            if n.is_empty() || !n.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                return Err(format!("tool name `{n}` is not snake_case"));
+            }
+            if seen.contains(&n.as_str()) {
+                return Err(format!("tool `{n}` is defined twice"));
+            }
+            seen.push(n);
+            positive(&format!("{n}.head_mass_kg"), t.head_mass_kg)?;
+            positive(&format!("{n}.handle_mass_kg"), t.handle_mass_kg)?;
+            positive(&format!("{n}.dig_rate_kg_s"), t.dig_rate_kg_s)?;
+            positive(&format!("{n}.reach_m"), t.reach_m)?;
+            let (a, b, d) = t.footprint_voxels;
+            if [a, b, d]
+                .iter()
+                .any(|&s| s == 0 || s > MAX_FOOTPRINT_VOXELS)
+            {
+                return Err(format!(
+                    "{n}.footprint_voxels must be within 1..={MAX_FOOTPRINT_VOXELS}"
+                ));
+            }
+            for (part, role) in [("head", &t.head), ("handle", &t.handle)] {
+                let mut candidates = materials.iter().filter(|(_, m)| role.matches(m));
+                match candidates.next() {
+                    None => return Err(format!("{n}.{part} {role:?} matches no solid material")),
+                    Some(_) if part == "head" => {
+                        if materials
+                            .iter()
+                            .filter(|(_, m)| role.matches(m))
+                            .any(|(_, m)| m.hardness_mohs.is_none_or(|h| h <= 0.0))
+                        {
+                            return Err(format!(
+                                "{n}.head {role:?} matches a material without a positive hardness"
+                            ));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses and validates RON text (`origin` only names the file in errors).
+    pub fn parse(
+        text: &str,
+        origin: &Path,
+        materials: &MaterialRegistry,
+    ) -> Result<Self, ToolsError> {
+        let data: Self = ron::from_str(text).map_err(|source| DataError::Parse {
+            path: origin.to_path_buf(),
+            source: Box::new(source),
+        })?;
+        data.validate(materials)
+            .map_err(|message| ToolsError::Invalid {
+                file: origin.to_path_buf(),
+                message,
+            })?;
+        Ok(data)
+    }
+
+    /// Loads and validates a tools file.
+    pub fn load_file(path: &Path, materials: &MaterialRegistry) -> Result<Self, ToolsError> {
+        let text = std::fs::read_to_string(path).map_err(|source| DataError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::parse(&text, path, materials)
+    }
+
+    /// Loads `assets/data/tools.ron`.
+    pub fn load_bundled(materials: &MaterialRegistry) -> Result<Self, ToolsError> {
+        Self::load_file(
+            &crate::assets_dir().join("data").join("tools.ron"),
+            materials,
+        )
+    }
+
+    /// The tool called `name`.
+    pub fn tool(&self, name: &str) -> Option<&ToolDef> {
+        self.tools.iter().find(|t| t.name == name)
+    }
+
+    /// The materials that can be the head of `tool`, in id order.
+    pub fn head_candidates(&self, tool: &ToolDef, materials: &MaterialRegistry) -> Vec<MaterialId> {
+        materials
+            .iter()
+            .filter(|(_, m)| tool.head.matches(m))
+            .map(|(id, _)| id)
+            .collect()
+    }
+}

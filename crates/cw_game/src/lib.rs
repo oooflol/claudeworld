@@ -12,10 +12,20 @@
 //! from a simulation arrives through a narrow port (today the water port of
 //! `cw_physics::character`). Everything here is headless and tested without a window.
 
+mod interaction;
+mod inventory;
 mod player;
 mod save;
 mod script;
 
+pub use interaction::{
+    ActiveTool, Aim, BodyBox, DigBlock, DigPlan, DigStatus, DisplaceLiquid, EVENT_MARGIN_VOXELS,
+    Hands, InteractEnv, Interaction, PLACE_INTERVAL_S, PlaceBlock, PlaceRequest, footprint_cells,
+    pick, plan_dig, voxel_dig_time_s,
+};
+pub use inventory::{
+    Inventory, InventoryError, InventorySave, MG_PER_KG, PartRole, ToolItem, ToolPart, ToolSave,
+};
 pub use player::{InjuryCause, LANDING_REPORT_MIN_M_S, Mode, Player, PlayerEvent, PlayerInput};
 pub use save::{PLAYER_FILE, PLAYER_FILE_VERSION, PlayerFileError, PlayerSave};
 pub use script::{PlayerScript, ScriptError};

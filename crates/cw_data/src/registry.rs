@@ -2,7 +2,7 @@
 
 use crate::error::{DataError, ValidationKind};
 use crate::material::Material;
-use cw_core::consts::MAX_MATERIALS;
+use cw_core::consts::{MAX_MATERIALS, VOXEL_SIZE_M};
 use cw_core::ids::MaterialId;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,19 @@ const AIR_NAME: &str = "air";
 pub struct MaterialRegistry {
     materials: Vec<Material>,
     by_name: HashMap<String, MaterialId>,
+    /// Mass of one voxel of each material in milligrams, by id (see [`voxel_mass_mg`]).
+    voxel_mass_mg: Vec<u64>,
+}
+
+/// Mass in milligrams of one voxel of a material of bulk density `density_kg_m3`:
+/// `round(density_kg_m3 x voxel_volume_m3 x 1e6)`. The inventory of the player counts in these
+/// integers, so digging and placing are exact moves (M6, ADR 0006). For granular materials the
+/// density is the dry bulk density, so the water a soil holds is not part of its voxel mass.
+pub fn voxel_mass_mg(density_kg_m3: f32) -> u64 {
+    // The voxel edge as a decimal, so that 0.1 f32 does not leak its binary error into the mass.
+    let edge_m = (f64::from(VOXEL_SIZE_M) * 1.0e6).round() / 1.0e6;
+    let volume_m3 = edge_m * edge_m * edge_m;
+    (f64::from(density_kg_m3) * volume_m3 * 1.0e6).round() as u64
 }
 
 impl MaterialRegistry {
@@ -90,7 +103,15 @@ impl MaterialRegistry {
             .collect();
 
         tracing::info!(count = materials.len(), dir = %dir.display(), "loaded materials");
-        let registry = Self { materials, by_name };
+        let voxel_mass_mg = materials
+            .iter()
+            .map(|m| voxel_mass_mg(m.density_kg_m3))
+            .collect();
+        let registry = Self {
+            materials,
+            by_name,
+            voxel_mass_mg,
+        };
         registry.validate_melting_products()?;
         Ok(registry)
     }
@@ -146,6 +167,12 @@ impl MaterialRegistry {
     /// Looks up a material by id.
     pub fn get(&self, id: MaterialId) -> Option<&Material> {
         self.materials.get(id.index())
+    }
+
+    /// Mass of one voxel of the material in milligrams (`round(density x 1e-3 m3 x 1e6)`,
+    /// computed once at load); 0 for an id outside the registry.
+    pub fn voxel_mass_mg(&self, id: MaterialId) -> u64 {
+        self.voxel_mass_mg.get(id.index()).copied().unwrap_or(0)
     }
 
     /// Looks up a material id by its stable name.
