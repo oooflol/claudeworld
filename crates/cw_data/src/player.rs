@@ -50,6 +50,36 @@ pub struct MovementData {
 pub struct InjuryData {
     /// Landing speed above which a fall injures, in m/s.
     pub fall_injury_speed_m_s: f32,
+    /// Energy of a blunt impact (a body hitting the player, a crush) below which nothing is
+    /// injured, in joules.
+    pub impact_injury_energy_j: f32,
+    /// Energy of a blunt impact at which the damage is the whole health, in joules. The damage
+    /// grows in proportion to the energy above [`InjuryData::impact_injury_energy_j`]
+    /// ([`InjuryData::damage_fraction`]).
+    pub impact_lethal_energy_j: f32,
+}
+
+impl InjuryData {
+    /// The damage of an impact of `energy_j` as a fraction of the whole health: zero up to the
+    /// injury threshold, then proportional to the excess, one at the lethal energy. Not clamped:
+    /// a value above one means more than a lethal blow (the health model clamps it).
+    pub fn damage_fraction(&self, energy_j: f32) -> f32 {
+        let excess = (energy_j - self.impact_injury_energy_j).max(0.0);
+        excess / (self.impact_lethal_energy_j - self.impact_injury_energy_j)
+    }
+}
+
+/// How the body meets rigid-body debris (task A2).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DebrisData {
+    /// Heaviest body the player pushes aside, in kg. The character controller lets the player
+    /// move through the bodies up to this mass (the kinematic capsule of the physics world
+    /// pushes them); heavier bodies block, carry and crush the player.
+    pub max_push_mass_kg: f32,
+    /// Speed above which the capsule's motion is not passed on to the bodies it pushes, in
+    /// m/s: a step-up or a push-out moves the player in one tick and must not fling a body.
+    pub capsule_max_speed_m_s: f32,
 }
 
 /// Contents of `player.ron`.
@@ -62,6 +92,8 @@ pub struct PlayerData {
     pub movement: MovementData,
     /// Injuries.
     pub injury: InjuryData,
+    /// Debris.
+    pub debris: DebrisData,
 }
 
 /// Errors loading the player data.
@@ -91,7 +123,7 @@ fn positive(name: &str, v: f32) -> Result<(), String> {
 impl PlayerData {
     /// Checks every value against its physical range.
     pub fn validate(&self) -> Result<(), String> {
-        let (b, m, i) = (&self.body, &self.movement, &self.injury);
+        let (b, m, i, d) = (&self.body, &self.movement, &self.injury, &self.debris);
         positive("body.width_m", b.width_m)?;
         positive("body.height_m", b.height_m)?;
         positive("body.eye_height_m", b.eye_height_m)?;
@@ -107,6 +139,16 @@ impl PlayerData {
             m.swim_vertical_speed_m_s,
         )?;
         positive("injury.fall_injury_speed_m_s", i.fall_injury_speed_m_s)?;
+        positive("injury.impact_injury_energy_j", i.impact_injury_energy_j)?;
+        positive("injury.impact_lethal_energy_j", i.impact_lethal_energy_j)?;
+        positive("debris.max_push_mass_kg", d.max_push_mass_kg)?;
+        positive("debris.capsule_max_speed_m_s", d.capsule_max_speed_m_s)?;
+        if i.impact_lethal_energy_j <= i.impact_injury_energy_j {
+            return Err("injury.impact_lethal_energy_j must exceed the injury energy".into());
+        }
+        if d.capsule_max_speed_m_s < m.sprint_speed_m_s {
+            return Err("debris.capsule_max_speed_m_s must not be below the sprint speed".into());
+        }
         if b.width_m > 2.0 || b.height_m > 3.0 {
             return Err("the body box is larger than 2 m x 3 m".into());
         }
@@ -154,5 +196,28 @@ impl PlayerData {
     /// Loads `assets/data/player.ron`.
     pub fn load_bundled() -> Result<Self, PlayerDataError> {
         Self::load_file(&crate::assets_dir().join("data").join("player.ron"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bundled_file_is_valid_and_damage_is_proportional_to_the_excess() {
+        let data = PlayerData::load_bundled().expect("bundled player.ron");
+        let i = data.injury;
+        assert_eq!(i.damage_fraction(i.impact_injury_energy_j * 0.5), 0.0);
+        assert_eq!(i.damage_fraction(i.impact_injury_energy_j), 0.0);
+        assert!((i.damage_fraction(i.impact_lethal_energy_j) - 1.0).abs() < 1e-6);
+        let mid = 0.5 * (i.impact_injury_energy_j + i.impact_lethal_energy_j);
+        assert!((i.damage_fraction(mid) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_lethal_energy_not_above_the_injury_energy_is_rejected() {
+        let mut data = PlayerData::load_bundled().expect("bundled player.ron");
+        data.injury.impact_lethal_energy_j = data.injury.impact_injury_energy_j;
+        assert!(data.validate().is_err());
     }
 }

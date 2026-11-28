@@ -12,8 +12,9 @@ use anyhow::{Context, Result};
 use cw_core::glam::DVec3;
 use cw_core::time::TICK_DT_S;
 use cw_data::{MaterialRegistry, PlayerData};
-use cw_game::{Mode, Player, PlayerEvent, PlayerInput, PlayerSave, PlayerScript};
-use cw_physics::{MaterialClasses, VoxelWater};
+use cw_game::{InjuryCause, Mode, Player, PlayerEvent, PlayerInput, PlayerSave, PlayerScript};
+use cw_physics::{BodyObstacle, MaterialClasses, VoxelWater};
+use cw_sim_structural::StructuralView;
 use cw_voxel::VoxelWorld;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,9 @@ const SPAWN_VIEW_DEG: (f32, f32) = (30.0, -12.0);
 /// Eye positions kept from the last ticks for the camera (`SimHost::display_tick` lies up to
 /// two ticks behind the newest state).
 const EYE_HISTORY: usize = 4;
+/// Bodies within this distance of the player (metres, to the bounding sphere) are handed to the
+/// character controller as obstacles.
+const NEAR_BODIES_M: f64 = 5.0;
 
 /// The player and everything the app needs to drive it.
 pub struct PlayerTool {
@@ -45,6 +49,11 @@ pub struct PlayerTool {
     /// The eye after the last few survival ticks, by the tick number of the state (oldest
     /// first); emptied by a mode switch.
     eye_history: VecDeque<(u64, DVec3)>,
+    /// The physics world of the structural subsystem, through its view: the bodies near the
+    /// player in, the player's capsule out and the hits on it back (see [`PlayerTool::tick`]).
+    structural: Option<StructuralView>,
+    /// Scratch for the bodies near the player.
+    bodies: Vec<BodyObstacle>,
 }
 
 impl PlayerTool {
@@ -128,9 +137,17 @@ impl PlayerTool {
                 frames_since_save: 0,
                 script: script.map(|s| (s, 0)),
                 eye_history: VecDeque::with_capacity(EYE_HISTORY),
+                structural: None,
+                bodies: Vec::new(),
             },
             camera,
         ))
+    }
+
+    /// Connects the player to the physics world of the structural subsystem: debris blocks,
+    /// carries and hurts the player from now on.
+    pub fn attach_structural(&mut self, view: StructuralView) {
+        self.structural = Some(view);
     }
 
     /// Whether the player is in fly mode (the camera is free and the debug brush works).
@@ -169,13 +186,33 @@ impl PlayerTool {
 
     /// One simulation tick of the player (after the subsystems of the tick); `next_tick` is the
     /// tick number of the state it leaves.
+    ///
+    /// The structural subsystem has stepped the bodies just before (tick N). The controller
+    /// moves against the bodies as they are now, then publishes the capsule at the pose it
+    /// resolved, which the physics world puts into rapier in tick N + 1 (one tick late), and
+    /// takes the hits of tick N's bodies on the capsule it had been given.
     pub fn tick(&mut self, world: &VoxelWorld, next_tick: u64) {
         let water = VoxelWater::new(world, &self.classes);
         if let Some((script, tick)) = self.script.as_mut() {
             self.input = script.input_at(*tick);
         }
-        self.player
-            .tick(&self.input, world, &self.classes, &water, TICK_DT_S as f32);
+        if let Some(view) = &self.structural {
+            let feet = self.player.body().position_m;
+            view.bodies_near(feet, NEAR_BODIES_M, &mut self.bodies);
+            let hits = view.take_player_hits();
+            self.player.apply_hits(&hits);
+        }
+        self.player.tick(
+            &self.input,
+            world,
+            &self.classes,
+            &water,
+            &self.bodies,
+            TICK_DT_S as f32,
+        );
+        if let Some(view) = &self.structural {
+            view.set_player_capsule(self.player.capsule());
+        }
         if let Some((_, tick)) = self.script.as_mut()
             && !self.player.report().frozen
         {
@@ -195,6 +232,24 @@ impl PlayerTool {
                     impact_speed_m_s,
                     injurious,
                 } => tracing::info!(impact_speed_m_s, injurious, "player landed"),
+                PlayerEvent::Injured {
+                    energy_j,
+                    damage_fraction,
+                    cause,
+                } => match cause {
+                    InjuryCause::Impact { body_mass_kg } => tracing::info!(
+                        energy_j,
+                        damage_fraction,
+                        body_mass_kg,
+                        "player hit by a body"
+                    ),
+                    InjuryCause::Crush { body_mass_kg } => tracing::info!(
+                        energy_j,
+                        damage_fraction,
+                        body_mass_kg,
+                        "player crushed by a body"
+                    ),
+                },
             }
         }
     }
@@ -300,6 +355,11 @@ impl SharedPlayer {
 
     fn tool(&self) -> MutexGuard<'_, PlayerTool> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`PlayerTool::attach_structural`].
+    pub fn attach_structural(&self, view: StructuralView) {
+        self.tool().attach_structural(view);
     }
 
     /// See [`PlayerTool::is_fly`].

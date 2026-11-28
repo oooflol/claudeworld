@@ -68,6 +68,7 @@ fn tick(s: &Scene, st: &mut CharacterState, input: &CharacterInput) -> StepRepor
         &s.world,
         &s.classes,
         &VoxelWater::new(&s.world, &s.classes),
+        &[],
         DT_S,
     )
 }
@@ -454,6 +455,7 @@ fn no_water_port_means_no_buoyancy() {
             &s.world,
             &s.classes,
             &NoWater,
+            &[],
             DT_S,
         );
     }
@@ -487,13 +489,27 @@ fn controller_cost_per_tick() {
         let water = VoxelWater::new(&s.world, &s.classes);
         for _ in 0..100 {
             step_character(
-                &mut st, &input, &s.params, &s.world, &s.classes, &water, DT_S,
+                &mut st,
+                &input,
+                &s.params,
+                &s.world,
+                &s.classes,
+                &water,
+                &[],
+                DT_S,
             );
         }
         let t0 = std::time::Instant::now();
         for _ in 0..ticks {
             step_character(
-                &mut st, &input, &s.params, &s.world, &s.classes, &water, DT_S,
+                &mut st,
+                &input,
+                &s.params,
+                &s.world,
+                &s.classes,
+                &water,
+                &[],
+                DT_S,
             );
         }
         let us = t0.elapsed().as_secs_f64() * 1e6 / ticks as f64;
@@ -535,6 +551,7 @@ fn controller_cost_per_tick() {
                 &s.world,
                 &s.classes,
                 &water,
+                &[],
                 DT_S,
             );
             let us = t0.elapsed().as_secs_f64() * 1e6;

@@ -59,6 +59,11 @@ pub const TERRAIN_KEEP_TICKS: u64 = 100;
 const ANCHOR_GRID_M: f64 = 64.0;
 /// `user_data` marker of terrain colliders.
 const TERRAIN_MARK: u128 = 1;
+/// `user_data` marker of the collider of the player's capsule.
+const PLAYER_MARK: u128 = 2;
+/// A capsule that has to move farther than this in one tick is put there instead of moved, in
+/// metres (a respawn, a switch of mode).
+const CAPSULE_TELEPORT_M: f64 = 5.0;
 
 /// Identifier of a body (monotonic, never reused).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -144,6 +149,38 @@ pub struct Impact {
     pub point_m: DVec3,
     /// Kinetic energy the body lost in the worst single step of the tick, in joules.
     pub energy_j: f32,
+}
+
+/// The player's body in the physics world: a kinematic capsule standing on `feet_m`
+/// (M6 task A2). It has infinite mass for rapier, so it pushes the bodies it meets and nothing
+/// pushes it; the character controller (`cw_physics::character`) is what moves it out of the
+/// way of heavy bodies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerCapsule {
+    /// Centre of the feet in world metres.
+    pub feet_m: DVec3,
+    /// Radius of the capsule in metres (half the width of the player's box).
+    pub radius_m: f32,
+    /// Height of the capsule in metres, feet to top.
+    pub height_m: f32,
+    /// The speed at which the capsule's motion is handed to the bodies, in m/s. A larger move
+    /// (a step-up, a push-out) is spread over more ticks so that it cannot fling a body; falling
+    /// is not capped.
+    pub max_speed_m_s: f32,
+}
+
+/// A body that hit the player's capsule during the last tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerHit {
+    /// The body that hit.
+    pub body: BodyId,
+    /// World position of the deepest contact in metres.
+    pub point_m: DVec3,
+    /// Mechanical energy (kinetic and potential, of the centre of mass) the body lost in its
+    /// contacts with the capsule during the tick, in joules: what the contact absorbed.
+    pub energy_j: f32,
+    /// Mass of the body in kg.
+    pub mass_kg: f32,
 }
 
 /// Counters for the debug overlay and benchmarks.
@@ -338,6 +375,27 @@ pub struct PhysicsWorld {
     /// The world's hard edge (min, max in metres), if set.
     world_bounds_m: Option<(DVec3, DVec3)>,
     bounds_colliders: Vec<ColliderHandle>,
+    /// The capsule the player asks for.
+    player_goal: Option<PlayerCapsule>,
+    /// The capsule in rapier.
+    player: Option<PlayerBody>,
+    player_hits: Vec<PlayerHit>,
+    /// Mechanical energy a body gained in the last substep without touching the capsule, in
+    /// joules. When continuous collision detection stops a fast body at the time of impact, the
+    /// substep moves it less than its velocity says, so it gains more kinetic energy than it
+    /// loses potential energy; the next substep's contact takes that surplus away again and
+    /// would count it as absorbed. The surplus is netted against that loss (a 3 m drop of a
+    /// 583 kg block reported 4.4 % too much without it, 0.9 % too little with it).
+    capsule_credit_j: BTreeMap<BodyId, f64>,
+}
+
+/// The kinematic capsule in rapier.
+struct PlayerBody {
+    handle: RigidBodyHandle,
+    radius_m: f32,
+    height_m: f32,
+    /// Where the feet were put at the end of the last step, in world metres.
+    feet_m: DVec3,
 }
 
 impl Default for PhysicsWorld {
@@ -373,7 +431,99 @@ impl PhysicsWorld {
             stats: PhysicsStats::default(),
             world_bounds_m: None,
             bounds_colliders: Vec::new(),
+            player_goal: None,
+            player: None,
+            player_hits: Vec::new(),
+            capsule_credit_j: BTreeMap::new(),
         }
+    }
+
+    /// Sets (or, with `None`, removes) the player's capsule. The capsule enters rapier at the
+    /// next [`PhysicsWorld::step`], which moves it from where it was to the pose given here
+    /// over the step, so bodies in its way are pushed along (M6 task A2).
+    pub fn set_player_capsule(&mut self, capsule: Option<PlayerCapsule>) {
+        self.player_goal = capsule;
+        let stale = match (&self.player, &capsule) {
+            (Some(p), Some(c)) => p.radius_m != c.radius_m || p.height_m != c.height_m,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if stale {
+            self.remove_player_body();
+        }
+    }
+
+    fn remove_player_body(&mut self) {
+        if let Some(p) = self.player.take() {
+            self.rapier.remove_body(p.handle);
+        }
+    }
+
+    /// The hits of bodies on the player's capsule recorded since the last call (ascending by
+    /// body id, at most one per body and tick).
+    pub fn take_player_hits(&mut self) -> Vec<PlayerHit> {
+        std::mem::take(&mut self.player_hits)
+    }
+
+    /// Moves the capsule towards its goal over one step, creating it where the goal is the first
+    /// time. Returns the poses (feet, world) for each of `sub` substeps, or nothing without one.
+    fn aim_capsule(&mut self, dt_s: f64, sub: u32) -> Vec<DVec3> {
+        let Some(goal) = self.player_goal else {
+            return Vec::new();
+        };
+        let centre_up = DVec3::new(0.0, f64::from(goal.height_m) * 0.5, 0.0);
+        let pose_at = |anchor: DVec3, feet: DVec3| {
+            let rel = (feet + centre_up - anchor).as_vec3();
+            Pose::from_translation(to_r(rel))
+        };
+        if self.player.is_none() {
+            let half_cyl = ((goal.height_m - 2.0 * goal.radius_m) * 0.5).max(0.0);
+            let handle = self.rapier.bodies.insert(
+                RigidBodyBuilder::kinematic_position_based()
+                    .pose(pose_at(self.anchor_m, goal.feet_m))
+                    .build(),
+            );
+            self.rapier.colliders.insert_with_parent(
+                ColliderBuilder::capsule_y(half_cyl, goal.radius_m)
+                    .friction(FRICTION_COEFFICIENT)
+                    .restitution(RESTITUTION_COEFFICIENT)
+                    .user_data(PLAYER_MARK),
+                handle,
+                &mut self.rapier.bodies,
+            );
+            self.player = Some(PlayerBody {
+                handle,
+                radius_m: goal.radius_m,
+                height_m: goal.height_m,
+                feet_m: goal.feet_m,
+            });
+        }
+        let anchor = self.anchor_m;
+        let Some(p) = self.player.as_mut() else {
+            return Vec::new();
+        };
+        let mut d = goal.feet_m - p.feet_m;
+        let teleport = d.length() > CAPSULE_TELEPORT_M;
+        if !teleport {
+            // Hand on at most `max_speed` sideways and upwards; falling is not capped.
+            let max = f64::from(goal.max_speed_m_s) * dt_s;
+            let horizontal = (d.x * d.x + d.z * d.z).sqrt();
+            if horizontal > max {
+                d.x *= max / horizontal;
+                d.z *= max / horizontal;
+            }
+            d.y = d.y.min(max);
+        }
+        let start = p.feet_m;
+        let end = if teleport { goal.feet_m } else { start + d };
+        p.feet_m = end;
+        let handle = p.handle;
+        if teleport && let Some(r) = self.rapier.bodies.get_mut(handle) {
+            r.set_position(pose_at(anchor, end), true);
+        }
+        (1..=sub)
+            .map(|i| start.lerp(end, f64::from(i) / f64::from(sub)))
+            .collect()
     }
 
     /// Sets the world's hard edge in metres: bodies are kept inside by a floor at `min.y` and
@@ -510,6 +660,8 @@ impl PhysicsWorld {
         if self.bodies.is_empty() && self.terrain.is_empty() {
             let c = (lo.as_dvec3() + dims.as_dvec3() * 0.5) * f64::from(VOXEL_SIZE_M);
             self.anchor_m = (c / ANCHOR_GRID_M).floor() * ANCHOR_GRID_M;
+            // The capsule is positioned relative to the anchor: it is recreated at the next step.
+            self.remove_player_body();
             self.rebuild_bounds_colliders();
         }
         let translation_m =
@@ -806,7 +958,8 @@ impl PhysicsWorld {
     }
 
     /// Advances the world by `dt_s` seconds ([`SUBSTEPS_PER_TICK`] rapier steps) and records
-    /// impacts (see [`PhysicsWorld::take_impacts`]).
+    /// impacts (see [`PhysicsWorld::take_impacts`]) and hits on the player's capsule (see
+    /// [`PhysicsWorld::take_player_hits`]).
     pub fn step(&mut self, dt_s: f64) {
         let t0 = Instant::now();
         let sub = SUBSTEPS_PER_TICK;
@@ -820,19 +973,44 @@ impl PhysicsWorld {
                 b.age_s += dt_s as f32;
             }
         }
+        let capsule_path = self.aim_capsule(dt_s, sub);
         let mut worst: BTreeMap<BodyId, (f32, DVec3)> = BTreeMap::new();
-        for _ in 0..sub {
-            let before: Vec<(BodyId, f32)> = ids
+        let mut absorbed: BTreeMap<BodyId, (f64, DVec3)> = BTreeMap::new();
+        for step in 0..sub as usize {
+            if let (Some(p), Some(feet)) = (&self.player, capsule_path.get(step))
+                && let Some(r) = self.rapier.bodies.get_mut(p.handle)
+            {
+                let rel = (*feet + DVec3::new(0.0, f64::from(p.height_m) * 0.5, 0.0)
+                    - self.anchor_m)
+                    .as_vec3();
+                r.set_next_kinematic_position(Pose::from_translation(to_r(rel)));
+            }
+            // Only bodies near the capsule are checked for hits on it.
+            let capsule_reach = self.player.as_ref().map(|p| {
+                let h = f64::from(p.height_m);
+                (p.feet_m + DVec3::new(0.0, 0.5 * h, 0.0), h + 1.0)
+            });
+            let mut next_credit: BTreeMap<BodyId, f64> = BTreeMap::new();
+            let before: Vec<(BodyId, f32, Option<f64>)> = ids
                 .iter()
                 .filter_map(|id| {
                     let b = self.bodies.get(id)?;
                     let r = self.rapier.bodies.get(b.handle)?;
-                    (r.is_enabled() && !r.is_sleeping())
-                        .then(|| (*id, 0.5 * b.mass_kg * r.linvel().length_squared()))
+                    (r.is_enabled() && !r.is_sleeping()).then(|| {
+                        let near = capsule_reach.is_some_and(|(c, reach)| {
+                            let p = self.anchor_m + from_r(r.position().translation).as_dvec3();
+                            (p - c).length() <= f64::from(b.radius_m) + reach
+                        });
+                        (
+                            *id,
+                            0.5 * b.mass_kg * r.linvel().length_squared(),
+                            near.then(|| self.mechanical_energy_j(b)),
+                        )
+                    })
                 })
                 .collect();
             self.rapier.step();
-            for (id, e0) in before {
+            for (id, e0, m0) in before {
                 let Some(b) = self.bodies.get(&id) else {
                     continue;
                 };
@@ -841,16 +1019,36 @@ impl PhysicsWorld {
                 };
                 let e1 = 0.5 * b.mass_kg * r.linvel().length_squared();
                 let lost = e0 - e1;
-                if lost <= 0.0 {
-                    continue;
-                }
-                if let Some(point) = self.terrain_contact_point(b) {
+                if lost > 0.0
+                    && let Some(point) = self.contact_point(b, TERRAIN_MARK)
+                {
                     let entry = worst.entry(id).or_insert((0.0, point));
                     if lost > entry.0 {
                         *entry = (lost, point);
                     }
                 }
+                if let Some(m0) = m0 {
+                    let dissipated = m0 - self.mechanical_energy_j(b);
+                    match self.contact_point(b, PLAYER_MARK) {
+                        Some(point) => {
+                            // The gain of the substep before (see `capsule_credit_j`) is
+                            // netted against the loss of this one.
+                            let credit = self.capsule_credit_j.get(&id).copied().unwrap_or(0.0);
+                            let net = dissipated - credit;
+                            if net > 0.0 {
+                                let entry = absorbed.entry(id).or_insert((0.0, point));
+                                entry.0 += net;
+                                entry.1 = point;
+                            }
+                        }
+                        None if dissipated < 0.0 => {
+                            next_credit.insert(id, -dissipated);
+                        }
+                        None => {}
+                    }
+                }
             }
+            self.capsule_credit_j = next_credit;
         }
         for (body, (energy_j, point_m)) in worst {
             self.impacts.push(Impact {
@@ -859,11 +1057,39 @@ impl PhysicsWorld {
                 energy_j,
             });
         }
+        for (body, (energy_j, point_m)) in absorbed {
+            if let Some(b) = self.bodies.get(&body) {
+                self.player_hits.push(PlayerHit {
+                    body,
+                    point_m,
+                    energy_j: energy_j as f32,
+                    mass_kg: b.mass_kg,
+                });
+            }
+        }
+        // Nobody drains the hits of a world without a player.
+        if self.player_goal.is_none() {
+            self.player_hits.clear();
+        }
         self.stats.last_step_ms = t0.elapsed().as_secs_f64() * 1e3;
     }
 
-    /// World position of the deepest contact between `body` and any terrain collider.
-    fn terrain_contact_point(&self, body: &Body) -> Option<DVec3> {
+    /// Kinetic plus potential energy of the body's centre of mass in joules (rotation is not
+    /// counted: a body that tumbles after a hit keeps that part, so the loss is an upper bound
+    /// only by the spin it gained).
+    fn mechanical_energy_j(&self, body: &Body) -> f64 {
+        let Some(r) = self.rapier.bodies.get(body.handle) else {
+            return 0.0;
+        };
+        let m = f64::from(body.mass_kg);
+        let v2 = f64::from(r.linvel().length_squared());
+        let y = self.anchor_m.y + f64::from(r.center_of_mass().y);
+        0.5 * m * v2 + m * f64::from(GRAVITY_M_S2) * y
+    }
+
+    /// World position of the deepest contact between `body` and any collider marked `mark`
+    /// (terrain or the player's capsule).
+    fn contact_point(&self, body: &Body, mark: u128) -> Option<DVec3> {
         let mut best: Option<(f32, Vector)> = None;
         for pair in self.rapier.narrow_phase.contact_pairs_with(body.collider) {
             let other = if pair.collider1 == body.collider {
@@ -871,7 +1097,10 @@ impl PhysicsWorld {
             } else {
                 pair.collider1
             };
-            if self.rapier.colliders.get(other)?.user_data != TERRAIN_MARK {
+            if self.rapier.colliders.get(other)?.user_data != mark {
+                continue;
+            }
+            if mark == PLAYER_MARK && !pair.has_any_active_contact() {
                 continue;
             }
             let Some((_, contact)) = pair.find_deepest_contact() else {
@@ -1119,6 +1348,11 @@ impl PhysicsWorld {
         let mut mix = |x: u64| {
             h = (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
         };
+        if let Some(p) = &self.player {
+            mix(p.feet_m.x.to_bits());
+            mix(p.feet_m.y.to_bits());
+            mix(p.feet_m.z.to_bits());
+        }
         for (id, b) in &self.bodies {
             mix(u64::from(id.0));
             let s = self.state_of(*id, b);

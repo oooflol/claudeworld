@@ -25,9 +25,23 @@
 //!   drag [`WATER_DRAG_PER_S`] towards the velocity the swimmer's own effort asks for.
 //! - While the chunks around the body are not loaded the body is frozen: no gravity, no move.
 //!
+//! **Bodies (task A2).** The rigid bodies of the physics world heavier than the push limit of
+//! the data (`debris.max_push_mass_kg`) are obstacles of the same sweep ([`crate::obstacle`]:
+//! their greedy boxes in world space, tested with the separating axis theorem). Lighter bodies
+//! are ignored: the kinematic capsule of the physics world pushes them aside. Bodies are static
+//! during the tick (they were stepped just before). Then
+//! - a body that moved into the box pushes the player out along the shortest free way; if none
+//!   is free the player is *pinned*: it stops and the tick reports the crush energy
+//!   `m g depth` ([`Crush`]);
+//! - standing on a body is standing on ground; the body is remembered with the feet in its
+//!   frame ([`Support`]) and the next tick carries the feet along with the body's motion
+//!   (position and rotation of the body; its velocity is not inherited by a jump).
+//!
 //! **Cost.** A tick reads about 250 voxels in the quiet case (the penetration check of the box
-//! and the immersion samples); every substep of a fall adds three slabs of 36 voxels.
+//! and the immersion samples); every substep of a fall adds three slabs of 36 voxels. Bodies
+//! add 15 axes per box within reach (a few per body near the player).
 
+use crate::obstacle::{BodyObstacle, Obstacles, Push, to_local, to_world};
 use crate::world::GRAVITY_M_S2;
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
@@ -63,6 +77,8 @@ pub const SWIM_FRACTION: f32 = 0.5;
 pub const TREAD_FRACTION: f32 = 0.15;
 /// The highest the body is lifted out of ground it is found inside of, in metres.
 pub const MAX_DEPENETRATION_M: f64 = 2.0;
+/// The farthest a body carries the feet in one tick, in metres (a larger jump is a teleport).
+const MAX_CARRY_M: f64 = 2.0;
 /// Most substeps of one tick (a fall at the terminal speed needs 55).
 const MAX_SUBSTEPS: usize = 64;
 /// Samples per horizontal axis of the immersion query of [`VoxelWater`].
@@ -140,6 +156,8 @@ pub struct CharacterParams {
     pub swim_speed_m_s: f32,
     /// Speed of swimming up or down in m/s.
     pub swim_vertical_speed_m_s: f32,
+    /// Bodies up to this mass in kg are pushed aside by the player; heavier ones are obstacles.
+    pub max_push_mass_kg: f32,
 }
 
 impl CharacterParams {
@@ -157,8 +175,19 @@ impl CharacterParams {
             step_up_m: f64::from(data.movement.step_up_height_m),
             swim_speed_m_s: data.movement.swim_speed_m_s,
             swim_vertical_speed_m_s: data.movement.swim_vertical_speed_m_s,
+            max_push_mass_kg: data.debris.max_push_mass_kg,
         }
     }
+}
+
+/// The body the feet stand on: the feet in the body's frame, so that the next tick can carry the
+/// player along with the body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Support {
+    /// The body (`BodyId.0`).
+    pub body: u32,
+    /// Centre of the feet in body-local metres (origin at the body's pivot).
+    pub local_feet_m: DVec3,
 }
 
 /// The dynamic state of the body.
@@ -170,6 +199,8 @@ pub struct CharacterState {
     pub velocity_m_s: Vec3,
     /// Whether the feet rest on solid ground.
     pub grounded: bool,
+    /// The body the feet stand on, if the ground is a body and not the voxels.
+    pub support: Option<Support>,
 }
 
 impl CharacterState {
@@ -179,6 +210,7 @@ impl CharacterState {
             position_m,
             velocity_m_s: Vec3::ZERO,
             grounded: false,
+            support: None,
         }
     }
 
@@ -189,7 +221,7 @@ impl CharacterState {
 
     /// A hash of the exact pose (position and velocity bits, grounded), for determinism tests.
     pub fn pose_hash(&self) -> u64 {
-        cw_core::rng::derive_seed(
+        let h = cw_core::rng::derive_seed(
             0x706c_6179_6572,
             &[
                 self.position_m.x.to_bits(),
@@ -200,7 +232,19 @@ impl CharacterState {
                 u64::from(self.velocity_m_s.z.to_bits()),
                 u64::from(self.grounded),
             ],
-        )
+        );
+        match self.support {
+            None => h,
+            Some(s) => cw_core::rng::derive_seed(
+                h,
+                &[
+                    u64::from(s.body),
+                    s.local_feet_m.x.to_bits(),
+                    s.local_feet_m.y.to_bits(),
+                    s.local_feet_m.z.to_bits(),
+                ],
+            ),
+        }
     }
 }
 
@@ -320,6 +364,18 @@ impl WaterPort for VoxelWater<'_> {
     }
 }
 
+/// A body that pins the player: there is no free place to be pushed to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crush {
+    /// The body (`BodyId.0`).
+    pub body: u32,
+    /// Its mass in kg.
+    pub mass_kg: f32,
+    /// The work the body's weight does on the player's box this tick, `m g d` for the overlap
+    /// `d` it demands, in joules.
+    pub energy_j: f32,
+}
+
 /// What happened during a tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StepReport {
@@ -343,13 +399,19 @@ pub struct StepReport {
     pub stepped_up: bool,
     /// The body was found inside solid ground and lifted out of it (a block placed on it).
     pub lifted_out: bool,
+    /// A body moved into the player's box and pushed the player out of it.
+    pub pushed_out: bool,
+    /// The player is pinned between a body and the world (see [`Crush`]); nothing moved.
+    pub crush: Option<Crush>,
+    /// The body the feet stand on, when the ground is a body (`BodyId.0`).
+    pub riding: Option<u32>,
 }
 
 /// Axis-aligned box in metres.
 #[derive(Clone, Copy)]
-struct Box3 {
-    min: [f64; 3],
-    max: [f64; 3],
+pub(crate) struct Box3 {
+    pub(crate) min: [f64; 3],
+    pub(crate) max: [f64; 3],
 }
 
 impl Box3 {
@@ -523,7 +585,12 @@ impl Grid<'_> {
     }
 }
 
-/// Moves the body one tick (`dt_s`, 0.05 s at 20 Hz). See the module documentation.
+/// Moves the body one tick (`dt_s`, 0.05 s at 20 Hz). See the module documentation. `bodies` are
+/// the rigid bodies of the physics world near the player in their poses after the last step
+/// (empty without debris); only those heavier than the push limit block the player.
+// The state, the input, the data and the four views of the world (voxels, classes, water,
+// bodies) are what a tick reads; a struct that bundled the world would only move the count.
+#[allow(clippy::too_many_arguments)]
 pub fn step_character(
     state: &mut CharacterState,
     input: &CharacterInput,
@@ -531,6 +598,7 @@ pub fn step_character(
     world: &VoxelWorld,
     classes: &MaterialClasses,
     water: &dyn WaterPort,
+    bodies: &[BodyObstacle],
     dt_s: f32,
 ) -> StepReport {
     let grid = Grid {
@@ -552,6 +620,26 @@ pub fn step_character(
         return report;
     }
 
+    // The heavy bodies the box can meet this tick (a fall can move it 3 m, plus a push-out).
+    let vy_end = state.velocity_m_s.y - GRAVITY_M_S2 * dt_s;
+    let reach = travel.max(f64::from(vy_end.abs()) * dt) + params.step_up_m + 2.0;
+    let obs = Obstacles::build(bodies, &b, reach, params.max_push_mass_kg);
+
+    // Standing on a body: it carried the feet since the last tick.
+    if let Some(sup) = state.support.take()
+        && let Some(pose) = obs.pose_of(sup.body)
+    {
+        let delta = to_world(&pose, sup.local_feet_m) - state.position_m;
+        if delta.length() < MAX_CARRY_M {
+            let mut pos = state.position_m;
+            for axis in [1usize, 0, 2] {
+                let b = Box3::of(pos, params);
+                pos[axis] += sweep_all(&grid, &obs, axis, delta[axis], &b).0;
+            }
+            state.position_m = pos;
+        }
+    }
+
     // Inside ground (a block was placed on the body): lift out of it.
     if !grid.box_free(&b) {
         let base = ((state.position_m.y + SKIN_M) / vs).floor() * vs;
@@ -567,6 +655,37 @@ pub fn step_character(
         state.position_m = lifted;
         state.velocity_m_s.y = state.velocity_m_s.y.max(0.0);
         report.lifted_out = true;
+    }
+
+    // A body moved into the box: out along the shortest free way, or pinned.
+    if !obs.is_empty() {
+        let b = Box3::of(state.position_m, params);
+        if let Some((index, pushes)) = obs.deepest_penetration(&b) {
+            let free_at = |p: DVec3| {
+                let nb = Box3::of(p, params);
+                grid.box_free(&nb) && !obs.penetrates(&nb)
+            };
+            let way_out = pushes.iter().find_map(|&Push { dir, depth_m }| {
+                let p = state.position_m + dir * (depth_m + 2.0 * SKIN_M);
+                free_at(p).then_some((p, dir.as_vec3()))
+            });
+            let Some((p, dir)) = way_out else {
+                let mass_kg = obs.mass_of(index);
+                report.crush = Some(Crush {
+                    body: obs.body_of(index),
+                    mass_kg,
+                    energy_j: mass_kg * GRAVITY_M_S2 * pushes[0].depth_m as f32,
+                });
+                state.velocity_m_s = Vec3::ZERO;
+                return report;
+            };
+            state.position_m = p;
+            let into = state.velocity_m_s.dot(dir);
+            if into < 0.0 {
+                state.velocity_m_s -= dir * into;
+            }
+            report.pushed_out = true;
+        }
     }
 
     // Water at the start of the tick.
@@ -636,7 +755,6 @@ pub fn step_character(
     let can_step = state.grounded || (tread && input.jump);
 
     // Substeps.
-    let vy_end = state.velocity_m_s.y - GRAVITY_M_S2 * dt_s;
     let max_move = f64::from(
         state
             .velocity_m_s
@@ -653,6 +771,8 @@ pub fn step_character(
     let mut vel = state.velocity_m_s;
     let mut grounded = state.grounded;
     let mut impact: Option<f32> = None;
+    // The box of `obs` the feet stand on (only when no voxel does).
+    let mut ground_body: Option<usize> = None;
     for _ in 0..n {
         // Vertical: exact for constant acceleration, with drag towards the swimmer's effort.
         let v0 = vel.y;
@@ -663,7 +783,7 @@ pub fn step_character(
         let v1 = (v0 + accel * sub_dt_f).clamp(-MAX_FALL_SPEED_M_S, MAX_FALL_SPEED_M_S);
         let dy = f64::from(v0 + v1) * 0.5 * sub_dt;
         let was_airborne = !grounded;
-        let (moved, blocked) = grid.sweep(1, dy, &Box3::of(pos, params));
+        let (moved, blocked) = sweep_all(&grid, &obs, 1, dy, &Box3::of(pos, params));
         pos.y += moved;
         vel.y = v1;
         if blocked {
@@ -682,6 +802,7 @@ pub fn step_character(
             vel.y = 0.0;
         } else if dy != 0.0 {
             grounded = false;
+            ground_body = None;
         }
         // Horizontal, with the step-up.
         for axis in [0usize, 2] {
@@ -690,10 +811,10 @@ pub fn step_character(
                 continue;
             }
             let b = Box3::of(pos, params);
-            let (moved, blocked) = grid.sweep(axis, delta, &b);
+            let (moved, blocked) = sweep_all(&grid, &obs, axis, delta, &b);
             if blocked
                 && can_step
-                && let Some(y) = step_up(&grid, params, &b, axis, delta)
+                && let Some(y) = step_up(&grid, &obs, params, &b, axis, delta)
             {
                 pos.y = y;
                 add_axis(&mut pos, axis, delta);
@@ -712,7 +833,14 @@ pub fn step_character(
         }
         // Standing on the ground, within a millimetre.
         if vel.y <= 0.0 {
-            grounded = grid.ground_under(&Box3::of(pos, params)).is_some();
+            let b = Box3::of(pos, params);
+            let on_voxels = grid.ground_under(&b).is_some();
+            ground_body = if on_voxels || obs.is_empty() {
+                None
+            } else {
+                obs.support(&b)
+            };
+            grounded = on_voxels || ground_body.is_some();
         }
     }
     state.position_m = pos;
@@ -720,11 +848,32 @@ pub fn step_character(
     state.grounded = grounded;
     report.impact_speed_m_s = impact;
     if grounded {
-        report.ground_material = grid
-            .ground_under(&Box3::of(pos, params))
-            .map(|p| world.get(VoxelPos(p)).material());
+        report.ground_material = match grid.ground_under(&Box3::of(pos, params)) {
+            Some(p) => Some(world.get(VoxelPos(p)).material()),
+            None => ground_body.map(|i| obs.material_of(i)),
+        };
     }
+    state.support = ground_body.filter(|_| grounded).and_then(|i| {
+        let body = obs.body_of(i);
+        let pose = obs.pose_of(body)?;
+        Some(Support {
+            body,
+            local_feet_m: to_local(&pose, pos),
+        })
+    });
+    report.riding = state.support.map(|s| s.body);
     report
+}
+
+/// Moves the box by `delta_m` along `axis` through voxels and bodies; returns the distance moved
+/// and whether something blocked the move.
+fn sweep_all(grid: &Grid, obs: &Obstacles, axis: usize, delta_m: f64, b: &Box3) -> (f64, bool) {
+    let (moved, blocked) = grid.sweep(axis, delta_m, b);
+    if obs.is_empty() {
+        return (moved, blocked);
+    }
+    let hit = obs.sweep(axis, moved, b);
+    (hit.moved, blocked || hit.blocked)
 }
 
 fn add_axis(p: &mut DVec3, axis: usize, v: f64) {
@@ -740,7 +889,14 @@ fn add_axis(p: &mut DVec3, axis: usize, v: f64) {
 /// `None` if the obstacle is too high or the head would hit. The box is free of solids before
 /// the move, so only the layers it newly enters are read: the top layers of the rise and the
 /// layer entered along `axis`.
-fn step_up(grid: &Grid, p: &CharacterParams, b: &Box3, axis: usize, delta_m: f64) -> Option<f64> {
+fn step_up(
+    grid: &Grid,
+    obs: &Obstacles,
+    p: &CharacterParams,
+    b: &Box3,
+    axis: usize,
+    delta_m: f64,
+) -> Option<f64> {
     let vs = f64::from(VOXEL_SIZE_M);
     let base = ((b.min[1] + SKIN_M) / vs).floor();
     let top_layer = |max_y: f64| ((max_y - SKIN_M) / vs).floor() as i32;
@@ -758,6 +914,10 @@ fn step_up(grid: &Grid, p: &CharacterParams, b: &Box3, axis: usize, delta_m: f64
         if !head_free {
             continue;
         }
+        // Bodies: the way up, the raised box and the layer ahead must be free as well.
+        if !obs.is_empty() && (obs.sweep(1, dy, b).blocked || obs.penetrates(&up)) {
+            continue;
+        }
         // The layer entered along the axis, over the whole height of the raised box.
         let (old, new) = if delta_m > 0.0 {
             (
@@ -770,7 +930,8 @@ fn step_up(grid: &Grid, p: &CharacterParams, b: &Box3, axis: usize, delta_m: f64
                 ((up.min[axis] + delta_m + SKIN_M) / vs).floor() as i32,
             )
         };
-        if new == old || !grid.slab_blocked(axis, new, &up) {
+        let ahead_free = new == old || !grid.slab_blocked(axis, new, &up);
+        if ahead_free && (obs.is_empty() || !obs.sweep(axis, delta_m, &up).blocked) {
             return Some(y);
         }
     }

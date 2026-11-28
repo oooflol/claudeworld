@@ -407,6 +407,8 @@ impl Structural {
     /// Steps the bodies, handles impacts and re-voxelises the ones that came to rest.
     fn simulate_bodies(&mut self, ctx: &mut SimContext<'_>, props: &Arc<Props>) {
         if self.physics.body_count() == 0 {
+            // Nothing to collide with: the capsule leaves rapier until bodies exist again.
+            self.physics.set_player_capsule(None);
             // Let the unused terrain colliders expire.
             self.physics
                 .sync_terrain(ctx.world, &|_| false, &[], ctx.tick.0, 0);
@@ -446,7 +448,17 @@ impl Structural {
             let ready = deferred.iter().all(|c| fp.binary_search(c).is_err());
             self.physics.set_body_enabled(id, loaded && ready);
         }
+        // The player's capsule as published at the end of the player's last tick, so the pose
+        // resolved in tick N enters rapier in tick N + 1.
+        let capsule = self.view.player.lock().ok().and_then(|link| link.capsule);
+        self.physics.set_player_capsule(capsule);
         self.physics.step(ctx.dt_s);
+        let hits = self.physics.take_player_hits();
+        if !hits.is_empty()
+            && let Ok(mut link) = self.view.player.lock()
+        {
+            link.push_hits(hits);
+        }
         self.stats.physics_step_ms = self.physics.stats().last_step_ms;
         self.cumulative_physics_ms += self.stats.physics_step_ms;
 
@@ -606,6 +618,8 @@ impl Structural {
                     linvel: s.linvel_m_s,
                     angvel: s.angvel_rad_s,
                     boxes: self.physics.local_boxes(s.id)?,
+                    mass_kg: s.mass_kg,
+                    radius_m: s.radius_m,
                 })
             })
             .collect();

@@ -33,7 +33,7 @@ cargo run --release -p cw_headless -- --ticks 200 --script dig.txt --subsystems 
 
 ## M6 task A: the player script
 
-`--player-script FILE` puts a player with the character controller (`cw_game::Player`) on the generated scene and drives it with an input script, after the subsystems of every tick as in the app. It prints the pose every `--print-every` ticks and, at the end, the final pose, the landings (and how many were injurious) and a hash of every pose of the run (`pose hash`): the same script gives the same hash. Format (one line per change of input, `#` comments; a line replaces the whole input):
+`--player-script FILE` puts a player with the character controller (`cw_game::Player`) on the generated scene and drives it with an input script, after the subsystems of every tick as in the app. With `--subsystems structural` (listed) the player also collides with the debris of the structural subsystem (heavy bodies block and carry it, the capsule pushes light ones, hits and crushes print as injuries). It prints the pose every `--print-every` ticks and, at the end, the final pose, the landings (and how many were injurious, and how often a body hurt the player) and a hash of every pose of the run (`pose hash`): the same script gives the same hash. Format (one line per change of input, `#` comments; a line replaces the whole input):
 
 ```
 start X Y Z                       # feet in metres (default: just above the surface in the middle)

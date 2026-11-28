@@ -89,6 +89,7 @@ fn run_script(text: &str, ticks: u64) -> (u64, Player) {
             &s.world,
             &s.classes,
             &VoxelWater::new(&s.world, &s.classes),
+            &[],
             DT_S,
         );
         h = cw_core::rng::derive_seed(h, &[player.pose_hash()]);
@@ -155,6 +156,7 @@ fn a_hard_landing_is_an_injurious_event() {
                 &s.world,
                 &s.classes,
                 &NoWater,
+                &[],
                 DT_S,
             );
         }
@@ -163,7 +165,10 @@ fn a_hard_landing_is_an_injurious_event() {
         let PlayerEvent::Landed {
             impact_speed_m_s,
             injurious: got,
-        } = events[0];
+        } = events[0]
+        else {
+            panic!("a landing, got {:?}", events[0]);
+        };
         assert_eq!(got, injurious, "{height_m} m: {impact_speed_m_s} m/s");
         assert!(p.take_events().is_empty());
     }
@@ -179,6 +184,7 @@ fn fly_mode_does_not_simulate_and_toggling_drops_from_the_camera() {
             &s.world,
             &s.classes,
             &NoWater,
+            &[],
             DT_S,
         );
     }
@@ -198,6 +204,7 @@ fn fly_mode_does_not_simulate_and_toggling_drops_from_the_camera() {
             &s.world,
             &s.classes,
             &NoWater,
+            &[],
             DT_S,
         );
     }
@@ -217,7 +224,14 @@ fn interpolates_the_eye_between_ticks() {
     let script = PlayerScript::parse("0 forward=1 yaw=90").expect("script");
     let mut p = Player::new(&s.data, DVec3::new(5.0, floor_m(), 5.0), Mode::Survival);
     for t in 0..20 {
-        p.tick(&script.input_at(t), &s.world, &s.classes, &NoWater, DT_S);
+        p.tick(
+            &script.input_at(t),
+            &s.world,
+            &s.classes,
+            &NoWater,
+            &[],
+            DT_S,
+        );
     }
     let (a, b) = (p.eye_interpolated_m(0.0), p.eye_interpolated_m(1.0));
     assert!((b.x - a.x - 1.4 * 0.05).abs() < 1e-6, "one tick of walking");
@@ -239,6 +253,7 @@ fn frozen_while_the_chunks_are_not_loaded_then_lands() {
             &s.world,
             &s.classes,
             &NoWater,
+            &[],
             DT_S,
         );
     }
@@ -285,4 +300,188 @@ fn a_newer_or_broken_file_is_an_error() {
     ));
     let nan = "(version: 1, mode: Survival, position_m: (NaN, 0.0, 0.0), velocity_m_s: (0.0, 0.0, 0.0), yaw_deg: 0.0, pitch_deg: 0.0)";
     assert!(PlayerSave::parse(nan, origin).is_err());
+}
+
+/// The player with the physics world of the structural subsystem, in the order of the app: the
+/// bodies step (the capsule enters at the pose of the tick before), the hits are applied, the
+/// player moves against the bodies.
+struct DebrisRig {
+    s: Scene,
+    reg: MaterialRegistry,
+    phys: cw_physics::PhysicsWorld,
+    player: Player,
+    tick: u64,
+}
+
+impl DebrisRig {
+    fn new(feet: DVec3) -> DebrisRig {
+        let s = scene();
+        let player = Player::new(&s.data, feet, Mode::Survival);
+        DebrisRig {
+            s,
+            reg: MaterialRegistry::load_bundled().expect("materials"),
+            phys: cw_physics::PhysicsWorld::new(),
+            player,
+            tick: 0,
+        }
+    }
+
+    /// A cube of `n` voxels of granite with its minimum corner at voxel `min`.
+    fn add_cube(&mut self, min: VoxelPos, n: i32) -> cw_physics::BodyId {
+        let rock = Voxel::from_material(self.reg.id_of("granite").expect("granite"));
+        let mut voxels = Vec::new();
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    voxels.push((VoxelPos::new(min.0.x + x, min.0.y + y, min.0.z + z), rock));
+                }
+            }
+        }
+        self.phys
+            .add_body(
+                &voxels,
+                cw_core::glam::Vec3::ZERO,
+                cw_core::glam::Vec3::ZERO,
+                &self.reg,
+            )
+            .expect("body")
+    }
+
+    fn tick(&mut self, input: &PlayerInput) {
+        let solid = |v: Voxel| {
+            self.reg.get(v.material()).is_some_and(|m| {
+                matches!(m.phase, cw_data::Phase::Solid | cw_data::Phase::Granular)
+            })
+        };
+        let wanted: Vec<ChunkPos> = self
+            .phys
+            .body_ids()
+            .into_iter()
+            .flat_map(|id| self.phys.footprint_chunks(id, 0.15, 0.6))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.phys
+            .sync_terrain(&self.s.world, &solid, &wanted, self.tick, usize::MAX);
+        self.phys.set_player_capsule(self.player.capsule());
+        self.phys.step(f64::from(DT_S));
+        self.player.apply_hits(&self.phys.take_player_hits());
+        let bodies: Vec<cw_physics::BodyObstacle> = self
+            .phys
+            .states()
+            .into_iter()
+            .filter_map(|b| {
+                Some(cw_physics::BodyObstacle {
+                    id: b.id.0,
+                    pose: b.pose,
+                    mass_kg: b.mass_kg,
+                    radius_m: b.radius_m,
+                    boxes: self.phys.local_boxes(b.id)?,
+                })
+            })
+            .collect();
+        self.player.tick(
+            input,
+            &self.s.world,
+            &self.s.classes,
+            &NoWater,
+            &bodies,
+            DT_S,
+        );
+        self.tick += 1;
+    }
+}
+
+/// Drops a cube of `n` voxels (even) from 3 m above the head of a standing player and returns
+/// the injuries it caused.
+fn injuries_from_a_drop(n: i32) -> Vec<(f32, f32, cw_game::InjuryCause)> {
+    let mut rig = DebrisRig::new(DVec3::new(12.8, floor_m(), 12.8));
+    for _ in 0..5 {
+        rig.tick(&PlayerInput::default());
+    }
+    rig.player.take_events();
+    let bottom = ((floor_m() + 1.8 + 3.0) / 0.1).round() as i32;
+    rig.add_cube(VoxelPos::new(128 - n / 2, bottom, 128 - n / 2), n);
+    for _ in 0..80 {
+        rig.tick(&PlayerInput::default());
+    }
+    rig.player
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            PlayerEvent::Injured {
+                energy_j,
+                damage_fraction,
+                cause,
+            } => Some((energy_j, damage_fraction, cause)),
+            PlayerEvent::Landed { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_pebble_is_not_injurious_and_a_falling_rock_block_is_lethal() {
+    // One voxel of granite (2.7 kg) from 3 m is 79 J: under the injury energy of the data.
+    assert!(
+        injuries_from_a_drop(1).is_empty(),
+        "a pebble does not injure"
+    );
+    // A 0.6 m block (583 kg) from 3 m is 17 kJ.
+    let injuries = injuries_from_a_drop(6);
+    assert!(!injuries.is_empty(), "a rock block injures");
+    let (energy_j, damage, cause) = injuries[0];
+    assert!(energy_j > 15_000.0, "{energy_j} J");
+    assert!(damage >= 1.0, "lethal: damage {damage} of the health");
+    assert!(
+        matches!(cause, cw_game::InjuryCause::Impact { body_mass_kg } if body_mass_kg > 500.0),
+        "{cause:?}"
+    );
+}
+
+#[test]
+fn nothing_hurts_in_fly_mode() {
+    let mut rig = DebrisRig::new(DVec3::new(12.8, floor_m() + 1.0, 12.8));
+    assert!(rig.player.capsule().is_some(), "a capsule in survival mode");
+    rig.player.toggle_mode(rig.player.eye_m());
+    assert_eq!(rig.player.mode(), Mode::Fly);
+    assert!(rig.player.capsule().is_none(), "no capsule in fly mode");
+    rig.player.apply_hits(&[cw_physics::PlayerHit {
+        body: cw_physics::BodyId(0),
+        point_m: DVec3::ZERO,
+        energy_j: 1e6,
+        mass_kg: 100.0,
+    }]);
+    assert!(rig.player.take_events().is_empty());
+}
+
+#[test]
+fn the_same_script_with_debris_gives_the_same_hashes() {
+    let run = |text: &str| {
+        let script = PlayerScript::parse(text).expect("script");
+        let mut rig = DebrisRig::new(script.start_m().expect("start"));
+        // A block in the way, a block that falls on the path, and a pebble to push.
+        rig.add_cube(VoxelPos::new(135, FLOOR_TOP, 118), 6);
+        rig.add_cube(VoxelPos::new(122, 75, 119), 4);
+        rig.add_cube(VoxelPos::new(118, FLOOR_TOP, 121), 2);
+        let mut h = 0u64;
+        for t in 0..400 {
+            rig.tick(&script.input_at(t));
+            h = cw_core::rng::derive_seed(h, &[rig.player.pose_hash(), rig.phys.state_hash()]);
+        }
+        (h, rig.player.take_events().len())
+    };
+    let script = "
+start 11 5.0 12
+0   forward=1 yaw=90
+100 forward=1 yaw=0
+200 forward=1 right=1 yaw=45 jump=1
+201 forward=1 right=1 yaw=45
+300 forward=-1 yaw=90
+";
+    let (a, events_a) = run(script);
+    let (b, events_b) = run(script);
+    assert_eq!(a, b);
+    assert_eq!(events_a, events_b);
+    let (c, _) = run(&script.replace("yaw=45", "yaw=60"));
+    assert_ne!(a, c, "the hash sees the script");
 }
