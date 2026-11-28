@@ -13,6 +13,11 @@
 // literature, and **all of them were recalled from memory and not looked up again: check them
 // before a release.** They are marked CHECK where the figure matters.
 (
+    // The rates below are physical; digging runs at game time, the physical rate times this
+    // factor (M6 decision 1: food and water use the day length factor, 36 for a 40-minute day).
+    // With 36 a loose-soil voxel takes about 0.7 s by hand and a granite voxel about 1.5 s with
+    // the stone pick.
+    game_time_factor: 36.0,
     hand: (
         // A fingernail scratches material up to Mohs 2.5 (the scale's own reference: 2.5 is a
         // fingernail, 3 a copper coin). The M6 spec fixes the hand at 2.5.

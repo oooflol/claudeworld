@@ -94,7 +94,8 @@ impl BodyBox {
 pub struct ActiveTool {
     /// Hardness of the tool (Mohs): the head material's, or the hand's.
     pub hardness_mohs: f32,
-    /// Dig rate on soft material in kg/s.
+    /// Dig rate on soft material in kg per second of game time: the data's physical rate times
+    /// [`ToolsData::game_time_factor`].
     pub dig_rate_kg_s: f32,
     /// Reach from the eye in metres.
     pub reach_m: f32,
@@ -107,7 +108,7 @@ impl ActiveTool {
     pub fn hand(tools: &ToolsData) -> Self {
         Self {
             hardness_mohs: tools.hand.hardness_mohs,
-            dig_rate_kg_s: tools.hand.dig_rate_kg_s,
+            dig_rate_kg_s: tools.hand.dig_rate_kg_s * tools.game_time_factor,
             reach_m: tools.hand.reach_m,
             footprint_voxels: (1, 1, 1),
         }
@@ -124,7 +125,7 @@ impl ActiveTool {
         let head = registry.get(item.head_material()?)?;
         Some(Self {
             hardness_mohs: head.hardness_mohs?,
-            dig_rate_kg_s: def.dig_rate_kg_s,
+            dig_rate_kg_s: def.dig_rate_kg_s * tools.game_time_factor,
             reach_m: def.reach_m,
             footprint_voxels: def.footprint_voxels,
         })
