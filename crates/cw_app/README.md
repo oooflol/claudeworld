@@ -6,7 +6,7 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 - Startup: loads `cw_data` materials, generates the M1 test scene (`cw_worldgen`, 256 m x 256 m), uploads it through `cw_render` and logs the timings.
 - Controls: click grabs the mouse (Tab releases, Escape quits). WASD move, Space/Shift up/down, Ctrl x4 boost, mouse wheel changes speed (1 to 200 m/s, log scale). Left click digs a sphere, right click places the selected material on the empty side of the hit face (nothing when starting inside solid); holding repeats. `[` `]` change the brush radius (0.1 to 3 m), `1`-`9` select from the first nine non-gas materials.
 - Debug overlay: FPS, CPU frame ms, GPU pass times (timestamp queries, "n/a" without), camera, looked-at voxel and material, brush and palette, render scale 0.25 to 1.0, view mode (lit, albedo, normals, ao, step count), sun angle, fov, `WorldStats`, GPU memory and brick slots, last upload sync. A crosshair marks the screen centre.
-- Simulation runs at `TICK_RATE_HZ` via a fixed-timestep accumulator (max 5 ticks per frame). The simulation is hosted by `sim_host.rs` (see below). Camera and editing use the render frame dt.
+- Simulation runs at `TICK_RATE_HZ` via a fixed-timestep accumulator (max 5 ticks per frame). The simulation is hosted by `sim_host.rs` (see below), on its own `sim` thread in interactive play (ADR 0004) and inline in scripted runs. Camera and editing use the render frame dt.
 - Vsync on except for `--bench-render`.
 
 **Command line** (`--help` lists everything)
@@ -32,7 +32,7 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 
 ## M3 task A: simulation host and dynamic box demo
 
-- `sim_host.rs` owns the `cw_sim::Sim` (seeded with the world seed) and the real-time controls: the fixed-timestep accumulator, **pause / step / 1x 4x 16x** (fast-forward runs more ticks per frame, bounded by 5 ticks per speed unit and a 40 ms wall budget per frame) and the "Sim" section of the debug window (tick time, framework overhead, active chunks, events, per-subsystem times). Subsystems are registered in `register_subsystems` there. Player edits (and `--debug-dig`) emit `SimEvent::VoxelsRemoved` / `VoxelsAdded` for the subsystems.
+- `sim_host.rs` owns the `cw_sim::Sim` (seeded with the world seed), the `VoxelWorld` (reach it with `lease()`, or `try_lease()` in the frame: `None` while a tick is in flight, and the frame then skips streaming, upload and edits) and the real-time controls: the fixed-timestep accumulator, **pause / step / 1x 4x 16x** (fast-forward runs more ticks per frame, bounded by 5 ticks per speed unit and a 40 ms wall budget per frame) and the "Sim" section of the debug window (tick time, framework overhead, active chunks, events, per-subsystem times). Subsystems are registered in `register_subsystems` there. Player edits (and `--debug-dig`) emit `SimEvent::VoxelsRemoved` / `VoxelsAdded` for the subsystems.
 - `--set dyn_demo=1` (or `dyn_demo=N` for N boxes) spawns 400 scripted tumbling boxes (`dyn_demo.rs`, analytic paths and velocities, no physics) 12 m ahead of the camera. Scripted runs (smoke, bench, screenshot) advance the demo in fixed 1/60 s steps. The simulation subsystems append their own `DynamicBox`es to the same per-frame list (`Game::dyn_boxes`).
 
 ## M3 task C
@@ -64,7 +64,13 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 ## M6 task A: the player (`survival.rs`)
 
 - `--survival` starts as a player with a body (`cw_game::Player`, controller in `cw_physics::character`, data in `assets/data/player.ron`); without it the world opens in fly mode as before (or in the mode saved in `<world>/player.ron`). **V** toggles survival and fly mode. In survival: W A S D walk (1.4 m/s), Ctrl sprints (3 m/s), Space jumps (0.5 m) or swims up, Shift swims down, the mouse looks. The debug brush (left and right click, pour, ignite, `P`, `F`) works only in fly mode; survival digging comes with the inventory (task B).
-- The player ticks in `SimHost::advance` through an `after_tick` hook, after the subsystems of every tick, with the input sampled in the frame. The camera sits at the eye, interpolated between the last two ticks (`SimHost::alpha`). In fly mode the body follows the camera.
+- The player ticks in the `SimHost` `after_tick` hook (`SharedPlayer::after_tick`, on the sim thread when there is one), after the subsystems of every tick, with the input sampled in the frame. The camera sits at the eye, interpolated between the last two ticks (`SimHost::alpha`). In fly mode the body follows the camera.
 - While the chunks around the body are not loaded the body is frozen ("WAITING FOR THE WORLD TO LOAD" in the debug window). The water port is the voxel liquid only (`cw_physics::VoxelWater`); the hydro window's water does not float the player yet (task C).
 - The player file `<world>/player.ron` (pose, velocity, mode, view; versioned) is written on exit, on a mode switch and every 600 frames. A world without it starts a new player at `world::find_spawn_ground` (deterministic from the plan). `--camera` overrides the saved position.
 - Depends additionally on `cw_game`, `cw_physics`.
+
+## Frame pacing (M6 task P)
+
+- `perf window` (every 10 s) and `perf span` log frame p50 / p95 / p99 / max, jitter (median absolute difference of consecutive frame times), frames over 33 ms, and per-tick p50 / p95 / max of the whole tick and of every subsystem. Ticks over 25 ms are logged one by one (`slow tick`, with `slow tick detail` from the host, `hydro slow tick` and `atmos slow tick` with their sections). `offscreen_frames` counts frames drawn without a drawable (hidden or occluded window: nothing paced them, use `--set fps_cap=60` to compare runs).
+- `--player-script FILE` drives the survival player from a script (`cw_game::PlayerScript`, ticks counted from the first tick the world is loaded around the body), for a reproducible real-time walk: `--survival --player-script tools/cw_headless/scripts/player_walk.txt --set perf_from_tick=100 --set perf_to_tick=1300`.
+- `--set fps_cap=N` (0 = off), `--set sim_thread=0|1` (default: 1 in interactive play, 0 in scripted runs). The present mode is `AutoVsync`, which is `Fifo` on Metal (it offers Fifo and Immediate only); the surface log line lists the modes and the frame latency (2).

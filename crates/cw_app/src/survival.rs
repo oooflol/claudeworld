@@ -12,11 +12,12 @@ use anyhow::{Context, Result};
 use cw_core::glam::DVec3;
 use cw_core::time::TICK_DT_S;
 use cw_data::{MaterialRegistry, PlayerData};
-use cw_game::{Mode, Player, PlayerEvent, PlayerInput, PlayerSave};
+use cw_game::{Mode, Player, PlayerEvent, PlayerInput, PlayerSave, PlayerScript};
 use cw_physics::{MaterialClasses, VoxelWater};
 use cw_voxel::VoxelWorld;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use winit::keyboard::KeyCode;
 
 /// Key that switches between survival and fly mode.
@@ -36,6 +37,8 @@ pub struct PlayerTool {
     /// Save directory (`None` for the test scene, which has no player file).
     dir: Option<PathBuf>,
     frames_since_save: u32,
+    /// `--player-script`: the inputs by tick, and the number of ticks run with the world loaded.
+    script: Option<(PlayerScript, u64)>,
 }
 
 impl PlayerTool {
@@ -55,6 +58,15 @@ impl PlayerTool {
         dir: Option<&Path>,
     ) -> Result<(Self, FlyCamera)> {
         let data = PlayerData::load_bundled().context("cannot load player.ron")?;
+        let script = opts
+            .player_script
+            .as_deref()
+            .map(|path| {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                PlayerScript::parse(&text).with_context(|| format!("{}", path.display()))
+            })
+            .transpose()?;
         let saved = dir.and_then(|d| match PlayerSave::read(d) {
             Ok(saved) => saved,
             Err(e) => {
@@ -90,6 +102,17 @@ impl PlayerTool {
             }
         };
         tracing::info!(mode = ?player.mode(), feet = ?player.body().position_m, "player ready");
+        let (player, camera) = match script.as_ref().and_then(PlayerScript::start_m) {
+            Some(feet) => (
+                Player::new(&data, feet, mode),
+                FlyCamera::new(
+                    feet + eye_offset,
+                    camera.yaw.to_degrees(),
+                    camera.pitch.to_degrees(),
+                ),
+            ),
+            None => (player, camera),
+        };
         Ok((
             Self {
                 player,
@@ -97,6 +120,7 @@ impl PlayerTool {
                 input: PlayerInput::default(),
                 dir: dir.map(Path::to_path_buf),
                 frames_since_save: 0,
+                script: script.map(|s| (s, 0)),
             },
             camera,
         ))
@@ -110,6 +134,9 @@ impl PlayerTool {
     /// Samples the keys for the next tick: W/S/A/D walk, Ctrl sprints, Space jumps or swims up,
     /// Shift swims down. Nothing is pressed while the mouse is not grabbed.
     pub fn sample_input(&mut self, keys: &HashSet<KeyCode>, yaw_rad: f32, grabbed: bool) {
+        if self.script.is_some() {
+            return;
+        }
         let axis = |pos: &[KeyCode], neg: &[KeyCode]| {
             let held = |ks: &[KeyCode]| ks.iter().any(|k| keys.contains(k));
             f32::from(u8::from(held(pos))) - f32::from(u8::from(held(neg)))
@@ -136,8 +163,16 @@ impl PlayerTool {
     /// One simulation tick of the player (after the subsystems of the tick).
     pub fn tick(&mut self, world: &VoxelWorld) {
         let water = VoxelWater::new(world, &self.classes);
+        if let Some((script, tick)) = self.script.as_mut() {
+            self.input = script.input_at(*tick);
+        }
         self.player
             .tick(&self.input, world, &self.classes, &water, TICK_DT_S as f32);
+        if let Some((_, tick)) = self.script.as_mut()
+            && !self.player.report().frozen
+        {
+            *tick += 1;
+        }
         for event in self.player.take_events() {
             match event {
                 PlayerEvent::Landed {
@@ -155,6 +190,9 @@ impl PlayerTool {
             self.player.follow_camera(camera.position_m);
         } else {
             camera.position_m = self.player.eye_interpolated_m(alpha);
+            if self.script.is_some() {
+                camera.yaw = self.input.yaw_rad;
+            }
         }
         self.frames_since_save += 1;
         if self.frames_since_save >= SAVE_EVERY_FRAMES {
@@ -226,5 +264,58 @@ impl PlayerTool {
                 ui.label("  W A S D walk, Ctrl sprint, Space jump / swim up, Shift swim down");
             }
         }
+    }
+}
+
+/// The player, shared between the frame (input, camera, debug window) and the simulation tick,
+/// which may run on its own thread. Every method locks for its own duration only, and none
+/// waits for the world while holding the lock.
+#[derive(Clone)]
+pub struct SharedPlayer(Arc<Mutex<PlayerTool>>);
+
+impl SharedPlayer {
+    /// Shares a player.
+    pub fn new(tool: PlayerTool) -> Self {
+        Self(Arc::new(Mutex::new(tool)))
+    }
+
+    fn tool(&self) -> MutexGuard<'_, PlayerTool> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`PlayerTool::is_fly`].
+    pub fn is_fly(&self) -> bool {
+        self.tool().is_fly()
+    }
+
+    /// See [`PlayerTool::sample_input`].
+    pub fn sample_input(&self, keys: &HashSet<KeyCode>, yaw_rad: f32, grabbed: bool) {
+        self.tool().sample_input(keys, yaw_rad, grabbed);
+    }
+
+    /// See [`PlayerTool::frame`].
+    pub fn frame(&self, camera: &mut FlyCamera, alpha: f32, follow_only: bool) {
+        self.tool().frame(camera, alpha, follow_only);
+    }
+
+    /// See [`PlayerTool::toggle`].
+    pub fn toggle(&self, camera: &FlyCamera) {
+        self.tool().toggle(camera);
+    }
+
+    /// See [`PlayerTool::save`].
+    pub fn save(&self, camera: &FlyCamera) {
+        self.tool().save(camera);
+    }
+
+    /// See [`PlayerTool::ui`].
+    pub fn ui(&self, ui: &mut egui::Ui) {
+        self.tool().ui(ui);
+    }
+
+    /// The hook that ticks the player after every simulation tick.
+    pub fn after_tick(&self) -> crate::sim_host::AfterTick {
+        let player = self.clone();
+        Box::new(move |world: &VoxelWorld| player.tool().tick(world))
     }
 }

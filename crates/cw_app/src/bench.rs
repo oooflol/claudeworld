@@ -149,6 +149,160 @@ pub fn summarize(samples: &[f64]) -> Option<Summary> {
     })
 }
 
+/// Frame times above this count as a visible hitch (30 fps), in milliseconds.
+pub const HITCH_MS: f64 = 33.0;
+/// Ticks slower than this are logged one by one with their subsystem breakdown (milliseconds).
+pub const SLOW_TICK_MS: f64 = 25.0;
+
+/// Nearest-rank percentile `q` (0 to 1) of an ascending-sorted slice; 0 when empty.
+pub fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((sorted.len() as f64) * q).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+/// Distribution of the frame times of a window (all in milliseconds except the count).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameSummary {
+    /// Number of frames.
+    pub n: usize,
+    /// Mean frame time.
+    pub mean: f64,
+    /// Median.
+    pub p50: f64,
+    /// 95th percentile.
+    pub p95: f64,
+    /// 99th percentile.
+    pub p99: f64,
+    /// Slowest frame.
+    pub max: f64,
+    /// Frame-to-frame jitter: the median of `|t[i] - t[i-1]|` over consecutive frames.
+    pub jitter: f64,
+    /// Frames slower than [`HITCH_MS`].
+    pub over_hitch: usize,
+}
+
+/// Summarises frame times in presentation order (the order matters for the jitter).
+pub fn summarize_frames(frame_ms: &[f64]) -> Option<FrameSummary> {
+    if frame_ms.is_empty() {
+        return None;
+    }
+    let mut sorted = frame_ms.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mut diffs: Vec<f64> = frame_ms.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+    diffs.sort_by(f64::total_cmp);
+    Some(FrameSummary {
+        n: frame_ms.len(),
+        mean: frame_ms.iter().sum::<f64>() / frame_ms.len() as f64,
+        p50: percentile(&sorted, 0.5),
+        p95: percentile(&sorted, 0.95),
+        p99: percentile(&sorted, 0.99),
+        max: sorted[sorted.len() - 1],
+        jitter: if diffs.is_empty() {
+            0.0
+        } else {
+            // Median of an even count: the mean of the two middle values.
+            let m = diffs.len() / 2;
+            if diffs.len().is_multiple_of(2) {
+                0.5 * (diffs[m - 1] + diffs[m])
+            } else {
+                diffs[m]
+            }
+        },
+        over_hitch: frame_ms.iter().filter(|&&t| t > HITCH_MS).count(),
+    })
+}
+
+/// Cost of one simulation tick, in milliseconds.
+#[derive(Clone, Debug, Default)]
+pub struct TickSample {
+    /// Index of the tick.
+    pub tick: u64,
+    /// Whole tick, including the player and the framework.
+    pub total_ms: f64,
+    /// Framework overhead outside the subsystems.
+    pub overhead_ms: f64,
+    /// Time of every subsystem in registration order (see `SimHost::subsystem_names`).
+    pub subsystem_ms: Vec<f64>,
+}
+
+/// Logs every tick over [`SLOW_TICK_MS`] with its subsystem breakdown (the timeline of spikes).
+pub fn log_slow_ticks(names: &[String], samples: &[TickSample]) {
+    for s in samples.iter().filter(|s| s.total_ms > SLOW_TICK_MS) {
+        let parts: Vec<String> = names
+            .iter()
+            .zip(&s.subsystem_ms)
+            .map(|(n, ms)| format!("{n}={ms:.1}"))
+            .collect();
+        tracing::info!(
+            tick = s.tick,
+            total_ms = format!("{:.1}", s.total_ms),
+            overhead_ms = format!("{:.1}", s.overhead_ms),
+            subsystems = parts.join(" "),
+            "slow tick"
+        );
+    }
+}
+
+/// Per-tick costs collected over a window: percentiles per subsystem, and the slow ticks.
+#[derive(Debug, Default)]
+pub struct TickStats {
+    names: Vec<String>,
+    total_ms: Vec<f64>,
+    overhead_ms: Vec<f64>,
+    per_subsystem: Vec<Vec<f64>>,
+}
+
+impl TickStats {
+    /// Adds the ticks of a frame.
+    pub fn record(&mut self, names: &[String], samples: &[TickSample]) {
+        if self.names.len() != names.len() {
+            self.names = names.to_vec();
+            self.per_subsystem.resize(names.len(), Vec::new());
+        }
+        for s in samples {
+            self.total_ms.push(s.total_ms);
+            self.overhead_ms.push(s.overhead_ms);
+            for (v, &ms) in self.per_subsystem.iter_mut().zip(&s.subsystem_ms) {
+                v.push(ms);
+            }
+        }
+    }
+
+    /// `(p50, p95, max)` of the whole tick; zeros when empty.
+    pub fn total(&self) -> (f64, f64, f64) {
+        Self::quantiles(&self.total_ms)
+    }
+
+    /// `name=p50/p95/max ...` for the framework overhead and every subsystem, in milliseconds.
+    pub fn breakdown(&self) -> String {
+        let fmt = |name: &str, v: &[f64]| {
+            let (p50, p95, max) = Self::quantiles(v);
+            format!("{name}={p50:.1}/{p95:.1}/{max:.1}")
+        };
+        let mut parts = vec![fmt("framework", &self.overhead_ms)];
+        parts.extend(
+            self.names
+                .iter()
+                .zip(&self.per_subsystem)
+                .map(|(n, v)| fmt(n, v)),
+        );
+        parts.join(" ")
+    }
+
+    fn quantiles(v: &[f64]) -> (f64, f64, f64) {
+        let mut sorted = v.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        (
+            percentile(&sorted, 0.5),
+            percentile(&sorted, 0.95),
+            sorted.last().copied().unwrap_or(0.0),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +315,48 @@ mod tests {
         assert!((r.avg - 50.5).abs() < 1e-9);
         assert_eq!(r.p95, 95.0);
         assert!(summarize(&[]).is_none());
+    }
+
+    #[test]
+    fn frame_summary_of_known_samples() {
+        // 31..=130 ms in order: every step is 1 ms, so the jitter is 1; 97 frames are over 33.
+        let s: Vec<f64> = (31..=130).map(f64::from).collect();
+        let r = summarize_frames(&s).expect("non-empty");
+        assert_eq!(
+            (r.n, r.p50, r.p95, r.p99, r.max),
+            (100, 80.0, 125.0, 129.0, 130.0)
+        );
+        assert_eq!(r.jitter, 1.0);
+        assert_eq!(r.over_hitch, 97);
+        // Alternating 10 and 40 ms: jitter 30, p50 is the lower middle (nearest rank).
+        let alt: Vec<f64> = (0..10)
+            .map(|i| if i % 2 == 0 { 10.0 } else { 40.0 })
+            .collect();
+        let r = summarize_frames(&alt).expect("non-empty");
+        assert_eq!((r.p50, r.jitter, r.over_hitch), (10.0, 30.0, 5));
+        // A single frame has no jitter.
+        assert_eq!(summarize_frames(&[16.0]).map(|r| r.jitter), Some(0.0));
+        assert!(summarize_frames(&[]).is_none());
+    }
+
+    #[test]
+    fn tick_stats_percentiles_per_subsystem() {
+        let names = vec!["a".to_owned(), "b".to_owned()];
+        let samples: Vec<TickSample> = (1..=100)
+            .map(|i| TickSample {
+                tick: i,
+                total_ms: f64::from(i as u32),
+                overhead_ms: 0.5,
+                subsystem_ms: vec![f64::from(i as u32), 2.0],
+            })
+            .collect();
+        let mut t = TickStats::default();
+        t.record(&names, &samples);
+        assert_eq!(t.total(), (50.0, 95.0, 100.0));
+        assert_eq!(
+            t.breakdown(),
+            "framework=0.5/0.5/0.5 a=50.0/95.0/100.0 b=2.0/2.0/2.0"
+        );
     }
 
     #[test]
@@ -220,6 +416,16 @@ pub struct FrameSample<'a> {
     pub counters: SimCounters,
     /// Mean milliseconds per run of every subsystem (`name=ms ...`), for the span log.
     pub subsystems: &'a str,
+    /// The frame was rendered without a drawable (window hidden or occluded; headless runs only):
+    /// nothing paced it except `fps_cap`, so without a cap its time says nothing about
+    /// presentation. Counted in the logs as `offscreen_frames`.
+    pub offscreen: bool,
+    /// The frame went without the world (a tick was in flight; threaded simulation only).
+    pub world_skipped: bool,
+    /// Subsystem names in registration order.
+    pub names: &'a [String],
+    /// The ticks that finished since the previous frame.
+    pub ticks: &'a [TickSample],
 }
 
 /// Frame and simulation throughput over a wall-clock window, logged at info level every
@@ -233,6 +439,11 @@ pub struct PerfWindow {
     sim_ms_sum: f64,
     cpu_ms_sum: f64,
     base: Option<SimCounters>,
+    tick_stats: TickStats,
+    /// Frames drawn without a drawable (also in `frame_ms`).
+    offscreen_frames: u32,
+    /// Frames that went without the world.
+    skipped_frames: u32,
 }
 
 impl Default for PerfWindow {
@@ -244,6 +455,9 @@ impl Default for PerfWindow {
             sim_ms_sum: 0.0,
             cpu_ms_sum: 0.0,
             base: None,
+            tick_stats: TickStats::default(),
+            offscreen_frames: 0,
+            skipped_frames: 0,
         }
     }
 }
@@ -252,18 +466,21 @@ impl PerfWindow {
     /// Records one presented frame; logs and restarts the window once it is long enough.
     pub fn record(&mut self, sample: &FrameSample<'_>) {
         let base = *self.base.get_or_insert(sample.counters);
+        self.offscreen_frames += u32::from(sample.offscreen);
+        self.skipped_frames += u32::from(sample.world_skipped);
         self.frame_ms.push(sample.dt_s * 1000.0);
         for (sum, (_, v)) in self.phases_sum.iter_mut().zip(sample.phases.named()) {
             *sum += v;
         }
         self.sim_ms_sum += sample.sim_ms;
         self.cpu_ms_sum += sample.cpu_ms;
+        self.tick_stats.record(sample.names, sample.ticks);
         let wall_s = self.started.elapsed().as_secs_f64();
         if wall_s < PERF_WINDOW_S {
             return;
         }
         let n = self.frame_ms.len().max(1) as f64;
-        let frame = summarize(&self.frame_ms);
+        let frame = summarize_frames(&self.frame_ms);
         let mean = |i: usize| self.phases_sum[i] / n;
         let sim = sample.counters.since(&base);
         let per_tick = |sum: f64| sum / sim.ticks.max(1) as f64;
@@ -272,8 +489,15 @@ impl PerfWindow {
         tracing::info!(
             wall_s = format!("{wall_s:.1}"),
             frames = self.frame_ms.len(),
+            offscreen_frames = self.offscreen_frames,
+            world_skipped_frames = self.skipped_frames,
             fps = format!("{:.1}", self.frame_ms.len() as f64 / wall_s),
+            frame_p50_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p50)),
             frame_p95_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p95)),
+            frame_p99_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p99)),
+            frame_max_ms = format!("{:.1}", frame.map_or(0.0, |s| s.max)),
+            jitter_ms = format!("{:.2}", frame.map_or(0.0, |s| s.jitter)),
+            over_33ms = frame.map_or(0, |s| s.over_hitch),
             ticks = sim.ticks,
             tick = sample.counters.tick_index,
             achieved_speed = format!(
@@ -282,6 +506,13 @@ impl PerfWindow {
             ),
             tick_ms = format!("{:.1}", per_tick(sim.tick_ms_sum)),
             tick_wall_ms = format!("{:.1}", per_tick(sim.tick_wall_ms_sum)),
+            tick_p50_p95_max_ms = format!(
+                "{:.1}/{:.1}/{:.1}",
+                self.tick_stats.total().0,
+                self.tick_stats.total().1,
+                self.tick_stats.total().2
+            ),
+            tick_p50_p95_max_by_subsystem = %self.tick_stats.breakdown(),
             sim_ms_per_frame = format!("{:.1}", self.sim_ms_sum / n),
             stream_ms = format!("{:.2}", mean(0)),
             sync_ms = format!("{:.2}", mean(1)),
@@ -316,6 +547,9 @@ pub struct PerfSpan {
     phases_sum: [f64; PHASE_COUNT],
     cpu_ms_sum: f64,
     sim_ms_sum: f64,
+    tick_stats: TickStats,
+    offscreen_frames: u32,
+    skipped_frames: u32,
 }
 
 impl PerfSpan {
@@ -329,6 +563,9 @@ impl PerfSpan {
             phases_sum: [0.0; PHASE_COUNT],
             cpu_ms_sum: 0.0,
             sim_ms_sum: 0.0,
+            tick_stats: TickStats::default(),
+            offscreen_frames: 0,
+            skipped_frames: 0,
         }
     }
 
@@ -342,12 +579,15 @@ impl PerfSpan {
             self.started = Some((Instant::now(), sample.counters));
             return false;
         }
+        self.offscreen_frames += u32::from(sample.offscreen);
+        self.skipped_frames += u32::from(sample.world_skipped);
         self.frame_ms.push(sample.dt_s * 1000.0);
         for (sum, (_, v)) in self.phases_sum.iter_mut().zip(sample.phases.named()) {
             *sum += v;
         }
         self.cpu_ms_sum += sample.cpu_ms;
         self.sim_ms_sum += sample.sim_ms;
+        self.tick_stats.record(sample.names, sample.ticks);
         if tick < self.to_tick {
             return false;
         }
@@ -362,7 +602,7 @@ impl PerfSpan {
         let wall_s = started.elapsed().as_secs_f64();
         let sim = sample.counters.since(base);
         let n = self.frame_ms.len().max(1) as f64;
-        let frame = summarize(&self.frame_ms);
+        let frame = summarize_frames(&self.frame_ms);
         let mean = |i: usize| self.phases_sum[i] / n;
         let per_tick = |sum: f64| sum / sim.ticks.max(1) as f64;
         let phase_total: f64 = self.phases_sum.iter().sum::<f64>() / n;
@@ -376,9 +616,23 @@ impl PerfSpan {
                 sim.ticks as f64 * cw_core::time::TICK_DT_S / wall_s
             ),
             frames = self.frame_ms.len(),
+            offscreen_frames = self.offscreen_frames,
+            world_skipped_frames = self.skipped_frames,
             fps = format!("{:.2}", self.frame_ms.len() as f64 / wall_s),
             frame_mean_ms = format!("{frame_mean:.2}"),
+            frame_p50_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p50)),
             frame_p95_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p95)),
+            frame_p99_ms = format!("{:.1}", frame.map_or(0.0, |s| s.p99)),
+            frame_max_ms = format!("{:.1}", frame.map_or(0.0, |s| s.max)),
+            jitter_ms = format!("{:.2}", frame.map_or(0.0, |s| s.jitter)),
+            over_33ms = frame.map_or(0, |s| s.over_hitch),
+            tick_p50_p95_max_ms = format!(
+                "{:.1}/{:.1}/{:.1}",
+                self.tick_stats.total().0,
+                self.tick_stats.total().1,
+                self.tick_stats.total().2
+            ),
+            tick_p50_p95_max_by_subsystem = %self.tick_stats.breakdown(),
             tick_ms = format!("{:.2}", per_tick(sim.tick_ms_sum)),
             tick_wall_ms = format!("{:.2}", per_tick(sim.tick_wall_ms_sum)),
             framework_ms = format!("{:.2}", per_tick(sim.overhead_ms_sum)),

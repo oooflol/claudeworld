@@ -1,0 +1,13 @@
+# 90 s walk at 20 Hz: loops of walking, a jump now and then, sprint, turns. Start where the world player is.
+0 forward=1 yaw=20
+100 forward=1 yaw=20 jump=1
+101 forward=1 yaw=20
+300 forward=1 yaw=80 sprint=1
+500 forward=1 yaw=140
+700 forward=1 yaw=200 jump=1
+701 forward=1 yaw=200
+900 forward=1 yaw=260 sprint=1
+1100 forward=1 yaw=320
+1300 forward=1 yaw=20
+1500 forward=1 yaw=80
+1700 forward=1 yaw=140

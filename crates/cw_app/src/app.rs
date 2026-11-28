@@ -11,11 +11,11 @@ use crate::sim_atmos::{self, AtmosTool};
 use crate::sim_erosion::{self, Trench};
 use crate::sim_fluid3d::{self, FluidTool};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
-use crate::sim_host::SimHost;
+use crate::sim_host::{Lease, SimHost};
 use crate::sim_hydro::{self, HydroTool};
 use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, COLLAPSE_DIG_KEY, CollapseDemo};
 use crate::stats::FrameStats;
-use crate::survival::{self, PlayerTool};
+use crate::survival::{self, PlayerTool, SharedPlayer};
 use crate::world::{self, Flight, WorldSetup};
 use anyhow::{Context, Result, anyhow, bail};
 use cw_core::consts::{CHUNK_SIZE, TICK_RATE_HZ, VOXEL_SIZE_M};
@@ -128,6 +128,9 @@ pub struct Options {
     pub demo_out: Option<PathBuf>,
     /// Start in survival mode (a body with gravity and collision) instead of the free camera.
     pub survival: bool,
+    /// Drive the player from a script (`cw_game::PlayerScript`, ticks counted from the first tick
+    /// the body is not waiting for the world) instead of the keys.
+    pub player_script: Option<PathBuf>,
 }
 
 /// Everything that exists only while a window is open.
@@ -144,18 +147,20 @@ struct Gfx {
 
 /// The world, its renderer and the player-facing state.
 struct Game {
-    world: VoxelWorld,
-    registry: MaterialRegistry,
+    /// Shared with the simulation, which owns the world: reach the world with `sim.lease()`.
+    registry: Arc<MaterialRegistry>,
     renderer: Renderer,
     camera: FlyCamera,
     /// The player body and its mode; the camera follows its eye in survival mode.
-    player: PlayerTool,
+    player: SharedPlayer,
     brush: Brush,
     settings: RenderSettings,
     last_sync: SyncStats,
     /// Cached `WorldStats` (a full scan is too slow to run every frame) and its age in frames.
     world_stats: cw_voxel::WorldStats,
     world_stats_age: u32,
+    /// What the crosshair was on at the last frame that had the world, for the debug window.
+    looked_at_text: String,
     stats_stale: bool,
     debug_dig_pending: bool,
     /// Frames since `--debug-dig` dug (so a screenshot can wait for the upload to settle).
@@ -164,8 +169,8 @@ struct Game {
     upload_s: f64,
     /// The persistent streamed world (`None` for the test scene).
     session: Option<Session>,
-    /// The simulation scheduler and its real-time controls.
-    sim: SimHost,
+    /// The simulation, the world it owns and its real-time controls.
+    sim: Arc<SimHost>,
     /// Pour tool, grain drawing and the scripted granular scenes.
     granular: GranularTool,
     /// `--set dyn_demo=N`: the scripted box swarm (created at the first frame, near the camera).
@@ -252,6 +257,13 @@ struct App {
     perf: PerfWindow,
     /// `--set perf_from_tick` / `perf_to_tick`: the measured span, if asked for.
     span: Option<PerfSpan>,
+    /// Frames in a row that went without the world (a tick was in flight, see
+    /// `SimHost::try_lease`).
+    world_skip_run: u32,
+    /// The last frame went to the offscreen target (no drawable).
+    offscreen_frame: bool,
+    /// `--set fps_cap`: minimum time between the starts of two frames.
+    frame_interval: Option<Duration>,
     last_frame: Instant,
     frames_presented: u32,
     smoke_start: Option<Instant>,
@@ -360,6 +372,67 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
     true
 }
 
+/// `--set` key: 1 runs the simulation on its own thread, 0 on the main thread. Without it the
+/// thread is used in interactive play and not in scripted runs (demos, benchmarks, screenshots,
+/// smoke tests), which need the world every frame.
+const SIM_THREAD_KEY: &str = "sim_thread";
+/// `--set` keys of the scripted scenes that edit the world from the frame.
+const SCRIPTED_KEYS: [&str; 6] = [
+    "dyn_demo",
+    "collapse_demo",
+    "trench_at",
+    "granular_demo",
+    "m5_demo",
+    "cave_at",
+];
+
+/// Whether the simulation runs on its own thread (see [`SIM_THREAD_KEY`]).
+fn use_sim_thread(opts: &Options) -> bool {
+    if let Some(&(_, v)) = opts
+        .overrides
+        .iter()
+        .rev()
+        .find(|(k, _)| k == SIM_THREAD_KEY)
+    {
+        return v >= 0.5;
+    }
+    let scripted = opts.smoke_test
+        || opts.bench_render
+        || opts.screenshot.is_some()
+        || opts.debug_dig
+        || opts
+            .overrides
+            .iter()
+            .any(|(k, _)| SCRIPTED_KEYS.contains(&k.as_str()));
+    !scripted
+}
+
+/// `--set` key: frame cap in frames per second (0 or absent = none, the display paces the frames).
+const FPS_CAP_KEY: &str = "fps_cap";
+
+/// The frame interval asked for by `--set fps_cap=N`, if any.
+fn fps_cap_interval(overrides: &[(String, f32)]) -> Option<Duration> {
+    let cap = overrides
+        .iter()
+        .rev()
+        .find(|(k, _)| k == FPS_CAP_KEY)
+        .map(|&(_, v)| v)?;
+    (cap >= 1.0).then(|| Duration::from_secs_f64(1.0 / f64::from(cap)))
+}
+
+/// Sleeps until `deadline` (a coarse sleep, then a short spin so the frame starts on time).
+fn sleep_until(deadline: Instant) {
+    const SPIN: Duration = Duration::from_micros(500);
+    if let Some(left) = deadline.checked_duration_since(Instant::now())
+        && left > SPIN
+    {
+        std::thread::sleep(left - SPIN);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// `--set` key: start the perf span when the simulation reaches this tick.
 const PERF_FROM_TICK_KEY: &str = "perf_from_tick";
 /// `--set` key: end the perf span (log and exit) when the simulation reaches this tick.
@@ -400,6 +473,9 @@ pub fn run(opts: Options) -> Result<()> {
         phases: FramePhases::default(),
         perf: PerfWindow::default(),
         span: perf_span(&opts_overrides),
+        world_skip_run: 0,
+        offscreen_frame: false,
+        frame_interval: fps_cap_interval(&opts_overrides),
         last_frame: Instant::now(),
         frames_presented: 0,
         smoke_start: None,
@@ -417,46 +493,53 @@ pub fn run(opts: Options) -> Result<()> {
     let loop_result = event_loop.run_app(&mut app).context("event loop failed");
     // Hand the surface water back to the voxels, then save the world (modified chunks and the
     // region files) before anything else can fail.
-    if let Some(g) = app.game.as_mut()
-        && let Some(hydro) = g.hydro.as_ref()
-    {
-        // The voxel water hands its interface water back first (it runs before the hydro).
-        if let Some(fluid) = g.fluid.as_ref() {
-            fluid.flush();
-            g.sim.run_ticks(1, &mut g.world, &g.registry);
-        }
-        hydro.handle.flush_and_stop();
-        g.sim.run_ticks(1, &mut g.world, &g.registry);
-        if let Err(e) = hydro.save_store() {
-            tracing::error!("cannot save the stored water: {e:#}");
-        }
-    }
-    if let Some(g) = app.game.as_mut()
-        && let Some(atmos) = g.atmos.as_ref()
-    {
-        atmos.handle.flush_and_stop();
-        g.sim.run_ticks(1, &mut g.world, &g.registry);
-        if let Err(e) = atmos.save_state() {
-            tracing::error!("cannot save the atmosphere state: {e:#}");
-        }
-    }
-    if let Some(g) = app.game.as_mut() {
-        g.player.save(&g.camera);
-    }
-    let saved = app
-        .game
-        .as_mut()
-        .and_then(|g| {
-            g.session
-                .as_mut()
-                .map(|s| s.streamer.shutdown(&mut g.world))
-        })
-        .transpose();
+    // A panic of the simulation thread leaves the world possibly half-ticked: it is not saved
+    // (the autosaves stay), and the error is reported.
+    let sim_failure = app.game.as_ref().and_then(|g| g.sim.stop().err());
+    let saved = match (sim_failure.as_ref(), app.game.as_mut()) {
+        (None, Some(g)) => shutdown_and_save(g),
+        _ => Ok(()),
+    };
     loop_result?;
     if let Some(e) = app.error {
         return Err(e);
     }
-    saved.context("saving the world failed")?;
+    if let Some(e) = sim_failure {
+        return Err(e.context("the simulation failed; the world was not saved"));
+    }
+    saved
+}
+
+/// Hands the surface water back to the voxels (synchronous ticks under a lease; the simulation
+/// thread is stopped), then saves the player and the modified chunks and the region files.
+fn shutdown_and_save(g: &mut Game) -> Result<()> {
+    let sim = Arc::clone(&g.sim);
+    let mut lease = sim.lease()?;
+    if let Some(hydro) = g.hydro.as_ref() {
+        // The voxel water hands its interface water back first (it runs before the hydro).
+        if let Some(fluid) = g.fluid.as_ref() {
+            fluid.flush();
+            lease.run_ticks(1);
+        }
+        hydro.handle.flush_and_stop();
+        lease.run_ticks(1);
+        if let Err(e) = hydro.save_store() {
+            tracing::error!("cannot save the stored water: {e:#}");
+        }
+    }
+    if let Some(atmos) = g.atmos.as_ref() {
+        atmos.handle.flush_and_stop();
+        lease.run_ticks(1);
+        if let Err(e) = atmos.save_state() {
+            tracing::error!("cannot save the atmosphere state: {e:#}");
+        }
+    }
+    g.player.save(&g.camera);
+    if let Some(s) = g.session.as_mut() {
+        s.streamer
+            .shutdown(lease.world())
+            .context("saving the world failed")?;
+    }
     Ok(())
 }
 
@@ -545,6 +628,8 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == COLLAPSE_DEMO_KEY
             || key == COLLAPSE_DIG_KEY
             || key == sim_granular::DEMO_KEY
+            || key == FPS_CAP_KEY
+            || key == SIM_THREAD_KEY
             || key == PERF_FROM_TICK_KEY
             || key == PERF_TO_TICK_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
@@ -579,7 +664,7 @@ impl Game {
     /// Opens or creates the persistent world, builds the renderer window and the streamer.
     fn new_world(gpu: &GpuContext, opts: &Options) -> Result<Self> {
         let started = Instant::now();
-        let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
+        let registry = Arc::new(MaterialRegistry::load_bundled().context("cannot load materials")?);
         let dir = opts
             .world_dir
             .clone()
@@ -673,7 +758,14 @@ impl Game {
             "streaming world ready"
         );
         let brush = Brush::new(&registry);
-        let mut sim = SimHost::new(setup.config.seed);
+        let player = SharedPlayer::new(player);
+        let sim = SimHost::new(
+            setup.config.seed,
+            world,
+            Arc::clone(&registry),
+            use_sim_thread(opts),
+        )?;
+        sim.set_after_tick(player.after_tick())?;
         // The voxel water runs before the hydro (see `cw_sim_fluid3d`) and talks to it through a
         // coupling port.
         let port = cw_sim::CouplingPort::new();
@@ -693,7 +785,7 @@ impl Game {
         );
         let fluid = match fluid_created {
             Some((subsystem, tool)) => {
-                sim.add_subsystem(Box::new(subsystem));
+                sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
             None => None,
@@ -701,7 +793,7 @@ impl Game {
         let hydro = match hydro_created {
             Some((mut subsystem, tool)) => {
                 subsystem.set_coupling(port.clone());
-                sim.add_subsystem(Box::new(subsystem));
+                sim.add_subsystem(Box::new(subsystem))?;
                 // Granular matter reads the soil moisture of the hydro window (wet slopes).
                 if std::env::var("CW_NO_MOISTURE").is_err() {
                     sim.granular()
@@ -726,7 +818,7 @@ impl Game {
             f64::from(setup.plan.config().sea_level_m),
         )? {
             Some((subsystem, tool)) => {
-                sim.add_subsystem(Box::new(subsystem));
+                sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
             None => None,
@@ -739,7 +831,6 @@ impl Game {
             sim_granular::demo_kind(&opts.overrides),
         );
         Ok(Self {
-            world,
             registry,
             renderer,
             camera,
@@ -749,12 +840,13 @@ impl Game {
             last_sync: SyncStats::default(),
             world_stats: cw_voxel::WorldStats::default(),
             world_stats_age: 0,
+            looked_at_text: String::new(),
             stats_stale: false,
             debug_dig_pending: opts.debug_dig,
             frames_since_dig: None,
             scene_gen_s: setup.plan_s + setup.source_s,
             upload_s,
-            sim,
+            sim: Arc::new(sim),
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
@@ -779,7 +871,7 @@ impl Game {
 
     /// Loads materials, generates the test scene and uploads it to the GPU.
     fn new_scene(gpu: &GpuContext, opts: &Options) -> Result<Self> {
-        let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
+        let registry = Arc::new(MaterialRegistry::load_bundled().context("cannot load materials")?);
         let gen_start = Instant::now();
         let mut world = cw_worldgen::generate(&registry, SCENE_SEED, cw_worldgen::DEFAULT_SIZE_M)
             .context("cannot generate the test scene")?;
@@ -828,13 +920,19 @@ impl Game {
         let world_stats_initial = world.stats();
         // The generated scene is the initial state, not an edit: only edits wake chunks.
         let _ = world.take_edited_chunks();
-        let sim = SimHost::new(SCENE_SEED);
+        let player = SharedPlayer::new(player);
+        let sim = SimHost::new(
+            SCENE_SEED,
+            world,
+            Arc::clone(&registry),
+            use_sim_thread(opts),
+        )?;
+        sim.set_after_tick(player.after_tick())?;
         let granular = GranularTool::new(
             sim.granular().clone(),
             sim_granular::demo_kind(&opts.overrides),
         );
         Ok(Self {
-            world,
             registry,
             renderer,
             camera,
@@ -844,12 +942,13 @@ impl Game {
             last_sync: SyncStats::default(),
             world_stats: world_stats_initial,
             world_stats_age: 0,
+            looked_at_text: String::new(),
             stats_stale: false,
             debug_dig_pending: opts.debug_dig,
             frames_since_dig: None,
             scene_gen_s,
             upload_s,
-            sim,
+            sim: Arc::new(sim),
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
@@ -868,7 +967,7 @@ impl Game {
 
     /// Pour tool: while the button is held, a stream of the selected (granular) material falls
     /// from above the surface under the crosshair.
-    fn pour(&mut self) {
+    fn pour(&mut self, lease: &mut Lease<'_>) {
         if !self.player.is_fly() {
             return;
         }
@@ -881,31 +980,31 @@ impl Game {
             return;
         }
         let hit = editing::pick(
-            &self.world,
+            lease.world(),
             &self.registry,
             self.camera.position_m,
             self.camera.forward(),
             self.pick_policy(),
         );
         if let Some(hit) = hit
-            && self.world.is_loaded(hit.previous.chunk())
+            && lease.world().is_loaded(hit.previous.chunk())
             && let Some(event) = self.granular.pour(
-                self.sim.tick_index().0,
+                lease.tick_index().0,
                 GranularTool::release_point(hit.previous),
                 material,
             )
         {
-            self.sim.emit(event);
+            lease.emit(event);
         }
     }
 
     /// Ignite tool: lights the fuel around the voxel under the crosshair (a match held to it).
-    fn ignite(&mut self) {
+    fn ignite(&mut self, lease: &mut Lease<'_>) {
         if !self.player.is_fly() {
             return;
         }
         let hit = editing::pick(
-            &self.world,
+            lease.world(),
             &self.registry,
             self.camera.position_m,
             self.camera.forward(),
@@ -931,7 +1030,7 @@ impl Game {
 
     /// Dig (`left`) or place (`!left`) at the crosshair. Returns the event describing the change
     /// for the simulation subsystems.
-    fn edit(&mut self, left: bool) -> Option<SimEvent> {
+    fn edit(&mut self, lease: &mut Lease<'_>, left: bool) -> Option<SimEvent> {
         // The debug brush is a fly-mode tool; survival digging and placing come with the
         // inventory (M6 task B).
         if !self.player.is_fly() {
@@ -943,7 +1042,7 @@ impl Game {
         let eye = self.camera.position_m;
         let forward = self.camera.forward();
         let terrain = editing::pick(
-            &self.world,
+            lease.world(),
             &self.registry,
             eye,
             forward,
@@ -962,13 +1061,13 @@ impl Game {
             return left.then(|| editing::dig_body_event(&b, &self.brush));
         }
         let hit = terrain?;
-        if !self.world.is_loaded(hit.voxel.chunk()) {
+        if !lease.world().is_loaded(hit.voxel.chunk()) {
             return None;
         }
         if left {
-            editing::dig(&mut self.world, &hit, eye, forward, &self.brush);
+            editing::dig(lease.world(), &hit, eye, forward, &self.brush);
         } else {
-            editing::place(&mut self.world, &self.registry, &hit, &self.brush);
+            editing::place(lease.world(), &self.registry, &hit, &self.brush);
         }
         let reach = (self.brush.radius_m / VOXEL_SIZE_M).ceil() as i32 + 2;
         let r = cw_core::glam::IVec3::splat(reach);
@@ -1059,21 +1158,22 @@ impl App {
     }
 
     /// Runs the fixed simulation steps the elapsed time requires (see `SimHost::advance`).
-    fn advance_simulation(&mut self, dt_s: f64) {
+    fn advance_simulation(&mut self, dt_s: f64) -> Result<()> {
         // Scripted runs step the simulation in fixed 1/60 s frames so they are reproducible.
         let scripted = self.opts.smoke_test
             || self.opts.bench_render
             || self.opts.screenshot.is_some()
             || self.game.as_ref().is_some_and(|g| g.demo.is_some());
         let dt_s = if scripted { 1.0 / 60.0 } else { dt_s };
-        if let Some(game) = self.game.as_mut() {
-            // The player ticks after the subsystems of every tick, with the input of this frame.
-            let player = &mut game.player;
-            game.sim
-                .advance(dt_s, &mut game.world, &game.registry, &mut |world| {
-                    player.tick(world);
-                });
+        if let Some(game) = self.game.as_ref() {
+            // The player ticks after the subsystems of every tick (the hook of the host), with
+            // the input of the last frame.
+            game.sim.advance(dt_s);
+            if !game.sim.is_threaded() {
+                game.sim.lease()?.run_inline();
+            }
         }
+        Ok(())
     }
 
     fn move_input(&self) -> MoveInput {
@@ -1094,7 +1194,10 @@ impl App {
         let dt_s = frame_start.duration_since(self.last_frame).as_secs_f64();
         self.last_frame = frame_start;
         self.stats.record(dt_s);
-        self.advance_simulation(dt_s);
+        if let Err(e) = self.advance_simulation(dt_s) {
+            self.fail(event_loop, e);
+            return;
+        }
 
         if self.opts.smoke_test && self.started.elapsed() > SMOKE_TEST_TIMEOUT {
             self.fail(
@@ -1106,8 +1209,11 @@ impl App {
         match self.draw_frame(dt_s) {
             Ok(true) => {
                 self.frames_presented += 1;
-                if let Some(game) = self.game.as_ref() {
+                if let Some(game) = self.game.as_mut() {
                     let (sim_ms, _) = game.sim.last_frame();
+                    let names = game.sim.subsystem_names();
+                    let ticks = game.sim.take_tick_samples();
+                    bench::log_slow_ticks(&names, &ticks);
                     let subsystems = if self.span.is_some() {
                         game.sim.subsystem_summary()
                     } else {
@@ -1120,6 +1226,10 @@ impl App {
                         phases: &self.phases,
                         sim_ms,
                         counters: game.sim.counters(),
+                        offscreen: self.offscreen_frame,
+                        world_skipped: self.world_skip_run > 0,
+                        names: &names,
+                        ticks: &ticks,
                     };
                     self.perf.record(&sample);
                     if self.span.as_mut().is_some_and(|span| span.record(&sample)) {
@@ -1162,6 +1272,17 @@ impl App {
         let (Some(gfx), Some(game)) = (self.gfx.as_mut(), self.game.as_mut()) else {
             return Ok(false);
         };
+        // The world for this frame: everything below that edits or reads it (input edits,
+        // streaming, upload, picking, scripted scenes) runs only with a lease. With the
+        // simulation on its own thread a tick may be in flight (`None`): the frame then skips
+        // that work and draws what the GPU already has, instead of waiting for the tick.
+        let sim = Arc::clone(&game.sim);
+        let mut lease = sim.try_lease()?;
+        if let Some(l) = lease.as_ref() {
+            l.note_wait();
+        }
+        let skip_run = self.world_skip_run;
+        self.world_skip_run = if lease.is_none() { skip_run + 1 } else { 0 };
 
         // Player and editing.
         if let Some((frame, flight_frame)) = bench_info {
@@ -1170,18 +1291,24 @@ impl App {
                 world::flight_pose(&session.flight, flight_frame.unwrap_or(0), |x, z| {
                     world::surface_m(plan, x, z)
                 })
-            } else {
-                let bounds = game.world.bounds();
+            } else if let Some(lease) = lease.as_mut() {
+                let world = lease.world();
+                let bounds = world.bounds();
                 let half =
                     f64::from(bounds.max.0.x - bounds.min.0.x) * f64::from(VOXEL_SIZE_M) * 0.5;
                 let centre = (
                     f64::from(bounds.max.0.x + bounds.min.0.x) * 0.5 * f64::from(VOXEL_SIZE_M),
                     f64::from(bounds.max.0.z + bounds.min.0.z) * 0.5 * f64::from(VOXEL_SIZE_M),
                 );
-                let world = &game.world;
                 bench::camera_pose(frame.saturating_sub(WARMUP_FRAMES), centre, half, |x, z| {
                     terrain_top_m(world, x, z)
                 })
+            } else {
+                (
+                    game.camera.position_m,
+                    game.camera.yaw.to_degrees(),
+                    game.camera.pitch.to_degrees(),
+                )
             };
             game.camera = FlyCamera {
                 position_m: pos,
@@ -1197,22 +1324,28 @@ impl App {
                 game.camera.scroll_speed(notches);
                 game.camera.update(move_input, dt_s);
             }
-            if self.input.left_held && game.granular.pour_mode {
-                game.pour();
+            if self.input.left_held
+                && game.granular.pour_mode
+                && let Some(lease) = lease.as_mut()
+            {
+                game.pour(lease);
             }
             if self.input.left_held || self.input.right_held {
                 self.input.edit_cooldown_s -= dt_s as f32;
-                if self.input.edit_cooldown_s <= 0.0 {
+                // Without the world the edit waits for the next frame that has it.
+                if self.input.edit_cooldown_s <= 0.0
+                    && let Some(lease) = lease.as_mut()
+                {
                     self.input.edit_cooldown_s = EDIT_REPEAT_S;
                     if self.input.left_held
-                        && let Some(event) = game.edit(true)
+                        && let Some(event) = game.edit(lease, true)
                     {
-                        game.sim.emit(event);
+                        lease.emit(event);
                     }
                     if self.input.right_held
-                        && let Some(event) = game.edit(false)
+                        && let Some(event) = game.edit(lease, false)
                     {
-                        game.sim.emit(event);
+                        lease.emit(event);
                     }
                 }
             }
@@ -1231,11 +1364,13 @@ impl App {
         // Streaming: load and unload chunks around the camera, move the render window.
         let stream_started = Instant::now();
         if let Some(session) = game.session.as_mut() {
-            session.streamer.update(
-                &mut game.world,
-                game.camera.position_m,
-                game.camera.forward(),
-            );
+            if let Some(lease) = lease.as_mut() {
+                session.streamer.update(
+                    lease.world(),
+                    game.camera.position_m,
+                    game.camera.forward(),
+                );
+            }
             game.renderer
                 .set_window_centre(chunk_of(game.camera.position_m));
         }
@@ -1259,32 +1394,36 @@ impl App {
             atmos.frame([p.x, p.y, p.z]);
             game.renderer
                 .set_smoke_grid(&gfx.gpu.device, atmos.smoke_grid());
-            if let Some((at, absolute_y)) = atmos.take_fuel_pile() {
-                place_fuel_pile(&mut game.world, &game.registry, at, absolute_y);
+            if let Some(lease) = lease.as_mut()
+                && let Some((at, absolute_y)) = atmos.take_fuel_pile()
+            {
+                place_fuel_pile(lease.world(), &game.registry, at, absolute_y);
             }
         }
-        if game.debug_dig_pending {
+        if game.debug_dig_pending
+            && let Some(lease) = lease.as_mut()
+        {
             let ready = game.session.as_ref().is_none_or(|s| s.streamer.is_idle());
             if ready {
                 let eye = game.camera.position_m;
                 let forward = game.camera.forward();
                 let hit = editing::pick(
-                    &game.world,
+                    lease.world(),
                     &game.registry,
                     eye,
                     forward,
                     game.pick_policy(),
                 );
                 match hit {
-                    Some(hit) if game.world.is_loaded(hit.voxel.chunk()) => {
+                    Some(hit) if lease.world().is_loaded(hit.voxel.chunk()) => {
                         let brush = Brush {
                             radius_m: DEBUG_DIG_RADIUS_M,
                             ..game.brush.clone()
                         };
-                        let changed = editing::dig(&mut game.world, &hit, eye, forward, &brush);
+                        let changed = editing::dig(lease.world(), &hit, eye, forward, &brush);
                         let reach = (DEBUG_DIG_RADIUS_M / VOXEL_SIZE_M).ceil() as i32 + 2;
                         let r = cw_core::glam::IVec3::splat(reach);
-                        game.sim.emit(SimEvent::VoxelsRemoved {
+                        lease.emit(SimEvent::VoxelsRemoved {
                             region: VoxelBox::new(
                                 VoxelPos(hit.voxel.0 - r),
                                 VoxelPos(hit.voxel.0 + r + cw_core::glam::IVec3::ONE),
@@ -1304,19 +1443,27 @@ impl App {
             *n += 1;
         }
         let sync_started = Instant::now();
-        game.last_sync = if game.session.is_some() {
-            game.renderer
-                .sync_world_budgeted(&gfx.gpu.queue, &mut game.world, SYNC_BUDGET)
-        } else {
-            game.renderer.sync_world(&gfx.gpu.queue, &mut game.world)
-        };
-        let sync_ms = game.renderer.uploader().last_sync_time().as_secs_f64() * 1000.0;
+        let mut sync_ms = 0.0;
+        if let Some(lease) = lease.as_mut() {
+            // Frames that went without the world catch up with a larger budget.
+            let budget = SYNC_BUDGET * (skip_run.min(3) + 1);
+            game.last_sync = if game.session.is_some() {
+                game.renderer
+                    .sync_world_budgeted(&gfx.gpu.queue, lease.world(), budget)
+            } else {
+                game.renderer.sync_world(&gfx.gpu.queue, lease.world())
+            };
+            sync_ms = game.renderer.uploader().last_sync_time().as_secs_f64() * 1000.0;
+        }
         self.phases.sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
         // Dynamic boxes: the scripted demo (the simulation subsystems append theirs here too).
         game.dyn_boxes.clear();
         if game.dyn_demo_count > 0 {
             let ready = game.session.as_ref().is_none_or(|s| s.idle_frames >= 5);
-            if game.dyn_demo.is_none() && ready {
+            if game.dyn_demo.is_none()
+                && ready
+                && let Some(lease) = lease.as_mut()
+            {
                 // Swarm anchored on the ground 12 m ahead of the camera.
                 let flat = cw_core::glam::DVec3::new(
                     f64::from(game.camera.forward().x),
@@ -1325,7 +1472,7 @@ impl App {
                 )
                 .normalize_or(cw_core::glam::DVec3::Z);
                 let at = game.camera.position_m + flat * DYN_DEMO_AHEAD_M;
-                let ground = terrain_top_m(&game.world, at.x, at.z);
+                let ground = terrain_top_m(lease.world(), at.x, at.z);
                 let count = if game.dyn_demo_count == usize::MAX {
                     0
                 } else {
@@ -1349,49 +1496,63 @@ impl App {
             camera_m: game.camera.position_m,
             forward: game.camera.forward(),
         };
-        game.granular.run_demo(
-            &mut game.world,
-            &game.registry,
-            &frame,
-            terrain_top_m,
-            &mut granular_events,
-        );
-        for event in granular_events {
-            game.sim.emit(event);
+        if let Some(lease) = lease.as_mut() {
+            game.granular.run_demo(
+                lease.world(),
+                &game.registry,
+                &frame,
+                terrain_top_m,
+                &mut granular_events,
+            );
+            for event in granular_events {
+                lease.emit(event);
+            }
         }
         game.granular
             .append_boxes(game.sim.since_tick_s() as f32, &mut game.dyn_boxes);
-        if let Some(trench) = game.trench.as_mut() {
+        if let Some(trench) = game.trench.as_mut()
+            && let Some(lease) = lease.as_mut()
+        {
             let ready = game.session.as_ref().is_none_or(Session::settled);
-            trench.update(&mut game.world, &mut game.sim, ready);
+            let (world, mut events) = lease.parts();
+            trench.update(world, &mut events, ready);
         }
-        if let Some(demo) = game.collapse_demo.as_mut() {
+        if let Some(demo) = game.collapse_demo.as_mut()
+            && let Some(lease) = lease.as_mut()
+        {
             let ready = game.session.as_ref().is_none_or(Session::settled);
+            let (world, mut events) = lease.parts();
             demo.update(
-                &mut game.world,
+                world,
                 &game.registry,
-                &mut game.sim,
-                game.camera.position_m,
-                game.camera.forward(),
+                &mut events,
+                sim.structural(),
+                (game.camera.position_m, game.camera.forward()),
                 ready,
             );
         }
-        if let Some(fluid) = game.fluid.as_mut() {
+        if let Some(fluid) = game.fluid.as_mut()
+            && let Some(lease) = lease.as_mut()
+        {
             let ready = game.session.as_ref().is_none_or(Session::settled);
+            let (world, mut events) = lease.parts();
             fluid.frame(
-                &mut game.world,
-                &mut game.sim,
+                world,
+                &mut events,
                 ready,
                 game.hydro.as_ref().map(|h| &h.handle),
             );
         }
         let mut demo_output = None;
-        if let Some(demo) = game.demo.as_mut() {
+        if let Some(demo) = game.demo.as_mut()
+            && let Some(lease) = lease.as_mut()
+        {
             let ready = game.session.as_ref().is_none_or(Session::settled);
+            let (world, mut events) = lease.parts();
             let mut ctx = crate::m5_demo::DemoCtx {
-                world: &mut game.world,
+                world,
                 registry: &game.registry,
-                sim: &mut game.sim,
+                sim: &mut events,
                 atmos: game.atmos.as_mut(),
                 hydro: game.hydro.as_ref().map(|h| &h.handle),
                 camera: &mut game.camera,
@@ -1416,9 +1577,11 @@ impl App {
         if stream_ms + sync_ms > 40.0 {
             tracing::warn!(stream_ms, sync_ms, sync = ?game.last_sync, "slow frame");
         }
-        if let Some(session) = game.session.as_mut() {
+        if let Some(session) = game.session.as_mut()
+            && let Some(lease) = lease.as_mut()
+        {
             let busy = !session.streamer.is_idle()
-                || game.world.pending_dirty_chunks() > 0
+                || lease.world().pending_dirty_chunks() > 0
                 || game.renderer.uploader().backlog_len() > 0;
             session.idle_frames = if busy { 0 } else { session.idle_frames + 1 };
             session.loaded_frames = if session.streamer.is_idle() {
@@ -1430,29 +1593,33 @@ impl App {
 
         // Debug UI.
         let egui_started = Instant::now();
-        let looked_at = editing::pick(
-            &game.world,
-            &game.registry,
-            game.camera.position_m,
-            game.camera.forward(),
-            game.pick_policy(),
-        );
-        let looked_at_text = looked_at.map_or_else(
-            || "nothing in range".to_owned(),
-            |hit| {
-                if !game.world.is_loaded(hit.voxel.chunk()) {
-                    return format!("unloaded terrain, {:.1} m", hit.distance_m);
-                }
-                let name = game
-                    .registry
-                    .get(game.world.get(hit.voxel).material())
-                    .map_or("?", |m| m.display_name.as_str());
-                format!(
-                    "{name} at ({}, {}, {}), {:.1} m",
-                    hit.voxel.0.x, hit.voxel.0.y, hit.voxel.0.z, hit.distance_m
-                )
-            },
-        );
+        // What the crosshair is on; without the world this frame, the text of the last one.
+        if let Some(lease) = lease.as_mut() {
+            let looked_at = editing::pick(
+                lease.world(),
+                &game.registry,
+                game.camera.position_m,
+                game.camera.forward(),
+                game.pick_policy(),
+            );
+            game.looked_at_text = looked_at.map_or_else(
+                || "nothing in range".to_owned(),
+                |hit| {
+                    if !lease.world().is_loaded(hit.voxel.chunk()) {
+                        return format!("unloaded terrain, {:.1} m", hit.distance_m);
+                    }
+                    let name = game
+                        .registry
+                        .get(lease.world().get(hit.voxel).material())
+                        .map_or("?", |m| m.display_name.as_str());
+                    format!(
+                        "{name} at ({}, {}, {}), {:.1} m",
+                        hit.voxel.0.x, hit.voxel.0.y, hit.voxel.0.z, hit.distance_m
+                    )
+                },
+            );
+        }
+        let looked_at_text = game.looked_at_text.clone();
         let plan_lines: Option<[String; 3]> = game.session.as_ref().map(|s| {
             let plan = &s.setup.plan;
             let (x, z) = (
@@ -1527,12 +1694,16 @@ impl App {
         if game.session.is_none()
             && game.world_stats_age >= WORLD_STATS_INTERVAL_FRAMES
             && game.stats_stale
+            && let Some(lease) = lease.as_mut()
         {
             game.world_stats_age = 0;
             game.stats_stale = false;
-            game.world_stats = game.world.stats();
+            game.world_stats = lease.world().stats();
         }
         let world_stats = game.world_stats;
+        // The world is not needed any more this frame: the simulation can tick while the frame is
+        // drawn and presented.
+        drop(lease);
         let gpu_timings = game.renderer.gpu_timings();
         let palette_names: Vec<String> = game
             .brush
@@ -1750,6 +1921,7 @@ impl App {
             size_in_pixels: [gfx.gpu.config.width, gfx.gpu.config.height],
             pixels_per_point: output.pixels_per_point,
         };
+        self.offscreen_frame = frame.is_none();
         let view = match frame.as_ref() {
             Some(f) => f
                 .texture
@@ -1894,12 +2066,19 @@ impl App {
                 crate::png::write_rgba8(png, w, h, &pixels)
                     .with_context(|| format!("cannot write {}", png.display()))?;
             }
+            let sim = Arc::clone(&game.sim);
+            let mut lease = sim.lease()?;
             let target = view_target_m(
-                &game.world,
+                lease.world(),
                 game.camera.position_m,
                 game.camera.forward().as_dvec3(),
             );
-            tracing::info!(path = %path.display(), width = w, height = h, camera = ?game.camera.position_m, yaw = game.camera.yaw.to_degrees(), ground_under_camera_m = terrain_top_m(&game.world, game.camera.position_m.x, game.camera.position_m.z), view_target_m = ?target, "screenshot saved");
+            let ground = terrain_top_m(
+                lease.world(),
+                game.camera.position_m.x,
+                game.camera.position_m.z,
+            );
+            tracing::info!(path = %path.display(), width = w, height = h, camera = ?game.camera.position_m, yaw = game.camera.yaw.to_degrees(), ground_under_camera_m = ground, view_target_m = ?target, "screenshot saved");
             self.screenshot_done = true;
             self.opts.screenshot = None;
         }
@@ -2161,7 +2340,10 @@ impl App {
             }
             KeyCode::KeyF => {
                 if let Some(g) = self.game.as_mut() {
-                    g.ignite();
+                    let sim = Arc::clone(&g.sim);
+                    if let Ok(mut lease) = sim.lease() {
+                        g.ignite(&mut lease);
+                    }
                 }
             }
             KeyCode::BracketLeft => {
@@ -2286,10 +2468,14 @@ impl ApplicationHandler for App {
                 if pressed {
                     // The first edit happens immediately, repeats follow while held.
                     self.input.edit_cooldown_s = EDIT_REPEAT_S;
-                    if let Some(game) = self.game.as_mut()
-                        && let Some(event) = game.edit(button == MouseButton::Left)
-                    {
-                        game.sim.emit(event);
+                    if let Some(game) = self.game.as_mut() {
+                        // A click waits for the world (a tick in flight) rather than get lost.
+                        let sim = Arc::clone(&game.sim);
+                        if let Ok(mut lease) = sim.lease()
+                            && let Some(event) = game.edit(&mut lease, button == MouseButton::Left)
+                        {
+                            lease.emit(event);
+                        }
                     }
                 }
             }
@@ -2308,7 +2494,12 @@ impl ApplicationHandler for App {
                     gfx.gpu.resize(size.width, size.height);
                 }
             }
-            WindowEvent::RedrawRequested => self.draw(event_loop),
+            WindowEvent::RedrawRequested => {
+                self.draw(event_loop);
+                if let Some(interval) = self.frame_interval {
+                    sleep_until(self.last_frame + interval);
+                }
+            }
             _ => {}
         }
     }

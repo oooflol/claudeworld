@@ -175,6 +175,8 @@ impl GpuContext {
         tracing::info!(
             ?format,
             ?present_mode,
+            frame_latency = config.desired_maximum_frame_latency,
+            supported_present_modes = ?caps.present_modes,
             width = config.width,
             height = config.height,
             "surface configured"

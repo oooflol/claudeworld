@@ -1,7 +1,7 @@
 //! App side of the structural subsystem (`cw_sim_structural`): registration, the debris boxes
 //! handed to the renderer, the debug overlay and the scripted `collapse_demo`.
 
-use crate::sim_host::SimHost;
+use crate::sim_host::Events;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, IVec3, Vec3};
@@ -196,14 +196,15 @@ impl CollapseDemo {
         ]
     }
 
-    /// Advances the demo by one frame. `world_ready`: everything around the camera is loaded.
+    /// Advances the demo by one frame. `view` is the camera position and forward vector;
+    /// `world_ready`: everything around the camera is loaded.
     pub fn update(
         &mut self,
         world: &mut VoxelWorld,
         registry: &MaterialRegistry,
-        sim: &mut SimHost,
-        camera_m: DVec3,
-        forward: Vec3,
+        sim: &mut Events<'_>,
+        structural: &StructuralView,
+        (camera_m, forward): (DVec3, Vec3),
         world_ready: bool,
     ) {
         if !world_ready {
@@ -211,7 +212,7 @@ impl CollapseDemo {
         }
         self.frames_ready += 1;
         if self.body_dig_frame == Some(self.frames_ready) {
-            Self::dig_slot(sim);
+            Self::dig_slot(sim, structural);
         }
         if self.frames_ready == DIG_FRAME && !self.dug {
             self.dug = true;
@@ -234,9 +235,8 @@ impl CollapseDemo {
     /// Cuts a slot through the middle of the largest body, perpendicular to its longest
     /// horizontal axis, with a grid of spheres over the other two axes. Like a player's clicks,
     /// it goes through the structural view and `SimEvent::DigBody`.
-    fn dig_slot(sim: &mut SimHost) {
-        let Some(info) = sim
-            .structural()
+    fn dig_slot(sim: &mut Events<'_>, structural: &StructuralView) {
+        let Some(info) = structural
             .bodies()
             .into_iter()
             .max_by_key(|b| (b.voxel_count, std::cmp::Reverse(b.body)))
