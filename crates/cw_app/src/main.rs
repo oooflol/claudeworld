@@ -17,6 +17,7 @@ mod sim_hydro;
 mod sim_structural;
 mod stats;
 mod survival;
+mod wet_soil;
 mod world;
 
 use anyhow::{Context, Result, anyhow, bail};

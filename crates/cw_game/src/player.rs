@@ -1,12 +1,18 @@
 //! The player: body, mode and per-tick input.
 
+use crate::interaction::{
+    ActiveTool, Aim, BodyBox, DigStatus, Hands, InteractEnv, Interaction, PlaceBlock, PlaceRequest,
+};
+use crate::inventory::{Inventory, InventoryError};
 use crate::save::PlayerSave;
 use cw_core::glam::{DVec3, Vec2, Vec3};
-use cw_data::{InjuryData, PlayerData};
+use cw_core::ids::MaterialId;
+use cw_data::{CarryData, InjuryData, MaterialRegistry, PlayerData, ToolsData};
 use cw_physics::{
     BodyObstacle, CharacterInput, CharacterParams, CharacterState, MaterialClasses, PlayerCapsule,
     PlayerHit, StepReport, WaterPort, step_character,
 };
+use cw_sim::SimEvent;
 use cw_voxel::VoxelWorld;
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +46,12 @@ pub struct PlayerInput {
     pub jump: bool,
     /// Swim down.
     pub swim_down: bool,
+    /// Pitch of the view in radians: positive looks up.
+    pub pitch_rad: f32,
+    /// The dig button is held (survival mode).
+    pub dig: bool,
+    /// The place button is held (survival mode).
+    pub place: bool,
 }
 
 impl PlayerInput {
@@ -104,9 +116,15 @@ pub struct Player {
     previous_position_m: DVec3,
     params: CharacterParams,
     injury: InjuryData,
+    carry: CarryData,
     capsule_max_speed_m_s: f32,
     report: StepReport,
     events: Vec<PlayerEvent>,
+    inventory: Inventory,
+    /// Index into the inventory's tools of the tool in hand; `None` is the bare hand.
+    active_tool: Option<usize>,
+    selected_material: Option<MaterialId>,
+    interaction: Interaction,
 }
 
 impl Player {
@@ -119,9 +137,14 @@ impl Player {
             previous_position_m: feet_m,
             params: CharacterParams::from_data(data),
             injury: data.injury,
+            carry: data.carry,
             capsule_max_speed_m_s: data.debris.capsule_max_speed_m_s,
             report: StepReport::default(),
             events: Vec::new(),
+            inventory: Inventory::new(),
+            active_tool: None,
+            selected_material: None,
+            interaction: Interaction::new(),
         }
     }
 
@@ -133,15 +156,161 @@ impl Player {
     }
 
     /// The state to write to the player file; `yaw_deg` and `pitch_deg` are the view, which the
-    /// camera owns.
-    pub fn to_save(&self, yaw_deg: f32, pitch_deg: f32) -> PlayerSave {
-        PlayerSave::new(
+    /// camera owns. The inventory is written with the names of `registry`.
+    pub fn to_save(&self, yaw_deg: f32, pitch_deg: f32, registry: &MaterialRegistry) -> PlayerSave {
+        let mut save = PlayerSave::new(
             self.mode,
             self.body.position_m,
             self.body.velocity_m_s,
             yaw_deg,
             pitch_deg,
-        )
+        );
+        save.inventory = self.inventory.to_save(registry);
+        save.active_tool = self.active_tool;
+        save.selected_material = self
+            .selected_material
+            .and_then(|id| registry.get(id))
+            .map(|m| m.name.clone());
+        save
+    }
+
+    /// Restores the inventory and the selection from the player file. On an error (a material
+    /// or tool the data no longer has) nothing is changed, so the caller can report it and
+    /// keep the empty inventory rather than drop mass silently.
+    pub fn restore_inventory(
+        &mut self,
+        save: &PlayerSave,
+        registry: &MaterialRegistry,
+        tools: &ToolsData,
+    ) -> Result<(), InventoryError> {
+        let inventory =
+            Inventory::from_save(&save.inventory, registry, |n| tools.tool(n).is_some())?;
+        self.active_tool = save.active_tool.filter(|&i| i < inventory.tools().len());
+        self.selected_material = save
+            .selected_material
+            .as_deref()
+            .and_then(|name| registry.id_of(name));
+        self.inventory = inventory;
+        Ok(())
+    }
+
+    /// The inventory.
+    pub fn inventory(&self) -> &Inventory {
+        &self.inventory
+    }
+
+    /// The inventory, for the app's debug grants and for crafting later.
+    pub fn inventory_mut(&mut self) -> &mut Inventory {
+        &mut self.inventory
+    }
+
+    /// Index into [`Inventory::tools`] of the tool in hand; `None` is the bare hand.
+    pub fn active_tool(&self) -> Option<usize> {
+        self.active_tool
+            .filter(|&i| i < self.inventory.tools().len())
+    }
+
+    /// Takes the next tool in hand: hand, tool 0, tool 1, ... and back to the hand.
+    pub fn cycle_tool(&mut self) {
+        let n = self.inventory.tools().len();
+        self.active_tool = match self.active_tool() {
+            None if n > 0 => Some(0),
+            Some(i) if i + 1 < n => Some(i + 1),
+            _ => None,
+        };
+        self.interaction.reset_dig();
+    }
+
+    /// Selects the material that placing uses (`None` for nothing).
+    pub fn select_material(&mut self, material: Option<MaterialId>) {
+        self.selected_material = material;
+    }
+
+    /// The material that placing uses.
+    pub fn selected_material(&self) -> Option<MaterialId> {
+        self.selected_material
+    }
+
+    /// What the dig is doing (for the HUD).
+    pub fn dig_status(&self) -> DigStatus {
+        self.interaction.dig_status()
+    }
+
+    /// The result of the last place attempt (for the HUD): the voxel or why not.
+    pub fn last_place(&self) -> Option<Result<cw_core::coords::VoxelPos, PlaceBlock>> {
+        self.interaction.last_place()
+    }
+
+    /// The factor on the walking speed that the carried mass gives: 1 up to the carry limit of
+    /// the data, falling linearly to 0 at twice the limit.
+    pub fn carry_speed_factor(&self) -> f32 {
+        self.carry.speed_factor(self.inventory.mass_kg())
+    }
+
+    /// The tool in hand, resolved from data: the hand, or the active tool item (the hand if the
+    /// item is not in the data).
+    pub fn resolved_tool(&self, registry: &MaterialRegistry, tools: &ToolsData) -> ActiveTool {
+        self.active_tool()
+            .and_then(|i| self.inventory.tools().get(i))
+            .and_then(|item| ActiveTool::of_item(item, tools, registry))
+            .unwrap_or_else(|| ActiveTool::hand(tools))
+    }
+
+    /// The box of the body, in world metres.
+    pub fn body_box(&self) -> BodyBox {
+        let (p, hw) = (self.body.position_m, self.params.half_width_m);
+        BodyBox {
+            min_m: DVec3::new(p.x - hw, p.y, p.z - hw),
+            max_m: DVec3::new(p.x + hw, p.y + self.params.height_m, p.z + hw),
+        }
+    }
+
+    /// One 20 Hz tick of the hands, after [`Player::tick`]: digs while the dig input is held and
+    /// places while the place input is held. Returns the events for the simulations, to be
+    /// emitted for the next tick. Nothing happens in fly mode (the debug brush works there).
+    /// The aim is from the eye of this tick's state along the view of the input.
+    pub fn interact(
+        &mut self,
+        input: &PlayerInput,
+        world: &mut cw_voxel::VoxelWorld,
+        env: InteractEnv<'_>,
+        dt_s: f32,
+    ) -> Vec<SimEvent> {
+        let mut events = Vec::new();
+        if self.mode != Mode::Survival {
+            self.interaction.reset_dig();
+            return events;
+        }
+        let tool = self.resolved_tool(env.registry, env.tools);
+        let aim = Aim::from_view(self.eye_m(), input.yaw_rad, input.pitch_rad);
+        let body = self.body_box();
+        let request = PlaceRequest {
+            reach_m: tool.reach_m,
+            selected: self.selected_material,
+            aim,
+            body,
+        };
+        let mut hands = Hands {
+            world,
+            inventory: &mut self.inventory,
+            env,
+        };
+        events.extend(self.interaction.dig_tick(
+            &mut hands,
+            &tool,
+            &aim,
+            input.dig,
+            f64::from(dt_s),
+        ));
+        events.extend(
+            self.interaction
+                .place_tick(&mut hands, &request, input.place, dt_s),
+        );
+        // The first material dug becomes the one that placing uses.
+        if self.selected_material.is_none() {
+            self.selected_material = self.inventory.materials().next().map(|(id, _)| id);
+        }
+        events
     }
 
     /// The current mode.
@@ -247,9 +416,11 @@ impl Player {
         if self.mode != Mode::Survival {
             return;
         }
+        let mut character = input.to_character();
+        character.wish *= self.carry_speed_factor();
         self.report = step_character(
             &mut self.body,
-            &input.to_character(),
+            &character,
             &self.params,
             world,
             classes,

@@ -1,6 +1,6 @@
 # ADR 0006: The player and survival
 
-Status: accepted (2026-11-28, M6 spec; task A implements the body, the controller, the modes and the player file; needs, inventory, crafting and debris follow in tasks A2 to D)
+Status: accepted (2026-11-28, M6 spec; task A implements the body, the controller, the modes and the player file; task A2 debris; task B the inventory and the tools; needs and crafting follow in tasks C and D)
 
 ## Context
 
@@ -64,6 +64,16 @@ The first dry, solid, sky-exposed surface near the start, found deterministicall
 ### The player file
 
 `<world>/player.ron`, next to the world metadata and separate from `meta.ron` and the region files: `version`, `mode`, `position_m` (feet), `velocity_m_s` and the view (`yaw_deg`, `pitch_deg`). Written atomically on exit, on a mode switch and every 600 frames; read at start. A world without the file (every world before M6) starts a new player at the spawn point (in the mode `--survival` asks for, else fly mode as before). `--camera` overrides the saved position. A file from a newer build is an error rather than a guess; a broken or non-finite file is ignored with a warning. Version 1 holds the pose only; the tasks that add inventory, needs, health, stashes and the gut bump the version to 2 and migrate 1 (the new fields start empty). The file is not part of the world's region files, so it does not touch the chunk format versions.
+
+### Inventory, dig and place (task B)
+
+- **Mass.** The inventory is integer milligrams per material id (plus tool items, each its parts' masses), and the voxel mass of a material is `round(density x 1e-3 m3 x 1e6)` mg computed once in the registry (`MaterialRegistry::voxel_mass_mg`). Digging adds that integer and removes the voxel; placing subtracts it and writes the voxel; the ledger `voxels x voxel mass + inventory` is therefore exact per material (a property test over random scripts).
+- **Where the hands run.** In the `after_tick` hook, on the simulation thread, with `&mut VoxelWorld`: the hook now returns `Vec<SimEvent>` which the host emits (delivered in the next tick, as the debug brush's events are). The alternative, editing from the frame under a lease, would make the edit time depend on frames (73 % of which skip the world, ADR 0004) and on wall-clock `dt`; the tick-driven dig is a pure function of the input script. The input (`PlayerInput`) carries the view pitch and the two buttons, sampled once per frame like the movement keys. The aim is from the eye of the tick's state along the sampled view (at most a tick of walking, 7 cm, from the camera the frame draws).
+- **Hardness gate and time.** A solid voxel is dug only if the hardness of the tool (the `hardness_mohs` of its head's material, the hand's from data) is at least the voxel's; the time is `mass / rate x (1 + (h_material / h_tool)^2)`. A granular voxel is scooped, not cut: no gate, time `mass / rate`. The footprint (shovel 2x2x1) is a set of voxels dug together with the summed time; only the voxel under the crosshair can block it. All of it reads `phase`, `hardness_mohs`, `tags` and the voxel mass; no material is named.
+- **Wet soil.** The M6 text has wet granular voxels give their water to a water port and the dry mass to the inventory. A voxel holds no moisture in this code base: the soil moisture is a store per hydro column (`cw_sim_hydro`, on the GPU), and there is no water port before task C. So the voxel mass is the dry bulk mass (the registry density of a granular material is the dry bulk density) and the water stays in the hydro: the `VoxelsRemoved` event makes the hydro rescan the column, the soil capacity that is gone makes its water surface (the existing rule "digging soil away is not held"), and the hydro's ledger counts it. Nothing vanishes; what is not done is giving the water to the player (drinking from the dug soil), which is the water port of task C. Tested with a real hydro (`cw_app` `wet_soil`).
+- **Placing** goes into the empty cell before the face that was hit, or into a hit liquid through the displacement hook that the app fills with `cw_sim_structural::displace_liquid` (`cw_game` may not depend on `cw_sim_structural`); it is refused inside the player's body. Water displacement and the hydro's handling of raised ground are those of the debug brush, since the event is the same.
+- **Carrying.** `player.ron` `carry.limit_kg` (40 kg): the walking and sprinting speed is multiplied by `1 - (m - limit) / limit` clamped to 0..1, so it is zero at twice the limit. It scales the wish vector of the controller, so swimming is slowed too.
+- **The file.** `player.ron` version 2 adds `inventory` (materials by name, tools with parts by name), `active_tool` and `selected_material`; version 1 files load with these empty.
 
 ## Consequences
 

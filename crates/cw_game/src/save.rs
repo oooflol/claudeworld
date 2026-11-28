@@ -1,5 +1,6 @@
 //! The player file: `player.ron` next to the world metadata, versioned.
 
+use crate::inventory::InventorySave;
 use crate::player::Mode;
 use cw_core::glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
@@ -9,8 +10,9 @@ use thiserror::Error;
 /// File name inside the save directory.
 pub const PLAYER_FILE: &str = "player.ron";
 /// The version this build writes and the highest it reads. A new version needs a migration of
-/// the older ones here (later tasks add inventory, needs and health as version 2).
-pub const PLAYER_FILE_VERSION: u32 = 1;
+/// the older ones here. Version 2 (M6 task B) adds the inventory and the selection; a version 1
+/// file has none of them and reads as an empty inventory (the fields have defaults).
+pub const PLAYER_FILE_VERSION: u32 = 2;
 
 /// Errors reading or writing the player file.
 #[derive(Debug, Error)]
@@ -50,7 +52,7 @@ pub enum PlayerFileError {
 }
 
 /// Contents of `player.ron`. Position and velocity of the body, the mode, and the view angles.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlayerSave {
     /// Format version, see [`PLAYER_FILE_VERSION`].
@@ -65,6 +67,15 @@ pub struct PlayerSave {
     pub yaw_deg: f32,
     /// Pitch of the view in degrees.
     pub pitch_deg: f32,
+    /// What the player carries (version 2; empty in a version 1 file).
+    #[serde(default)]
+    pub inventory: InventorySave,
+    /// Index of the tool in hand among the inventory's tools; none is the bare hand.
+    #[serde(default)]
+    pub active_tool: Option<usize>,
+    /// Name of the material that placing uses.
+    #[serde(default)]
+    pub selected_material: Option<String>,
 }
 
 /// Reads only the version, so a newer file with a different layout reports its version instead
@@ -90,6 +101,9 @@ impl PlayerSave {
             velocity_m_s: velocity_m_s.to_array(),
             yaw_deg,
             pitch_deg,
+            inventory: InventorySave::default(),
+            active_tool: None,
+            selected_material: None,
         }
     }
 

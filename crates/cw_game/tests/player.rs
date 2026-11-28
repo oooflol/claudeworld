@@ -267,7 +267,8 @@ fn player_file_round_trip() {
     let dir = temp_dir("roundtrip");
     let mut p = Player::new(&s.data, DVec3::new(1.5, 7.25, -3.125), Mode::Fly);
     p.follow_camera(DVec3::new(1.5, 7.25 + 1.65, -3.125));
-    let save = p.to_save(33.0, -12.5);
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let save = p.to_save(33.0, -12.5, &reg);
     assert_eq!(save.version, PLAYER_FILE_VERSION);
     save.write(&dir).expect("write");
     let back = PlayerSave::read(&dir).expect("read").expect("present");

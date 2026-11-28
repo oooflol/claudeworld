@@ -1,0 +1,62 @@
+// Tools and the hand (M6 task B). Format: `cw_data::tools`.
+//
+// A tool is a head and a handle. The head is named by a role (a material, or any solid material
+// with a tag); the hardness of the tool is the `hardness_mohs` of the material the head is
+// made of, so the same stone pick is harder with a granite head than with a limestone one.
+//
+// Digging (`cw_game::interaction`): a solid voxel can be dug when the tool's hardness is at
+// least its `hardness_mohs`; the time is  voxel mass / dig rate x (1 + (h_material / h_tool)^2).
+// A granular voxel is scooped, not cut: no hardness gate, time = voxel mass / dig rate. The rate
+// is the rate on soft material, in kg of material per second of digging.
+//
+// SOURCES. The numbers below are game parameters bounded by orders of magnitude from the
+// literature, and **all of them were recalled from memory and not looked up again: check them
+// before a release.** They are marked CHECK where the figure matters.
+(
+    hand: (
+        // A fingernail scratches material up to Mohs 2.5 (the scale's own reference: 2.5 is a
+        // fingernail, 3 a copper coin). The M6 spec fixes the hand at 2.5.
+        hardness_mohs: 2.5,
+        // Scooping loose soil with the hands and fingers: about a handful (0.2-0.3 kg) in 5 s,
+        // 0.04-0.06 kg/s. CHECK: a game parameter of that order, not a measurement.
+        dig_rate_kg_s: 0.05,
+        // Arm length of an adult is 0.7-0.8 m (ANSUR II, functional reach 0.75 m); bending
+        // from the eye (1.65 m above the feet) to the ground at the feet needs about 1.65 m, so
+        // 2.0 m lets a standing player work the ground at the feet. CHECK: a game parameter.
+        reach_m: 2.0,
+    ),
+    tools: [
+        (
+            // A pick: a stone head lashed to a wooden handle. Cutting rock is slow work for a
+            // stone-age tool; rates for hand-excavating hard ground with a pick are of the order
+            // of 0.1-0.3 m3/h in compact soil (Peurifoy, Construction Planning, Equipment and
+            // Methods, hand excavation tables) which is 0.04-0.12 kg/s at 1500 kg/m3.
+            // CHECK: 0.1 kg/s is a game parameter in that range.
+            name: "stone_pick",
+            display_name: "Stone pick",
+            head: Tag("stone"),
+            head_mass_kg: 0.8,
+            handle: Tag("wood"),
+            handle_mass_kg: 0.6,
+            dig_rate_kg_s: 0.1,
+            reach_m: 2.4,
+        ),
+        (
+            // A shovel with a wooden blade and a wooden handle: moves soil, not rock (the
+            // hardness of oak is a nominal 2.0, below the hand's). Hand shovelling of ordinary
+            // soil: a good worker moves 1-2 m3/h (Peurifoy; Caterpillar Performance Handbook
+            // hand-labour tables), 0.4-0.8 kg/s at 1500 kg/m3 for loose soil. CHECK: 0.4 kg/s
+            // is the low end, for sustained work. The footprint is the PLAN's "a shovel moves
+            // soil": two by two voxels (0.2 m by 0.2 m, a shovel blade) one voxel deep.
+            name: "wooden_shovel",
+            display_name: "Wooden shovel",
+            head: Tag("wood"),
+            head_mass_kg: 0.5,
+            handle: Tag("wood"),
+            handle_mass_kg: 0.7,
+            dig_rate_kg_s: 0.4,
+            reach_m: 2.4,
+            footprint_voxels: (2, 2, 1),
+        ),
+    ],
+)
