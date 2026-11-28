@@ -39,20 +39,22 @@
 //!   reserve). Both burn through the general respiration rule of `reactions.ron`
 //!   (`cw_data::Respiration`): per kilogram, the food's elements give the CO2, the H2O, the
 //!   oxygen needed and the residue, and the heat is its `food_energy_j_kg`. The energy the
-//!   metabolism draws is `M x factor x dt` (food runs at game time, decision 1); the gut pays
-//!   first, in id order, then the store. What the gut holds beyond that is absorbed into the
-//!   store at `absorption_w` while the store has room (the food's mass goes to the body, its
+//!   metabolism draws is the **physical** `M x dt`: food burns at the physical metabolic rate,
+//!   so every mole of oxygen it takes comes from the head cell and every mole of CO2, every drop
+//!   of vapour and every joule of heat goes back through the air port, booked in the
+//!   atmosphere's ledger exactly as breathing is. No gas leaves the books. The gut pays first,
+//!   in id order, then the store. What the gut holds beyond that is absorbed into the store at
+//!   `absorption_w` while the store has room (the food's mass goes to the body, its
 //!   undigestible part to the residue). Starving (store and gut empty) does damage and the
 //!   metabolism, and with it the heat and the oxygen use, stops.
-//! - **What reaches the air.** Air and heat are physical (decision 1): of the oxygen the burning
-//!   takes and the CO2 it gives, only `1 / factor` is exchanged with the air and the body's
-//!   heat is the physical `M`, as the vapour of the water the body loses is. The rest
-//!   (`(factor - 1) / factor`) is the game-time part of the burning: the water goes to the water
-//!   reserve (metabolic water, and the reserve's own game-time drain sends the excess to the
-//!   world as urine), the residue goes to the world as mass, and the oxygen and CO2 of that
-//!   part never meet the world: they are counted as `NeedsTotals::game_time_o2_umol` and
-//!   `game_time_co2_umol` (the one place the player's carbon and oxygen leave the books, as
-//!   the 36-fold compression of a day has no air to put them in).
+//! - **The stores are scaled, not the rates** (user decision after the review of task D). To
+//!   keep a game day's hunger at the day length factor `F` (36), the energy store, the gut
+//!   capacity, the absorption rate and the waste-pile threshold of `player.ron` (physical
+//!   values, with their sources) are divided by `F` in [`NeedsParams::new`]: a full store
+//!   lasts as many game days as the physical store lasts real days, and a berry is worth what
+//!   it really is (2.39 MJ/kg) and covers `F` times more of a game day. The water reserve keeps
+//!   its game-time drain (see the water bullet); metabolic water is physical and simply goes to
+//!   the reserve.
 //! - **Damage** per second from data for each hazard; see [`Hazard`].
 //!
 //! # Limits (documented, not hidden)
@@ -76,6 +78,9 @@ use thiserror::Error;
 
 /// Gas constant in J/(mol K) (CODATA 2018), for the partial pressures of the head cell.
 const GAS_CONSTANT_J_MOLK: f64 = cw_data::GAS_CONSTANT_J_MOLK;
+/// Residue the body holds until it is this much (mg) at physical scale, then it is dropped at
+/// the feet as waste; the threshold of a game is this over the day length factor.
+pub const WASTE_DROP_PHYSICAL_MG: u64 = 20_000;
 /// Seconds in a day.
 const DAY_S: f64 = 86_400.0;
 /// 1 clo in m2 K/W (Gagge 1941).
@@ -284,13 +289,17 @@ pub struct NeedsParams {
     pub reserve: FoodSpec,
     /// The material the residue of burning is returned as.
     pub residue_material: MaterialId,
-    /// The gut holds at most this many mg.
+    /// The gut holds at most this many mg (the physical capacity over the day length factor).
     pub gut_capacity_mg: u64,
+    /// The body drops its residue as a pile of waste when it owes this many mg (the physical
+    /// threshold over the day length factor).
+    pub waste_drop_mg: u64,
     /// One eat action moves this many mg.
     pub bite_mg: u64,
-    /// The energy store when full, in J.
+    /// The energy store when full, in J (the physical store over the day length factor).
     pub energy_store_full_j: u64,
-    /// Food energy handed to the store at most, in J per second of game time.
+    /// Food energy handed to the store at most, in W (the physical rate over the day length
+    /// factor).
     pub absorption_w: f64,
     /// `W` of water per umol of vapour (metabolic water).
     pub w_per_umol_h2o: f64,
@@ -369,6 +378,8 @@ impl NeedsParams {
             * 1.0e6)
             .round() as u64;
         let h = &n.heat;
+        // The stores of food are the physical ones divided by the day length factor.
+        let store_scale = game_time_factor.max(1.0);
         let rule = reactions.respiration().ok_or(NeedsError::NoRespiration)?;
         if rule.oxidiser != n.air.oxygen
             || rule.carbon_to != n.air.carbon_dioxide
@@ -421,10 +432,15 @@ impl NeedsParams {
             foods,
             reserve: FoodSpec::from(&reserve),
             residue_material,
-            gut_capacity_mg: (f64::from(n.food.gut_capacity_kg) * 1.0e6).round() as u64,
+            gut_capacity_mg: (f64::from(n.food.gut_capacity_kg) * 1.0e6 / store_scale).round()
+                as u64,
+            waste_drop_mg: (WASTE_DROP_PHYSICAL_MG as f64 / store_scale)
+                .round()
+                .max(1.0) as u64,
             bite_mg: (f64::from(n.food.bite_kg) * 1.0e6).round() as u64,
-            energy_store_full_j: (f64::from(n.food.energy_store_mj) * 1.0e6).round() as u64,
-            absorption_w: f64::from(n.food.absorption_w),
+            energy_store_full_j: (f64::from(n.food.energy_store_mj) * 1.0e6 / store_scale).round()
+                as u64,
+            absorption_w: f64::from(n.food.absorption_w) / store_scale,
             w_per_umol_h2o: molar_mass_kg_mol[slot_vapour] * 1.0e-6 * w_per_kg,
         })
     }
@@ -633,12 +649,6 @@ pub struct NeedsTotals {
     /// the world).
     #[serde(default)]
     pub reserve_burnt_mg: u64,
-    /// Oxygen the burning needed, at game time, in umol (the physical part is `o2_burnt_umol`).
-    #[serde(default)]
-    pub game_time_o2_umol: u64,
-    /// CO2 the burning gave, at game time, in umol (the physical part is `co2_produced_umol`).
-    #[serde(default)]
-    pub game_time_co2_umol: u64,
     /// Water the burning gave, in umol (the water of the food and its hydrogen).
     #[serde(default)]
     pub h2o_umol: u64,
@@ -707,8 +717,6 @@ pub struct Needs {
     carry_gut_j: f64,
     carry_absorb_j: f64,
     carry_store_j: f64,
-    carry_o2_game: f64,
-    carry_co2_game: f64,
     carry_h2o_umol: f64,
     carry_metabolic_w: f64,
     carry_residue_mg: f64,
@@ -744,8 +752,6 @@ impl Needs {
             carry_gut_j: 0.0,
             carry_absorb_j: 0.0,
             carry_store_j: 0.0,
-            carry_o2_game: 0.0,
-            carry_co2_game: 0.0,
             carry_h2o_umol: 0.0,
             carry_metabolic_w: 0.0,
             carry_residue_mg: 0.0,
@@ -850,7 +856,7 @@ impl Needs {
                 f64::from(d.food.starvation_damage_hp_per_s) * dt;
         }
         let metabolic_w = wanted_w * burn.supplied;
-        let o2_f = burn.o2_umol / p.game_time_factor.max(1.0);
+        let o2_f = burn.o2_umol;
         self.carry_o2_burnt += o2_f;
         let want = self.carry_o2_burnt.floor();
         self.carry_o2_burnt -= want;
@@ -1012,16 +1018,15 @@ impl Needs {
         (out, Some(req))
     }
 
-    /// Burns what the metabolism needs for one tick. The energy drawn is `wanted_w x factor x
-    /// dt`, game time (decision 1). The gut pays first, material by material in id order, whole
+    /// Burns what the metabolism needs for one tick. The energy drawn is `wanted_w x dt`, at the
+    /// physical rate (the stores are scaled instead). The gut pays first, material by material in id order, whole
     /// milligrams; when the gut is empty the store pays, in joules. The products come from the
     /// respiration rule, per milligram of what was burnt, and are banked as whole units (the
     /// fractions are carried), so the CO2, the water and the residue are integers whose sum is
     /// the elements of what was burnt to within the carry. Then the gut hands the store what it
     /// holds beyond that, up to the absorption rate and the room in the store.
     fn burn(&mut self, p: &NeedsParams, wanted_w: f64, dt: f64) -> Burn {
-        let factor = p.game_time_factor.max(1.0);
-        let demand_j = wanted_w * factor * dt;
+        let demand_j = wanted_w * dt;
         let mut owed = self.carry_energy_j + demand_j;
         let mut sum = Products::default();
         while owed >= 1.0e-9 {
@@ -1082,12 +1087,8 @@ impl Needs {
             *carry -= whole;
             whole as u64
         };
-        let o2 = bank(&mut self.carry_o2_game, sum.o2_umol);
-        let co2 = bank(&mut self.carry_co2_game, sum.co2_umol);
         let h2o = bank(&mut self.carry_h2o_umol, sum.h2o_umol);
         let res = bank(&mut self.carry_residue_mg, sum.residue_mg);
-        self.totals.game_time_o2_umol += o2;
-        self.totals.game_time_co2_umol += co2;
         self.totals.h2o_umol += h2o;
         self.totals.residue_mg += res;
         self.residue_mg += res;

@@ -44,8 +44,6 @@ pub const CONTACT_BURN_INTERVAL_TICKS: u64 = 4;
 pub const CONTACT_BURN_MARGIN_M: f64 = 0.05;
 /// Time constant of the recent-damage display, in s.
 const RECENT_DAMAGE_TAU_S: f64 = 3.0;
-/// Residue the body holds until it is this much (mg), then it is dropped at the feet as waste.
-pub const WASTE_DROP_MG: u64 = 20_000;
 /// Waste lands on a pile of waste within this distance of the feet, in m, else on a new pile.
 const WASTE_PILE_RADIUS_M: f64 = 1.0;
 
@@ -436,7 +434,7 @@ impl Life {
         }
 
         // The residue of the food returns to the world at the feet, as waste.
-        if self.needs.residue_mg >= WASTE_DROP_MG {
+        if self.needs.residue_mg >= p.waste_drop_mg {
             let mg = self.needs.take_residue_mg();
             self.drop_waste(p.residue_material, mg, input.feet_m);
         }

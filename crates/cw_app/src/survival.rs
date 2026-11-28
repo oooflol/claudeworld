@@ -786,9 +786,9 @@ impl PlayerTool {
                         format!("{:.0} %", energy * 100.0),
                     );
                     ui.label(format!(
-                        "Gut {:.2} kg of {:.1} kg  (X eats the first food)",
-                        n.gut_mg() as f64 / 1.0e6,
-                        params.gut_capacity_mg as f64 / 1.0e6
+                        "Gut {:.1} g of {:.0} g  (X eats the first food)",
+                        n.gut_mg() as f64 / 1.0e3,
+                        params.gut_capacity_mg as f64 / 1.0e3
                     ));
                     match self.player.last_eat() {
                         Some(Err(EatError::GutFull)) => {

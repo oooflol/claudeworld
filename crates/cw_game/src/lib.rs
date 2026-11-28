@@ -39,11 +39,11 @@ pub use inventory::{
 };
 pub use life::{
     CONTACT_BURN_INTERVAL_TICKS, CONTACT_BURN_MARGIN_M, EatError, Life, LifeInput, LifeOutput,
-    LifeSave, LiveEnv, WASTE_DROP_MG,
+    LifeSave, LiveEnv,
 };
 pub use needs::{
     Activity, AirSense, FoodSpec, HAZARDS, Hazard, Needs, NeedsError, NeedsParams, NeedsSave,
-    NeedsTotals, StepInput, StepOutput,
+    NeedsTotals, StepInput, StepOutput, WASTE_DROP_PHYSICAL_MG,
 };
 pub use player::{
     ActionEnv, InjuryCause, LANDING_REPORT_MIN_M_S, Mode, Player, PlayerAction, PlayerEvent,

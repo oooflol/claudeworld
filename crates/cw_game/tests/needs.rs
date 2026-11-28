@@ -999,26 +999,29 @@ fn umol_mg(elements: &[(String, f32)], element: &str) -> f64 {
 
 #[test]
 fn the_element_books_of_eating_and_respiration_balance() {
-    // The day length factor of the game: the burning is at game time, the air sees a 36th.
+    // The day length factor of the game: the stores are a 36th of the physical ones, the burning
+    // is at the physical rate and goes through the air port, so the atmosphere's ledger and the
+    // body hold every atom.
     let mut r = rig(36.0, 1.0, 288.15, true);
     let d = data(&r);
     let b = berries(&r);
     r.player.inventory_mut().add(b, 600_000).expect("berries");
-    eat(&mut r, &d, 6);
-    assert_eq!(r.needs().totals.eaten_mg, 600_000, "six bites of 100 g");
-    assert_eq!(r.player.inventory().material_mg(b), 0);
-    // Burn it all (1.43 MJ at 4.1 kW is 350 s), and a while of the body's own reserve after.
-    for _ in 0..9000 {
+    // The gut holds 2 kg / 36 = 55.6 g: a bite is what fits.
+    eat(&mut r, &d, 1);
+    assert_eq!(r.needs().totals.eaten_mg, r.params.gut_capacity_mg);
+    assert_eq!(r.needs().totals.eaten_mg, 55_556);
+    assert_eq!(r.player.inventory().material_mg(b), 600_000 - 55_556);
+    // Burn it all (133 kJ at 114 W is 1160 s), and a while of the body's own reserve after.
+    for _ in 0..30_000 {
         r.tick_act(&d.tools, &d.recipes);
     }
     let n = r.needs();
     let t = n.totals;
     assert_eq!(n.gut_mg(), 0);
-    // Mass: what was eaten is burnt or absorbed (the store, drawn on in the ticks before the
+    // Mass: what was eaten is burnt or absorbed (the store, drawn on in the tick before the
     // meal, takes a little).
-    assert_eq!(t.eaten_mg, 600_000);
     assert_eq!(t.eaten_mg, t.gut_burnt_mg + t.absorbed_mg + n.gut_mg());
-    assert!(t.absorbed_mg < 1000, "{}", t.absorbed_mg);
+    assert!(t.absorbed_mg < 100, "{}", t.absorbed_mg);
     // The elements in: the food burnt and the reserve burnt (by the energy drawn).
     let food_elements = &r.reg.get(b).expect("berries").elements;
     let reserve = &r.data.needs.food.reserve;
@@ -1027,21 +1030,34 @@ fn the_element_books_of_eating_and_respiration_balance() {
     let c_in = burnt * umol_mg(food_elements, "C") + reserve_mg * umol_mg(&reserve.elements, "C");
     let h_in = burnt * umol_mg(food_elements, "H") + reserve_mg * umol_mg(&reserve.elements, "H");
     let o_in = burnt * umol_mg(food_elements, "O") + reserve_mg * umol_mg(&reserve.elements, "O");
-    let (co2, h2o, o2) = (
-        t.game_time_co2_umol as f64,
-        t.h2o_umol as f64,
-        t.game_time_o2_umol as f64,
-    );
     let cho: f64 = ["C", "H", "O"]
         .iter()
         .flat_map(|e| food_elements.iter().filter(move |(x, _)| x == e))
         .map(|(_, f)| f64::from(*f))
         .sum();
-    assert!((c_in - co2).abs() <= 2.0, "carbon: {c_in} in, {co2} out");
+    // Against the world: the atmosphere's ledger (the mock keeps the exact net import of every
+    // species) holds what the body took and gave, and the body holds what it still owes.
+    let (o2_slot, co2_slot) = (r.params.slot_o2, r.params.slot_co2);
+    assert_eq!(r.mock.imported[o2_slot], -(t.o2_taken_umol as i64));
+    assert_eq!(r.mock.imported[co2_slot], t.co2_given_umol as i64);
+    let owed = n.to_save(&r.params, &r.reg).co2_owed_umol;
+    let co2_out = (t.co2_given_umol + owed) as f64;
+    let (h2o, o2) = (t.h2o_umol as f64, t.o2_burnt_umol as f64);
+    assert!(
+        (c_in - co2_out).abs() <= 3.0,
+        "carbon: {c_in} umol in, {co2_out} in the air and owed"
+    );
     assert!(
         (h_in - 2.0 * h2o).abs() <= 4.0,
         "hydrogen: {h_in} in, {h2o} water"
     );
+    // Oxygen: the food's own and the oxygen the body took from the air (less the store's
+    // change) end in the CO2 and the water.
+    assert_eq!(
+        t.o2_taken_umol + r.params.o2_store_full_umol - n.o2_store_umol,
+        t.o2_burnt_umol
+    );
+    let co2 = t.co2_produced_umol as f64;
     assert!(
         (o_in + 2.0 * o2 - 2.0 * co2 - h2o).abs() <= 6.0,
         "oxygen: {o_in} + 2 x {o2} against 2 x {co2} + {h2o}"
@@ -1061,44 +1077,54 @@ fn the_element_books_of_eating_and_respiration_balance() {
         (mass_in - mass_out).abs() / mass_in < 1e-3,
         "{mass_in} mg in, {mass_out} mg out"
     );
-    // The residue of the berries is their nitrogen and minerals, 0.36 %.
-    // (the absorbed food leaves its residue too)
+    // The residue of the berries is their nitrogen and minerals (the absorbed food's too).
     let residue_in = (burnt + t.absorbed_mg as f64) * (1.0 - cho);
     assert!((t.residue_mg as f64 - residue_in).abs() < 2.0);
-    // The water the burning gave is metabolic water, whole `W`.
+    // The water the burning gave is metabolic water, whole `W`, and it is physical.
     let w = t.h2o_umol as f64 * r.params.w_per_umol_h2o;
     assert!((t.metabolic_water_w as f64 - w).abs() <= 1.0);
-    // Air and heat are physical: the air saw a 36th of the oxygen and the CO2 of the burning.
+    // No gas leaves the books: the body took the oxygen of the burning from the air, all of it
+    // (the rate is the physical one: 114 W / 450.5 kJ per mole for 1500 s).
+    let want_o2 = r
+        .params
+        .o2_umol_per_s(r.params.activity_w(cw_game::Activity::Idle))
+        * 1500.0;
     assert!(
-        (t.o2_burnt_umol as f64 - o2 / 36.0).abs() <= 2.0,
-        "{} {o2}",
-        t.o2_burnt_umol
+        (o2 / want_o2 - 1.0).abs() < 0.06,
+        "{o2} umol of oxygen, {want_o2} predicted"
     );
-    assert!((t.co2_produced_umol as f64 - co2 / 36.0).abs() <= 3.0);
-    // The rest never met the world and is counted.
-    assert!(t.game_time_o2_umol > t.o2_burnt_umol);
 }
 
 #[test]
-fn the_energy_store_drains_at_the_metabolic_rate() {
+fn the_energy_store_drains_at_the_physical_metabolic_rate_and_is_scaled_by_the_day() {
     for factor in [1.0, 36.0] {
         let mut r = rig(factor, 1.0, 288.15, true);
         let d = data(&r);
-        let ticks = 3000u64;
+        // The store is the physical 36 MJ over the factor.
+        let full = r.params.energy_store_full_j;
+        assert_eq!(full as f64, (36.0e6 / factor).round());
+        let ticks = if factor > 1.0 { 48_000u64 } else { 3000 };
         for _ in 0..ticks {
             r.tick_act(&d.tools, &d.recipes);
         }
-        let full = r.params.energy_store_full_j;
         let used = (full - r.needs().energy_store_j) as f64;
-        // Idle, 1.3 MET x 1.17 W/kg x 75 kg, at game time; no shivering at 15 C in clothes.
+        // Idle, 1.3 MET x 1.17 W/kg x 75 kg, at the physical rate; no shivering at 15 C in
+        // clothes.
         let idle_w = r.params.activity_w(cw_game::Activity::Idle);
-        let want = idle_w * factor * f64::from(DT_S) * ticks as f64;
+        let want = idle_w * f64::from(DT_S) * ticks as f64;
         assert!(
             (used / want - 1.0).abs() < 1e-3,
             "factor {factor}: the store lost {used} J, the data say {want} J"
         );
         assert_eq!(r.needs().totals.reserve_energy_j as f64, used);
         assert_eq!(r.needs().totals.gut_energy_j, 0, "nothing was eaten");
+        if factor > 1.0 {
+            // 48 000 ticks are one game day (2400 s): it costs the physical day's 9.9 MJ over
+            // the factor, and the full store lasts 36 MJ / 36 / 274 kJ = 3.65 game days.
+            let day_j = idle_w * 86_400.0 / factor;
+            assert!((used / day_j - 1.0).abs() < 1e-3, "{used} J of {day_j} J");
+            assert!((full as f64 / used - 36.0e6 / 9.86e6).abs() < 0.05);
+        }
     }
 }
 
@@ -1108,21 +1134,30 @@ fn the_gut_pays_before_the_store_and_the_gut_refills_the_store() {
     let d = data(&r);
     let b = berries(&r);
     r.player.inventory_mut().add(b, 300_000).expect("berries");
-    eat(&mut r, &d, 3);
+    eat(&mut r, &d, 1);
     let full = r.params.energy_store_full_j;
-    // While the gut holds food and the store is full, the store is untouched.
+    // While the gut holds food the store is not drawn on: it is at most one tick's draw (the
+    // 5.7 J of the tick before the meal) under full, and is refilled from the gut.
     let mut ticks_with_food = 0;
-    while r.needs().gut_mg() > 0 && ticks_with_food < 5000 {
-        assert_eq!(r.needs().energy_store_j, full, "tick {ticks_with_food}");
+    while r.needs().gut_mg() > 0 && ticks_with_food < 40_000 {
+        let store = r.needs().energy_store_j;
+        assert!(
+            store + 5 >= full && store <= full,
+            "tick {ticks_with_food}: {store}"
+        );
+        assert_eq!(
+            r.needs().totals.reserve_energy_j,
+            5,
+            "only the tick before the meal"
+        );
         r.tick_act(&d.tools, &d.recipes);
         ticks_with_food += 1;
     }
+    // 55.6 g is 133 kJ at 114 W: 1160 s, 23 300 ticks.
     assert!(
-        ticks_with_food > 100,
-        "the berries last {ticks_with_food} ticks"
+        (22_500..24_000).contains(&ticks_with_food),
+        "{ticks_with_food}"
     );
-    // 0.3 kg is 717 kJ at 4.1 kW: 175 s, 3500 ticks.
-    assert!((3000..4000).contains(&ticks_with_food), "{ticks_with_food}");
     r.tick_act(&d.tools, &d.recipes);
     r.tick_act(&d.tools, &d.recipes);
     assert!(r.needs().energy_store_j < full, "then the store pays");
@@ -1137,7 +1172,7 @@ fn the_gut_pays_before_the_store_and_the_gut_refills_the_store() {
         .expect("life")
         .needs_mut()
         .energy_store_j = full / 2;
-    eat(&mut r, &d, 10);
+    eat(&mut r, &d, 1);
     for _ in 0..1200 {
         r.tick_act(&d.tools, &d.recipes);
     }
@@ -1157,10 +1192,11 @@ fn the_gut_pays_before_the_store_and_the_gut_refills_the_store() {
         n.energy_store_j + t.reserve_energy_j,
         full / 2 + t.absorbed_energy_j
     );
-    // The rate: at most the data's 5 kW over the 1210 ticks of the run (the ten of the meal too).
-    assert!(t.absorbed_energy_j as f64 <= 5000.0 * 0.05 * 1210.0 + 3.0);
+    // The rate: the data's 5 kW over the factor, 139 W, for the 1200 ticks after the meal.
+    let per_tick = 5000.0 / 36.0 * f64::from(DT_S);
+    assert!(t.absorbed_energy_j as f64 <= per_tick * 1202.0 + 3.0);
     assert!(
-        t.absorbed_energy_j as f64 >= 5000.0 * 0.05 * 1190.0,
+        t.absorbed_energy_j as f64 >= per_tick * 1190.0,
         "{}",
         t.absorbed_energy_j
     );
@@ -1265,12 +1301,14 @@ fn the_undigestible_residue_returns_to_the_world_as_a_pile_at_the_feet() {
     let d = data(&r);
     let b = berries(&r);
     let ash = r.params.residue_material;
-    // 19 g of residue are owed already; a kilogram of berries adds 3.6 g and crosses the 20 g
-    // at which the body drops it.
-    r.player.life_mut().expect("life").needs_mut().residue_mg = 19_000;
+    // The body drops its residue at 20 g / 36 = 0.56 g. 0.5 g is owed already; a bite of
+    // berries (55.6 g, 0.2 g of residue) crosses the threshold.
+    let threshold = r.params.waste_drop_mg;
+    assert_eq!(threshold, 556);
+    r.player.life_mut().expect("life").needs_mut().residue_mg = 500;
     r.player.inventory_mut().add(b, 1_000_000).expect("berries");
-    eat(&mut r, &d, 10);
-    for _ in 0..12_000 {
+    eat(&mut r, &d, 1);
+    for _ in 0..30_000 {
         r.tick_act(&d.tools, &d.recipes);
     }
     let life = r.player.life().expect("life");
@@ -1281,9 +1319,9 @@ fn the_undigestible_residue_returns_to_the_world_as_a_pile_at_the_feet() {
     let pile_mg = piles[0].materials.get(&ash).copied().expect("ash");
     // Everything the body owed is in the pile or still in the body, and it was not picked up
     // again although the player stands on it.
-    assert_eq!(pile_mg + life.needs().residue_mg, 19_000 + t.residue_mg);
+    assert_eq!(pile_mg + life.needs().residue_mg, 500 + t.residue_mg);
     assert_eq!(r.player.inventory().material_mg(ash), 0);
-    assert!(pile_mg >= 20_000, "{pile_mg}");
+    assert!(pile_mg >= threshold, "{pile_mg}");
 }
 
 #[test]
@@ -1297,8 +1335,8 @@ fn a_death_puts_the_gut_back_into_the_world_with_nothing_lost() {
         .add(b, 5 * reg.voxel_mass_mg(b) + 1000)
         .expect("berries");
     let total_mg = r.player.inventory().material_mg(b);
-    eat(&mut r, &d, 5);
-    assert_eq!(r.needs().totals.eaten_mg, 500_000);
+    eat(&mut r, &d, 1);
+    assert_eq!(r.needs().totals.eaten_mg, 55_556);
     let at = VoxelPos::new(120, 50, 120);
     r.player.life_mut().expect("life").set_health_hp(0.0);
     let events = r.run(2);
