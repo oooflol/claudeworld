@@ -765,6 +765,7 @@ impl Game {
             Arc::clone(&registry),
             use_sim_thread(opts),
         )?;
+        player.attach_structural(sim.structural().clone());
         sim.set_after_tick(player.after_tick())?;
         sim.set_lookahead(true);
         // The voxel water runs before the hydro (see `cw_sim_fluid3d`) and talks to it through a
@@ -928,6 +929,7 @@ impl Game {
             Arc::clone(&registry),
             use_sim_thread(opts),
         )?;
+        player.attach_structural(sim.structural().clone());
         sim.set_after_tick(player.after_tick())?;
         sim.set_lookahead(true);
         let granular = GranularTool::new(

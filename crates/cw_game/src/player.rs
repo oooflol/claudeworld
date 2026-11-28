@@ -2,10 +2,10 @@
 
 use crate::save::PlayerSave;
 use cw_core::glam::{DVec3, Vec2, Vec3};
-use cw_data::PlayerData;
+use cw_data::{InjuryData, PlayerData};
 use cw_physics::{
-    CharacterInput, CharacterParams, CharacterState, MaterialClasses, StepReport, WaterPort,
-    step_character,
+    BodyObstacle, CharacterInput, CharacterParams, CharacterState, MaterialClasses, PlayerCapsule,
+    PlayerHit, StepReport, WaterPort, step_character,
 };
 use cw_voxel::VoxelWorld;
 use serde::{Deserialize, Serialize};
@@ -57,10 +57,36 @@ impl PlayerInput {
     }
 }
 
+/// What hurt the player in a blunt impact.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InjuryCause {
+    /// A body hit the player (a falling block, a rolling boulder).
+    Impact {
+        /// Mass of the body in kg.
+        body_mass_kg: f32,
+    },
+    /// A body pinned the player against the world.
+    Crush {
+        /// Mass of the body in kg.
+        body_mass_kg: f32,
+    },
+}
+
 /// Something that happened to the player during a tick, for the health model of task C and the
 /// sounds later.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PlayerEvent {
+    /// Blunt injury from debris: the energy absorbed is above the injury threshold of the data
+    /// (`injury.impact_injury_energy_j`). Falls are [`PlayerEvent::Landed`].
+    Injured {
+        /// Energy the contact absorbed in joules.
+        energy_j: f32,
+        /// The damage as a fraction of the whole health (`InjuryData::damage_fraction`, not
+        /// clamped: above one is more than a lethal blow).
+        damage_fraction: f32,
+        /// What hurt the player.
+        cause: InjuryCause,
+    },
     /// The body landed. `injurious` when the speed is above the data's fall injury speed.
     Landed {
         /// Vertical speed at contact in m/s.
@@ -77,7 +103,8 @@ pub struct Player {
     body: CharacterState,
     previous_position_m: DVec3,
     params: CharacterParams,
-    fall_injury_speed_m_s: f32,
+    injury: InjuryData,
+    capsule_max_speed_m_s: f32,
     report: StepReport,
     events: Vec<PlayerEvent>,
 }
@@ -91,7 +118,8 @@ impl Player {
             body: CharacterState::new(feet_m),
             previous_position_m: feet_m,
             params: CharacterParams::from_data(data),
-            fall_injury_speed_m_s: data.injury.fall_injury_speed_m_s,
+            injury: data.injury,
+            capsule_max_speed_m_s: data.debris.capsule_max_speed_m_s,
             report: StepReport::default(),
             events: Vec::new(),
         }
@@ -172,14 +200,47 @@ impl Player {
         self.previous_position_m = feet;
     }
 
-    /// One 20 Hz tick. Does nothing in fly mode. The events of the tick are kept until
-    /// [`Player::take_events`].
+    /// The player's capsule for the physics world (survival mode only; the pose after the last
+    /// tick, which the physics world uses in its next tick).
+    pub fn capsule(&self) -> Option<PlayerCapsule> {
+        (self.mode == Mode::Survival).then_some(PlayerCapsule {
+            feet_m: self.body.position_m,
+            radius_m: self.params.half_width_m as f32,
+            height_m: self.params.height_m as f32,
+            max_speed_m_s: self.capsule_max_speed_m_s,
+        })
+    }
+
+    /// Takes the hits of bodies on the capsule (`PlayerHit`, from the physics world): those with
+    /// an energy above the injury threshold become [`PlayerEvent::Injured`]. Nothing happens in
+    /// fly mode (damage is suspended).
+    pub fn apply_hits(&mut self, hits: &[PlayerHit]) {
+        if self.mode != Mode::Survival {
+            return;
+        }
+        for hit in hits {
+            if hit.energy_j >= self.injury.impact_injury_energy_j {
+                self.events.push(PlayerEvent::Injured {
+                    energy_j: hit.energy_j,
+                    damage_fraction: self.injury.damage_fraction(hit.energy_j),
+                    cause: InjuryCause::Impact {
+                        body_mass_kg: hit.mass_kg,
+                    },
+                });
+            }
+        }
+    }
+
+    /// One 20 Hz tick. Does nothing in fly mode. `bodies` are the rigid bodies near the player
+    /// after the tick's physics step (the controller treats the heavy ones as obstacles, see
+    /// `cw_physics::character`). The events of the tick are kept until [`Player::take_events`].
     pub fn tick(
         &mut self,
         input: &PlayerInput,
         world: &VoxelWorld,
         classes: &MaterialClasses,
         water: &dyn WaterPort,
+        bodies: &[BodyObstacle],
         dt_s: f32,
     ) {
         self.previous_position_m = self.body.position_m;
@@ -193,6 +254,7 @@ impl Player {
             world,
             classes,
             water,
+            bodies,
             dt_s,
         );
         if let Some(speed) = self.report.impact_speed_m_s
@@ -200,7 +262,18 @@ impl Player {
         {
             self.events.push(PlayerEvent::Landed {
                 impact_speed_m_s: speed,
-                injurious: speed > self.fall_injury_speed_m_s,
+                injurious: speed > self.injury.fall_injury_speed_m_s,
+            });
+        }
+        if let Some(crush) = self.report.crush
+            && crush.energy_j >= self.injury.impact_injury_energy_j
+        {
+            self.events.push(PlayerEvent::Injured {
+                energy_j: crush.energy_j,
+                damage_fraction: self.injury.damage_fraction(crush.energy_j),
+                cause: InjuryCause::Crush {
+                    body_mass_kg: crush.mass_kg,
+                },
             });
         }
     }

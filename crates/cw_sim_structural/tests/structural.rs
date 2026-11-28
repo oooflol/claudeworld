@@ -438,3 +438,59 @@ fn scripted_body_dig_is_deterministic() {
     assert_eq!(a, run());
     assert_ne!(a.0.first(), a.0.last());
 }
+
+/// Runs the falling block with a capsule published through the view under it (or none) and
+/// returns the hits taken from the view each tick, the mass of the block and the state hash.
+fn block_on_a_capsule(capsule: bool) -> (Vec<cw_physics::PlayerHit>, f32, u64) {
+    let mut s = Scene::new(StructuralConfig::default());
+    // 2.4 x 1 x 2.4 m of granite, floating 5 m up: it detaches at once and falls.
+    s.add(p(0, 100, 0), p(24, 110, 24), "granite");
+    let cap = cw_physics::PlayerCapsule {
+        feet_m: cw_core::glam::DVec3::new(1.2, f64::from(GROUND_TOP) * 0.1, 1.2),
+        radius_m: 0.3,
+        height_m: 1.8,
+        max_speed_m_s: 4.0,
+    };
+    let mut hits = Vec::new();
+    let mut mass_kg = 0.0;
+    for _ in 0..120 {
+        s.tick(1);
+        // What the player does after the subsystems of a tick.
+        let mut bodies = Vec::new();
+        s.view.bodies_near(cap.feet_m, 5.0, &mut bodies);
+        if let Some(b) = bodies.first() {
+            mass_kg = b.mass_kg;
+        }
+        hits.extend(s.view.take_player_hits());
+        s.view.set_player_capsule(capsule.then_some(cap));
+    }
+    (hits, mass_kg, s.sim.state_hash(&s.world))
+}
+
+#[test]
+fn a_block_falls_on_the_capsule_the_player_published_and_the_view_reports_the_hit() {
+    let (hits, mass_kg, _) = block_on_a_capsule(true);
+    assert!(mass_kg > 10_000.0, "the body is visible through the view");
+    let impact = hits.iter().map(|h| h.energy_j).fold(0.0, f32::max);
+    // The block's bottom starts 10 m up and meets the head at 5 + 1.8 m.
+    let expected = mass_kg * cw_physics::GRAVITY_M_S2 * 3.2;
+    assert!(
+        (impact / expected - 1.0).abs() < 0.05,
+        "the hit absorbed {impact} J, m g h is {expected} J"
+    );
+    let (none, _, _) = block_on_a_capsule(false);
+    assert!(none.is_empty(), "no capsule, no hits");
+}
+
+#[test]
+fn the_capsule_through_the_view_keeps_the_simulation_deterministic() {
+    let a = block_on_a_capsule(true);
+    let b = block_on_a_capsule(true);
+    assert_eq!(a.0, b.0);
+    assert_eq!(a.2, b.2);
+    assert_ne!(
+        a.2,
+        block_on_a_capsule(false).2,
+        "the capsule is in the hash"
+    );
+}

@@ -2,7 +2,7 @@
 
 use cw_core::glam::{DVec3, Quat, Vec3};
 use cw_core::ids::MaterialId;
-use cw_physics::{BodyGrid, BodyId, BodyPose, LocalBox};
+use cw_physics::{BodyGrid, BodyId, BodyObstacle, BodyPose, LocalBox, PlayerCapsule, PlayerHit};
 use std::sync::{Arc, Mutex};
 
 /// One axis-aligned (in body space) box of a debris body, in world space, ready to draw.
@@ -108,6 +108,28 @@ pub(crate) struct BodySnapshot {
     pub linvel: Vec3,
     pub angvel: Vec3,
     pub boxes: Arc<[LocalBox]>,
+    pub mass_kg: f32,
+    pub radius_m: f32,
+}
+
+/// Most hits of bodies on the player kept while nobody takes them.
+const MAX_PENDING_HITS: usize = 64;
+
+/// What flows between the structural subsystem and the player (M6 task A2): the capsule the
+/// player published after its last tick, and the hits of bodies on it since the last take.
+#[derive(Default)]
+pub(crate) struct PlayerLink {
+    pub capsule: Option<PlayerCapsule>,
+    pub hits: Vec<PlayerHit>,
+}
+
+impl PlayerLink {
+    /// Appends hits, dropping the oldest beyond [`MAX_PENDING_HITS`].
+    pub fn push_hits(&mut self, hits: Vec<PlayerHit>) {
+        self.hits.extend(hits);
+        let excess = self.hits.len().saturating_sub(MAX_PENDING_HITS);
+        self.hits.drain(..excess);
+    }
 }
 
 #[derive(Default)]
@@ -121,9 +143,49 @@ pub(crate) struct Snapshot {
 #[derive(Clone, Default)]
 pub struct StructuralView {
     pub(crate) shared: Arc<Mutex<Snapshot>>,
+    pub(crate) player: Arc<Mutex<PlayerLink>>,
 }
 
 impl StructuralView {
+    /// Publishes the player's capsule (or, with `None`, takes it away: fly mode). The physics
+    /// world puts it into rapier in its next tick: the pose resolved at the end of tick N
+    /// collides with the bodies in tick N + 1, one tick late (M6 task A2, ADR 0006).
+    pub fn set_player_capsule(&self, capsule: Option<PlayerCapsule>) {
+        if let Ok(mut link) = self.player.lock() {
+            link.capsule = capsule;
+        }
+    }
+
+    /// The hits of bodies on the player's capsule since the last call (the energy the contact
+    /// absorbed, see [`PlayerHit`]).
+    pub fn take_player_hits(&self) -> Vec<PlayerHit> {
+        self.player
+            .lock()
+            .map(|mut link| std::mem::take(&mut link.hits))
+            .unwrap_or_default()
+    }
+
+    /// Replaces the contents of `out` with the bodies whose bounding sphere comes within
+    /// `radius_m` of `centre_m`, ascending by id, in their poses after the last tick: the
+    /// obstacles of the character controller.
+    pub fn bodies_near(&self, centre_m: DVec3, radius_m: f64, out: &mut Vec<BodyObstacle>) {
+        out.clear();
+        let Ok(snap) = self.shared.lock() else {
+            return;
+        };
+        for b in &snap.bodies {
+            if (b.pose.translation_m - centre_m).length() <= radius_m + f64::from(b.radius_m) {
+                out.push(BodyObstacle {
+                    id: b.id.0,
+                    pose: b.pose,
+                    mass_kg: b.mass_kg,
+                    radius_m: b.radius_m,
+                    boxes: Arc::clone(&b.boxes),
+                });
+            }
+        }
+    }
+
     /// The latest counters.
     pub fn stats(&self) -> StructuralStats {
         self.shared.lock().map(|s| s.stats).unwrap_or_default()

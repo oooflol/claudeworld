@@ -215,6 +215,7 @@ fn run(o: &Options) -> Result<()> {
     let mut sim = Sim::new(o.seed);
     let mut hydro_handle = None;
     let mut atmos_handle = None;
+    let mut structural_view = None;
     // `fluid3d` listed before `hydro` is coupled to it through a port.
     let port = cw_sim::CouplingPort::new();
     let coupled = o.subsystems.iter().position(|n| n == "fluid3d")
@@ -224,6 +225,13 @@ fn run(o: &Options) -> Result<()> {
         if name == "fluid3d" && coupled {
             let (fluid, _) = cw_sim_fluid3d::Fluid3d::new(cw_sim_fluid3d::Fluid3dConfig::default());
             sim.add_subsystem(Box::new(fluid.with_port(port.clone())), 1);
+            continue;
+        }
+        if name == "structural" {
+            // Keep the view: a scripted player collides with the bodies through it.
+            let (structural, view) = cw_sim_structural::Structural::new();
+            sim.add_subsystem(Box::new(structural), 1);
+            structural_view = Some(view);
             continue;
         }
         if name == "atmos" {
@@ -282,7 +290,13 @@ fn run(o: &Options) -> Result<()> {
         None => Vec::new(),
     };
     let mut scripted_player = match &o.player_script {
-        Some(path) => Some(player::ScriptedPlayer::new(path, &world, &registry)?),
+        Some(path) => {
+            let mut p = player::ScriptedPlayer::new(path, &world, &registry)?;
+            if let Some(view) = structural_view.take() {
+                p.attach_structural(view);
+            }
+            Some(p)
+        }
         None => None,
     };
     let mut next_edit = 0;

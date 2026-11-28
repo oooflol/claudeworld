@@ -6,8 +6,9 @@ use anyhow::{Context, Result};
 use cw_core::coords::VoxelPos;
 use cw_core::glam::DVec3;
 use cw_data::{MaterialRegistry, PlayerData};
-use cw_game::{Mode, Player, PlayerScript};
-use cw_physics::{MaterialClasses, VoxelWater};
+use cw_game::{InjuryCause, Mode, Player, PlayerEvent, PlayerScript};
+use cw_physics::{BodyObstacle, MaterialClasses, VoxelWater};
+use cw_sim_structural::StructuralView;
 use cw_voxel::VoxelWorld;
 
 /// Where the scripted player lives and what it has done.
@@ -18,6 +19,10 @@ pub struct ScriptedPlayer {
     hash: u64,
     landings: u32,
     injuries: u32,
+    /// Injuries by bodies hitting or crushing the player.
+    body_injuries: u32,
+    structural: Option<StructuralView>,
+    bodies: Vec<BodyObstacle>,
 }
 
 /// Height of the first non-air voxel under the top of the world at (x, z), in metres, scanning
@@ -56,23 +61,56 @@ impl ScriptedPlayer {
             hash: 0,
             landings: 0,
             injuries: 0,
+            body_injuries: 0,
+            structural: None,
+            bodies: Vec::new(),
         })
+    }
+
+    /// Lets the player collide with the debris of the structural subsystem.
+    pub fn attach_structural(&mut self, view: StructuralView) {
+        self.structural = Some(view);
     }
 
     /// One player tick (call after `Sim::tick`).
     pub fn tick(&mut self, tick: u64, world: &VoxelWorld) {
         let water = VoxelWater::new(world, &self.classes);
+        if let Some(view) = &self.structural {
+            view.bodies_near(self.player.body().position_m, 5.0, &mut self.bodies);
+            self.player.apply_hits(&view.take_player_hits());
+        }
         self.player.tick(
             &self.script.input_at(tick),
             world,
             &self.classes,
             &water,
+            &self.bodies,
             cw_core::time::TICK_DT_S as f32,
         );
+        if let Some(view) = &self.structural {
+            view.set_player_capsule(self.player.capsule());
+        }
         for e in self.player.take_events() {
-            let cw_game::PlayerEvent::Landed { injurious, .. } = e;
-            self.landings += 1;
-            self.injuries += u32::from(injurious);
+            match e {
+                PlayerEvent::Landed { injurious, .. } => {
+                    self.landings += 1;
+                    self.injuries += u32::from(injurious);
+                }
+                PlayerEvent::Injured {
+                    energy_j,
+                    damage_fraction,
+                    cause,
+                } => {
+                    self.body_injuries += 1;
+                    let kind = match cause {
+                        InjuryCause::Impact { .. } => "hit",
+                        InjuryCause::Crush { .. } => "crushed",
+                    };
+                    println!(
+                        "tick {tick:5}: player {kind} by a body, {energy_j:.0} J, damage {damage_fraction:.2}"
+                    );
+                }
+            }
         }
         self.hash = cw_core::rng::derive_seed(self.hash, &[self.player.pose_hash()]);
     }
@@ -104,10 +142,11 @@ impl ScriptedPlayer {
     /// The summary at the end: final pose and the hash of every pose of the run.
     pub fn summary(&self) -> String {
         format!(
-            "{} | landings {} (injurious {}) | pose hash {:016x}",
+            "{} | landings {} (injurious {}), hurt by bodies {} | pose hash {:016x}",
             self.line(),
             self.landings,
             self.injuries,
+            self.body_injuries,
             self.hash
         )
     }

@@ -1130,14 +1130,17 @@ mod tests {
         assert!(host.stop().is_err());
     }
 
-    /// Scripted events at fixed ticks, and a scripted player ticking after every tick: the
-    /// threaded host (owed ticks, real sim thread) and the inline host give the same hash of
-    /// the world and the simulation, and of the player's pose.
+    /// Scripted events at fixed ticks, and a scripted player ticking after every tick, with the
+    /// structural subsystem and a falling block in the player's way (the player collides with
+    /// it through the structural view, as in the app): the threaded host (owed ticks, real sim
+    /// thread) and the inline host give the same hash of the world and the simulation, and of
+    /// the player's pose.
     #[test]
     fn threaded_and_inline_hosts_give_the_same_hash() {
         use cw_data::PlayerData;
         use cw_game::{Mode, Player, PlayerScript};
         use cw_physics::{MaterialClasses, VoxelWater};
+        use cw_sim_structural::{Structural, StructuralView};
         const TICKS: u64 = 80;
         let registry = registry();
         let data = PlayerData::load_bundled().expect("player data");
@@ -1150,6 +1153,10 @@ mod tests {
             region: VoxelBox::single(VoxelPos::new(t as i32, 3, 1)),
         };
         // A stone floor under the player (id 1 is any solid material of the bundled set).
+        let rock = Voxel::from_material(registry.id_of("granite").expect("granite"));
+        // A 1 m cube of rock floating 1 m up in the player's way (x = 2 to 3 m): it detaches at
+        // the first tick, falls and rests on the floor, where the player cannot step onto it.
+        let block = VoxelBox::new(VoxelPos::new(20, 10, -5), VoxelPos::new(30, 20, 5));
         let floor_world = || {
             let mut w = world();
             w.fill_box(
@@ -1157,6 +1164,7 @@ mod tests {
                 VoxelPos::new(60, -1, 60),
                 Voxel::from_material(MaterialId(1)),
             );
+            w.fill_box(block.min, block.max, rock);
             w
         };
         let make_player = || {
@@ -1167,34 +1175,52 @@ mod tests {
             );
             Arc::new(Mutex::new((player, 0_u64)))
         };
-        let hook = |player: &Arc<Mutex<(Player, u64)>>| -> AfterTick {
+        let hook = |player: &Arc<Mutex<(Player, u64)>>,
+                    view: StructuralView,
+                    seen: Arc<AtomicU64>|
+         -> AfterTick {
             let player = Arc::clone(player);
+            let mut bodies = Vec::new();
             let classes = classes.clone();
             let script = script.clone();
             Box::new(move |world: &VoxelWorld, _next_tick: u64| {
                 let mut p = lock(&player);
                 let (body, tick) = &mut *p;
                 let water = VoxelWater::new(world, &classes);
+                view.bodies_near(body.body().position_m, 5.0, &mut bodies);
+                seen.fetch_add(bodies.len() as u64, Ordering::SeqCst);
+                body.apply_hits(&view.take_player_hits());
                 body.tick(
                     &script.input_at(*tick),
                     world,
                     &classes,
                     &water,
+                    &bodies,
                     TICK_DT_S as f32,
                 );
+                view.set_player_capsule(body.capsule());
                 *tick += 1;
             })
         };
 
+        let seen = Arc::new(AtomicU64::new(0));
         let inline_player = make_player();
         let inline = SimHost::new(7, floor_world(), Arc::clone(&registry), false).expect("host");
         inline.add_subsystem(Box::new(Writer)).expect("add");
+        let (structural, view) = Structural::new();
+        inline.add_subsystem(Box::new(structural)).expect("add");
         inline
-            .set_after_tick(hook(&inline_player))
+            .set_after_tick(hook(&inline_player, view, Arc::clone(&seen)))
             .expect("after tick");
         for t in 0..TICKS {
             if t % 7 == 0 {
                 inline.lease().expect("lease").emit(event(t));
+            }
+            if t == 0 {
+                inline
+                    .lease()
+                    .expect("lease")
+                    .emit(SimEvent::VoxelsAdded { region: block });
             }
             inline.advance(TICK_DT_S);
             inline.lease().expect("lease").run_inline();
@@ -1206,12 +1232,19 @@ mod tests {
         let threaded_player = make_player();
         let host = SimHost::new(7, floor_world(), registry, true).expect("host");
         host.add_subsystem(Box::new(Writer)).expect("add");
-        host.set_after_tick(hook(&threaded_player))
+        let (structural, view) = Structural::new();
+        host.add_subsystem(Box::new(structural)).expect("add");
+        host.set_after_tick(hook(&threaded_player, view, Arc::new(AtomicU64::new(0))))
             .expect("after tick");
         let reached = AtomicU64::new(0);
         for t in 0..TICKS {
             if t % 7 == 0 {
                 host.lease().expect("lease").emit(event(t));
+            }
+            if t == 0 {
+                host.lease()
+                    .expect("lease")
+                    .emit(SimEvent::VoxelsAdded { region: block });
             }
             host.advance(TICK_DT_S);
             assert!(wait_for(|| {
@@ -1221,7 +1254,8 @@ mod tests {
         }
         assert_eq!(host.lease().expect("lease").state_hash(), direct);
         assert_eq!(lock(&threaded_player).0.pose_hash(), direct_pose);
-        // The script moved the player.
+        // The script moved the player, and the falling block was among the bodies it saw.
         assert_ne!(direct_pose, lock(&make_player()).0.pose_hash());
+        assert!(seen.load(Ordering::SeqCst) > 3, "the player met the debris");
     }
 }

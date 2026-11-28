@@ -16,7 +16,7 @@ pub use gas::{
 pub use material::{
     DEFAULT_EMISSIVITY, Granular, Hydraulic, Magnus, Material, Phase, Strength, Thermal,
 };
-pub use player::{BodyData, InjuryData, MovementData, PlayerData, PlayerDataError};
+pub use player::{BodyData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError};
 pub use reaction::{Reaction, ReactionError, ReactionRegistry};
 pub use registry::MaterialRegistry;
 

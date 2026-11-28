@@ -49,5 +49,37 @@
         // Landing on soil or sand is softer than a rigid surface, which this threshold does not
         // model.
         fall_injury_speed_m_s: 7.7,
+        // Blunt impact (task A2): a body that hits the player, or crushes it, injures above
+        // 100 J and kills at 1000 J, the damage in between growing with the excess. Sources,
+        // all recalled from memory and not looked up again, so check them before a release:
+        // - Industrial safety helmets are tested with a 5 kg striker dropped from 1 m (about
+        //   49 J, EN 397 / ANSI Z89.1): the standard assumes that an unprotected head is
+        //   seriously hurt by that energy class of falling object.
+        // - Fracture energies of the skull are of the order of 10-100 J for a small hard
+        //   impactor (Allsop et al. 1988-1991, Delye et al. 2007 on post-mortem specimens), and
+        //   rib fractures begin at tens of J of chest impact (Kroell et al. 1971; Sturdivan's
+        //   blunt criterion for less-lethal projectiles puts the onset of serious injury at
+        //   50-100 J for torso-sized impactors).
+        // - A 5 kg brick falling 10 m (490 J) is a common cause of fatal accidents on building
+        //   sites; 1000 J is a round figure for "lethal if it hits the head or torso" (a 10 kg
+        //   rock falling 10 m).
+        // The energy is what the physics world dissipates at the capsule of the player (all of
+        // it is assumed to go into the body); it does not depend on where the body is hit,
+        // which is optimistic for the torso and pessimistic for a hit to the legs. A one-voxel
+        // pebble (2.7 kg of granite) needs a fall of 3.8 m to reach the threshold.
+        impact_injury_energy_j: 100.0,
+        impact_lethal_energy_j: 1000.0,
+    ),
+    debris: (
+        // What a person pushes along the ground: acceptable initial push forces of adults are
+        // 200-300 N at hand height (Snook and Ciriello 1991, recalled from memory). With a
+        // friction coefficient of 0.6 for rock on soil (`cw_physics::FRICTION_COEFFICIENT`), a
+        // force F moves a mass up to F / (0.6 g), 34-51 kg. 50 kg is taken: lighter bodies are
+        // pushed aside by the capsule, heavier ones are obstacles of the controller.
+        max_push_mass_kg: 50.0,
+        // The speed at which the capsule hands its motion to the bodies it touches is capped
+        // a little above the sprint (3 m/s) and the jump take-off (3.1 m/s) so that a step-up
+        // (0.3 m in one tick is 6 m/s) or a push-out cannot fling a body. A design constant.
+        capsule_max_speed_m_s: 4.0,
     ),
 )

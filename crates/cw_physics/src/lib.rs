@@ -12,22 +12,24 @@ pub mod character;
 mod error;
 mod greedy;
 mod grid;
+mod obstacle;
 mod placement;
 mod terrain;
 mod world;
 
 pub use character::{
-    CharacterInput, CharacterParams, CharacterState, Immersion, MaterialClass, MaterialClasses,
-    NoWater, StepReport, VoxelWater, WaterPort, step_character,
+    CharacterInput, CharacterParams, CharacterState, Crush, Immersion, MaterialClass,
+    MaterialClasses, NoWater, StepReport, Support, VoxelWater, WaterPort, step_character,
 };
 pub use error::PhysicsError;
 pub use greedy::{CellBox, greedy_boxes};
 pub use grid::{BodyGrid, BodyRayHit};
+pub use obstacle::BodyObstacle;
 pub use placement::{MAX_PLACEMENT_SEARCH_RADIUS, Placement, place_voxels};
 pub use terrain::{chunk_boxes, chunk_signature};
 pub use world::{
     ANGULAR_DAMPING_PER_S, BodyDig, BodyId, BodyPick, BodyPiece, BodyPose, BodyState, BodyVoxel,
     FRICTION_COEFFICIENT, GRAVITY_M_S2, Impact, LocalBox, MAX_BODY_EXTENT_VOXELS, MAX_BODY_VOXELS,
-    MAX_COLLIDER_BOXES, PhysicsStats, PhysicsWorld, RESTITUTION_COEFFICIENT, SLEEP_AFTER_S,
-    SLEEP_SPEED_M_S, SUBSTEPS_PER_TICK, TERRAIN_KEEP_TICKS,
+    MAX_COLLIDER_BOXES, PhysicsStats, PhysicsWorld, PlayerCapsule, PlayerHit,
+    RESTITUTION_COEFFICIENT, SLEEP_AFTER_S, SLEEP_SPEED_M_S, SUBSTEPS_PER_TICK, TERRAIN_KEEP_TICKS,
 };
