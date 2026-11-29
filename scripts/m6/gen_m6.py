@@ -31,6 +31,9 @@ LAYERS = int(os.environ.get("GEN_LAYERS", "26"))   # layers dug (tests use fewer
 FLOOR_Y = TOP_Y - LAYERS + 1                # last layer dug
 FLOOR_M = FLOOR_Y / 10.0                    # top of the floor, metres
 SHAFT_C = ((SX0 + SX1 + 1) / 2 / 10.0, (SZ0 + SZ1 + 1) / 2 / 10.0)
+# The player stands at the west end of the pit (the body, 0.3 m half width, touches the west wall):
+# 0.3 m stay clear at the east end for a fire, which burns a body within 5 cm.
+STAND = (SX0 / 10.0 + 0.32, SHAFT_C[1])
 NIGHT_S = int(os.environ.get("GEN_NIGHT_S", "1800"))  # length of the cold night, simulated seconds
 DIG_TICKS = 20                              # one voxel of limestone with the stone axe (about 18)
 
@@ -103,7 +106,7 @@ def forage(s, full=True):
     s.axe_t = s.t
     if not full:
         # Demos 2 and 3 only need the axe: walk to the shaft site and wait for it.
-        s.at(f"goto={SHAFT_C[0]},{SHAFT_C[1]} look={SHAFT_C[0]},{FLOOR_M},{SHAFT_C[1]}", 5)
+        s.at(f"goto={STAND[0]},{STAND[1]} look={SHAFT_C[0]},{FLOOR_M},{SHAFT_C[1]}", 5)
         s.wait(300)
         return
     # While the axe is made (100 s of play): berries on the upper terrace, back, a drink.
@@ -122,7 +125,7 @@ def forage(s, full=True):
     s.wait(200)
     s.at(f"{look(DRINK_AT)}")
     s.at("mark drank")
-    s.at(f"goto={SHAFT_C[0]},{SHAFT_C[1]} look={SHAFT_C[0]},{FLOOR_M},{SHAFT_C[1]}", 5)
+    s.at(f"goto={STAND[0]},{STAND[1]} look={SHAFT_C[0]},{FLOOR_M},{SHAFT_C[1]}", 5)
     s.wait(120)
 
 
@@ -199,8 +202,6 @@ def fire(s, wood_voxels=2):
     cx, cz = SHAFT_C
     west = (SX0 / 10.0) + 0.32  # the body (0.3 m half width) touches the west wall
     fx = (SX1 + 0.5) / 10.0 - 0.0  # centre of the easternmost column
-    s.at(f"goto={west},{cz} look={fx},{FLOOR_M},{cz}")
-    s.wait(40)
     s.at("select oak_wood")
     # One voxel per floor cell of the east column: a second placement at the same aim would stack
     # towards the player along the ray, into the margin of the contact burn.
