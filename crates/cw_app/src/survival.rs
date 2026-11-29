@@ -19,7 +19,7 @@ use cw_data::{
 use cw_game::{
     ActionEnv, DigBlock, DigStatus, DrinkStatus, EatError, InjuryCause, InteractEnv, LiveEnv, Mode,
     NeedsParams, PlaceBlock, Player, PlayerAction, PlayerEvent, PlayerInput, PlayerSave,
-    PlayerScript, SurfaceWater, ToolItem,
+    PlayerScript, ScriptAction, Stash, SurfaceWater, ToolItem,
 };
 use cw_physics::{BodyObstacle, MaterialClasses};
 use cw_sim::{AirPort, CouplingPort, SimEvent, SoilMoisture};
@@ -61,6 +61,12 @@ pub struct PlayerTool {
     frames_since_save: u32,
     /// `--player-script`: the inputs by tick, and the number of ticks run with the world loaded.
     script: Option<(PlayerScript, u64)>,
+    /// The script tick whose actions were carried out last (a frozen body repeats its tick).
+    actions_done: Option<u64>,
+    /// `shot`, `mark` and `end` of the script, for the demo harness.
+    notes: Vec<DemoNote>,
+    /// The script waits (a demo starts it when the world is ready).
+    script_hold: bool,
     /// The eye after the last few survival ticks, by the tick number of the state (oldest
     /// first); emptied by a mode switch.
     eye_history: VecDeque<(u64, DVec3)>,
@@ -201,6 +207,9 @@ impl PlayerTool {
                 dir: dir.map(Path::to_path_buf),
                 frames_since_save: 0,
                 script: script.map(|s| (s, 0)),
+                actions_done: None,
+                notes: Vec::new(),
+                script_hold: false,
                 eye_history: VecDeque::with_capacity(EYE_HISTORY),
                 structural: None,
                 bodies: Vec::new(),
@@ -212,6 +221,91 @@ impl PlayerTool {
             },
             camera,
         ))
+    }
+
+    /// Holds the script (it neither moves the body nor counts ticks) or lets it run.
+    pub fn hold_script(&mut self, hold: bool) {
+        self.script_hold = hold;
+    }
+
+    /// The `shot`, `mark` and `end` notes of the script since the last call.
+    pub fn take_notes(&mut self) -> Vec<DemoNote> {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// The state of the player for the time series of a demo (see [`DemoSample`]).
+    pub fn demo_sample(&self) -> DemoSample {
+        let p = &self.player;
+        let body = p.body();
+        let mut sample = DemoSample {
+            script_tick: self.script.as_ref().map_or(0, |(_, t)| *t),
+            feet_m: body.position_m.to_array(),
+            tool: p
+                .active_tool()
+                .and_then(|i| p.inventory().tools().get(i))
+                .map_or_else(|| "hand".to_owned(), |t| t.tool.clone()),
+            inventory_mg: p
+                .inventory()
+                .materials()
+                .map(|(id, mg)| (self.material_name(id).to_owned(), mg))
+                .collect(),
+            tool_mg: p.inventory().tools().iter().map(ToolItem::mass_mg).sum(),
+            total_mg: self
+                .registry
+                .iter()
+                .map(|(id, m)| (m.name.clone(), p.inventory().total_material_mg(id)))
+                .filter(|(_, mg)| *mg > 0)
+                .collect(),
+            craft: p.inventory().job().map(|j| j.recipe.clone()),
+            dig: match p.dig_status() {
+                DigStatus::Idle => "idle",
+                DigStatus::Digging { .. } => "digging",
+                DigStatus::Blocked(DigBlock::NothingThere) => "nothing_in_reach",
+                DigStatus::Blocked(DigBlock::NotLoaded) => "not_loaded",
+                DigStatus::Blocked(DigBlock::NotDiggable(_)) => "not_diggable",
+                DigStatus::Blocked(DigBlock::TooHard { .. }) => "too_hard",
+            },
+            ..DemoSample::default()
+        };
+        if let Some(life) = p.life() {
+            let (n, params) = (life.needs(), life.params());
+            let air = params.sense(self.air.view().as_ref().filter(|_| self.air.connected()));
+            sample.alive_life = true;
+            sample.health_hp = life.health_hp();
+            sample.deaths = life.deaths();
+            sample.o2_store_l = n.o2_store_umol as f64 * 22.414e-6;
+            sample.core_k = n.core_k;
+            sample.w_per_kg = params.w_per_kg;
+            sample.water_kg = life.water_total_w() as f64 / params.w_per_kg;
+            sample.reserve_kg = n.water_w as f64 / params.w_per_kg;
+            sample.bladder_kg = n.bladder_w as f64 / params.w_per_kg;
+            sample.energy_mj = n.energy_store_j as f64 * 1.0e-6;
+            sample.gut_g = n.gut_mg() as f64 * 1.0e-3;
+            sample.head_o2_kpa = air.o2_pressure_pa * 1.0e-3;
+            sample.head_temperature_k = air.temperature_k;
+            if let Some(v) = self.air.view().filter(|_| self.air.connected()) {
+                let total: f64 = v.umol.iter().map(|&u| f64::from(u)).sum();
+                if total > 0.0 {
+                    sample.head_o2_pct = 100.0 * f64::from(v.umol[params.slot_o2]) / total;
+                    sample.head_co2_pct = 100.0 * f64::from(v.umol[params.slot_co2]) / total;
+                }
+            }
+            sample.totals = Some(n.totals);
+            sample.stash_mg = life
+                .stashes()
+                .iter()
+                .filter(|s| !s.waste)
+                .map(Stash::mass_mg)
+                .sum();
+            sample.waste_mg = life
+                .stashes()
+                .iter()
+                .filter(|s| s.waste)
+                .map(Stash::mass_mg)
+                .sum();
+            sample.damage_hp_per_s = life.recent_damage_hp().iter().sum();
+        }
+        sample
     }
 
     /// Connects the player to the physics world of the structural subsystem: debris blocks,
@@ -294,8 +388,29 @@ impl PlayerTool {
     /// and place with the world of the tick; the events of the edits are returned to be emitted
     /// for the next tick.
     pub fn tick(&mut self, world: &mut VoxelWorld, next_tick: u64) -> Vec<SimEvent> {
-        if let Some((script, tick)) = self.script.as_mut() {
-            self.input = script.input_at(*tick);
+        let unloaded = if world.edits_need_loaded() {
+            UnloadedPolicy::Hit
+        } else {
+            UnloadedPolicy::Air
+        };
+        let mut build_events: Vec<SimEvent> = Vec::new();
+        if self.script_hold {
+            self.input = PlayerInput::default();
+        } else if let Some((script, tick)) = self.script.as_mut() {
+            let (feet, eye) = (self.player.body().position_m, self.player.eye_m());
+            self.input = script.input_for(*tick, feet, eye);
+            if self.actions_done != Some(*tick) {
+                self.actions_done = Some(*tick);
+                for action in script.actions_at(*tick) {
+                    run_script_action(
+                        &mut self.player,
+                        &self.registry,
+                        action,
+                        (world, unloaded, next_tick),
+                        (&mut self.notes, &mut build_events),
+                    );
+                }
+            }
         }
         if let Some(view) = &self.structural {
             let feet = self.player.body().position_m;
@@ -303,11 +418,6 @@ impl PlayerTool {
             let hits = view.take_player_hits();
             self.player.apply_hits(&hits);
         }
-        let unloaded = if world.edits_need_loaded() {
-            UnloadedPolicy::Hit
-        } else {
-            UnloadedPolicy::Air
-        };
         {
             let water = SurfaceWater::new(
                 world,
@@ -361,10 +471,12 @@ impl PlayerTool {
             .player
             .interact(&self.input, world, env, TICK_DT_S as f32);
         edits.append(&mut life_events);
+        edits.append(&mut build_events);
         if let Some(view) = &self.structural {
             view.set_player_capsule(self.player.capsule());
         }
-        if let Some((_, tick)) = self.script.as_mut()
+        if !self.script_hold
+            && let Some((_, tick)) = self.script.as_mut()
             && !self.player.report().frozen
         {
             *tick += 1;
@@ -451,6 +563,7 @@ impl PlayerTool {
                 eye_at(&self.eye_history, display_tick).unwrap_or_else(|| self.player.eye_m());
             if self.script.is_some() {
                 camera.yaw = self.input.yaw_rad;
+                camera.pitch = self.input.pitch_rad;
             }
         }
         self.frames_since_save += 1;
@@ -1016,6 +1129,21 @@ impl SharedPlayer {
         self.tool().toggle(camera);
     }
 
+    /// See [`PlayerTool::hold_script`].
+    pub fn hold_script(&self, hold: bool) {
+        self.tool().hold_script(hold);
+    }
+
+    /// See [`PlayerTool::take_notes`].
+    pub fn take_notes(&self) -> Vec<DemoNote> {
+        self.tool().take_notes()
+    }
+
+    /// See [`PlayerTool::demo_sample`].
+    pub fn demo_sample(&self) -> DemoSample {
+        self.tool().demo_sample()
+    }
+
     /// See [`PlayerTool::save`].
     pub fn save(&self, camera: &FlyCamera) {
         self.tool().save(camera);
@@ -1066,6 +1194,130 @@ fn eye_at(history: &VecDeque<(u64, DVec3)>, tick: f64) -> Option<DVec3> {
             let span = (tb - ta) as f64;
             a.lerp(b, (tick - ta as f64) / span)
         })
+}
+
+/// The state of the player at one moment, for the time series of a demo (`m6_demo`).
+#[derive(Clone, Debug, Default)]
+pub struct DemoSample {
+    /// Ticks the script has run (not counting the ticks the body was frozen).
+    pub script_tick: u64,
+    /// Feet in world metres.
+    pub feet_m: [f64; 3],
+    /// The tool in hand (`hand` or a definition name).
+    pub tool: String,
+    /// Material name and mass in mg of the loose inventory.
+    pub inventory_mg: Vec<(String, u64)>,
+    /// Mass of the tools' parts in mg.
+    pub tool_mg: u64,
+    /// Material name and mass in mg counting tool parts and the inputs of a crafting job (the
+    /// ledger of a material).
+    pub total_mg: Vec<(String, u64)>,
+    /// The recipe being crafted.
+    pub craft: Option<String>,
+    /// What the dig is doing: `idle`, `digging`, or why it is blocked.
+    pub dig: &'static str,
+    /// There is a life (needs and health) to report.
+    pub alive_life: bool,
+    /// Health in hp.
+    pub health_hp: f64,
+    /// Deaths so far.
+    pub deaths: u32,
+    /// Oxygen in the body's store in litres at STP.
+    pub o2_store_l: f64,
+    /// Core temperature in K.
+    pub core_k: f64,
+    /// Water units `W` per kg (the world's exact currency of water).
+    pub w_per_kg: f64,
+    /// Water of the body (reserve, bladder, in flight) in kg.
+    pub water_kg: f64,
+    /// Water reserve in kg.
+    pub reserve_kg: f64,
+    /// Water in the bladder in kg.
+    pub bladder_kg: f64,
+    /// Energy store in MJ.
+    pub energy_mj: f64,
+    /// Food in the gut in g.
+    pub gut_g: f64,
+    /// Oxygen partial pressure at the head in kPa.
+    pub head_o2_kpa: f64,
+    /// Oxygen mole fraction at the head in per cent.
+    pub head_o2_pct: f64,
+    /// CO2 mole fraction at the head in per cent.
+    pub head_co2_pct: f64,
+    /// Gas temperature at the head in K.
+    pub head_temperature_k: f64,
+    /// Damage rate of the last tick in hp/s, all sources.
+    pub damage_hp_per_s: f64,
+    /// The totals of the needs model.
+    pub totals: Option<cw_game::NeedsTotals>,
+    /// Mass of the stashes lying in the world (not waste), in mg.
+    pub stash_mg: u64,
+    /// Mass of the waste piles, in mg.
+    pub waste_mg: u64,
+}
+
+/// Carries out one action of the player script (`cw_game::ScriptAction`): names are looked up in
+/// the data, an unknown one is logged and skipped. `Shot`, `Mark` and `End` go to the notes for
+/// the demo harness; `Build` edits the world and its event goes to `events`.
+fn run_script_action(
+    player: &mut Player,
+    registry: &MaterialRegistry,
+    action: &ScriptAction,
+    (world, unloaded, tick): (&mut VoxelWorld, UnloadedPolicy, u64),
+    (notes, events): (&mut Vec<DemoNote>, &mut Vec<SimEvent>),
+) {
+    let material = |name: &str| {
+        let id = registry.id_of(name);
+        if id.is_none() {
+            tracing::warn!(name, "player script: unknown material");
+        }
+        id
+    };
+    match action {
+        ScriptAction::Eat(name) => {
+            if let Some(id) = material(name) {
+                player.queue_action(PlayerAction::Eat(id));
+            }
+        }
+        ScriptAction::Craft(name) => player.queue_action(PlayerAction::Craft(name.clone())),
+        ScriptAction::CancelCraft => player.queue_action(PlayerAction::CancelCraft),
+        ScriptAction::Tool(name) => {
+            if !player.select_tool_named(name.as_deref()) {
+                tracing::warn!(?name, "player script: no such tool in the inventory");
+            }
+        }
+        ScriptAction::Select(name) => {
+            if let Some(id) = material(name) {
+                player.select_material(Some(id));
+            }
+        }
+        ScriptAction::Build {
+            lo,
+            hi,
+            material: name,
+        } => {
+            if let Some(id) = material(name) {
+                let (placed, event) = player.build_box(world, registry, unloaded, (*lo, *hi), id);
+                tracing::info!(name, placed, ?lo, ?hi, "player script: build");
+                events.extend(event);
+            }
+        }
+        ScriptAction::Shot(name) => notes.push(DemoNote::Shot(name.clone(), tick)),
+        ScriptAction::Mark(name) => notes.push(DemoNote::Mark(name.clone(), tick)),
+        ScriptAction::End => notes.push(DemoNote::End(tick)),
+    }
+}
+
+/// What the player script tells the demo harness (`shot`, `mark`, `end`), with the tick of the
+/// state it was said in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DemoNote {
+    /// A screenshot called so.
+    Shot(String, u64),
+    /// A named event.
+    Mark(String, u64),
+    /// The run ends.
+    End(u64),
 }
 
 #[cfg(test)]

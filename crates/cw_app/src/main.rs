@@ -6,6 +6,7 @@ mod camera;
 mod dyn_demo;
 mod editing;
 mod m5_demo;
+mod m6_demo;
 mod needs_world;
 mod png;
 mod power;

@@ -315,6 +315,25 @@ impl Player {
         self.interaction.reset_dig();
     }
 
+    /// Takes the first tool of the inventory made from definition `name` in hand (`None`: the
+    /// bare hand). Returns whether there was such a tool; the hand is always available.
+    pub fn select_tool_named(&mut self, name: Option<&str>) -> bool {
+        let found = match name {
+            None => Some(None),
+            Some(n) => self
+                .inventory
+                .tools()
+                .iter()
+                .position(|t| t.tool == n)
+                .map(Some),
+        };
+        if let Some(index) = found {
+            self.active_tool = index;
+            self.interaction.reset_dig();
+        }
+        found.is_some()
+    }
+
     /// Selects the material that placing uses (`None` for nothing).
     pub fn select_material(&mut self, material: Option<MaterialId>) {
         self.selected_material = material;
@@ -416,6 +435,56 @@ impl Player {
             self.selected_material = self.inventory.materials().next().map(|(id, _)| id);
         }
         events
+    }
+
+    /// A scripted build (the `build` action of the player script, M6 task E): places the
+    /// material into every air cell of the box `[lo, hi)` (voxel coordinates) that the body does
+    /// not occupy, one voxel mass from the inventory per cell, in the order of x, then y, then z
+    /// (the exact moves of the hands, without aiming). Stops when the inventory runs short.
+    /// Returns the number of cells filled and the event for the simulations.
+    pub fn build_box(
+        &mut self,
+        world: &mut VoxelWorld,
+        registry: &MaterialRegistry,
+        unloaded: cw_voxel::UnloadedPolicy,
+        (lo, hi): ([i32; 3], [i32; 3]),
+        material: MaterialId,
+    ) -> (u32, Option<SimEvent>) {
+        if self.mode != Mode::Survival {
+            return (0, None);
+        }
+        let solid = registry
+            .get(material)
+            .is_some_and(|m| matches!(m.phase, cw_data::Phase::Solid | cw_data::Phase::Granular));
+        if !solid {
+            return (0, None);
+        }
+        let need_mg = registry.voxel_mass_mg(material);
+        let body = self.body_box();
+        let mut filled: Vec<cw_core::coords::VoxelPos> = Vec::new();
+        'fill: for z in lo[2]..hi[2] {
+            for y in lo[1]..hi[1] {
+                for x in lo[0]..hi[0] {
+                    let pos = cw_core::coords::VoxelPos::new(x, y, z);
+                    let free = registry
+                        .get(world.get(pos).material())
+                        .is_some_and(|m| m.phase == cw_data::Phase::Gas);
+                    let unloaded_hit =
+                        unloaded == cw_voxel::UnloadedPolicy::Hit && !world.is_loaded(pos.chunk());
+                    if !free || body.overlaps_voxel(pos) || unloaded_hit {
+                        continue;
+                    }
+                    if self.inventory.take(material, need_mg).is_err() {
+                        break 'fill;
+                    }
+                    world.set(pos, cw_voxel::Voxel::from_material(material));
+                    filled.push(pos);
+                }
+            }
+        }
+        let event = crate::interaction::event_region(filled.iter().copied())
+            .map(|region| SimEvent::VoxelsAdded { region });
+        (filled.len() as u32, event)
     }
 
     /// Asks for something at the next tick (see [`PlayerAction`]).
