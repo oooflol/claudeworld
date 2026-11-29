@@ -789,6 +789,7 @@ dependencies = [
  "cw_core",
  "cw_data",
  "cw_sim",
+ "cw_sim_granular",
  "cw_voxel",
  "ron",
  "serde",

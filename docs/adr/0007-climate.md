@@ -74,3 +74,10 @@ Following a changing ambient would make every cell that leaves the window "non-a
 - Rivers do not freeze yet: the climate gives the air temperature but no ice cover (M5 phase changes act on voxels; the hydro surface has no ice). Evaporation stops below 0 C.
 - Cloud cover is a function of the cloud store; there is no cloud rendering, only a reduction of sunlight and of the daily temperature range.
 - The values in `assets/data/climate.ron` marked "check" are plausible, not sourced.
+
+## Review finding: a subsystem must settle the chunks woken for it
+
+The first version of the climate never called `ctx.settle` (it reads no voxels, so it thought it had nothing to settle). The scheduler sleeps a chunk only when **every** subsystem has settled it, so every chunk that anything woke stayed awake for ever, and granular matter scanned (or memo-checked) all of them every tick: in a window run the granular scan cost 34 ms per tick against 9 ms on main and the simulation ran at 0.55 to 0.87x. The first diagnosis (tiny changes of soil saturation invalidating the scan memo through `columns_signature`) was measured and **not** the cause: `tests/moisture_churn.rs` (ignored, 26 s) counts the changed saturation bytes and moisture signatures per publish on a loam plateau with a pond, with and without the climate: 0 bytes changed with and without it, and the same 0.1 to 0.5 % of the signatures (pond surface) in all four runs. The climate does not churn the moisture (its rain is zero away from events, its evaporation acts only on surface water as before).
+
+Fix: `Climate::tick` settles `ctx.pending_chunks()`. Test `the_climate_does_not_keep_chunks_awake` (16 chunks stayed awake before) and the headless benchmark `bench_granular_next_to_climate` (sand edited over a 10 x 10 chunk plane, 400 ticks, granular next to the climate): no climate 0.123 ms granular per tick and 8 chunks awake at the end; climate 0.099 ms and 8; the unfixed climate 0.517 ms and 200 chunks awake (4 to 5 times the cost). Rule for every new subsystem: settle what you were woken for, even if you do nothing with it.
+

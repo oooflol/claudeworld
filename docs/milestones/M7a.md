@@ -198,3 +198,8 @@ Latitude range of the world; annual amplitude table by latitude; warmest-day lag
 ### Hashes changed
 
 None. Nothing in `cw_worldgen` was touched, and the hydro without a climate takes the unchanged uniform path of the shader.
+
+### Review fix: the climate kept every chunk awake
+
+Found in the window A/B of the review: with the climate the simulation ran at 0.55 to 0.87x (granular scan 34 ms against 9 ms on main). Cause: `Climate::tick` never settled the chunks woken for it, so no chunk ever slept for any subsystem and granular matter scanned all awake chunks every tick (see the end of ADR 0007). The suspected cause, drizzle or evaporation changing the soil saturation and defeating the scan memo, was measured and ruled out (`cw_sim_hydro/tests/moisture_churn.rs`: no changed saturation byte with or without the climate on a loam plateau with a pond; same signature churn from the pond surface in all runs). Fix: the climate settles `pending_chunks()` every tick. Headless measurement (`bench_granular_next_to_climate`, granular matter on a sand plane edited all over): granular 0.123 ms per tick without the climate, 0.099 ms with the fixed climate (8 chunks awake at the end in both), 0.517 ms and 200 chunks awake with the climate as first committed. Not changed: no quantisation of saturation and no intermittent drizzle were needed (options a and b of the review): they would not have changed anything measured. `scripts/check.sh` passed before the commit.
+

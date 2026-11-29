@@ -714,3 +714,106 @@ fn without_events_the_background_rain_is_modest() {
         c.check_ledger().expect("closes");
     }
 }
+
+/// Review finding: a subsystem that never settles the chunks woken for it keeps them awake for
+/// every other subsystem too (granular matter then scanned all of them every tick).
+#[test]
+fn the_climate_does_not_keep_chunks_awake() {
+    use cw_core::coords::{ChunkPos, VoxelPos};
+    use cw_data::MaterialRegistry;
+    use cw_sim::Sim;
+    use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let mut world = VoxelWorld::new(VoxelBounds::new(
+        VoxelPos::new(0, 0, 0),
+        VoxelPos::new(128, 64, 128),
+    ));
+    let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+    world.fill_box(VoxelPos::new(0, 0, 0), VoxelPos::new(128, 20, 128), granite);
+    let (c, _h) = Climate::new(config(), Arc::new(UniformClimatology::default()), 1);
+    let mut sim = Sim::new(1);
+    sim.add_subsystem(Box::new(c), 1);
+    sim.tick(&mut world, &reg);
+    sim.wake_around(ChunkPos::new(1, 0, 1));
+    assert!(!sim.active().is_empty());
+    for _ in 0..5 {
+        sim.tick(&mut world, &reg);
+    }
+    assert!(
+        sim.active().is_empty(),
+        "{} chunks stay awake",
+        sim.active().len()
+    );
+}
+
+/// Granular matter next to the climate, with sand edited all over a plane: the cost of the
+/// granular scan and the chunks left awake with no climate, with the climate, and with a
+/// climate that does not settle (the bug of the review). `cargo test -p cw_sim_climate --test
+/// climate bench_granular_next_to_climate -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark"]
+fn bench_granular_next_to_climate() {
+    use cw_core::coords::VoxelPos;
+    use cw_data::MaterialRegistry;
+    use cw_sim::{Sim, SimContext, Subsystem};
+    use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
+
+    /// The climate as it was before the fix: it never settles a chunk.
+    struct Unsettled(Climate);
+    impl Subsystem for Unsettled {
+        fn name(&self) -> &str {
+            "climate"
+        }
+        fn tick(&mut self, _ctx: &mut SimContext<'_>) {
+            self.0.tick();
+        }
+    }
+
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let run = |mode: u8| -> (f64, usize) {
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(320, 96, 320),
+        ));
+        let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+        let sand = Voxel::from_material(reg.id_of("sand").expect("sand"));
+        world.fill_box(VoxelPos::new(0, 0, 0), VoxelPos::new(320, 32, 320), granite);
+        world.fill_box(VoxelPos::new(0, 32, 0), VoxelPos::new(320, 40, 320), sand);
+        let mut sim = Sim::new(3);
+        let (c, _h) = Climate::new(config(), Arc::new(UniformClimatology::default()), 3);
+        match mode {
+            1 => {
+                sim.add_subsystem(Box::new(c), 1);
+            }
+            2 => {
+                sim.add_subsystem(Box::new(Unsettled(c)), 1);
+            }
+            _ => {}
+        }
+        sim.add_subsystem(Box::new(cw_sim_granular::Granular::new()), 1);
+        let mut rng = Pcg32::from_seed(5);
+        for t in 0..400 {
+            if t % 4 == 0 {
+                let x = (rng.next_u32() % 320) as i32;
+                let z = (rng.next_u32() % 320) as i32;
+                world.set(VoxelPos::new(x, 39, z), Voxel::AIR);
+            }
+            sim.tick(&mut world, &reg);
+        }
+        let g = sim
+            .stats()
+            .subsystems
+            .iter()
+            .find(|s| s.name == "granular")
+            .map_or(0.0, |s| s.total_ms / s.runs.max(1) as f64);
+        (g, sim.active().len())
+    };
+    for (label, mode) in [
+        ("no climate", 0u8),
+        ("climate", 1),
+        ("climate that never settles", 2),
+    ] {
+        let (ms, awake) = run(mode);
+        eprintln!("{label}: granular {ms:.3} ms per tick, {awake} chunks awake at the end");
+    }
+}

@@ -8,7 +8,13 @@ impl Subsystem for Climate {
         "climate"
     }
 
-    fn tick(&mut self, _ctx: &mut SimContext<'_>) {
+    fn tick(&mut self, ctx: &mut SimContext<'_>) {
+        // The climate reads no voxels, so it has nothing to do in any chunk. A chunk it does
+        // not settle stays awake for every subsystem (the scheduler sleeps a chunk when all
+        // have settled it), which made granular matter rescan every awake chunk every tick.
+        for c in ctx.pending_chunks() {
+            ctx.settle(c);
+        }
         Climate::tick(self);
     }
 
