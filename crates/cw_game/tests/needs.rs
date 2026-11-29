@@ -1225,9 +1225,19 @@ fn an_empty_store_and_an_empty_gut_starve_the_body() {
     let rate = f64::from(r.data.needs.food.starvation_damage_hp_per_s);
     assert!((lost - rate * 100.0).abs() < 0.05, "lost {lost} hp");
     assert!(life.recent_damage_hp()[Hazard::Hunger.index()] > 0.0);
-    // Nothing is burnt: no oxygen is used, and what was owed is counted.
-    assert_eq!(life.needs().totals.o2_burnt_umol, o2_0);
-    assert!(life.needs().totals.unmet_energy_j > 0);
+    // The body burns its own tissue: it keeps using oxygen at the metabolic rate (a starving
+    // body still breathes, so a sealed room runs down), and the tissue is counted.
+    let t = &life.needs().totals;
+    let predicted = r
+        .params
+        .o2_umol_per_s(r.params.activity_w(cw_game::Activity::Idle))
+        * 100.0;
+    let used = (t.o2_burnt_umol - o2_0) as f64;
+    assert!(
+        (used / predicted - 1.0).abs() < 0.06,
+        "oxygen burnt while starving {used} umol, the data predicts {predicted}"
+    );
+    assert!(t.unmet_energy_j > 0 && t.tissue_burnt_mg > 0);
     // With a meal in the gut the damage stops.
     let b = berries(&r);
     r.player.inventory_mut().add(b, 100_000).expect("berries");
