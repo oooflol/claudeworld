@@ -169,7 +169,10 @@ def around(outer, inner):
 # that hold it, from the top of the highest cell of the pit (voxel 1887) down, so that no cell of
 # the room shares a cell with outside air.
 WIDE = (21184, 20536, 21200, 20552)  # x0, z0, x1, z1 of the 2 x 2 cell columns of the pit
-WIDE_Y = (1886, 1888)
+# Every gas voxel of those columns outside the shaft, from the bottom of the lowest cell of the
+# pit up to the top of the highest one: wherever the ground dips below the top of a cell of the
+# room, outside air would share that cell with the room's air and mix with it.
+WIDE_Y = ((FLOOR_Y // 8) * 8, 1888)
 
 
 def cap(s, vent):

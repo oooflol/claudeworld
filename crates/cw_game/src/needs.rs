@@ -45,8 +45,9 @@
 //!   atmosphere's ledger exactly as breathing is. No gas leaves the books. The gut pays first,
 //!   in id order, then the store. What the gut holds beyond that is absorbed into the store at
 //!   `absorption_w` while the store has room (the food's mass goes to the body, its
-//!   undigestible part to the residue). Starving (store and gut empty) does damage and the
-//!   metabolism, and with it the heat and the oxygen use, stops.
+//!   undigestible part to the residue). Starving (store and gut empty) does damage, and the
+//!   body burns its own tissue at the reserve's composition: the metabolism, the heat and the
+//!   oxygen use go on (`NeedsTotals::tissue_burnt_mg`).
 //! - **The stores are scaled, not the rates** (user decision after the review of task D). To
 //!   keep a game day's hunger at the day length factor `F` (36), the energy store, the gut
 //!   capacity, the absorption rate and the waste-pile threshold of `player.ron` (physical
@@ -665,9 +666,13 @@ pub struct NeedsTotals {
     /// Energy of a dead body's store, in J.
     #[serde(default)]
     pub discarded_energy_j: u64,
-    /// Energy the body was owed and had neither food nor store for, in J.
+    /// Energy the body was owed and had neither food nor store for, in J: burnt from its own
+    /// tissue while starving.
     #[serde(default)]
     pub unmet_energy_j: u64,
+    /// Body tissue burnt while starving (at the reserve's composition), in mg.
+    #[serde(default)]
+    pub tissue_burnt_mg: u64,
 }
 
 /// What a tick of the needs did.
@@ -721,6 +726,7 @@ pub struct Needs {
     carry_metabolic_w: f64,
     carry_residue_mg: f64,
     carry_reserve_mg: f64,
+    carry_tissue_mg: f64,
     undelivered_ticks: u32,
     /// Totals.
     pub totals: NeedsTotals,
@@ -756,6 +762,7 @@ impl Needs {
             carry_metabolic_w: 0.0,
             carry_residue_mg: 0.0,
             carry_reserve_mg: 0.0,
+            carry_tissue_mg: 0.0,
             undelivered_ticks: 0,
             totals: NeedsTotals::default(),
         }
@@ -1072,10 +1079,17 @@ impl Needs {
             self.carry_reserve_mg -= whole;
             self.totals.reserve_burnt_mg += whole as u64;
             if draw < want {
-                // Nothing left to burn: the rest of what was owed is not met.
+                // Store and gut are empty: the body burns its own tissue (at the reserve's
+                // composition) and starves. It keeps breathing: a starving body still uses
+                // oxygen at the metabolic rate, so a sealed room runs down either way.
                 shortfall_j = want - draw;
                 owed -= shortfall_j;
                 self.totals.unmet_energy_j += shortfall_j.round() as u64;
+                sum.add(&p.reserve, shortfall_j * per_j);
+                self.carry_tissue_mg += shortfall_j * per_j;
+                let whole = self.carry_tissue_mg.floor();
+                self.carry_tissue_mg -= whole;
+                self.totals.tissue_burnt_mg += whole as u64;
             }
         }
         self.carry_energy_j = owed.max(0.0);
@@ -1101,11 +1115,7 @@ impl Needs {
         Burn {
             o2_umol: sum.o2_umol,
             co2_umol: sum.co2_umol,
-            supplied: if demand_j > 0.0 {
-                (1.0 - shortfall_j / demand_j).clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
+            supplied: 1.0,
             shortfall_j,
         }
     }
