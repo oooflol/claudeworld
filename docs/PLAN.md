@@ -299,7 +299,8 @@ Each milestone ends with something **runnable and visible**, plus green tests an
 | **M4** | Water | GPU shallow water + erosion + rain + infiltration; 3D fluid for caves/tanks; coupling. Rain storm → rivers swell → floods → banks collapse, the channel shifts. Dig a trench and divert a river. Fast-forward erosion in headless mode; worldgen pre-ages terrain. |
 | **M5** | Air & heat | Atmosphere cells, gas mixtures, pressure, sealed rooms, heat conduction, phase changes, fire. Seal a cave and run out of oxygen. Burn a forest and watch the smoke. |
 | **M6** | Survival | Player body + character controller, mass-based inventory, tools by hardness, needs (air, temp, food, water), basic crafting by hand. A playable survival loop. |
-| **M7** | Living world | Climate (seasons, weather, water cycle), plants (spread, growth, roots stabilize soil), animals (populations + active agents), soil nutrients. Watch a valley green after rain, erode after deforestation. |
+| **M7a** | Living world: climate and plants | Climate (seasons, weather, water cycle), plants (growth, spread, roots stabilize soil), soil nutrients, inside the simulated window. Watch a valley green after rain, erode after deforestation. |
+| **M7b** | Living world: animals | Animals (populations + active agents) on top of M7a's plants. |
 | **M8** | Industry | Reaction engine, machines as condition-containers (furnace, crusher, electrolyzer, boiler), pipes & tanks, power (mechanical → steam → electric), first tech tiers. Pollution feeding ecology. |
 | **M9** | Depth & polish | Deeper tech tree (GTNH-scale tiers), logistics, audio, better lighting/GI, modding (data + script), save versioning, settings, a real game loop. |
 
