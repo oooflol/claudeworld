@@ -20,12 +20,13 @@ use cw_core::coords::ChunkPos;
 use cw_core::ids::MaterialId;
 use cw_data::{GasKind, GasRegistry, MaterialRegistry, ReactionRegistry};
 use cw_sim::{
-    AirOutcome, AirPort, AirRequest, AirView, InvariantReport, SimContext, Subsystem, WakePolicy,
+    AirOutcome, AirPort, AirRequest, AirView, ClimatePort, InvariantReport, SimContext, Subsystem,
+    WakePolicy,
 };
 use cw_voxel::{ChunkSlot, VoxelWorld};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -70,6 +71,12 @@ const WET_PER_CHECK: usize = 64;
 /// Ticks between the scans for fuel that touches hot gas (a tool's ignition is immediate).
 const IGNITION_INTERVAL_TICKS: u64 = 4;
 
+/// Ticks between looks at the climate's ambient air (once a second).
+pub const AMBIENT_POLL_TICKS: u64 = 20;
+/// How far back the ambient air counts as ambient for the cells that leave the window: five
+/// minutes, longer than air takes to cross the window.
+pub const AMBIENT_MEMORY_TICKS: u64 = 6_000;
+
 /// Statistics for the debug UI.
 #[derive(Clone, Debug, Default)]
 pub struct AtmosStats {
@@ -111,6 +118,11 @@ pub struct AtmosStats {
     pub heat_gpu_ms: Option<f32>,
     /// Fill steps of condensed liquid that the voxel world still owes.
     pub water_debt_steps: u64,
+    /// Sea-level temperature of the ambient air in K now, and its water vapour as a mole
+    /// fraction (they follow the climate when one is attached).
+    pub ambient_sea_level_k: f64,
+    /// See above.
+    pub ambient_vapour_fraction: f64,
     /// Voxels melted, fill steps boiled and fill steps condensed since the start.
     pub melted_voxels: u64,
     /// See above.
@@ -612,6 +624,15 @@ pub struct Atmos {
     gpu: AtmosGpu,
     tables: GasTables,
     ambient: Ambient,
+    /// The climate that sets the ambient air, if one is attached.
+    climate: Option<ClimatePort>,
+    /// Version of the climate's ambient air last applied.
+    climate_version: u64,
+    /// Sea-level temperature of the ambient air at the last updates, with the tick.
+    ambient_history: VecDeque<(u64, f64)>,
+    /// The ambient air at the coolest and the warmest of the recent past: air that matches one
+    /// of them or lies between them is not stored when it leaves the window.
+    ambient_band: Option<(Ambient, Ambient)>,
     scan_tables: ScanTables,
     shared: Arc<Mutex<Shared>>,
     /// Absolute cell coordinates of local cell (0, 0, 0), multiples of 8.
@@ -738,6 +759,10 @@ impl Atmos {
                 gpu,
                 tables,
                 ambient,
+                climate: None,
+                climate_version: 0,
+                ambient_history: VecDeque::new(),
+                ambient_band: None,
                 scan_tables: ScanTables {
                     gas: GasMaterials::new(registry),
                     heat,
@@ -809,6 +834,71 @@ impl Atmos {
     pub fn set_air_port(&mut self, port: AirPort) {
         port.attach();
         self.air_port = Some(port);
+    }
+
+    /// Lets the ambient air follow the climate (M7a task A, ADR 0007): the temperature and the
+    /// humidity of the reservoir outside the window become those of the climate's block air,
+    /// polled every [`AMBIENT_POLL_TICKS`] ticks.
+    pub fn set_climate(&mut self, port: ClimatePort) {
+        self.climate = Some(port);
+    }
+
+    /// Mole fraction of the water vapour in the ambient air (0 without a vapour species).
+    fn vapour_fraction(&self) -> f64 {
+        self.scan_tables
+            .heat
+            .vapour
+            .as_ref()
+            .map_or(0.0, |v| self.ambient.mole_fraction(v.species))
+    }
+
+    /// Takes the climate's ambient air if it changed.
+    fn follow_climate(&mut self, t: u64) {
+        let Some(a) = self.climate.as_ref().and_then(ClimatePort::ambient) else {
+            return;
+        };
+        if a.version == self.climate_version {
+            return;
+        }
+        self.climate_version = a.version;
+        let vapour = self.scan_tables.heat.vapour.as_ref().map(|v| {
+            // Relative humidity times the saturation pressure over the sea-level pressure.
+            let p_sat = v.magnus.pressure_pa(a.sea_level_temperature_k);
+            (
+                v.species,
+                a.relative_humidity * p_sat / self.cfg.ambient.sea_level_pressure_pa,
+            )
+        });
+        self.ambient
+            .set_conditions(a.sea_level_temperature_k, vapour);
+        self.cfg.ambient.sea_level_temperature_k = a.sea_level_temperature_k;
+        // The coolest and the warmest air of the recent past.
+        self.ambient_history
+            .push_back((t, a.sea_level_temperature_k));
+        while self
+            .ambient_history
+            .front()
+            .is_some_and(|&(at, _)| t.saturating_sub(at) > AMBIENT_MEMORY_TICKS)
+        {
+            self.ambient_history.pop_front();
+        }
+        let lo = self
+            .ambient_history
+            .iter()
+            .map(|&(_, k)| k)
+            .fold(f64::MAX, f64::min);
+        let hi = self
+            .ambient_history
+            .iter()
+            .map(|&(_, k)| k)
+            .fold(f64::MIN, f64::max);
+        let (mut cool, mut warm) = (self.ambient.clone(), self.ambient.clone());
+        cool.set_conditions(lo, vapour);
+        warm.set_conditions(hi, vapour);
+        self.ambient_band = Some((cool, warm));
+        if self.origin.is_some() {
+            self.upload_ambient();
+        }
     }
 
     /// Applies a request of the body to the head cell as the last probe read it. The state that
@@ -1033,11 +1123,44 @@ impl Atmos {
     /// Whether `s` differs from ambient air in a cell of `vox` gas voxels by more than the store
     /// tolerance.
     fn differs_from_ambient(&self, cell: [i32; 3], vox: u32, s: &CellState) -> bool {
-        let a = self.ambient.fill(self.cell_centre_y_m(cell[1]), vox);
+        let y = self.cell_centre_y_m(cell[1]);
+        let a = self.ambient.fill(y, vox);
         let total: f64 = a.moles.iter().map(|&m| f64::from(m)).sum();
         let tol = f64::from(self.cfg.store_tolerance);
-        (0..SLOTS).any(|i| (f64::from(s.moles[i]) - f64::from(a.moles[i])).abs() > tol * total)
-            || (f64::from(s.energy) - f64::from(a.energy)).abs() > tol * f64::from(a.energy)
+        let near = |lo: f64, hi: f64, v: f64, slack: f64| {
+            v >= lo.min(hi) - slack && v <= lo.max(hi) + slack
+        };
+        // The air of the window follows the ambient air with a lag: air that matches the ambient
+        // of the recent past (between its coolest and its warmest) is ambient too.
+        let (cool, warm) = match &self.ambient_band {
+            Some((c, w)) => (c.fill(y, vox), w.fill(y, vox)),
+            None => (a, a),
+        };
+        let species_differ = (0..SLOTS).any(|i| {
+            let (c, w, m) = (
+                f64::from(cool.moles[i]),
+                f64::from(warm.moles[i]),
+                f64::from(a.moles[i]),
+            );
+            !near(
+                c.min(w).min(m),
+                c.max(w).max(m),
+                f64::from(s.moles[i]),
+                tol * total,
+            )
+        });
+        let (ce, we, ae) = (
+            f64::from(cool.energy),
+            f64::from(warm.energy),
+            f64::from(a.energy),
+        );
+        let energy_differs = !near(
+            ce.min(we).min(ae),
+            ce.max(we).max(ae),
+            f64::from(s.energy),
+            tol * ae,
+        );
+        species_differ || energy_differs
     }
 
     /// Writes the statics of a scanned chunk into the pending updates.
@@ -1533,6 +1656,8 @@ impl Atmos {
         s.stats.heat_tiles = self.heat_tiles;
         s.stats.heat_gpu_ms = self.heat_gpu_ms;
         s.stats.water_debt_steps = self.water_debt.values().map(|&v| u64::from(v)).sum();
+        s.stats.ambient_sea_level_k = self.cfg.ambient.sea_level_temperature_k;
+        s.stats.ambient_vapour_fraction = self.vapour_fraction();
         s.stats.melted_voxels = self.melted_voxels;
         s.stats.boiled_steps = self.boiled_steps;
         s.stats.condensed_steps = self.condensed_steps;
@@ -1777,6 +1902,9 @@ impl Subsystem for Atmos {
             )
         };
         self.collect_previous(t);
+        if t.is_multiple_of(AMBIENT_POLL_TICKS) {
+            self.follow_climate(t);
+        }
         let t_collect = started.elapsed().as_secs_f64() * 1.0e3;
         let mut scanned = 0usize;
         if self.stopped {

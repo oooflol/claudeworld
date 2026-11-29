@@ -1,0 +1,140 @@
+// Climate of the simulated window (M7a task A, ADR 0007).
+//
+// Time: PLAN 10.1 decision 6 (M7a): a day is 40 minutes of play, a year 120 days. Seasons, the
+// daily cycle and snowmelt run at game time (rates per game day times 86400 / day_length_s), as
+// food and water do in M6; rain, evaporation and the exchange of air with the outside run at
+// physical rates (a storm lasts hours of real time).
+//
+// Values marked "check" are recalled from memory or chosen as plausible, and need a source
+// before they are relied on.
+(
+    // Days since the March equinox at the start of a new world, and the solar hour.
+    start_day: 35.0,
+    start_hour: 9.0,
+    year_days: 120.0,
+    day_length_s: 2400.0,
+    // Axial tilt of the Earth (IAU 2012 value, 23.44 degrees).
+    axial_tilt_deg: 23.44,
+    // Latitude of the north (z = 0) and south (z = size) edge of the world. The plan's sea-level
+    // mean temperature runs from 274 K to 296 K over this range (check against Earth normals:
+    // 1 C is typical of 60 N, 23 C of 30 N).
+    latitude_north_deg: 58.0,
+    latitude_south_deg: 32.0,
+
+    // Half the annual range of the monthly mean temperature by absolute latitude, linear in
+    // between. Rough values of the continental northern hemisphere (check).
+    annual_amplitude_k: [(0.0, 1.0), (15.0, 3.0), (30.0, 7.0), (45.0, 11.0), (60.0, 14.0), (90.0, 15.0)],
+    // The warmest day follows the solstice by this fraction of a year (about a month on Earth:
+    // the lag of the land surface, check).
+    warmest_lag_fraction: 0.1,
+    // Half the daily range of the air temperature under a clear sky, and the hour of the maximum
+    // (solar time). Typical land diurnal ranges are 8 to 15 K (check).
+    daily_amplitude_k: 5.0,
+    daily_peak_hour: 14.0,
+    // Fraction of the daily amplitude that a full cloud cover removes (check).
+    daily_cloud_damping: 0.6,
+    // Standard atmosphere lapse rate in K/m (ISA, ISO 2533), the value of the world plan.
+    lapse_rate_k_per_m: 0.0065,
+    // Cooling under a storm at its peak and warming under a drought, in K (check), and the time
+    // in seconds in which these departures build up and decay (physical time).
+    storm_cooling_k: 4.0,
+    drought_warming_k: 2.5,
+    anomaly_relax_time_s: 7200.0,
+
+    // Water vapour. The air column of a block holds at most the saturation vapour density times
+    // the scale height of water vapour (about 2 km; Peixoto and Oort 1992, "Physics of Climate").
+    vapour_scale_height_m: 2000.0,
+    // Saturation vapour pressure over water, the Magnus form of Alduchov and Eskridge (1996),
+    // the same constants as the water material in `materials/water.ron`.
+    magnus_a_pa: 610.94,
+    magnus_b: 17.625,
+    magnus_c_k: 243.04,
+    // Relative humidity of the air outside the window: dry to wet end and the annual precipitation
+    // (mm/yr of the world plan) at which it is 63 % of the way (check).
+    rh_dry: 0.35,
+    rh_wet: 0.85,
+    rh_precipitation_scale_mm: 800.0,
+    // Time in which the vapour of a block relaxes towards the outside air (the air crosses a block
+    // of 12.8 m in seconds at 3 m/s; only a part of the column exchanges) (check).
+    vapour_exchange_time_s: 1800.0,
+    // Cloud water above this column depth rains out (Kessler 1969 style autoconversion) with this
+    // time constant (check).
+    cloud_threshold_mm: 0.2,
+    cloud_conversion_time_s: 1800.0,
+    // A cloud column of this depth covers the sky (check).
+    cloud_full_mm: 1.0,
+    // Precipitation is snow below the first temperature, rain above the second, a linear mixture
+    // in between: a ramp centred on 0.5 C (rain/snow thresholds of the literature lie between 0 and 2 C, Auer 1974; check).
+    snow_below_k: 272.65,
+    rain_above_k: 274.65,
+    // Degree-day factor of snowmelt in mm of water per K per game day (WMO 1986 / Hock 2003:
+    // 2 to 6 mm per K per day for seasonal snow).
+    degree_day_mm_per_k_day: 3.5,
+    // Snow melts at or above this temperature in K.
+    melt_above_k: 273.15,
+
+    // Evaporation demand of open water: the FAO-56 reference value of 3 mm/day (2 to 5 in
+    // temperate climates) at 288.15 K, 60 % humidity and full sun, growing with the saturation
+    // pressure (about 6 % per K, Clausius-Clapeyron), in proportion to the humidity deficit, with
+    // a night value of this fraction. Open water freezes below the freezing point.
+    evaporation_reference_mm_per_day: 3.0,
+    evaporation_reference_temperature_k: 288.15,
+    evaporation_reference_rh: 0.6,
+    evaporation_gain_per_k: 0.06,
+    evaporation_night_fraction: 0.3,
+    // 1 keeps evaporation physical (3 mm per real day: about 10 mm in a game year, the rest of the
+    // cycle is carried by the border flux); 36 would run it at game time (a game year then
+    // evaporates what a real one does). A design decision to review (ADR 0007).
+    evaporation_time_scale: 1.0,
+    // Mean solar constant in W/m2 (Kopp and Lean 2011: 1361) and the clear-sky fraction that
+    // reaches the ground at the zenith (check).
+    solar_constant_w_m2: 1361.0,
+    clear_sky_transmittance: 0.75,
+
+    // Storms: a deterministic schedule from the seed. The intervals are in game days, the
+    // intensities are physical.  Intensities follow design-storm statistics (NOAA Atlas 14: 20
+    // to 60 mm/h for one hour at 1 to 10 years return period in temperate climates).
+    storm: (
+        background_rain_mm_h: 0.0,
+        storm_interval_mean_days: 21.0,
+        day_length_s: 2400.0,
+        peak_mm_h_median: 30.0,
+        peak_sigma_ln: 0.5,
+        duration_h_median: 3.0,
+        duration_sigma_ln: 0.4,
+    ),
+    // Radius of a storm cell in metres, log-normal (frontal storms: tens of km; the world is
+    // 4 km wide, so most cover the window; check).
+    storm_radius_median_m: 4000.0,
+    storm_radius_sigma_ln: 0.5,
+    // Cloudbursts: short, intense and local (convective cells, a few hundred metres to a few
+    // kilometres; 100 mm/h for 20 minutes is a 1 in 20 year event in temperate climates: NOAA
+    // Atlas 14; check the frequency).
+    cloudburst: (
+        interval_mean_days: 45.0,
+        peak_mm_h_median: 90.0,
+        peak_sigma_ln: 0.35,
+        duration_h_median: 0.33,
+        duration_sigma_ln: 0.4,
+        radius_median_m: 150.0,
+        radius_sigma_ln: 0.4,
+    ),
+    // Droughts: long dry spells. The duration is in game days; rain of events falls at the rain
+    // factor, the relative humidity of the outside air is multiplied by the humidity factor and
+    // the evaporation demand by the evaporation factor (check).
+    drought: (
+        interval_mean_days: 150.0,
+        duration_days_median: 15.0,
+        duration_sigma_ln: 0.5,
+        rain_factor: 0.1,
+        humidity_factor: 0.7,
+        evaporation_factor: 1.5,
+    ),
+    // Intensity scale of events with the wetness of the place: the plan's annual precipitation
+    // divided by this reference (mm/yr), to the power one half, limited to 0.3 .. 3 (check).
+    wetness_reference_mm: 800.0,
+
+    // Ticks between updates of the grid (1 s). Seasons and the daily cycle are far slower; storms
+    // are hours long.
+    update_interval_ticks: 20,
+)

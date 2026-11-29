@@ -1,5 +1,7 @@
-//! Tunable parameters of the hydro window and of the minimal weather (M7 replaces the latter).
+//! Tunable parameters of the hydro window. The storm schedule used without a climate lives in
+//! `cw_sim_climate` ([`WeatherConfig`]).
 
+pub use cw_sim_climate::WeatherConfig;
 use serde::{Deserialize, Serialize};
 
 /// Manning roughness `n` in s/m^(1/3) of the water surface flow: minor natural streams, clean,
@@ -78,46 +80,6 @@ impl Default for HydroConfig {
             checkpoint_interval_ticks: 1200,
             weather: WeatherConfig::default(),
             erosion: true,
-        }
-    }
-}
-
-/// Minimal weather: a deterministic storm schedule drawn from the world seed.
-///
-/// Intensities follow design-storm statistics (NOAA Atlas 14: 1-hour depths with a 1-year to
-/// 10-year return period are 20 to 60 mm/h in temperate climates), so a median storm of
-/// 30 mm/h peak with a log-normal spread of 0.5 puts the 90th percentile near 57 mm/h.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WeatherConfig {
-    /// Rain that always falls, in mm/h (0 = dry between storms).
-    pub background_rain_mm_h: f64,
-    /// Mean time between the end of one storm and the start of the next, in days. PLAN 10.1:
-    /// a significant storm every few in-game weeks.
-    pub storm_interval_mean_days: f64,
-    /// Length of an in-game day in simulated seconds (PLAN 10.1: e.g. a 40-minute day). Only
-    /// the gaps between storms scale with it; physics never does.
-    pub day_length_s: f64,
-    /// Median of the peak rain intensity in mm/h.
-    pub peak_mm_h_median: f64,
-    /// Log-normal sigma of the peak intensity.
-    pub peak_sigma_ln: f64,
-    /// Median storm duration in hours.
-    pub duration_h_median: f64,
-    /// Log-normal sigma of the duration.
-    pub duration_sigma_ln: f64,
-}
-
-impl Default for WeatherConfig {
-    fn default() -> Self {
-        Self {
-            background_rain_mm_h: 0.0,
-            storm_interval_mean_days: 21.0,
-            day_length_s: 2400.0,
-            peak_mm_h_median: 30.0,
-            peak_sigma_ln: 0.5,
-            duration_h_median: 3.0,
-            duration_sigma_ln: 0.4,
         }
     }
 }

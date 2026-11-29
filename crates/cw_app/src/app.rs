@@ -8,6 +8,7 @@ use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
 use crate::sim_atmos::{self, AtmosTool};
+use crate::sim_climate::{self, ClimateTool};
 use crate::sim_erosion::{self, Trench};
 use crate::sim_fluid3d::{self, FluidTool};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
@@ -184,6 +185,8 @@ struct Game {
     collapse_demo: Option<CollapseDemo>,
     /// `--set trench_at=N`: the scripted trench of the diversion demo.
     trench: Option<Trench>,
+    /// The climate (persistent worlds only).
+    climate: Option<ClimateTool>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// The atmosphere window (persistent worlds only).
@@ -532,6 +535,13 @@ pub fn run(opts: Options) -> Result<()> {
 fn shutdown_and_save(g: &mut Game) -> Result<()> {
     let sim = Arc::clone(&g.sim);
     let mut lease = sim.lease()?;
+    if let Some(climate) = g.climate.as_ref() {
+        climate.request_save();
+        lease.run_ticks(1);
+        if let Err(e) = climate.save() {
+            tracing::error!("cannot save the climate state: {e:#}");
+        }
+    }
     if let Some(hydro) = g.hydro.as_ref() {
         // The voxel water hands its interface water back first (it runs before the hydro).
         if let Some(fluid) = g.fluid.as_ref() {
@@ -650,6 +660,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == PERF_FROM_TICK_KEY
             || key == PERF_TO_TICK_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
+            || sim_climate::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -804,6 +815,22 @@ impl Game {
             (camera.position_m.x, camera.position_m.z),
             stream_cfg_radius_m,
         )?;
+        // The climate runs before the hydro (it posts the rain field the hydro reads in the same
+        // tick) and before the atmosphere (which follows its ambient air).
+        let (climate, climate_port) = match sim_climate::create(
+            setup.config.seed,
+            &dir,
+            setup.plan.clone(),
+            &opts.overrides,
+            sim_hydro::window_cells(&opts.overrides, stream_cfg_radius_m),
+            (camera.position_m.x, camera.position_m.z),
+        )? {
+            Some(c) => {
+                sim.add_subsystem(Box::new(c.subsystem))?;
+                (Some(c.tool), Some(c.port))
+            }
+            None => (None, None),
+        };
         let fluid_created = sim_fluid3d::create(
             hydro_created.as_ref().map(|_| port.clone()),
             &opts.overrides,
@@ -818,6 +845,9 @@ impl Game {
         let hydro = match hydro_created {
             Some((mut subsystem, tool)) => {
                 subsystem.set_coupling(port.clone());
+                if let Some(p) = &climate_port {
+                    subsystem.set_climate(p.clone());
+                }
                 sim.add_subsystem(Box::new(subsystem))?;
                 // Granular matter reads the soil moisture of the hydro window (wet slopes).
                 if std::env::var("CW_NO_MOISTURE").is_err() {
@@ -851,6 +881,9 @@ impl Game {
         )? {
             Some((mut subsystem, tool)) => {
                 subsystem.set_air_port(air_port.clone());
+                if let Some(p) = &climate_port {
+                    subsystem.set_climate(p.clone());
+                }
                 player.attach_air(air_port.clone());
                 // The fire starter lights the voxel at the crosshair through the same ignition
                 // request as the F key and `--set ignite_at`.
@@ -892,6 +925,7 @@ impl Game {
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
+            climate,
             hydro,
             atmos,
             fluid,
@@ -997,6 +1031,7 @@ impl Game {
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
+            climate: None,
             hydro: None,
             atmos: None,
             fluid: None,
@@ -1429,6 +1464,9 @@ impl App {
         }
         let stream_ms = stream_started.elapsed().as_secs_f64() * 1000.0;
         self.phases.stream_ms = stream_ms;
+        if let Some(climate) = game.climate.as_mut() {
+            climate.frame(game.camera.position_m.x, game.camera.position_m.z);
+        }
         if let Some(hydro) = game.hydro.as_mut() {
             let hydro_started = Instant::now();
             hydro.frame(game.camera.position_m.x, game.camera.position_m.z);
@@ -1804,6 +1842,9 @@ impl App {
                     };
                     ui.label(format!("{} ({:?})", adapter.name, adapter.backend));
                     game.sim.ui(ui);
+                    if let Some(climate) = game.climate.as_mut() {
+                        climate.ui(ui);
+                    }
                     if let Some(hydro) = game.hydro.as_mut() {
                         hydro.ui(ui);
                         sim_erosion::ui(&hydro.handle, ui);

@@ -124,3 +124,77 @@ There is little room in the tick: walking measured 36 to 45 ms of 50 ms per tick
 4. **Plant representation:** a population layer per hydro column (biomass per species, age class), plus voxel trees materialised in stages, exact in mass.
 5. **Sleeping:** headless fast-forward only for now; an in-app sleep is later.
 6. **Year length:** 120 days of 40 minutes (80 hours of play per year, a season about every 20 hours).
+
+## Task A outcome (branch `m7/climate`)
+
+Climate grid, seasons, weather events, the closed water cycle, the hydro's rain and evaporation as fields, the atmosphere's ambient air, the debug window and the save. ADR 0007 records the architecture; read it first.
+
+### Built
+
+- **`cw_sim_climate`** (new crate, depends on `cw_core`, `cw_sim`, `cw_voxel`; nothing above it): `Climate` (a `Subsystem`, name `climate`, register before hydro and atmosphere) and `ClimateHandle`. Grid of blocks of 32 x 32 hydro cells (12.8 m) with air temperature, vapour, cloud, snow, rain/snow rate; driven by the sun (declination from the day of the year, elevation from the hour and the latitude), the plan's annual mean temperature and precipitation per block through the `Climatology` trait, a seasonal cycle (amplitude by latitude, lag of the warmest day, opposite in the south) and a daily cycle damped by cloud. Weather events (storms from the old schedule with the same draws, cloudbursts, droughts) with place and shape; the debug "start a storm" kept (it goes hydro handle, port, climate). Snow (a ramp from -0.5 C to +1.5 C) as a store per block that melts at a degree-day rate (game time) into the hydro. Integer water ledger. State save (`state.rs`), HUD snapshot (`handle.rs`).
+- **`cw_sim::climate`**: `ClimatePort` and its types (see the ADR).
+- **`cw_sim_hydro`**: rain, snowmelt and evaporation demand per block from the port (`Hydro::set_climate`), window snapped to 16 cells, the window posted to the port, rain and evaporation really delivered posted per block from per-tile GPU counters (no new readback). `weather.rs` moved to `cw_sim_climate` (the hydro re-exports `Weather`, `Storm`, `WeatherConfig` and uses them without a climate). Shader: binding 16 and the field lookup in `source_cell`.
+- **`cw_sim_atmos`**: the ambient air follows the climate (`Atmos::set_climate`, `Ambient::set_conditions`); the recent-ambient band for the store; stats of the ambient.
+- **`cw_app`**: `sim_climate.rs` (plan climatology, creation, `--set climate_off|climate_day|climate_hour|climate_map`, the debug section with the climate at the player and a block map, save), `ambient_sea_level_c` now sets a constant climate, the climate registered before the hydro and the atmosphere in `app.rs`, saved with the world.
+- **Data**: `assets/data/climate.ron` (values with sources or marked "check").
+- Docs: ADR 0007, READMEs of `cw_sim_climate` (new), `cw_sim`, `cw_sim_hydro`, `cw_sim_atmos`, `cw_app`.
+
+### Tests
+
+Required tests and where they are:
+
+| Required | Test |
+|---|---|
+| Closed water cycle exact over a scripted year, with the border flux | `cw_sim_climate/tests/climate.rs::closed_water_cycle_is_exact_over_a_scripted_year`: a stand-in hydro with a tank per block that dithers the rain like the GPU does; one game year is 5.76 M ticks; the window scrolls by a block and a half in the middle; `check_ledger` every 20 000 ticks and at the end; the identity of the task in integers; the stand-in's own books. Also `the_climate_alone_closes_its_books_too`. With the real hydro: `cw_sim_hydro/tests/climate.rs` (`climate.to_hydro == hydro.rain_hu` exactly). |
+| Seasons: temperature follows the cycle (amplitude and phase from data) and the daily cycle | `temperature_follows_the_seasonal_and_the_daily_cycle` (a year of daily means: amplitude and mean within 0.8 K of the data, warmest day within 3 days, the daily amplitude and the warmest hour), `the_southern_hemisphere_has_opposite_seasons` |
+| Determinism | `same_seed_same_climate` (hash of the state, the ledger and the delivered water; another seed differs), `events::tests::schedule_is_deterministic_and_ordered`, the state round trip |
+| The hydro gets the rain field (storm over half the window rains on that half) | `a_storm_over_half_the_window_rains_on_that_half` (the field, and the depth that fell within 5 % of the analytic depth), and on the real hydro `cw_sim_hydro/tests/climate.rs::a_storm_over_half_the_window_rains_on_that_half_and_the_books_agree` and `climate_field.rs` (GPU: rain per block and per 16 x 16 tile) |
+| The atmosphere's ambient follows the climate (cold night) | `cw_sim_atmos/tests/climate.rs::a_cold_night_lowers_the_ambient_air` (a real `Climate` and `Atmos` in one `Sim`: ambient at 14:00 against 03:00, the air ledger stays exact and the store stays small while the window moves) and `the_ambient_air_follows_a_cold_night` (port level) |
+| Snow accumulates below 0 C and melts into the hydro, water conserved | `snow_accumulates_in_the_cold_and_melts_into_the_hydro` (a storm in a -8 C constant climate is all snow, exactly the imported amount; after the thaw the hydro received what melted; the stand-in's books close) |
+
+More: cloudburst footprint, drought, transpiration booking, state round trip and damaged file, the event schedule equals the old storm schedule, the Magnus constants equal the water material's, sun geometry (solstice elevations), the background drizzle without events stays below 100 mm per game year in four climates, and the GPU per-tile counters add up to the totals (checked every hydro tick as a ledger violation).
+
+### Measured against the napkin bounds (CLAUDE.md)
+
+- **Grid**: the spec's napkin (24 x 24 cells, 50 flops, every 20 ticks: 0.1 us per tick) counted flops for 576 cells of 16 m. The real grid has 900 blocks (the 960-cell window) and about 6 transcendental calls per block (two `exp` for the saturation column, the evaporation `exp`, `cos` and `sin` of the clock, `pow` of the cloud), so the napkin is 70 to 90 ns per block: **4 to 5 us per tick; measured 3.6 us per tick amortised (71.6 us per update of 900 blocks)** with `bench_update_cost` (single thread), against the budget of 0.2 ms per tick: 55 times under it.
+- **Hydro, source field**: napkin +0.04 ms per tick (one 8-byte read per source cell, 921 600 cells at 200 GB/s) plus 29 KB of readback. Interleaved pairs (A uniform, B field; 7 pairs, 960 cells, 60 ticks each, `bench_field_cost`): median difference -0.11 ms per tick wall and -0.07 ms in the sources pass, scatter of the pairs +-1 ms and +-0.15 ms: **not measurable against the noise** (the machine was shared with other sessions). CPU side per tick (not timed separately): summing 3600 tiles into blocks, the mean rain over the window and a lock on the port, about 15 us by count.
+- **No new synchronous GPU readback**: the per-tile counters live in the buffer that the hydro already reads back every tick (one tick late). The field upload is a `write_buffer` of at most 4 KB every 20 ticks.
+- A game year of a 900-block window costs 5.76 M x 3.6 us = 21 s on one thread (for fast-forward).
+
+### Numbers from the scripted year (seed 11, default data, uniform climate 283 K, 800 mm, 45 N, 4 blocks)
+
+Rain 742 mm, evaporation 5 mm (physical rates: 3 mm per real day, a game year is 3.3 real days), vapour imported 334 mm and exported 322 mm, event convergence 761 mm (some of it snow), entered 37 mm and exited 23 mm when the window scrolled. Without events the same year gives 0 to 34 mm of drizzle (wet climates only). The cycle of the window is carried by the border flux, not by its own evaporation: that follows from "physics stays physical" and a 40-minute day. `evaporation_time_scale` in `climate.ron` switches evaporation to game time (a decision for the reviewer; the books close either way).
+
+### Decisions where the spec was silent or needed a local choice
+
+1. **Own crate `cw_sim_climate`**, coupled through `cw_sim::ClimatePort` (ADR 0007, 1).
+2. **Block size 12.8 m (32 cells), not 16 m**, and the **hydro window origin aligned to 16 cells** while a climate is attached, so that per-tile GPU counters can be added up per block and evaporation reaches the climate with no new readback (ADR 0007, 2). The window of the app scrolls in steps of 6.4 m instead of 3.2 m.
+3. **Hydro window and climate grid are aligned, not resampled**: the grid is exactly the blocks the window touches; the climate follows the hydro window, and has its own window around the player when there is none.
+4. **The hydro dithers; the climate books what really fell** (one tick late, per block), with an explicit `import_overdraft` for a store that the dither overdraws.
+5. **Events are fed from outside** (import), not from the local vapour: a 384 m window holds 25 mm of vapour and a storm drops 45. The plan's precipitation sets the humidity of the place and scales the intensity of events (square root, 0.3 to 3); it is not a rain total.
+6. **Snow store per block, uniform, over everything**, not per hydro column: per-column snow would need a per-cell GPU buffer or a CPU scatter of 900 000 cells; per block it is exact and rides the same field. The spec's "per-column snow store" is coarser than asked.
+7. **The seasonal cycle comes from the data table (amplitude by latitude, lag), not integrated from the sun**; the sun drives insolation (evaporation demand, daily range with cloud, HUD) and the declination. A purely sun-driven seasonal cycle would not have "amplitude and phase from data".
+8. **Latitude** is a data range (58 N to 32 N from the north to the south edge) because the plan has none; the plan's sea-level gradient (274 to 296 K) is consistent with it (check).
+9. **Rain, evaporation, cloud conversion and the vapour exchange at physical rates; seasons, daily cycle, the anomalies' relaxation and snowmelt at game time** (ADR 0007, 4).
+10. **The atmosphere's ambient is the window mean** of the climate (one temperature, one humidity), not per column.
+11. **A recent-ambient band in the atmosphere's store test** (ADR 0007, 6): otherwise a moving ambient would store every cell that leaves the window.
+12. **`ambient_sea_level_c` is a constant climate** (no seasons, no daily cycle, no event anomalies) so that the M5 and M6 demos behave as before.
+13. **The hydro keeps the storm schedule without a climate** (moved to `cw_sim_climate`; `cw_sim_hydro` depends on that crate for it) instead of dropping it: headless tools and ten test files use `cfg.weather`.
+14. **Climate start**: day 35 (just after the summer solstice of the north), 9:00; `--set climate_day/climate_hour` for demos. A saved world keeps its clock.
+
+### Limits and stubs
+
+- No wind, no cloud rendering, no rain shadow inside the window; storms are discs (smaller ones cover the 384 m window only partly).
+- Snow is uniform per block over water and rock; no sublimation; rivers do not freeze yet (evaporation stops below 0 C, nothing else).
+- The ambient vapour of the atmosphere is not in the climate's ledger (about 15 m3 in the default window); the atmosphere books its own border.
+- Cells of a block that are blocked or not yet loaded get no rain; the climate keeps that water and commands it again.
+- A hydro window that scrolls leaves the late flows of departed blocks as `import_late` / `export_late`: exact, not attributed.
+- Not run: the app window (display asleep, no window benchmarks). The climate map and the HUD were compiled and reasoned about, not looked at; no headless run of the whole app with a climate was made either.
+
+### Data values to check (`assets/data/climate.ron`, marked "check" there)
+
+Latitude range of the world; annual amplitude table by latitude; warmest-day lag (0.1 year); daily amplitude (5 K) and warmest hour (14:00); cloud damping of the daily range; storm cooling (4 K), drought warming (2.5 K) and their relaxation (2 h); relative humidity of the outside air (0.35 to 0.85, 800 mm scale); vapour exchange time (30 min); cloud threshold (0.2 mm), conversion time (30 min) and full cover (1 mm); snow and rain temperature thresholds (-0.5 and +1.5 C); degree-day factor (3.5 mm/K/day, WMO range 2 to 6); evaporation reference (FAO-56), its temperature gain (6 %/K), night fraction and clear-sky transmittance; storm radius (4 km); cloudburst frequency (45 days), intensity (90 mm/h), duration (20 min) and radius (150 m); drought frequency (150 days), duration (15 days) and factors; wetness scale (800 mm).
+
+### Hashes changed
+
+None. Nothing in `cw_worldgen` was touched, and the hydro without a climate takes the unchanged uniform path of the shader.

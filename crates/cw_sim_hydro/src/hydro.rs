@@ -16,12 +16,13 @@ use crate::inflow::{
 use crate::moisture::{MoistureField, MoistureGrid, NO_SURFACE_WATER};
 use crate::persist::{HydroState, SOIL_UNKNOWN, SoilColumn};
 use crate::sediment::{MAX_CHANNELS, SOIL_DEPTH_SHIFT, SURFACE_CHANNEL_SHIFT, SedimentParams};
-use crate::weather::Weather;
 use cw_core::coords::ChunkPos;
 use cw_core::time::TICK_DT_S;
+use cw_sim::climate::{BLOCK_CELLS, BlockFlow, ClimatePort, ClimateWindow, block_of_cell};
 use cw_sim::coupling::{CellState, CouplingPort, ExchangeResult, WindowInfo};
 use cw_sim::units::{CELL_SIZE_M, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, cell_of_m};
 use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy};
+use cw_sim_climate::Weather;
 use cw_voxel::VoxelWorld;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -31,6 +32,8 @@ use std::time::Instant;
 
 /// Ticks between checks whether chunk columns became loaded or were unloaded.
 const READINESS_INTERVAL_TICKS: u64 = 5;
+/// Mean rain over the window above which the debug display calls it a storm: 0.5 mm/h in m/s.
+const STORM_THRESHOLD_M_S: f64 = 0.5e-3 / 3600.0;
 /// Ticks between forced rescans of columns that are loaded in part but not ready (the number of
 /// loaded chunks, which normally triggers the rescan, may stay the same while chunks swap).
 const FORCED_RECHECK_TICKS: u64 = 200;
@@ -687,6 +690,13 @@ pub struct Hydro {
     gpu: HydroGpu,
     tables: Option<MaterialTables>,
     weather: Weather,
+    /// The climate (rain and snowmelt as a field, evaporation demand, the storm schedule), if
+    /// one is attached: it then replaces `weather`.
+    climate: Option<ClimatePort>,
+    /// What the GPU holds of the climate's field: its version and the origin it was laid out for.
+    climate_applied: Option<(u64, (i32, i32))>,
+    /// The window last posted to the climate.
+    climate_window: Option<ClimateWindow>,
     shared: Arc<Mutex<Shared>>,
     inflow_source: Arc<dyn InflowSource>,
     inflow: InflowState,
@@ -769,6 +779,9 @@ impl Hydro {
         let n = cfg.window_cells as usize;
         let hydro = Self {
             weather: Weather::new(cfg.weather.clone(), seed),
+            climate: None,
+            climate_applied: None,
+            climate_window: None,
             cfg,
             seed,
             gpu,
@@ -822,6 +835,15 @@ impl Hydro {
     /// cells and applies the exchange requests at the start of every tick.
     pub fn set_coupling(&mut self, port: CouplingPort) {
         self.coupling = Some(port);
+    }
+
+    /// Connects the climate (M7a task A, ADR 0007): the hydro takes rain, snowmelt and the
+    /// evaporation demand from its per-block field instead of the built-in storm schedule,
+    /// reports what really fell and evaporated per block, and aligns its window to half a block
+    /// (16 cells) so that every GPU tile lies in one block.
+    pub fn set_climate(&mut self, port: ClimatePort) {
+        port.attach_hydro();
+        self.climate = Some(port);
     }
 
     /// Sets where the rivers are (call before the first tick).
@@ -975,6 +997,83 @@ impl Hydro {
 
     fn soil_cap_voxels(&self) -> i32 {
         (self.cfg.soil_depth_cap_m / f64::from(cw_core::consts::VOXEL_SIZE_M)).round() as i32
+    }
+
+    /// Puts the climate's field on the GPU laid out for the current window (when the field or
+    /// the origin changed), or returns the GPU to the uniform rates.
+    fn sync_climate_field(&mut self, use_field: bool) {
+        let Some(port) = &self.climate else { return };
+        if !use_field {
+            if self.climate_applied.take().is_some() {
+                self.gpu.set_source_field(None, &[]);
+            }
+            return;
+        }
+        let Some(origin) = self.origin else { return };
+        let field = port.field();
+        if self.climate_applied == Some((field.version, origin)) {
+            return;
+        }
+        let window = ClimateWindow {
+            origin_cell: origin,
+            cells: self.n,
+        };
+        let (first, nb) = (window.first_block(), window.blocks());
+        let mut values = Vec::with_capacity((nb.0 * nb.1) as usize);
+        for bz in 0..nb.1 {
+            for bx in 0..nb.0 {
+                let block = (first.0 + bx, first.1 + bz);
+                values.push(
+                    field
+                        .index(block)
+                        .map_or([0.0, 0.0], |i| [field.liquid_um[i], field.evap_um[i]]),
+                );
+            }
+        }
+        let offset = (
+            origin.0.rem_euclid(BLOCK_CELLS) as u32,
+            origin.1.rem_euclid(BLOCK_CELLS) as u32,
+        );
+        self.gpu
+            .set_source_field(Some((offset, nb.0 as u32)), &values);
+        self.climate_applied = Some((field.version, origin));
+    }
+
+    /// Posts the rain and evaporation of a finished tick to the climate, per block, from the
+    /// per-tile counters of the GPU (a 16 x 16 tile lies inside one block because the window
+    /// origin is a multiple of 16 cells).
+    fn post_climate_flows(&mut self, out: &TickOutput, origin: Option<(i32, i32)>) {
+        let (Some(port), Some((ox, oz))) = (&self.climate, origin) else {
+            return;
+        };
+        if out.tile_sources.is_empty() {
+            return;
+        }
+        let tiles = out.tiles_per_side as i32;
+        let mut per_block: BTreeMap<(i32, i32), BlockFlow> = BTreeMap::new();
+        let (mut rain, mut evap) = (0u64, 0u64);
+        for (t, s) in out.tile_sources.iter().enumerate() {
+            if s[0] == 0 && s[1] == 0 {
+                continue;
+            }
+            let (tx, tz) = (t as i32 % tiles, t as i32 / tiles);
+            let block = (block_of_cell(ox + tx * 16), block_of_cell(oz + tz * 16));
+            let f = per_block.entry(block).or_insert(BlockFlow {
+                block,
+                ..BlockFlow::default()
+            });
+            f.liquid_hu += u64::from(s[0]);
+            f.evaporated_hu += u64::from(s[1]);
+            rain += u64::from(s[0]);
+            evap += u64::from(s[1]);
+        }
+        port.post_flows(per_block.into_values());
+        if rain != out.counters.rain_hu || evap != out.counters.evaporated_hu {
+            self.violation(format!(
+                "the per-tile source counters ({rain} HU rain, {evap} HU evaporated) differ from the totals ({}, {})",
+                out.counters.rain_hu, out.counters.evaporated_hu
+            ));
+        }
     }
 
     fn publish(&mut self, t: u64, rain_m_s: f64, storm: bool) {
@@ -1142,6 +1241,7 @@ impl Hydro {
         l.exited_surface_hu += exited_surface;
         l.exited_soil_hu += exited_soil;
         l.total_hu = total;
+        self.post_climate_flows(&out, record.origin);
         self.last_wave_mm_s = out.totals.max_wave_mm_s;
         self.last_max_speed_mm_s = out.totals.max_speed_mm_s;
         if let Some(ms) = out.gpu_ms {
@@ -2273,7 +2373,10 @@ impl Subsystem for Hydro {
         }
         self.prof.mark(0);
         if let Some((peak, duration)) = storm {
-            self.weather.trigger(t as f64 * TICK_DT_S, peak, duration);
+            match &self.climate {
+                Some(port) => port.request_storm(peak, duration),
+                None => self.weather.trigger(t as f64 * TICK_DT_S, peak, duration),
+            }
         }
 
         let mut record = TickRecord {
@@ -2286,9 +2389,14 @@ impl Subsystem for Hydro {
         // Window placement.
         if let Some((fx, fz)) = focus {
             let half = self.n / 2;
+            let align = if self.climate.is_some() {
+                cw_sim::climate::WINDOW_ALIGN_CELLS
+            } else {
+                CELLS_PER_CHUNK
+            };
             let want = (
-                (cell_of_m(fx) - half).div_euclid(CELLS_PER_CHUNK) * CELLS_PER_CHUNK,
-                (cell_of_m(fz) - half).div_euclid(CELLS_PER_CHUNK) * CELLS_PER_CHUNK,
+                (cell_of_m(fx) - half).div_euclid(align) * align,
+                (cell_of_m(fz) - half).div_euclid(align) * align,
             );
             let move_window = match self.origin {
                 None => true,
@@ -2302,6 +2410,16 @@ impl Subsystem for Hydro {
             }
         }
         self.prof.mark(1);
+        if let (Some(port), Some(origin)) = (&self.climate, self.origin) {
+            let w = ClimateWindow {
+                origin_cell: origin,
+                cells: self.n,
+            };
+            if self.climate_window != Some(w) {
+                port.set_hydro_window(Some(w));
+                self.climate_window = Some(w);
+            }
+        }
 
         if self.origin.is_some() {
             // Edited chunks and chunks that came or went.
@@ -2406,13 +2524,26 @@ impl Subsystem for Hydro {
             ctx.settle(c);
         }
 
-        // Weather.
+        // Weather: the climate's field, a constant override, or the built-in storm schedule.
         let t_mid = (t as f64 + 0.5) * TICK_DT_S;
-        let rain_m_s = match rain_override {
-            Some(mm_h) => mm_h / 3.6e6,
-            None => self.weather.rain_rate_m_s(t_mid),
+        let use_field = self.climate.is_some() && rain_override.is_none() && self.origin.is_some();
+        let rain_m_s = match (rain_override, &self.climate) {
+            (Some(mm_h), _) => mm_h / 3.6e6,
+            (None, Some(port)) => {
+                let field = port.field();
+                self.origin
+                    .map(|(ox, oz)| ClimateWindow {
+                        origin_cell: (ox, oz),
+                        cells: self.n,
+                    })
+                    .map_or(0.0, |w| field.mean_liquid_m_s(&w, TICK_DT_S))
+            }
+            (None, None) => self.weather.rain_rate_m_s(t_mid),
         };
-        let storm_active = rain_override.is_none() && self.weather.storm_active(t_mid);
+        let storm_active = match &self.climate {
+            Some(_) => rain_override.is_none() && rain_m_s > STORM_THRESHOLD_M_S,
+            None => rain_override.is_none() && self.weather.storm_active(t_mid),
+        };
         if self
             .rain_history
             .add((t as f64 + 1.0) * TICK_DT_S, rain_m_s * TICK_DT_S)
@@ -2482,6 +2613,7 @@ impl Subsystem for Hydro {
             if self.bed.is_some() && t.is_multiple_of(MOISTURE_INTERVAL_TICKS) {
                 self.gpu.request_moisture();
             }
+            self.sync_climate_field(use_field);
             let evap_um = self.cfg.evaporation_mm_per_day * 1.0e3 / 86_400.0 * TICK_DT_S;
             let want_minimap = minimap_mode.filter(|_| t.is_multiple_of(MINIMAP_INTERVAL_TICKS));
             let pending = self.gpu.step(&TickInput {

@@ -614,6 +614,7 @@ dependencies = [
  "cw_render",
  "cw_sim",
  "cw_sim_atmos",
+ "cw_sim_climate",
  "cw_sim_fluid3d",
  "cw_sim_granular",
  "cw_sim_hydro",
@@ -771,6 +772,7 @@ dependencies = [
  "cw_data",
  "cw_gpu",
  "cw_sim",
+ "cw_sim_climate",
  "cw_sim_fluid3d",
  "cw_voxel",
  "rayon",
@@ -778,6 +780,20 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wgpu",
+]
+
+[[package]]
+name = "cw_sim_climate"
+version = "0.1.0"
+dependencies = [
+ "cw_core",
+ "cw_data",
+ "cw_sim",
+ "cw_voxel",
+ "ron",
+ "serde",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -819,6 +835,7 @@ dependencies = [
  "cw_data",
  "cw_gpu",
  "cw_sim",
+ "cw_sim_climate",
  "cw_sim_granular",
  "cw_voxel",
  "cw_worldgen",

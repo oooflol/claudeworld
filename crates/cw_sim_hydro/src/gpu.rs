@@ -117,7 +117,9 @@ struct GpuParams {
     sed_on: u32,
     sed_ch: u32,
     sed_cur: u32,
-    pad: [u32; 3],
+    field_off_x: u32,
+    field_off_z: u32,
+    field_stride: u32,
 }
 
 /// Inputs of one tick.
@@ -211,6 +213,12 @@ pub struct TickOutput {
     /// Elevation of the surface water in um per slot with [`crate::moisture::NO_SURFACE_WATER`]
     /// for cells that are not submerged, delivered with `moisture`.
     pub water_surface_um: Option<Vec<i32>>,
+    /// With a source field (see [`HydroGpu::set_source_field`]): rain and evaporation of the tick
+    /// per 16 x 16 tile of local cells in HU, `[rain, evaporated]`, row-major with
+    /// `tiles_per_side` tiles per row. Empty otherwise.
+    pub tile_sources: Vec<[u32; 2]>,
+    /// Tiles per side of the window.
+    pub tiles_per_side: u32,
 }
 
 /// Whole voxels of bed change that a cell reached in a tick (see `hydro_sediment.wgsl`).
@@ -357,6 +365,7 @@ struct Buffers {
     tile_state: wgpu::Buffer,
     cflags: wgpu::Buffer,
     seepv: wgpu::Buffer,
+    field: wgpu::Buffer,
 }
 
 struct Pipelines {
@@ -468,6 +477,9 @@ pub struct HydroGpu {
     /// Maximum records of one update batch.
     update_capacity: usize,
     sed: Option<Sediment>,
+    /// The source field in use: cells of the window origin past the first block (x, z) and
+    /// blocks per row.
+    field: Option<(u32, u32, u32)>,
 }
 
 fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -581,6 +593,11 @@ impl HydroGpu {
             tile_state: storage(&device, "hydro tile state", workgroups * 8),
             cflags: storage(&device, "hydro cell flags", n2 * 4),
             seepv: storage(&device, "hydro lateral seepage", n2 * 16),
+            field: storage(
+                &device,
+                "hydro source field",
+                u64::from(n / 32 + 2) * u64::from(n / 32 + 2) * 8,
+            ),
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hydro"),
@@ -636,6 +653,7 @@ impl HydroGpu {
                     (4, &buf.soilp),
                     (7, &buf.partials_src),
                     (13, &buf.tile_state),
+                    (16, &buf.field),
                 ],
             ),
             seep_prop: bind(
@@ -811,6 +829,23 @@ impl HydroGpu {
             origin: (0, 0),
             update_capacity,
             sed: None,
+            field: None,
+        }
+    }
+
+    /// Uses a field of rain and evaporation per block of 32 x 32 local cells instead of the
+    /// uniform rates of [`TickInput`]: `offset` is the number of cells that local cell 0 lies
+    /// past the start of the first block, `stride` the blocks per row, and `values` holds
+    /// `[rain um, evaporation um]` expected per tick for every block, row-major. `None` returns
+    /// to the uniform rates. The per-tile source counters of the ticks are then read back too
+    /// ([`TickOutput::tile_sources`]).
+    pub fn set_source_field(&mut self, layout: Option<((u32, u32), u32)>, values: &[[f32; 2]]) {
+        self.field = layout.map(|((x, z), stride)| (x, z, stride));
+        if layout.is_some() {
+            let cap = (self.n / 32 + 2) as usize;
+            let values = &values[..values.len().min(cap * cap)];
+            self.queue
+                .write_buffer(&self.buf.field, 0, bytemuck::cast_slice(values));
         }
     }
 
@@ -872,7 +907,9 @@ impl HydroGpu {
             sed_on: u32::from(self.sed.is_some()),
             sed_ch: self.sed.as_ref().map_or(0, |s| s.channels),
             sed_cur: self.sed.as_ref().map_or(0, |s| s.cur),
-            pad: [0; 3],
+            field_off_x: self.field.map_or(0, |f| f.0),
+            field_off_z: self.field.map_or(0, |f| f.1),
+            field_stride: self.field.map_or(0, |f| f.2),
         }
     }
 
@@ -1408,6 +1445,17 @@ impl HydroGpu {
                 sediment: None,
                 moisture: None,
                 water_surface_um: None,
+                tile_sources: if self.field.is_some() {
+                    (0..wgs)
+                        .map(|w| {
+                            let lane = |k: usize| words[src + w * LANES + k];
+                            [lane(0) + (lane(1) << 16), lane(2) + (lane(3) << 16)]
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                tiles_per_side: self.groups,
             }
         };
         self.readback.unmap();

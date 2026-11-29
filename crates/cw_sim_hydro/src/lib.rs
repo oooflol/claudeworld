@@ -13,9 +13,9 @@ pub mod inflow;
 pub mod moisture;
 pub mod persist;
 pub mod sediment;
-pub mod weather;
 
 pub use config::{ConfigError, HydroConfig, WeatherConfig};
+pub use cw_sim_climate::{Storm, Weather};
 pub use gpu::{
     BedCommit, CellUpdate, GridBuffers, GridSnapshot, GridTotals, HydroError, HydroGpu,
     PendingTick, SedimentExit, SedimentSnapshot, SedimentTick, SourceCounters, TickInput,
@@ -28,4 +28,3 @@ pub use hydro::{
 pub use inflow::{Edge, InflowSource, NoInflow, RiverCrossing};
 pub use moisture::{MoistureField, MoistureGrid};
 pub use sediment::{Channel, MAX_CHANNELS, SedimentParams};
-pub use weather::{Storm, Weather};

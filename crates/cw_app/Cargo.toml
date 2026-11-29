@@ -25,6 +25,7 @@ cw_physics.workspace = true
 cw_render.workspace = true
 cw_sim.workspace = true
 cw_sim_atmos.workspace = true
+cw_sim_climate.workspace = true
 cw_sim_fluid3d.workspace = true
 cw_sim_granular.workspace = true
 cw_sim_hydro.workspace = true

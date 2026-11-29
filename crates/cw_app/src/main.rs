@@ -11,6 +11,7 @@ mod needs_world;
 mod png;
 mod power;
 mod sim_atmos;
+mod sim_climate;
 mod sim_erosion;
 mod sim_fluid3d;
 mod sim_granular;

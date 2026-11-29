@@ -1,0 +1,23 @@
+[package]
+name = "cw_sim_climate"
+description = "Climate: seasons, weather events, humidity, snow and the closed water cycle on a 2D grid over the simulated window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_sim.workspace = true
+cw_voxel.workspace = true
+serde.workspace = true
+ron.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cw_data.workspace = true
+
+[lints]
+workspace = true
