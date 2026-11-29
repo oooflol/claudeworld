@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 /// Walks 3 m/s along x for `ticks` ticks over a loam plateau; returns (scrolls, total hydro CPU
 /// ms, slow ticks over 5 ms).
-fn walk(with_climate: bool, ticks: u32, sway_m: f64) -> Option<(u32, f64, u32)> {
+fn walk(with_climate: bool, ticks: u32, sway_m: f64) -> Option<(u32, f64, u32, f64)> {
     let gpu = headless()?;
     let reg = MaterialRegistry::load_bundled().expect("materials");
     let size = 4096;
@@ -59,7 +59,7 @@ fn walk(with_climate: bool, ticks: u32, sway_m: f64) -> Option<(u32, f64, u32)> 
         hydro.set_climate(port);
     }
     sim.add_subsystem(Box::new(hydro), 1);
-    let (mut scrolls, mut total, mut slow) = (0u32, 0.0f64, 0u32);
+    let (mut scrolls, mut total, mut slow, mut gpu_ms) = (0u32, 0.0f64, 0u32, 0.0f64);
     let mut last_origin = None;
     for t in 0..ticks {
         let sway = sway_m * (f64::from(t) * 0.3).sin();
@@ -68,6 +68,7 @@ fn walk(with_climate: bool, ticks: u32, sway_m: f64) -> Option<(u32, f64, u32)> 
         let s = handle.stats();
         if t > 5 {
             total += s.cpu_ms;
+            gpu_ms += s.gpu_ms.map_or(0.0, f64::from);
             slow += u32::from(s.cpu_ms > 5.0);
         }
         let o = handle.grid_view().map(|v| v.origin_cell);
@@ -76,7 +77,7 @@ fn walk(with_climate: bool, ticks: u32, sway_m: f64) -> Option<(u32, f64, u32)> 
             last_origin = o;
         }
     }
-    Some((scrolls, total, slow))
+    Some((scrolls, total, slow, gpu_ms / f64::from(ticks)))
 }
 
 #[test]
@@ -94,8 +95,8 @@ fn scroll_cost_with_and_without_the_climate() {
                 return;
             };
             eprintln!(
-                "sway {sway} m, pair {pair}: without climate {} scrolls, {:.0} ms hydro CPU, {} slow ticks; with climate {} scrolls, {:.0} ms, {} slow ticks",
-                a.0, a.1, a.2, b.0, b.1, b.2
+                "sway {sway} m, pair {pair}: without climate {} scrolls, {:.0} ms hydro CPU, {} slow ticks, GPU {:.3} ms per tick; with climate {} scrolls, {:.0} ms, {} slow ticks, GPU {:.3} ms",
+                a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3
             );
             assert!(
                 b.0 <= a.0,

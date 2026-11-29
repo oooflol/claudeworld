@@ -860,6 +860,13 @@ impl Atmos {
         if a.version == self.climate_version {
             return;
         }
+        // Follow in steps: a change of the reservoir every second keeps the tiles awake.
+        let applied = self.cfg.ambient.sea_level_temperature_k;
+        if self.climate_version != 0
+            && (a.sea_level_temperature_k - applied).abs() < self.cfg.ambient_step_k
+        {
+            return;
+        }
         self.climate_version = a.version;
         let vapour = self.scan_tables.heat.vapour.as_ref().map(|v| {
             // Relative humidity times the saturation pressure over the sea-level pressure.

@@ -23,6 +23,8 @@ tracing.workspace = true
 cw_gpu.workspace = true
 cw_sim_fluid3d.workspace = true
 cw_sim_climate.workspace = true
+cw_sim_hydro.workspace = true
+cw_sim_granular.workspace = true
 
 [lints]
 workspace = true

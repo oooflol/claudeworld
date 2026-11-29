@@ -371,6 +371,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "prints"]
+    fn first_events_of_seed_one() {
+        let mut s = EventSchedule::new(&cfg(), 1);
+        for (id, e) in s.events_between(0.0, 200_000.0).iter().take(8) {
+            eprintln!(
+                "{id:?} {:?} start {:.0} s dur {:.0} s peak {:.1} mm/h",
+                e.kind,
+                e.start_s,
+                e.duration_s,
+                e.peak_m_s * 3.6e6
+            );
+        }
+    }
+
+    #[test]
     fn footprints() {
         let d = Footprint::Disc {
             centre_m: (0.0, 0.0),

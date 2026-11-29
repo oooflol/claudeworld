@@ -113,3 +113,81 @@ fn a_cold_night_lowers_the_ambient_air() {
     // The window moved (focus 25 m to 60 m).
     assert!(night.origin_cell.is_some());
 }
+
+/// Awake tiles and GPU time of the atmosphere over a still window with a constant ambient and
+/// with an ambient that follows the climate (normal day length). Ignored: a measurement.
+fn still_air(with_climate: bool, ticks: u32) -> Option<(f64, f64, f64, f64)> {
+    let gpu = headless()?;
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let gases = GasRegistry::load_bundled().expect("gases");
+    let mut world = VoxelWorld::new(VoxelBounds::new(
+        VoxelPos::new(0, 0, 0),
+        VoxelPos::new(1024, 320, 1024),
+    ));
+    let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+    world.fill_box(
+        VoxelPos::new(0, 0, 0),
+        VoxelPos::new(1024, 160, 1024),
+        granite,
+    );
+    let _ = world.take_edited_chunks();
+    let acfg = AtmosConfig {
+        window_cells: [96, 64, 96],
+        ambient: AmbientConfig {
+            sea_level_y_m: 0.0,
+            ..AmbientConfig::default()
+        },
+        ..AtmosConfig::default()
+    };
+    let (mut atmos, handle) =
+        Atmos::new(gpu.device.clone(), gpu.queue.clone(), acfg, &gases, &reg).expect("atmos");
+    let mut sim = Sim::new(5);
+    if with_climate {
+        let ccfg = ClimateConfig::bundled().expect("data");
+        let clim = UniformClimatology {
+            ground_height_m: 0.0,
+            sea_level_y_m: 0.0,
+            ..UniformClimatology::default()
+        };
+        let (mut climate, ch) = Climate::new(ccfg, Arc::new(clim), 1);
+        let port = ClimatePort::new();
+        climate.set_port(port.clone());
+        ch.set_focus(25.0, 25.0);
+        atmos.set_climate(port);
+        sim.add_subsystem(Box::new(climate), 1);
+    }
+    handle.set_focus(25.0, 17.0, 25.0);
+    sim.add_subsystem(Box::new(atmos), 1);
+    // Settle first.
+    for _ in 0..200 {
+        sim.tick(&mut world, &reg);
+    }
+    let (mut awake, mut tiles, mut gpu_ms, mut heat, mut n) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for _ in 0..ticks {
+        sim.tick(&mut world, &reg);
+        let s = handle.stats();
+        awake += f64::from(s.awake_tiles);
+        tiles += f64::from(s.tiles);
+        gpu_ms += s.gpu_ms.map_or(0.0, f64::from) + s.heat_gpu_ms.map_or(0.0, f64::from);
+        heat += f64::from(s.heat_tiles);
+        n += 1.0;
+    }
+    Some((awake / n, tiles / n, gpu_ms / n, heat / n))
+}
+
+#[test]
+#[ignore = "measurement"]
+fn ambient_following_keeps_tiles_awake() {
+    for pair in 0..2 {
+        let Some(a) = still_air(false, 1200) else {
+            return;
+        };
+        let Some(b) = still_air(true, 1200) else {
+            return;
+        };
+        eprintln!(
+            "pair {pair}: constant ambient {:.1} of {:.0} tiles awake, {:.3} ms GPU, heat tiles {:.1}; climate ambient {:.1} of {:.0} awake, {:.3} ms GPU, heat tiles {:.1}",
+            a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3
+        );
+    }
+}
