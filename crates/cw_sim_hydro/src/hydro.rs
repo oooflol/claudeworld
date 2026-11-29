@@ -2394,15 +2394,24 @@ impl Subsystem for Hydro {
             } else {
                 CELLS_PER_CHUNK
             };
+            // Where the window would be centred, unquantised.
+            let raw = (cell_of_m(fx) - half, cell_of_m(fz) - half);
             let want = (
-                (cell_of_m(fx) - half).div_euclid(align) * align,
-                (cell_of_m(fz) - half).div_euclid(align) * align,
+                raw.0.div_euclid(align) * align,
+                raw.1.div_euclid(align) * align,
             );
+            let hysteresis = crate::config::SCROLL_HYSTERESIS_CELLS;
             let move_window = match self.origin {
                 None => true,
+                // The hysteresis must be larger than the step of the origin, or the window
+                // follows every sway across a step boundary (a 16-cell origin with a 16-cell
+                // test on the quantised origin scrolled 2.2 times as often on a swaying walk).
+                // With a climate the distance is measured on the unquantised centre.
+                Some((ox, oz)) if self.climate.is_some() => {
+                    (raw.0 - ox).abs() >= hysteresis || (raw.1 - oz).abs() >= hysteresis
+                }
                 Some((ox, oz)) => {
-                    (want.0 - ox).abs() >= crate::config::SCROLL_HYSTERESIS_CELLS
-                        || (want.1 - oz).abs() >= crate::config::SCROLL_HYSTERESIS_CELLS
+                    (want.0 - ox).abs() >= hysteresis || (want.1 - oz).abs() >= hysteresis
                 }
             };
             if move_window {
