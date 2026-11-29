@@ -123,6 +123,56 @@ fn climbs_one_and_three_voxel_steps() {
     }
 }
 
+/// Walks east off a drop of `h` voxels (the floor is `h` voxels lower from x = 10 m); returns
+/// the state and the landings reported on the way.
+fn walk_off_drop(h: i32) -> (CharacterState, Vec<f32>, bool) {
+    let mut s = scene();
+    s.world.fill_box(
+        VoxelPos::new(0, FLOOR_TOP, 0),
+        VoxelPos::new(100, FLOOR_TOP + h, SIZE),
+        s.rock,
+    );
+    let mut st = CharacterState::new(DVec3::new(9.0, floor_m() + f64::from(h) * 0.1 + 0.2, 12.8));
+    settle(&s, &mut st);
+    let mut landings = Vec::new();
+    let mut stepped_down = false;
+    for _ in 0..60 {
+        let r = tick(&s, &mut st, &walk_east());
+        landings.extend(r.impact_speed_m_s);
+        stepped_down |= r.stepped_down;
+    }
+    (st, landings, stepped_down)
+}
+
+#[test]
+fn walking_down_a_drop_of_up_to_a_step_keeps_the_feet_on_the_ground() {
+    for h in [1, 2, 3] {
+        let (st, landings, stepped_down) = walk_off_drop(h);
+        assert!(
+            (st.position_m.y - floor_m()).abs() < 1e-6,
+            "{h}-voxel drop: feet at {}",
+            st.position_m.y
+        );
+        assert!(st.position_m.x > 11.0 && st.grounded);
+        assert!(stepped_down, "{h}-voxel drop: no step-down");
+        assert!(landings.is_empty(), "{h}-voxel drop: landings {landings:?}");
+    }
+}
+
+#[test]
+fn a_drop_higher_than_a_step_is_a_fall_with_a_landing() {
+    let (st, landings, _) = walk_off_drop(5);
+    assert!((st.position_m.y - floor_m()).abs() < 1e-6 && st.grounded);
+    // A free fall of 0.5 m lands at sqrt(2 g h) = 3.13 m/s.
+    let v = (2.0 * f64::from(GRAVITY_M_S2) * 0.5).sqrt() as f32;
+    assert_eq!(landings.len(), 1, "{landings:?}");
+    assert!(
+        (landings[0] - v).abs() < 0.05,
+        "landed at {} m/s, expected {v}",
+        landings[0]
+    );
+}
+
 #[test]
 fn a_four_voxel_step_blocks() {
     let (st, _) = walk_into_step(4);

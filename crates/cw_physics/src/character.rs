@@ -397,6 +397,9 @@ pub struct StepReport {
     pub swimming: bool,
     /// The body climbed a step during this tick.
     pub stepped_up: bool,
+    /// The body walked down a drop no higher than a step during this tick, keeping its feet on
+    /// the ground (no fall, no landing).
+    pub stepped_down: bool,
     /// The body was found inside solid ground and lifted out of it (a block placed on it).
     pub lifted_out: bool,
     /// A body moved into the player's box and pushed the player out of it.
@@ -804,6 +807,8 @@ pub fn step_character(
             grounded = false;
             ground_body = None;
         }
+        let grounded_before = grounded;
+        let mut stepped = false;
         // Horizontal, with the step-up.
         for axis in [0usize, 2] {
             let delta = f64::from(if axis == 0 { vel.x } else { vel.z }) * sub_dt;
@@ -819,6 +824,7 @@ pub fn step_character(
                 pos.y = y;
                 add_axis(&mut pos, axis, delta);
                 report.stepped_up = true;
+                stepped = true;
                 grounded = true;
                 continue;
             }
@@ -828,6 +834,23 @@ pub fn step_character(
                     vel.x = 0.0;
                 } else {
                     vel.z = 0.0;
+                }
+            }
+        }
+        // Step-down: a body that walks off a drop no higher than a step keeps its feet on the
+        // ground (the mirror of the step-up) instead of falling and landing again; a deeper
+        // drop is a fall. Not while swimming or rising.
+        if grounded_before && !stepped && vel.y <= 0.0 && f < SWIM_FRACTION {
+            let b = Box3::of(pos, params);
+            let unsupported =
+                grid.ground_under(&b).is_none() && (obs.is_empty() || obs.support(&b).is_none());
+            if unsupported {
+                let (moved, blocked) =
+                    sweep_all(&grid, &obs, 1, -(params.step_up_m + GROUND_PROBE_M), &b);
+                if blocked {
+                    pos.y += moved;
+                    vel.y = 0.0;
+                    report.stepped_down = true;
                 }
             }
         }
