@@ -377,7 +377,7 @@ pub fn plan_dig(
 }
 
 /// The box that wakes the simulations after the changes at `positions`.
-fn event_region(positions: impl IntoIterator<Item = VoxelPos>) -> Option<VoxelBox> {
+pub(crate) fn event_region(positions: impl IntoIterator<Item = VoxelPos>) -> Option<VoxelBox> {
     let mut region: Option<VoxelBox> = None;
     for p in positions {
         let b = VoxelBox::single(p);

@@ -192,6 +192,8 @@ struct Game {
     fluid: Option<FluidTool>,
     /// `--set m5_demo=N`: the scripted M5 demo (cave, grove, melt).
     demo: Option<crate::m5_demo::M5Demo>,
+    /// `--set m6_demo=N`: the scripted M6 demo (survival loop, sealed shelter, fire and cold).
+    demo6: Option<crate::m6_demo::M6Demo>,
     /// Scratch for the structural subsystem's boxes.
     body_boxes: Vec<cw_sim_structural::BodyBox>,
 }
@@ -377,7 +379,8 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
 /// smoke tests), which need the world every frame.
 const SIM_THREAD_KEY: &str = "sim_thread";
 /// `--set` keys of the scripted scenes that edit the world from the frame.
-const SCRIPTED_KEYS: [&str; 6] = [
+const SCRIPTED_KEYS: [&str; 7] = [
+    "m6_demo",
     "dyn_demo",
     "collapse_demo",
     "trench_at",
@@ -649,6 +652,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_hydro::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
+            || crate::m6_demo::KEYS.contains(&key.as_str())
             || sim_fluid3d::KEYS.contains(&key.as_str())
             || sim_erosion::KEYS.contains(&key.as_str())
         {
@@ -773,6 +777,11 @@ impl Game {
         );
         let brush = Brush::new(&registry);
         let player = SharedPlayer::new(player);
+        player.hold_script(
+            opts.overrides
+                .iter()
+                .any(|(k, _)| k == crate::m6_demo::DEMO_KEY),
+        );
         let sim = SimHost::new(
             setup.config.seed,
             world,
@@ -861,6 +870,8 @@ impl Game {
             sim.granular().clone(),
             sim_granular::demo_kind(&opts.overrides),
         );
+        let demo6 =
+            crate::m6_demo::from_overrides(&opts.overrides, &registry, opts.demo_out.as_deref())?;
         Ok(Self {
             registry,
             renderer,
@@ -885,6 +896,7 @@ impl Game {
             atmos,
             fluid,
             demo: crate::m5_demo::from_overrides(&opts.overrides, opts.demo_out.as_deref())?,
+            demo6,
             body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
@@ -989,6 +1001,7 @@ impl Game {
             atmos: None,
             fluid: None,
             demo: None,
+            demo6: None,
             body_boxes: Vec::new(),
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
@@ -1601,6 +1614,23 @@ impl App {
             };
             demo_output = Some(demo.frame(&mut ctx));
         }
+        if let Some(demo) = game.demo6.as_mut()
+            && let Some(lease) = lease.as_mut()
+        {
+            let ready = game.session.as_ref().is_none_or(Session::settled);
+            let (world, mut events) = lease.parts();
+            let mut ctx = crate::m6_demo::Ctx {
+                world,
+                registry: &game.registry,
+                sim: &mut events,
+                atmos: game.atmos.as_ref(),
+                hydro: game.hydro.as_ref().map(|h| &h.handle),
+                player: &game.player,
+                ready,
+                ground_m: &terrain_top_m,
+            };
+            demo_output = Some(demo.frame(&mut ctx));
+        }
         if let Some(o) = demo_output.as_ref()
             && let Some((from, to)) = o.perf_span
         {
@@ -2123,9 +2153,11 @@ impl App {
             self.screenshot_done = true;
             self.opts.screenshot = None;
         }
-        if let Some(demo) = game.demo.as_mut() {
+        if game.demo.is_some() || game.demo6.is_some() {
             for t in game.renderer.drain_gpu_timings() {
-                demo.record_gpu(t.total_ms, t.smoke_ms);
+                if let Some(demo) = game.demo.as_mut() {
+                    demo.record_gpu(t.total_ms, t.smoke_ms);
+                }
             }
             if let Some(o) = demo_output.as_ref() {
                 if let Some(req) = o.render.as_ref() {

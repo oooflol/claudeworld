@@ -6,7 +6,7 @@ use cw_core::glam::DVec3;
 use cw_data::{MaterialRegistry, PlayerData};
 use cw_game::{
     Mode, PLAYER_FILE_VERSION, Player, PlayerEvent, PlayerFileError, PlayerInput, PlayerSave,
-    PlayerScript,
+    PlayerScript, ScriptAction,
 };
 use cw_physics::{MaterialClasses, NoWater, VoxelWater};
 use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
@@ -485,4 +485,165 @@ start 11 5.0 12
     assert_eq!(events_a, events_b);
     let (c, _) = run(&script.replace("yaw=45", "yaw=60"));
     assert_ne!(a, c, "the hash sees the script");
+}
+
+#[test]
+fn script_actions_are_one_off_commands_in_file_order() {
+    let script = PlayerScript::parse(
+        "start 1 2 3\n\
+         0 forward=1 yaw=90\n\
+         10 craft stone_axe\n\
+         10 tool stone_axe   # same tick, file order\n\
+         10 forward=0 dig=1\n\
+         20 eat berries\n\
+         20 select gravel\n\
+         30 tool hand\n\
+         40 cancel\n",
+    )
+    .expect("script");
+    let at = |t| script.actions_at(t).cloned().collect::<Vec<_>>();
+    assert_eq!(
+        at(10),
+        vec![
+            ScriptAction::Craft("stone_axe".into()),
+            ScriptAction::Tool(Some("stone_axe".into()))
+        ]
+    );
+    assert_eq!(
+        at(20),
+        vec![
+            ScriptAction::Eat("berries".into()),
+            ScriptAction::Select("gravel".into())
+        ]
+    );
+    assert_eq!(at(30), vec![ScriptAction::Tool(None)]);
+    assert_eq!(at(40), vec![ScriptAction::CancelCraft]);
+    assert!(at(11).is_empty() && at(0).is_empty() && at(41).is_empty());
+    // Actions do not replace the held input.
+    assert!(script.input_at(10).dig && !script.input_at(9).dig);
+    assert_eq!(script.input_at(35).forward, 0.0);
+}
+
+#[test]
+fn script_actions_reject_bad_lines() {
+    for bad in [
+        "5 eat",
+        "5 craft a b",
+        "5 cancel now",
+        "5 dance",
+        "5 tool",
+        "5 forward=1\n3 eat berries",
+        "5 eat berries\n3 forward=1",
+        "5 look=1,2",
+        "5 goto=1",
+        "5 build 0 0 0 1 1 1",
+        "5 end now",
+    ] {
+        assert!(PlayerScript::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn script_look_and_goto_are_resolved_against_the_body() {
+    let script = PlayerScript::parse(
+        "0 look=10,2,20 goto=10,20\n\
+         5 goto=0,10 sprint=1\n\
+         9 yaw=0\n\
+         12 build 1.0 2.05 3 1.5 2.3 3.2 granite\n\
+         12 shot a\n\
+         12 mark b\n\
+         13 end\n",
+    )
+    .expect("script");
+    let feet = DVec3::new(0.0, 0.0, 0.0);
+    let eye = feet + DVec3::new(0.0, 1.65, 0.0);
+    // Looking at a point 10 m east and 20 m north, 0.35 m above the eye.
+    let i = script.input_for(0, feet, eye);
+    assert!((i.yaw_rad - (10.0f32).atan2(20.0)).abs() < 1e-5);
+    assert!(i.pitch_rad > 0.0 && i.pitch_rad < 0.05);
+    // Walking to the same point while looking at it: straight ahead.
+    assert!((i.forward - 1.0).abs() < 1e-5 && i.right.abs() < 1e-5);
+    // Without `look` the view turns to the point, sprint is kept.
+    let i = script.input_for(5, feet, eye);
+    assert!((i.yaw_rad - 0.0).abs() < 1e-6 && (i.forward - 1.0).abs() < 1e-5 && i.sprint);
+    // The right of the view at yaw 0 (looking along +z) is -x, as in `to_character`.
+    let i = script.input_for(9, DVec3::new(-5.0, 0.0, 0.0), eye);
+    assert!(i.yaw_rad == 0.0 && i.forward == 0.0);
+    let script = PlayerScript::parse("0 look=0,1.65,50 goto=5,0\n").expect("script");
+    let i = script.input_for(0, feet, eye);
+    assert!(i.forward.abs() < 1e-6 && (i.right + 1.0).abs() < 1e-6);
+    // Within the arrival radius it stops.
+    let i = script.input_for(0, DVec3::new(4.99, 0.0, 0.0), eye);
+    assert_eq!((i.forward, i.right), (0.0, 0.0));
+    // Slowing down: 0.15 m short of the point it walks at half speed.
+    let i = script.input_for(0, DVec3::new(4.85, 0.0, 0.0), eye);
+    assert!((i.right + 0.5).abs() < 1e-5);
+    // The actions of a tick keep the order of the file.
+    let at: Vec<_> = script.actions_at(12).collect();
+    assert!(at.is_empty());
+    let script = PlayerScript::parse(
+        "12 build 1.0 2.05 3 1.5 2.3 3.2 granite\n12 shot a\n12 mark b\n13 end\n",
+    )
+    .expect("script");
+    let at: Vec<_> = script.actions_at(12).cloned().collect();
+    assert_eq!(
+        at[0],
+        ScriptAction::Build {
+            lo: [10, 20, 30],
+            hi: [15, 23, 32],
+            material: "granite".into()
+        }
+    );
+    assert_eq!(at[1], ScriptAction::Shot("a".into()));
+    assert_eq!(at[2], ScriptAction::Mark("b".into()));
+    assert_eq!(
+        script.actions_at(13).cloned().collect::<Vec<_>>(),
+        vec![ScriptAction::End]
+    );
+}
+
+#[test]
+fn a_scripted_build_places_exact_masses_and_stops_when_the_inventory_runs_out() {
+    let s = scene();
+    let mut world = s.world;
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let granite = reg.id_of("granite").expect("granite");
+    let mut player = Player::new(
+        &s.data,
+        DVec3::new(2.0, f64::from(FLOOR_TOP) / 10.0, 2.0),
+        Mode::Survival,
+    );
+    let each = reg.voxel_mass_mg(granite);
+    player
+        .inventory_mut()
+        .add(granite, each * 5 + each / 2)
+        .expect("add");
+    // A box of 2 x 2 x 2 above the floor, far from the body: only five cells are paid for.
+    let lo = [100, FLOOR_TOP + 1, 100];
+    let hi = [102, FLOOR_TOP + 3, 102];
+    let (n, event) = player.build_box(
+        &mut world,
+        &reg,
+        cw_voxel::UnloadedPolicy::Air,
+        (lo, hi),
+        granite,
+    );
+    assert_eq!(n, 5);
+    assert!(event.is_some());
+    assert_eq!(player.inventory().material_mg(granite), each / 2);
+    let solid = (100..102)
+        .flat_map(|x| (FLOOR_TOP + 1..FLOOR_TOP + 3).map(move |y| (x, y)))
+        .flat_map(|(x, y)| (100..102).map(move |z| VoxelPos::new(x, y, z)))
+        .filter(|&p| world.get(p).material() == granite)
+        .count();
+    assert_eq!(solid, 5);
+    // Cells that are not air are left alone.
+    let (n, _) = player.build_box(
+        &mut world,
+        &reg,
+        cw_voxel::UnloadedPolicy::Air,
+        (lo, hi),
+        granite,
+    );
+    assert_eq!(n, 0);
 }

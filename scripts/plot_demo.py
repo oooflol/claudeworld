@@ -72,7 +72,13 @@ def main():
     kind, path, out = sys.argv[1:4]
     events = [(a.split("=")[0], float(a.split("=")[1])) for a in sys.argv[4:]]
     rows = list(csv.DictReader(open(path)))
-    cols = {k: [float(r[k]) if r[k] not in ("", "NaN", "nan") else float("nan") for r in rows] for k in rows[0]}
+    def num(v):
+        try:
+            return float(v)
+        except ValueError:
+            return float("nan")
+
+    cols = {k: [num(r[k]) for r in rows] for k in rows[0]}
     t = cols["t_s"]
     panels = [p for p in PANELS[kind] if any(c in cols for c, _ in p[2])]
     img = Image.new("RGB", (W, PANEL_H * len(panels) + 20), (255, 255, 255))

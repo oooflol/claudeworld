@@ -50,7 +50,7 @@ pub use player::{
     PlayerInput,
 };
 pub use save::{PLAYER_FILE, PLAYER_FILE_VERSION, PlayerFileError, PlayerSave};
-pub use script::{PlayerScript, ScriptError};
+pub use script::{ARRIVAL_RADIUS_M, PlayerScript, SLOW_RADIUS_M, ScriptAction, ScriptError};
 pub use water::{
     DrinkStatus, DrinkTarget, SurfaceWater, WaterLane, WaterOutput, find_drink_target,
     touches_burning,

@@ -53,6 +53,11 @@ pub const FUEL_ABS_Z_KEY: &str = "fuel_pile_abs_z";
 /// the data as it is). A demo option, logged at warn level: a fire in 0.8 m cells has no flame
 /// and spreads only at 10 times the burn rate of the data (M5 task C, finding 4).
 pub const BURN_RATE_SCALE_KEY: &str = "burn_rate_scale";
+/// `--set` key: the sea-level temperature of the ambient atmosphere in degrees Celsius (default
+/// 15 C = 288 K, the value of `air.ron`; the ISA lapse applies above it). A demo option for the
+/// cold night of M6 demo 3, logged at warn level: the atmosphere has no climate before M7, so the
+/// air and the ground of the whole window start at this temperature.
+pub const AMBIENT_C_KEY: &str = "ambient_sea_level_c";
 /// Frames after the start at which the fuel pile is placed.
 const FUEL_AFTER_FRAMES: u32 = 120;
 /// Frames after the start at which a scripted ignition happens (the terrain and the window need
@@ -62,8 +67,9 @@ const IGNITE_AFTER_FRAMES: u32 = 300;
 pub const IGNITE_RADIUS_VOXELS: i32 = 4;
 
 /// All `--set` keys of this module (so the render settings parser skips them).
-pub const KEYS: [&str; 17] = [
+pub const KEYS: [&str; 18] = [
     BURN_RATE_SCALE_KEY,
+    AMBIENT_C_KEY,
     FUEL_ABS_KEY,
     FUEL_ABS_Y_KEY,
     FUEL_ABS_Z_KEY,
@@ -194,6 +200,13 @@ pub fn create(
     }
     let mut cfg = AtmosConfig::default();
     cfg.ambient.sea_level_y_m = sea_level_y_m;
+    if let Some(c) = value(overrides, AMBIENT_C_KEY) {
+        cfg.ambient.sea_level_temperature_k = 273.15 + f64::from(c);
+        tracing::warn!(
+            sea_level_c = c,
+            "demo option ambient_sea_level_c: the ambient air and ground start at this temperature"
+        );
+    }
     if let Some(v) = value(overrides, XZ_KEY) {
         cfg.window_cells[0] = v as u32;
         cfg.window_cells[2] = v as u32;
