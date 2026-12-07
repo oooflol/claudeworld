@@ -22,7 +22,27 @@ pub const HOUR_KEY: &str = "climate_hour";
 pub const MAP_KEY: &str = "climate_map";
 
 /// All `--set` keys of this module (so the render settings parser skips them).
-pub const KEYS: [&str; 4] = [OFF_KEY, DAY_KEY, HOUR_KEY, MAP_KEY];
+pub const KEYS: [&str; 12] = [
+    OFF_KEY,
+    DAY_KEY,
+    HOUR_KEY,
+    MAP_KEY,
+    "climate_idle",
+    "climate_hydro",
+    "climate_field",
+    "climate_flows",
+    "climate_align",
+    "climate_window",
+    "climate_atmos",
+    "climate_ui",
+];
+
+/// Diagnostic switches (`--set climate_<name>=0` turns one coupling off while the climate stays
+/// attached; `climate_idle=1` makes the climate subsystem do nothing). All couplings are on by
+/// default.
+pub fn coupling_on(overrides: &[(String, f32)], name: &str) -> bool {
+    crate::sim_hydro::override_value(overrides, name).is_none_or(|v| v > 0.5)
+}
 
 /// File name inside the save directory.
 const STATE_FILE: &str = "climate_state.bin";
@@ -75,6 +95,8 @@ pub struct ClimateTool {
     texture: Option<egui::TextureHandle>,
     texture_tick: u64,
     cfg: ClimateConfig,
+    /// `--set climate_ui=0`: the frame thread does nothing for the climate (diagnostic).
+    frame_on: bool,
 }
 
 /// The climate subsystem, its tool and the port that connects it to the hydro and the
@@ -122,6 +144,9 @@ pub fn create(
     let port = ClimatePort::new();
     climate.set_port(port.clone());
     climate.set_own_window_cells(window_cells as i32);
+    climate.set_idle(
+        crate::sim_hydro::override_value(overrides, "climate_idle").is_some_and(|v| v > 0.5),
+    );
     climate.set_focus(focus_m.0, focus_m.1);
     handle.set_focus(focus_m.0, focus_m.1);
     // `--set ambient_sea_level_c=C` (the M5 and M6 demos) is a climate override: a constant
@@ -153,6 +178,7 @@ pub fn create(
             texture: None,
             texture_tick: u64::MAX,
             cfg,
+            frame_on: coupling_on(overrides, "climate_ui"),
         },
         port,
     }))
@@ -190,6 +216,9 @@ impl ClimateTool {
     /// Once per rendered frame: tells the climate where the player is and writes the periodic
     /// checkpoint next to the autosave.
     pub fn frame(&mut self, camera_x_m: f64, camera_z_m: f64) {
+        if !self.frame_on {
+            return;
+        }
         self.player_m = (camera_x_m, camera_z_m);
         self.handle.set_focus(camera_x_m, camera_z_m);
         if let Some(bytes) = self.handle.take_checkpoint()
@@ -235,6 +264,9 @@ impl ClimateTool {
 
     /// The "Climate" section of the debug window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        if !self.frame_on {
+            return;
+        }
         let s = self.handle.snapshot();
         ui.separator();
         let here = s.reading_at(self.player_m.0, self.player_m.1);

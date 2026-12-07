@@ -187,6 +187,8 @@ pub struct Climate {
     grid: Grid,
     /// Ticks the climate has run.
     pub(crate) ticks: u64,
+    /// Diagnostic: the climate does nothing at all (a subsystem that is registered and idle).
+    idle: bool,
     ledger: Ledger,
     fixed_sea_level_k: Option<f64>,
     focus_m: (f64, f64),
@@ -222,6 +224,7 @@ impl Climate {
             window: None,
             grid: Grid::default(),
             ticks: 0,
+            idle: false,
             ledger: Ledger::default(),
             fixed_sea_level_k: None,
             focus_m: (0.0, 0.0),
@@ -373,8 +376,16 @@ impl Climate {
         });
     }
 
+    /// Makes the climate do nothing (a diagnostic of what registering it costs).
+    pub fn set_idle(&mut self, idle: bool) {
+        self.idle = idle;
+    }
+
     /// Advances the climate by one simulation tick.
     pub fn tick(&mut self) {
+        if self.idle {
+            return;
+        }
         if self
             .ticks
             .is_multiple_of(u64::from(self.cfg.update_interval_ticks))

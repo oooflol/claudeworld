@@ -211,3 +211,7 @@ The window A/B showed 0.79 to 0.85x for the first 20 to 30 s (hydro rescan 21 ag
 
 The third A/B (hydro p50 28.5 against 20.5 ms, same rescan work, longer GPU waits) was the atmosphere, not the hydro: its GPU time rose from 0.43 to 1.83 ms per tick (awake tiles 166 to 1451 of 6000) because the ambient changed every second. The hydro GPU time and readback are identical with and without the climate. Fix: the ambient follows in steps of 1 K (`ambient_step_k`), after which the stack costs the same as without the climate (harness `cw_sim_atmos/tests/climate_cost.rs`, ignored; numbers in ADR 0007, review finding 3). Napkin for the per-tile counters themselves: 29 KB per tick in a readback buffer that already carried them (0 extra bytes).
 
+### Review fix 4: the first window was built before the climate's ambient
+
+Real-world bisection (table in ADR 0007, review finding 4): only the atmosphere following the climate cost anything. Its first window was built at the default ambient at tick 1, the climate's ambient arrived at tick 20 and was 9 K different: 3600 of 6000 tiles awake, 8 to 15 ms of GPU, a store of 400 000 cells; the hydro waited behind it. Fix: the atmosphere takes the climate's ambient before it builds its window. After the fix the all-on case matches `climate_off=1` (hydro p50 21.3 against 22.2 ms, 1.000x, `sim_ms_per_frame` 0.10 against 0.11). The `climate_*` diagnostic switches stay (app README) and the app logs an `atmosphere load` line every 10 s.
+

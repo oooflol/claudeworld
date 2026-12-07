@@ -845,8 +845,17 @@ impl Game {
         let hydro = match hydro_created {
             Some((mut subsystem, tool)) => {
                 subsystem.set_coupling(port.clone());
-                if let Some(p) = &climate_port {
+                if let Some(p) = &climate_port
+                    && sim_climate::coupling_on(&opts.overrides, "climate_hydro")
+                {
                     subsystem.set_climate(p.clone());
+                    let on = |n: &str| sim_climate::coupling_on(&opts.overrides, n);
+                    subsystem.set_climate_switches(cw_sim_hydro::ClimateSwitches {
+                        field: on("climate_field"),
+                        flows: on("climate_flows"),
+                        align: on("climate_align"),
+                        window: on("climate_window"),
+                    });
                 }
                 sim.add_subsystem(Box::new(subsystem))?;
                 // Granular matter reads the soil moisture of the hydro window (wet slopes).
@@ -881,7 +890,9 @@ impl Game {
         )? {
             Some((mut subsystem, tool)) => {
                 subsystem.set_air_port(air_port.clone());
-                if let Some(p) = &climate_port {
+                if let Some(p) = &climate_port
+                    && sim_climate::coupling_on(&opts.overrides, "climate_atmos")
+                {
                     subsystem.set_climate(p.clone());
                 }
                 player.attach_air(air_port.clone());

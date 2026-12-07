@@ -114,6 +114,66 @@ fn a_cold_night_lowers_the_ambient_air() {
     assert!(night.origin_cell.is_some());
 }
 
+/// The first window is built at the climate's ambient air, not at the default one that the
+/// climate then replaces (a 9 K jump of the whole window: M7a review, third window A/B).
+#[test]
+fn the_first_window_is_built_at_the_climates_ambient() {
+    let Some(gpu) = headless() else { return };
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let gases = GasRegistry::load_bundled().expect("gases");
+    let mut world = VoxelWorld::new(VoxelBounds::new(
+        VoxelPos::new(0, 0, 0),
+        VoxelPos::new(1024, 320, 1024),
+    ));
+    let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+    world.fill_box(
+        VoxelPos::new(0, 0, 0),
+        VoxelPos::new(1024, 160, 1024),
+        granite,
+    );
+    let _ = world.take_edited_chunks();
+    let clim = UniformClimatology {
+        temperature_k: 300.0,
+        ground_height_m: 0.0,
+        sea_level_y_m: 0.0,
+        ..UniformClimatology::default()
+    };
+    let (mut climate, ch) =
+        Climate::new(ClimateConfig::bundled().expect("data"), Arc::new(clim), 1);
+    let port = ClimatePort::new();
+    climate.set_port(port.clone());
+    ch.set_focus(25.0, 25.0);
+    let acfg = AtmosConfig {
+        window_cells: [32, 24, 32],
+        ambient: AmbientConfig {
+            sea_level_y_m: 0.0,
+            ..AmbientConfig::default()
+        },
+        ..AtmosConfig::default()
+    };
+    let (mut atmos, handle) =
+        Atmos::new(gpu.device.clone(), gpu.queue.clone(), acfg, &gases, &reg).expect("atmos");
+    atmos.set_climate(port);
+    handle.set_focus(25.0, 17.0, 25.0);
+    let mut sim = Sim::new(5);
+    sim.add_subsystem(Box::new(climate), 1);
+    sim.add_subsystem(Box::new(atmos), 1);
+    let mut built_at = None;
+    for _ in 0..40 {
+        sim.tick(&mut world, &reg);
+        let s = handle.stats();
+        if s.origin_cell.is_some() {
+            built_at = Some(s.ambient_sea_level_k);
+            break;
+        }
+    }
+    let k = built_at.expect("the window was built");
+    assert!(
+        (k - 288.0).abs() > 3.0,
+        "the window was built at the default ambient ({k} K)"
+    );
+}
+
 /// Awake tiles and GPU time of the atmosphere over a still window with a constant ambient and
 /// with an ambient that follows the climate (normal day length). Ignored: a measurement.
 fn still_air(with_climate: bool, ticks: u32) -> Option<(f64, f64, f64, f64)> {

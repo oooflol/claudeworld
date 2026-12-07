@@ -683,6 +683,31 @@ impl Prof {
     }
 }
 
+/// Which couplings to the climate are on (all by default). Switching one off is a diagnostic
+/// (`--set climate_field=0` and friends in the app): the hydro then behaves as without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClimateSwitches {
+    /// Rain, snowmelt and evaporation from the climate's field (off: the uniform rates).
+    pub field: bool,
+    /// Posting the water that fell and evaporated back per block.
+    pub flows: bool,
+    /// Aligning the window to 16 cells and the scroll rule that goes with it.
+    pub align: bool,
+    /// Posting the window to the climate.
+    pub window: bool,
+}
+
+impl Default for ClimateSwitches {
+    fn default() -> Self {
+        Self {
+            field: true,
+            flows: true,
+            align: true,
+            window: true,
+        }
+    }
+}
+
 /// Hydro window and shallow water as a simulation subsystem.
 pub struct Hydro {
     cfg: HydroConfig,
@@ -693,6 +718,8 @@ pub struct Hydro {
     /// The climate (rain and snowmelt as a field, evaporation demand, the storm schedule), if
     /// one is attached: it then replaces `weather`.
     climate: Option<ClimatePort>,
+    /// Which couplings to the climate are on (all, unless a diagnostic switches some off).
+    coupling_switches: ClimateSwitches,
     /// What the GPU holds of the climate's field: its version and the origin it was laid out for.
     climate_applied: Option<(u64, (i32, i32))>,
     /// The window last posted to the climate.
@@ -780,6 +807,7 @@ impl Hydro {
         let hydro = Self {
             weather: Weather::new(cfg.weather.clone(), seed),
             climate: None,
+            coupling_switches: ClimateSwitches::default(),
             climate_applied: None,
             climate_window: None,
             cfg,
@@ -844,6 +872,11 @@ impl Hydro {
     pub fn set_climate(&mut self, port: ClimatePort) {
         port.attach_hydro();
         self.climate = Some(port);
+    }
+
+    /// Switches single couplings to the climate off, to find which one costs (diagnostics).
+    pub fn set_climate_switches(&mut self, switches: ClimateSwitches) {
+        self.coupling_switches = switches;
     }
 
     /// Sets where the rivers are (call before the first tick).
@@ -1046,6 +1079,9 @@ impl Hydro {
         let (Some(port), Some((ox, oz))) = (&self.climate, origin) else {
             return;
         };
+        if !self.coupling_switches.flows {
+            return;
+        }
         if out.tile_sources.is_empty() {
             return;
         }
@@ -2389,7 +2425,7 @@ impl Subsystem for Hydro {
         // Window placement.
         if let Some((fx, fz)) = focus {
             let half = self.n / 2;
-            let align = if self.climate.is_some() {
+            let align = if self.climate.is_some() && self.coupling_switches.align {
                 cw_sim::climate::WINDOW_ALIGN_CELLS
             } else {
                 CELLS_PER_CHUNK
@@ -2407,7 +2443,7 @@ impl Subsystem for Hydro {
                 // follows every sway across a step boundary (a 16-cell origin with a 16-cell
                 // test on the quantised origin scrolled 2.2 times as often on a swaying walk).
                 // With a climate the distance is measured on the unquantised centre.
-                Some((ox, oz)) if self.climate.is_some() => {
+                Some((ox, oz)) if self.climate.is_some() && self.coupling_switches.align => {
                     (raw.0 - ox).abs() >= hysteresis || (raw.1 - oz).abs() >= hysteresis
                 }
                 Some((ox, oz)) => {
@@ -2424,7 +2460,7 @@ impl Subsystem for Hydro {
                 origin_cell: origin,
                 cells: self.n,
             };
-            if self.climate_window != Some(w) {
+            if self.coupling_switches.window && self.climate_window != Some(w) {
                 port.set_hydro_window(Some(w));
                 self.climate_window = Some(w);
             }
@@ -2535,7 +2571,10 @@ impl Subsystem for Hydro {
 
         // Weather: the climate's field, a constant override, or the built-in storm schedule.
         let t_mid = (t as f64 + 0.5) * TICK_DT_S;
-        let use_field = self.climate.is_some() && rain_override.is_none() && self.origin.is_some();
+        let use_field = self.climate.is_some()
+            && self.coupling_switches.field
+            && rain_override.is_none()
+            && self.origin.is_some();
         let rain_m_s = match (rain_override, &self.climate) {
             (Some(mm_h), _) => mm_h / 3.6e6,
             (None, Some(port)) => {

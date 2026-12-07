@@ -22,8 +22,8 @@ pub use gpu::{
     TickOutput, snapshot_grid,
 };
 pub use hydro::{
-    GridView, Hydro, HydroHandle, HydroStats, Ledger, MOISTURE_INTERVAL_TICKS, Minimap,
-    SedimentLedger, StoreEntry, TimingSummary,
+    ClimateSwitches, GridView, Hydro, HydroHandle, HydroStats, Ledger, MOISTURE_INTERVAL_TICKS,
+    Minimap, SedimentLedger, StoreEntry, TimingSummary,
 };
 pub use inflow::{Edge, InflowSource, NoInflow, RiverCrossing};
 pub use moisture::{MoistureField, MoistureGrid};

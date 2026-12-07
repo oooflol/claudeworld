@@ -1909,7 +1909,13 @@ impl Subsystem for Atmos {
             )
         };
         self.collect_previous(t);
-        if t.is_multiple_of(AMBIENT_POLL_TICKS) {
+        // The ambient air is taken before the window is built (every tick until the climate has
+        // given one): a window built at the default ambient and then met by a climate that is 9 K
+        // warmer has all its air out of equilibrium for minutes: tiles awake, every cell that
+        // leaves stored (M7a review: 3600 of 6000 tiles awake, 8 to 15 ms of GPU).
+        let waiting_for_climate =
+            self.climate.is_some() && self.climate_version == 0 && t < AMBIENT_POLL_TICKS;
+        if t.is_multiple_of(AMBIENT_POLL_TICKS) || waiting_for_climate {
             self.follow_climate(t);
         }
         let t_collect = started.elapsed().as_secs_f64() * 1.0e3;
@@ -1936,7 +1942,8 @@ impl Subsystem for Atmos {
         let world: &VoxelWorld = ctx.world;
         // Window placement.
         let mut first = false;
-        if let Some(f) = focus {
+        let waiting_for_climate = waiting_for_climate && self.climate_version == 0;
+        if let Some(f) = focus.filter(|_| !waiting_for_climate) {
             let want = self.wanted_origin(f, world);
             match self.origin {
                 None => {

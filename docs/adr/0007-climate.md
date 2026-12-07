@@ -91,3 +91,25 @@ After the first two fixes the window A/B still showed the hydro 8 ms slower per 
 
 Fix: `AtmosConfig::ambient_step_k` (default 1 K): the ambient follows the climate when its sea-level temperature differs from the applied one by at least that much (the humidity follows with it). Measured with the same harness: step 0 K 1.83 ms GPU (atmosphere), 0.25 K 0.92, 0.5 K 0.51, **1 K 0.40-0.42 ms, equal to no climate** (awake tiles 166 of 6000, total CPU of the stack 3.5 ms in both). The cost of a step is that the ambient lags the climate by up to 1 K; the store test of the recent ambient band is unchanged. The hydro GPU time then equals the one without the climate (0.88 to 0.94 against 0.93 to 1.0 ms).
 
+## Review finding 4: the first window was built before the climate's ambient arrived
+
+The A/B after the step fix still showed the hydro p50 at 28 ms against 20 ms and `sim_ms_per_frame` 1.0 against 0.1. Bisection in the real world (a copy of `play_water`, `player_walk_90s.txt`, 70 s span, AC power, instance check before every run; the first rounds were taken on low battery and are discarded). Hydro p50 in ms, speed in x, `sim_ms_per_frame`:
+
+| Case (one climate coupling off) | hydro p50 | speed | sim_ms/frame |
+|---|---|---|---|
+| `climate_off=1` | 21.7 to 22.2 | 0.997 to 1.000 | 0.10 |
+| all on (before the fix) | 28 to 31.6 | 0.93 | 0.57 |
+| `climate_idle=1` (registered, does nothing) | 21.6 | 0.996 | 0.11 |
+| `climate_hydro=0` (hydro not coupled at all) | 30.1 | 0.933 | 0.39 |
+| `climate_field=0`, `climate_flows=0`, `climate_align=0`, `climate_window=0` | 30.8 to 31.3 | 0.923 to 0.929 | 0.36 to 0.42 |
+| `climate_atmos=0` (atmosphere does not follow) | 21.6 to 22.8 | 0.994 to 0.996 | 0.08 to 0.09 |
+| all on, after the fix | 21.3 | 1.000 | 0.10 |
+
+(The runs of the first cut that were taken on mains power: `climate_off`, `climate_atmos=0` and the all-on case agree with the table; the other rows were read before the battery pause and are shown for the pattern only.) Every hydro-side coupling is innocent; only the atmosphere following the climate costs, and it costs GPU time that the hydro's synchronous readbacks queue behind, which the CPU time of the atmosphere (1.0 ms either way) hides. A new `atmosphere load` log line (every 10 s: awake tiles, heat tiles, GPU ms, store cells, ambient) showed it: **3600 of 6000 tiles awake, 8 to 15 ms of GPU and a store that grew to 400 000 cells in 30 s** with the climate, against 210 to 310 tiles, 0.5 to 2 ms and 8 cells without it.
+
+Cause: the atmosphere polled the climate every 20 ticks, but its first window is built at tick 1 (when the focus arrives). That window was built at the default ambient (288 K) and the climate's ambient (297 K at that place and hour) arrived at tick 20: every cell of the window was 9 K away from the border reservoir, the border drove a wave in for minutes, tiles stayed awake and every cell that left the window differed from the (new) ambient and was stored (a debug print of leaving cells showed air with 5 % more moles than the ambient: 282 K air against a 297 K ambient). The plateau stack test did not show it because its window was built after the first poll.
+
+Fix: while a climate is attached and has not yet given an ambient (up to the first poll tick), the atmosphere polls every tick and **does not build its window until it has the climate's ambient**. Test `the_first_window_is_built_at_the_climates_ambient`. Napkin: the cost of a window that starts 9 K off is the wave through 3 million cells (the awake-tile floor of 3 us per tile for 3600 tiles = 11 ms); built in equilibrium the window sleeps (200 to 500 tiles). After the fix: atmosphere load 339 to 557 awake tiles, 0.6 to 1.2 ms GPU, 8 store cells with the climate (ambient 297.4 K), against 217 to 286 tiles, 0.5 to 1.7 ms and 8 cells without; hydro p50 21.3 ms against 22.2 and `sim_ms_per_frame` 0.10 against 0.11 with `climate_off=1` (two runs each, alternating).
+
+The switches that found it stay: `--set climate_idle=1`, `climate_hydro=0`, `climate_field=0`, `climate_flows=0`, `climate_align=0`, `climate_window=0`, `climate_atmos=0`, `climate_ui=0` (all couplings on by default; documented in the app README).
+
