@@ -41,9 +41,9 @@ struct Params {
     sed_on: u32,        // sediment kernels (hydro_sediment.wgsl) are enabled
     sed_ch: u32,        // sediment channels
     sed_cur: u32,       // half of the sediment buffer that holds the truth
-    sed_pad0: u32,
-    sed_pad1: u32,
-    sed_pad2: u32,
+    fld_ox: u32,        // cells of the window origin past the first block of the source field
+    fld_oz: u32,
+    fld_stride: u32,    // blocks per row of the source field (0 = the uniform rates)
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -81,6 +81,10 @@ struct Params {
 // volumes (HU) of surface water that each cell sends into the soil of its west, east, north and
 // south neighbour in the lateral seepage of this tick
 @group(0) @binding(15) var<storage, read_write> seepv: array<vec4<i32>>;
+// source field of the climate: per block of 32 x 32 cells (in local window coordinates, the first
+// block starts fld_ox / fld_oz cells before local cell 0): expected rain and snowmelt (x) and
+// evaporation (y) in um per tick
+@group(0) @binding(16) var<storage, read> fld: array<vec2<f32>>;
 
 // Hydraulic gradient of the water table below the soil store (regional gradients are
 // 0.001 to 0.05, Freeze & Cherry 1979, chapter 6).
@@ -218,7 +222,7 @@ fn write_partials(tid: u32, t: u32) {
 
 // Rain, evaporation, infiltration and drainage of the cell in slot i: (rain, evaporated,
 // drained, infiltrated) in HU.
-fn source_cell(i: u32) -> vec4<u32> {
+fn source_cell(i: u32, lx: u32, lz: u32) -> vec4<u32> {
     let sp = soilp[i];
     if ((sp.w & FLAG_BLOCKED) != 0u) { return vec4<u32>(0u); }
     var d = u32(gd[i].y);
@@ -228,9 +232,16 @@ fn source_cell(i: u32) -> vec4<u32> {
         d = d + (sw - cap);
         sw = cap;
     }
-    let rain = dither(P.rain_um, hash3(i, P.tick, P.seed ^ 0x1u));
+    var rain_um = P.rain_um;
+    var evap_um = P.evap_um;
+    if (P.fld_stride != 0u) {
+        let f = fld[((P.fld_oz + lz) / 32u) * P.fld_stride + (P.fld_ox + lx) / 32u];
+        rain_um = f.x;
+        evap_um = f.y;
+    }
+    let rain = dither(rain_um, hash3(i, P.tick, P.seed ^ 0x1u));
     d = d + rain;
-    let evap = min(dither(P.evap_um, hash3(i, P.tick, P.seed ^ 0x2u)), d);
+    let evap = min(dither(evap_um, hash3(i, P.tick, P.seed ^ 0x2u)), d);
     d = d - evap;
     let ks = bitcast<f32>(sp.y);
     let infil = min(dither(ks * P.tick_dt, hash3(i, P.tick, P.seed ^ 0x3u)), min(d, cap - sw));
@@ -266,7 +277,7 @@ fn sources(
                 let lx = wid.x * TILE + lid.x * 2u + dx;
                 let lz = wid.y * TILE + lid.y * 2u + dz;
                 if (lx < P.n && lz < P.n) {
-                    let s = source_cell(slot_i(i32(lx), i32(lz)));
+                    let s = source_cell(slot_i(i32(lx), i32(lz)), lx, lz);
                     lo = lo + (s & vec4<u32>(0xFFFFu));
                     hi = hi + (s >> vec4<u32>(16u));
                 }

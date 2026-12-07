@@ -217,6 +217,15 @@ pub struct HydroTool {
     frames: u32,
 }
 
+/// Cells per side of the hydro window: it reaches as far as the streamer loads chunks (a river
+/// crossing the border of the window must find loaded columns there), in whole chunk widths:
+/// 184 m around the camera for the default 192 m radius, i.e. 920 cells.
+pub fn window_cells(overrides: &[(String, f32)], loaded_radius_m: f32) -> u32 {
+    let default_cells = ((2.0 * (loaded_radius_m - MARGIN_M) / 0.4) as u32 / 8 * 8)
+        .clamp(64, HydroConfig::default().window_cells);
+    override_value(overrides, CELLS_KEY).map_or(default_cells, |c| c as u32)
+}
+
 /// Creates the subsystem for the world in `dir`.
 #[allow(clippy::too_many_arguments)]
 pub fn create(
@@ -240,12 +249,7 @@ pub fn create(
         cfg.weather = ron::from_str::<WeatherConfig>(&text)
             .with_context(|| format!("cannot parse {}", weather_path.display()))?;
     }
-    // The window reaches as far as the streamer loads chunks (a river crossing the border of
-    // the window must find loaded columns there), in whole chunk widths: 184 m around the
-    // camera for the default 192 m radius, i.e. 920 cells.
-    let default_cells = ((2.0 * (loaded_radius_m - MARGIN_M) / 0.4) as u32 / 8 * 8)
-        .clamp(64, HydroConfig::default().window_cells);
-    cfg.window_cells = override_value(overrides, CELLS_KEY).map_or(default_cells, |c| c as u32);
+    cfg.window_cells = window_cells(overrides, loaded_radius_m);
     cfg.erosion =
         override_value(overrides, crate::sim_erosion::EROSION_KEY).is_none_or(|v| v > 0.5);
     let (mut hydro, handle) =

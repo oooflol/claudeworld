@@ -96,6 +96,8 @@ pub struct Ambient {
     cfg: AmbientConfig,
     /// Mole fractions per slot.
     x: [f64; SLOTS],
+    /// The composition the ambient was made with (what `set_conditions` scales from).
+    x_base: [f64; SLOTS],
     mean_molar_mass_kg_mol: f64,
     cv_mean_j_molk: f64,
     tables: GasTables,
@@ -113,10 +115,46 @@ impl Ambient {
         Self {
             cfg,
             x,
+            x_base: x,
             mean_molar_mass_kg_mol,
             cv_mean_j_molk,
             tables: tables.clone(),
         }
+    }
+
+    /// Changes the sea-level temperature (the climate's air of the day) and, with `vapour`
+    /// `(slot, mole fraction)`, the share of one species (the water vapour of the humidity); the
+    /// other species keep their proportions as the base composition had them.
+    pub fn set_conditions(&mut self, sea_level_temperature_k: f64, vapour: Option<(usize, f64)>) {
+        self.cfg.sea_level_temperature_k = sea_level_temperature_k;
+        self.x = self.x_base;
+        if let Some((slot, fraction)) = vapour
+            && slot < SLOTS
+        {
+            let others: f64 = (0..SLOTS)
+                .filter(|&i| i != slot)
+                .map(|i| self.x_base[i])
+                .sum();
+            let fraction = fraction.clamp(0.0, 0.5);
+            let scale = if others > 0.0 {
+                (1.0 - fraction) / others
+            } else {
+                0.0
+            };
+            for i in 0..SLOTS {
+                self.x[i] = if i == slot {
+                    fraction
+                } else {
+                    self.x_base[i] * scale
+                };
+            }
+        }
+        self.mean_molar_mass_kg_mol = (0..SLOTS)
+            .map(|i| self.x[i] * self.tables.molar_mass_kg_mol[i])
+            .sum();
+        self.cv_mean_j_molk = (0..SLOTS)
+            .map(|i| self.x[i] * self.tables.cv_j_molk[i])
+            .sum();
     }
 
     /// The configuration.

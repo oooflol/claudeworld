@@ -1,10 +1,11 @@
-//! Minimal weather: rain over the hydro window as a function of simulated time.
+//! Weather events: storms, cloudbursts and droughts, deterministic from the world seed.
 //!
-//! Storms come from a deterministic schedule drawn from the world seed (gaps are exponential,
-//! peak intensity and duration log-normal, see [`WeatherConfig`]). A storm has a smooth
-//! single-peak hyetograph `i(t) = i_peak sin^2(pi (t - t0) / D)`, so its depth is
-//! `i_peak D / 2`. The debug UI can start a storm at any time. M7 replaces all of this with the
-//! climate model; only [`Weather::rain_rate_m_s`] is used by the hydro.
+//! [`Weather`] is the storm schedule that the hydro used before the climate existed: gaps are
+//! exponential, peak intensity and duration log-normal (see [`WeatherConfig`]), a storm has a
+//! smooth single-peak hyetograph `i(t) = i_peak sin^2(pi (t - t0) / D)`, so its depth is
+//! `i_peak D / 2`. The hydro keeps using it alone when it runs without a climate (headless
+//! tools, tests); with a climate the schedule lives in [`crate::events::EventSchedule`], which draws the same
+//! storms from the same stream and adds cloudbursts and droughts and the place of every event.
 
 use crate::config::WeatherConfig;
 use cw_core::rng::{Pcg32, derive_seed};
@@ -57,7 +58,7 @@ impl Storm {
 }
 
 /// Standard normal sample (Box-Muller) from a PCG stream.
-fn normal(rng: &mut Pcg32) -> f64 {
+pub(crate) fn normal(rng: &mut Pcg32) -> f64 {
     let u1 = f64::from(rng.next_f32()).max(1.0e-9);
     let u2 = f64::from(rng.next_f32());
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()

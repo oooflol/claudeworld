@@ -483,6 +483,26 @@ impl AtmosTool {
     pub fn frame(&mut self, camera_m: [f64; 3]) {
         self.camera_m = camera_m;
         self.handle.set_focus(camera_m[0], camera_m[1], camera_m[2]);
+        // Every 10 s at 60 fps: what the atmosphere keeps awake (the GPU time that the hydro's
+        // readbacks queue behind).
+        static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if FRAMES
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(600)
+        {
+            let s = self.handle.stats();
+            tracing::info!(
+                awake_tiles = s.awake_tiles,
+                tiles = s.tiles,
+                heat_tiles = s.heat_tiles,
+                gpu_ms = ?s.gpu_ms,
+                heat_gpu_ms = ?s.heat_gpu_ms,
+                substeps = s.substeps,
+                store_cells = s.store_cells,
+                ambient_k = s.ambient_sea_level_k,
+                "atmosphere load"
+            );
+        }
         if let Some((at, frames)) = self.scripted_ignition.as_mut() {
             if *frames == 0 {
                 let v = at.map(|m| (m * 10.0).floor() as i32);

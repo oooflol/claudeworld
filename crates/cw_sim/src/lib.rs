@@ -23,6 +23,7 @@
 
 mod active;
 pub mod body;
+pub mod climate;
 mod context;
 pub mod coupling;
 mod events;
@@ -33,6 +34,7 @@ pub mod units;
 
 pub use active::ActiveSet;
 pub use body::{AIR_SLOTS, AirOutcome, AirPort, AirRequest, AirView};
+pub use climate::{AmbientAir, BlockFlow, ClimatePort, ClimateWindow, SourceField, StormRequest};
 pub use context::{InvariantReport, SimContext, Subsystem, SubsystemId, WakePolicy};
 pub use coupling::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 pub use events::{SimEvent, VoxelBox};

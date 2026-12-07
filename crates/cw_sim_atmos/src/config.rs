@@ -51,6 +51,9 @@ pub const SCROLL_HYSTERESIS_CELLS: i32 = 16;
 /// Volume of a virtual ambient cell in m3 (large against any cell; only ratios matter).
 pub const VIRTUAL_VOLUME_M3: f32 = 1.0e5;
 
+/// Default of [`AtmosConfig::ambient_step_k`].
+pub const AMBIENT_STEP_K: f64 = 1.0;
+
 /// The standard atmosphere outside the window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AmbientConfig {
@@ -112,6 +115,11 @@ pub struct AtmosConfig {
     /// Ticks between the runs of the heat pass (conduction, convection, radiation, phase
     /// changes); 0 switches the heat of matter off.
     pub heat_interval_ticks: u32,
+    /// Smallest change of the climate's sea-level temperature in K that the ambient air follows
+    /// (0 = every change). Every change of the reservoir sends a pressure wave in from the
+    /// border; following a smooth daily cycle second by second kept a quarter of the tiles awake
+    /// (M7a task A, review), small steps let them sleep in between.
+    pub ambient_step_k: f64,
     /// Whether fire places its products and heat along a plume above the burning cells
     /// ([`crate::plume`]); off puts them all into the cells at the burning faces.
     pub fire_plume: bool,
@@ -136,6 +144,7 @@ impl Default for AtmosConfig {
             max_checkpoint_cells: 262_144,
             ambient: AmbientConfig::default(),
             heat_interval_ticks: crate::heat::HEAT_INTERVAL_TICKS,
+            ambient_step_k: AMBIENT_STEP_K,
             fire_plume: true,
         }
     }
