@@ -323,7 +323,7 @@ Rough order of difficulty: M1 and M4 are the technical risks (rendering perf, fl
 1. **Voxel size**: 10 cm.
 2. **World**: finite, 4 km × 4 km × 512 m, size configurable.
 3. **Multiplayer**: not planned, but simulation stays deterministic and state serializable so it remains possible.
-4. **Art direction**: stylized clean voxels with good lighting.
+4. **Art direction**: clean voxels with good lighting. Revised 2026-12-09 (M7a decisions 7 and 8): the simulation stays at 10 cm and finer detail is render-only near the camera; the bar is the placement and geometric accuracy of hand-built open-world maps; the surface look (realism or stylisation) is still open, with realism as the user's first instinct; nights are pitch black.
 5. **Game framing**: open sandbox survival for now. An end goal may be added later.
 6. **Time scale**: realistic physics. Long-term change comes from fast-forward, and visible short-term change from storm frequency (see 10.1).
 

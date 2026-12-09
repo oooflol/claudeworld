@@ -101,7 +101,10 @@ There is little room in the tick: walking measured 36 to 45 ms of 50 ms per tick
 | Task | Branch | Depends on |
 |---|---|---|
 | A: climate grid, seasons, weather events, closed water cycle, hydro rain field and evaporation, atmosphere ambient coupling, ADR 0007 | `m7/climate` | `main` |
-| B: soil nutrients grid and ledger, `plants.ron`, the plant population layer (growth, spread, competition, death, uptake), transpiration | `m7/plants` | A (climate inputs; can start on a stub) |
+| L: the flora and fauna lab (decision 9): a fast-loading scene, plant data hot reload, fast time, side-by-side species, camera presets and screenshots | `m7/lab` | A |
+| R1: procedural surface detail per material in the renderer (decision 7) | `m7/surface-detail` | `main` (independent) |
+| R2: prototype of render-only micro-voxels for plants, measured (decision 7) | `m7/micro-voxels` | L |
+| B: soil nutrients grid and ledger, `plants.ron`, the plant population layer (growth, spread, competition, death, uptake), transpiration | `m7/plants` | A and L (plants are tuned in the lab first) |
 | C: worldgen trees, voxel materialisation of plants (stages, exact mass), chopping, fire on plants, bush regrowth | `m7/trees` | B |
 | D: root cohesion port, granular and hydro reading it, deforestation decay | `m7/roots` | B |
 | E: fast-forward, demos (valley greening; deforested against forested slope in a storm; a year of the water cycle), acceptance | `m7/demos` | all |
@@ -124,6 +127,16 @@ There is little room in the tick: walking measured 36 to 45 ms of 50 ms per tick
 4. **Plant representation:** a population layer per hydro column (biomass per species, age class), plus voxel trees materialised in stages, exact in mass.
 5. **Sleeping:** headless fast-forward only for now; an in-app sleep is later.
 6. **Year length:** 120 days of 40 minutes (80 hours of play per year, a season about every 20 hours).
+
+## Decisions (user, 2026-12-09)
+
+7. **Detail below a voxel is for drawing only.** The simulation stays at 10 cm: a plant, grass or flower voxel is one voxel, with mass, water and fire. Finer detail is render-only, near the camera:
+   - **R1, procedural surface detail** in the shader, per material (grain in rock, specks in soil, bark in wood). No memory cost; a small renderer task; any time.
+   - **R2, render-only micro-voxels for plants:** within about 20 to 30 m, a grass, leaf or flower voxel is drawn as a 1 cm grid generated from its material and position (blades, leaves, petals), fading back to the 10 cm voxel further away. Nothing extra is stored. This is the target look for plants, but it is first a prototype (one meadow, measured against the frame budget) and then a decision.
+   - Sprites or other non-voxel geometry are not used.
+   - Consequence for plants: grass, leaves, flowers and wood are their own materials, not one generic "foliage", so the renderer can give each its own detail.
+8. **What "looks right" means:** the bar is the placement and geometric accuracy of hand-built open-world maps (the user's references: GTA 6 and Far Cry; procedural: the better Minecraft worldgen mods). Plants grow where they would really grow, in real mixtures of species, and landforms have believable shapes for their rock and history. That is a worldgen and simulation goal, not a texture goal. The surface look (realism or stylisation of colours and materials) is not decided yet; the user's first instinct is realism. Nights are pitch black (light comes from fires and other sources, the moon and stars). A minimal HUD is an option, to be revisited.
+9. **A flora and fauna lab before any plant work.** Before task B, a separate mode or environment for fast iteration on plants (and later animals): a small scene that loads fast, plant data reloaded without restarting, time that can be run fast, species placed and compared side by side, and fixed camera views for screenshots. Plants are tuned there with the user's feedback before they go into the world.
 
 ## Task A outcome (branch `m7/climate`)
 
