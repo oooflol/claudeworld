@@ -78,6 +78,55 @@ struct BiomeRt {
     patchable: bool,
     /// The berry bushes of this biome.
     bushes: Option<BushRt>,
+    /// The trees of this biome.
+    trees: Option<TreeRt>,
+}
+
+/// Trees of a biome, resolved (see [`crate::data::TreeData`]).
+struct TreeRt {
+    trunk: Voxel,
+    foliage: Voxel,
+    cover: f32,
+    cell_voxels: i32,
+    min_height_voxels: i32,
+    max_height_voxels: i32,
+    crown_radius_voxels: i32,
+    max_slope: f32,
+}
+
+/// Stream tags of the hashes that place the trees.
+const TREE_CELL_TAG: u64 = 0x7472_6565_0001;
+const TREE_SHAPE_TAG: u64 = 0x7472_6565_0002;
+
+/// The tree a voxel column belongs to (its trunk column or a column under its crown).
+#[derive(Clone, Copy)]
+struct TreeHit {
+    /// Index of the first voxel above the ground at the trunk.
+    base_j: i32,
+    /// Voxel column of the trunk.
+    ax: i32,
+    az: i32,
+    /// Offset of this column from the trunk, in voxels.
+    dx: i16,
+    dz: i16,
+    /// Height of the crown centre above `base_j`.
+    centre: i16,
+    /// Vertical and horizontal radius of the crown.
+    rv: i16,
+    rh: i16,
+    trunk: Voxel,
+    foliage: Voxel,
+}
+
+impl TreeHit {
+    fn distance2(&self) -> i32 {
+        i32::from(self.dx) * i32::from(self.dx) + i32::from(self.dz) * i32::from(self.dz)
+    }
+
+    /// Highest voxel index the tree reaches.
+    fn top_j(&self) -> i32 {
+        self.base_j + i32::from(self.centre) + i32::from(self.rv)
+    }
 }
 
 /// Berry bushes of a biome, resolved (see [`crate::data::BushData`]).
@@ -139,6 +188,8 @@ struct Column {
     /// material.
     bush_height: u8,
     bush: Voxel,
+    /// The tree whose trunk or crown covers this column, if any.
+    tree: Option<TreeHit>,
 }
 
 /// The columns of one chunk column plus their strata boundaries (`stride` values each).
@@ -185,6 +236,9 @@ pub struct PlanChunkSource {
     granular: Vec<bool>,
     chunks_xz: (i32, i32),
     chunks_y: i32,
+    /// Height of the tallest tree of any biome in metres (chunks this far above the ground are
+    /// not certainly air).
+    max_tree_m: f32,
 }
 
 fn voxel_of(
@@ -277,9 +331,32 @@ impl PlanChunkSource {
                             })
                         })
                         .transpose()?,
+                    trees: b
+                        .trees
+                        .as_ref()
+                        .map(|t| {
+                            Ok::<_, WorldgenError>(TreeRt {
+                                trunk: voxel_of(registry, "biomes.ron", &t.trunk_material)?,
+                                foliage: voxel_of(registry, "biomes.ron", &t.foliage_material)?,
+                                cover: t.cover,
+                                cell_voxels: i32::from(t.cell_voxels),
+                                min_height_voxels: (t.min_height_m / VOXEL_SIZE_M).round() as i32,
+                                max_height_voxels: (t.max_height_m / VOXEL_SIZE_M).round() as i32,
+                                crown_radius_voxels: (t.crown_radius_m / VOXEL_SIZE_M).ceil()
+                                    as i32,
+                                max_slope: t.max_slope,
+                            })
+                        })
+                        .transpose()?,
                 })
             })
             .collect::<Result<Vec<_>, WorldgenError>>()?;
+        let max_tree_m = data
+            .biomes
+            .biomes
+            .iter()
+            .filter_map(|b| b.trees.as_ref())
+            .fold(0.0f32, |m, t| m.max(t.max_height_m));
         let patches = data
             .biomes
             .soil_patches
@@ -383,6 +460,7 @@ impl PlanChunkSource {
                 (cfg.size_m.1 / (CHUNK_SIZE as f32 * VOXEL_SIZE_M)).floor() as i32,
             ),
             chunks_y: (cfg.height_m / (CHUNK_SIZE as f32 * VOXEL_SIZE_M)).floor() as i32,
+            max_tree_m,
             plan,
         })
     }
@@ -550,7 +628,9 @@ impl PlanChunkSource {
         let mut top = f32::MIN;
         for j in j0..=j1 {
             for i in i0..=i1 {
-                top = top.max(hg.at(i, j) + MAX_DETAIL_M + 3.0 + self.cliffs.max_rise_m());
+                top = top.max(
+                    hg.at(i, j) + MAX_DETAIL_M + 3.0 + self.cliffs.max_rise_m() + self.max_tree_m,
+                );
                 let wl = wg.at(i, j);
                 if !wl.is_nan() {
                     top = top.max(wl);
@@ -703,6 +783,110 @@ impl PlanChunkSource {
             layers,
             bush_height,
             bush,
+            tree: None,
+        }
+    }
+
+    /// The tree anchored in cell `(cx, cz)` of the grid of biome `biome_ix`, if the cell holds one
+    /// and it can stand where the hash puts it: on dry ground of that biome, not on a cliff,
+    /// bare rock, steep ground or snow.
+    fn tree_anchor(&self, biome_ix: usize, t: &TreeRt, cx: i32, cz: i32) -> Option<TreeHit> {
+        let seed = self.plan.config().seed;
+        let unit = |h: u64| (h >> 11) as f64 / (1u64 << 53) as f64;
+        let cell = cw_core::rng::derive_seed(
+            seed,
+            &[TREE_CELL_TAG, biome_ix as u64, cx as u64, cz as u64],
+        );
+        if unit(cell) >= f64::from(t.cover) {
+            return None;
+        }
+        let shape = cw_core::rng::derive_seed(
+            seed,
+            &[TREE_SHAPE_TAG, biome_ix as u64, cx as u64, cz as u64],
+        );
+        let s = t.cell_voxels;
+        let ax = cx * s + (shape & 0xFFFF) as i32 % s;
+        let az = cz * s + ((shape >> 16) & 0xFFFF) as i32 % s;
+        let (xm, zm) = (
+            (ax as f32 + 0.5) * VOXEL_SIZE_M,
+            (az as f32 + 0.5) * VOXEL_SIZE_M,
+        );
+        let size = self.plan.config().size_m;
+        if xm < 0.0 || zm < 0.0 || xm >= size.0 || zm >= size.1 {
+            return None;
+        }
+        let sf = self.surface(xm, zm);
+        if !std::ptr::eq(sf.biome, &self.biomes[biome_ix]) || sf.slope > t.max_slope {
+            return None;
+        }
+        let top_j = (sf.h_m * 10.0 - 0.5).floor() as i32;
+        let water_j = if sf.wl.is_nan() {
+            i32::MIN
+        } else {
+            (sf.wl * 10.0 - 0.5).floor() as i32
+        };
+        let cliff_clear = 1.0 - smoothstep(0.02, 0.25, sf.ter.mask);
+        // Soil thins out on steep ground until the rock shows: no tree roots in bare rock.
+        let soil = (1.0 - sf.slope / sf.max_soil_slope).clamp(0.0, 1.0) * cliff_clear;
+        let snowy = sf
+            .biome
+            .snow_below_temp_k
+            .is_some_and(|limit| self.plan.temperature_k(xm, zm) < limit);
+        if water_j > top_j || cliff_clear < 1.0 || soil < 0.3 || snowy {
+            return None;
+        }
+        let height = t.min_height_voxels
+            + ((shape >> 32) as i32 & 0xFFFF) * (t.max_height_voxels - t.min_height_voxels)
+                / 0xFFFF;
+        let rv = (height * 3 / 10).max(3);
+        let rh = (t.crown_radius_voxels * height / t.max_height_voxels.max(1)).max(2);
+        Some(TreeHit {
+            base_j: top_j + 1,
+            ax,
+            az,
+            dx: 0,
+            dz: 0,
+            centre: (height - rv).max(2) as i16,
+            rv: rv as i16,
+            rh: rh as i16,
+            trunk: t.trunk,
+            foliage: t.foliage,
+        })
+    }
+
+    /// Marks the columns of chunk column `(cx, cz)` that a tree covers. Anchors are looked up
+    /// in the global grid cells around the chunk, so a crown that hangs over a chunk border is
+    /// drawn identically by both chunks; the nearest trunk wins where crowns overlap.
+    fn place_trees(&self, cx: i32, cz: i32, columns: &mut [Column]) {
+        let cs = CS as i32;
+        let (x0, z0) = (cx * cs, cz * cs);
+        for (bi, b) in self.biomes.iter().enumerate() {
+            let Some(t) = &b.trees else { continue };
+            let s = t.cell_voxels;
+            let reach = t.crown_radius_voxels;
+            for gz in (z0 - reach).div_euclid(s)..=(z0 + cs - 1 + reach).div_euclid(s) {
+                for gx in (x0 - reach).div_euclid(s)..=(x0 + cs - 1 + reach).div_euclid(s) {
+                    let Some(mut hit) = self.tree_anchor(bi, t, gx, gz) else {
+                        continue;
+                    };
+                    let (ax, az) = (hit.ax, hit.az);
+                    let rh = i32::from(hit.rh);
+                    for vz in (az - rh).max(z0)..=(az + rh).min(z0 + cs - 1) {
+                        for vx in (ax - rh).max(x0)..=(ax + rh).min(x0 + cs - 1) {
+                            hit.dx = (vx - ax) as i16;
+                            hit.dz = (vz - az) as i16;
+                            let d2 = hit.distance2();
+                            if d2 > rh * rh {
+                                continue;
+                            }
+                            let col = &mut columns[((vz - z0) * cs + (vx - x0)) as usize];
+                            if col.tree.as_ref().is_none_or(|h| d2 < h.distance2()) {
+                                col.tree = Some(hit);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -893,9 +1077,10 @@ impl PlanChunkSource {
     /// the strata boundaries of each column.
     fn chunk_columns(&self, cx: i32, cz: i32) -> ColumnSet {
         let pos = ChunkPos::new(cx, 0, cz);
-        let columns: Vec<Column> = (0..CS * CS)
+        let mut columns: Vec<Column> = (0..CS * CS)
             .map(|c| self.column(pos, c % CS, c / CS))
             .collect();
+        self.place_trees(cx, cz, &mut columns);
         let stride = self.strata.max_bounds();
         let mut bounds = vec![0.0f32; CS * CS * stride];
         let mut scratch = Vec::with_capacity(stride);
@@ -929,7 +1114,12 @@ impl PlanChunkSource {
             .map(|c| c.top_j + i32::from(c.bush_height))
             .max()
             .unwrap_or(i32::MIN);
-        if highest.max(bush_top) < base_j {
+        let tree_top = columns
+            .iter()
+            .filter_map(|c| c.tree.as_ref().map(TreeHit::top_j))
+            .max()
+            .unwrap_or(i32::MIN);
+        if highest.max(bush_top).max(tree_top) < base_j {
             return None;
         }
         let max_ceiling = columns
@@ -970,9 +1160,14 @@ impl PlanChunkSource {
                 if let Some((lo, hi)) = col.notch {
                     self.carve_notch(lo, hi, base_j, out);
                 }
+                if let Some(t) = &col.tree {
+                    place_tree(t, base_j, out);
+                }
                 for k in 1..=i32::from(col.bush_height) {
                     let j = col.top_j + k;
-                    if (base_j..base_j + CS as i32).contains(&j) {
+                    if (base_j..base_j + CS as i32).contains(&j)
+                        && out[(j - base_j) as usize] == Voxel::AIR
+                    {
                         out[(j - base_j) as usize] = col.bush;
                     }
                 }
@@ -1125,6 +1320,31 @@ impl ChunkSource for PlanChunkSource {
             }
             let columns = columns.get_or_insert_with(|| self.chunk_columns(cx, cz));
             sink(pos, self.generate_with_columns(pos, columns));
+        }
+    }
+}
+
+/// Writes the voxels of `t` that fall in the chunk starting at voxel row `base_j` into the
+/// column `out`, only where the column is air (terrain beside a tree is never overwritten).
+fn place_tree(t: &TreeHit, base_j: i32, out: &mut [Voxel]) {
+    let mut put = |j: i32, v: Voxel| {
+        if (base_j..base_j + CS as i32).contains(&j) && out[(j - base_j) as usize] == Voxel::AIR {
+            out[(j - base_j) as usize] = v;
+        }
+    };
+    let (dx, dz) = (i32::from(t.dx), i32::from(t.dz));
+    let (c, rv, rh) = (i32::from(t.centre), i32::from(t.rv), i32::from(t.rh));
+    let on_trunk = dx == 0 && dz == 0;
+    if on_trunk {
+        for o in 0..=c {
+            put(t.base_j + o, t.trunk);
+        }
+    }
+    let d2 = dx * dx + dz * dz;
+    for o in c - rv..=c + rv {
+        let dy = o - c;
+        if d2 * rv * rv + dy * dy * rh * rh <= rh * rh * rv * rv && !(on_trunk && o <= c) {
+            put(t.base_j + o, t.foliage);
         }
     }
 }

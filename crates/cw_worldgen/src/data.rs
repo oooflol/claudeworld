@@ -605,6 +605,33 @@ pub struct BushData {
     pub max_slope: f32,
 }
 
+/// Trees on the ground of a forest biome (M7a task C). The ground is cut into square cells of
+/// `cell_voxels` voxels; a fraction `cover` of the cells holds one tree, at a hashed position in
+/// the cell. A tree is a trunk of `trunk_material` with an ellipsoidal crown of
+/// `foliage_material`; its height is a hash between `min_height_m` and `max_height_m`, the crown
+/// radius grows with the height up to `crown_radius_m`. Every choice is a hash of the seed and
+/// the cell, so every chunk agrees on it (trees and crowns cross chunk borders seamlessly).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeData {
+    /// Material of the trunk (by name).
+    pub trunk_material: String,
+    /// Material of the crown (by name).
+    pub foliage_material: String,
+    /// Fraction of the cells that hold a tree.
+    pub cover: f32,
+    /// Side of a cell in voxels.
+    pub cell_voxels: u16,
+    /// Height of the smallest tree in metres.
+    pub min_height_m: f32,
+    /// Height of the tallest tree in metres.
+    pub max_height_m: f32,
+    /// Crown radius of the tallest tree in metres.
+    pub crown_radius_m: f32,
+    /// Steepest plan slope (rise/run) a tree stands on.
+    pub max_slope: f32,
+}
+
 /// One biome.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -629,6 +656,9 @@ pub struct BiomeData {
     /// Berry bushes on this biome's ground, if any.
     #[serde(default)]
     pub berry_bushes: Option<BushData>,
+    /// Trees on this biome's ground, if any.
+    #[serde(default)]
+    pub trees: Option<TreeData>,
 }
 
 impl BiomesData {
@@ -641,6 +671,32 @@ impl BiomesData {
             return Err(invalid(F, "stability.min_factor_of_safety must be >= 1"));
         }
         for b in &self.biomes {
+            if let Some(t) = &b.trees {
+                check_material(F, registry, &t.trunk_material)?;
+                check_material(F, registry, &t.foliage_material)?;
+                let ok = t.cover.is_finite()
+                    && t.cover > 0.0
+                    && t.cover <= 1.0
+                    && t.cell_voxels >= 4
+                    && t.min_height_m.is_finite()
+                    && t.min_height_m >= 1.0
+                    && t.max_height_m >= t.min_height_m
+                    && t.max_height_m <= 30.0
+                    && t.crown_radius_m.is_finite()
+                    && t.crown_radius_m >= 0.2
+                    && t.crown_radius_m <= 6.0
+                    && t.max_slope.is_finite()
+                    && t.max_slope > 0.0;
+                if !ok {
+                    return Err(invalid(
+                        F,
+                        format!(
+                            "{}: tree cover, cell, heights, crown or slope out of range",
+                            b.name
+                        ),
+                    ));
+                }
+            }
             if let Some(bush) = &b.berry_bushes {
                 check_material(F, registry, &bush.material)?;
                 let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);

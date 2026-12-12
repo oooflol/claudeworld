@@ -23,6 +23,8 @@ struct Patch {
     radius_m: f32,
     /// Dry biomass per cell in mg.
     biomass_mg: u64,
+    /// The lab diorama already has this plant as voxels.
+    drawn_by_scene: bool,
 }
 
 /// The lab meadow: grass with flowers between the trees and bushes of the diorama (their
@@ -33,62 +35,91 @@ const LAB_PATCHES: [Patch; 10] = [
         centre_m: (12.0, 28.0),
         radius_m: 7.0,
         biomass_mg: 10_000,
+        drawn_by_scene: false,
     },
     Patch {
         species: "meadow_grass",
         centre_m: (10.0, 12.0),
         radius_m: 4.0,
         biomass_mg: 10_000,
+        drawn_by_scene: false,
     },
     Patch {
         species: "wildflower",
         centre_m: (10.0, 26.0),
         radius_m: 2.0,
         biomass_mg: 3_000,
+        drawn_by_scene: false,
     },
     Patch {
         species: "wildflower",
         centre_m: (16.0, 32.0),
         radius_m: 2.0,
         biomass_mg: 3_000,
+        drawn_by_scene: false,
     },
     Patch {
         species: "berry_bush",
         centre_m: (13.0, 30.0),
         radius_m: 0.4,
         biomass_mg: 30_000,
+        drawn_by_scene: true,
     },
     Patch {
         species: "berry_bush",
         centre_m: (19.0, 33.0),
         radius_m: 0.4,
         biomass_mg: 30_000,
+        drawn_by_scene: true,
     },
     Patch {
         species: "berry_bush",
         centre_m: (11.0, 14.0),
         radius_m: 0.4,
         biomass_mg: 30_000,
+        drawn_by_scene: true,
     },
     Patch {
         species: "oak",
         centre_m: (9.0, 36.0),
         radius_m: 0.4,
         biomass_mg: 20_000,
+        drawn_by_scene: true,
     },
     Patch {
         species: "oak",
         centre_m: (15.0, 41.0),
         radius_m: 0.4,
         biomass_mg: 20_000,
+        drawn_by_scene: true,
     },
     Patch {
         species: "oak",
         centre_m: (6.0, 24.0),
         radius_m: 0.4,
         biomass_mg: 20_000,
+        drawn_by_scene: true,
     },
 ];
+
+/// Plants one cell of a patch. The trees and bushes of the lab are drawn by its diorama
+/// (`cw_worldgen::lab`), so those stands take part in the ecology without placing voxels; the
+/// meadow (grass and flowers) and every seedling are drawn by the plants themselves.
+fn plant_patch_cell(
+    plants: &mut Plants,
+    patch: &Patch,
+    cell: Cell,
+    id: cw_data::SpeciesId,
+) -> bool {
+    if patch.drawn_by_scene {
+        plants
+            .layer_mut()
+            .plant_without_voxels(cell, id, patch.biomass_mg)
+            > 0
+    } else {
+        plants.layer_mut().plant(cell, id, patch.biomass_mg) > 0
+    }
+}
 
 /// Plants only establish on the meadow zone of the lab (not in the stream, on its banks or on
 /// the rock).
@@ -121,7 +152,7 @@ pub struct PlantsTool {
 /// initial patches and limits seeds to the meadow.
 pub fn create(
     overrides: &[(String, f32)],
-    materials: &MaterialRegistry,
+    materials: &Arc<MaterialRegistry>,
     lab: bool,
 ) -> Result<Option<(Plants, PlantsTool)>> {
     if crate::sim_hydro::override_value(overrides, OFF_KEY).is_some_and(|v| v > 0.5) {
@@ -130,6 +161,11 @@ pub fn create(
     let registry =
         Arc::new(PlantRegistry::load_bundled(materials).context("cannot load the plant data")?);
     let (mut plants, handle) = Plants::new(Arc::clone(&registry), PlantsConfig::default());
+    // Stands are drawn as voxels (grass greens bare soil, bushes and saplings grow) and chopping,
+    // picking and fire are read back from the world.
+    plants
+        .set_materials(Arc::clone(materials))
+        .map_err(|e| anyhow::anyhow!("cannot attach the materials to the plants: {e}"))?;
     if lab {
         let habitat = LabHabitat(LabTerrain::new());
         let mut planted = 0usize;
@@ -155,7 +191,7 @@ pub fn create(
                     );
                     if mx * mx + mz * mz <= patch.radius_m * patch.radius_m
                         && habitat.is_habitable((x, z))
-                        && plants.layer_mut().plant((x, z), id, patch.biomass_mg) > 0
+                        && plant_patch_cell(&mut plants, patch, (x, z), id)
                     {
                         planted += 1;
                     }
@@ -261,7 +297,7 @@ mod tests {
 
     #[test]
     fn lab_patches_name_real_species_and_plant_on_the_meadow() {
-        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let materials = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
         let (plants, _tool) = create(&[], &materials, true)
             .expect("create")
             .expect("on by default");
@@ -280,7 +316,7 @@ mod tests {
 
     #[test]
     fn plants_off_creates_nothing() {
-        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let materials = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
         let off = vec![(OFF_KEY.to_owned(), 1.0)];
         assert!(create(&off, &materials, true).expect("create").is_none());
     }

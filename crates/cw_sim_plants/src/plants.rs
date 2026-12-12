@@ -31,6 +31,10 @@ use cw_sim::climate::block_of_cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[path = "materialize.rs"]
+mod materialize;
+pub use materialize::MaterializeStats;
+
 /// A hydro column: absolute cell coordinates `(x, z)`, 0.4 m wide.
 pub type Cell = (i32, i32);
 /// Voxel columns along one side of a cell.
@@ -98,6 +102,31 @@ pub struct Stand {
     grow_acc_ug: u32,
     /// Fractional milligrams (in micrograms) of loss not yet realised.
     loss_acc_ug: u32,
+    /// Materialisation stage, 0 (no voxels) to 3 (see [`crate::materialize`]).
+    pub(crate) stage: u8,
+    /// Height of the ground voxel under the anchor column of a shrub or tree, once found.
+    pub(crate) anchor_y: Option<i32>,
+    /// The voxels of this stand that stand in the world.
+    pub(crate) placed: Vec<Placed>,
+    /// Plan voxels that were chopped, burned or blocked: never placed again.
+    pub(crate) lost: Vec<u16>,
+    /// Plan voxels that burned (a subset of `lost`).
+    pub(crate) burned: u16,
+    /// Picked fruit: plan index and the biomass at which it grows back.
+    pub(crate) pending_fruit: Vec<(u16, u64)>,
+    /// The plant is drawn by something else (a hand-built scene): no voxels are placed for it.
+    pub(crate) no_voxels: bool,
+}
+
+/// A voxel of a stand that was placed in the world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// Index into the species plan.
+    pub(crate) idx: u16,
+    /// Voxel coordinates.
+    pub pos: [i32; 3],
+    /// Biomass this voxel accounts for, in milligrams.
+    pub mass_mg: u64,
 }
 
 impl Stand {
@@ -110,7 +139,29 @@ impl Stand {
             elem_rem_milli_ug: [0; ELEMENTS],
             grow_acc_ug: 0,
             loss_acc_ug: 0,
+            stage: 0,
+            anchor_y: None,
+            placed: Vec::new(),
+            lost: Vec::new(),
+            burned: 0,
+            pending_fruit: Vec::new(),
+            no_voxels: false,
         }
+    }
+
+    /// Materialisation stage: 0 when no voxel stands, up to 3.
+    pub fn stage(&self) -> u8 {
+        self.stage
+    }
+
+    /// The voxels of this stand that stand in the world.
+    pub fn placed(&self) -> &[Placed] {
+        &self.placed
+    }
+
+    /// Biomass the standing voxels account for, in milligrams.
+    pub fn placed_mass_mg(&self) -> u64 {
+        self.placed.iter().map(|p| p.mass_mg).sum()
     }
 }
 
@@ -279,6 +330,9 @@ pub struct PlantLayer {
     habitat: Option<Arc<dyn Habitat>>,
     /// Cell bounds seeds must stay inside (min inclusive, max exclusive).
     bounds: Option<(Cell, Cell)>,
+    /// Voxel plans of the species, once materials are attached.
+    mat: Option<materialize::MatTables>,
+    mat_stats: materialize::MaterializeStats,
 }
 
 impl PlantLayer {
@@ -293,6 +347,8 @@ impl PlantLayer {
             books: Books::default(),
             habitat: None,
             bounds: None,
+            mat: None,
+            mat_stats: materialize::MaterializeStats::default(),
         }
     }
 
@@ -319,6 +375,13 @@ impl PlantLayer {
             return Err("the species changed; restart to apply".to_owned());
         }
         self.params = Params::new(registry, &self.cfg);
+        if let Some(m) = self.mat.take() {
+            self.mat = Some(materialize::MatTables::new(
+                &self.params.registry,
+                m.materials(),
+                &self.params,
+            )?);
+        }
         Ok(())
     }
 
@@ -451,6 +514,21 @@ impl PlantLayer {
         grown
     }
 
+    /// Like [`PlantLayer::plant`], for a plant whose voxels are drawn by something else (a
+    /// hand-built scene): the stand takes part in the ecology but never places voxels of its own.
+    /// Its seedlings are ordinary stands.
+    pub fn plant_without_voxels(&mut self, cell: Cell, species: SpeciesId, biomass_mg: u64) -> u64 {
+        let grown = self.plant(cell, species, biomass_mg);
+        let i = self.slice_of(cell);
+        if let Some(s) = self.slices[i]
+            .get_mut(&cell)
+            .and_then(|c| c.stands.iter_mut().find(|s| s.species == species))
+        {
+            s.no_voxels = true;
+        }
+        grown
+    }
+
     /// The transpired water per climate block since the last call, in hydro units. The caller
     /// hands it to the climate (or discards it); either way it is booked as released.
     pub fn take_transpired(&mut self) -> Vec<((i32, i32), u64)> {
@@ -541,6 +619,8 @@ impl PlantLayer {
                 self.books.ledger.co2_in[e],
                 self.books.ledger.leached[e],
                 self.books.ledger.co2_out[e],
+                self.books.ledger.harvested[e],
+                self.books.ledger.combusted[e],
             ] {
                 h.u128(x);
             }
@@ -567,6 +647,21 @@ impl PlantLayer {
                     h.u64(s.biomass_mg);
                     h.u64(u64::from(s.age_updates));
                     h.u64(u64::from(s.grow_acc_ug) << 32 | u64::from(s.loss_acc_ug));
+                    h.u64(u64::from(s.stage));
+                    h.u64(u64::from(s.burned));
+                    h.u64(u64::from(s.no_voxels));
+                    for p in &s.placed {
+                        h.u64(u64::from(p.idx));
+                        h.u64(p.pos[0] as u64 ^ (p.pos[1] as u64) << 21 ^ (p.pos[2] as u64) << 42);
+                        h.u64(p.mass_mg);
+                    }
+                    for &l in &s.lost {
+                        h.u64(u64::from(l));
+                    }
+                    for &(i, t) in &s.pending_fruit {
+                        h.u64(u64::from(i));
+                        h.u64(t);
+                    }
                     for e in 0..ELEMENTS {
                         h.u64(s.living_ug[e]);
                         h.u64(u64::from(s.elem_rem_milli_ug[e]));

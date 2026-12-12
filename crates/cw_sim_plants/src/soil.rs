@@ -10,7 +10,7 @@
 //!   litter (death), organic litter to available soil (mineralisation), plant to plant (seeds).
 //!
 //! At any time, per element: `initial + weathering + ash_in + co2_in == available + organic +
-//! living + leached + co2_out`.
+//! living + leached + co2_out + harvested + combusted`.
 
 use cw_data::{CELL_AREA_M2, SoilData};
 
@@ -225,8 +225,14 @@ pub struct NutrientLedger {
     pub co2_in: [u128; ELEMENTS],
     /// Lost with the drainage water.
     pub leached: [u128; ELEMENTS],
-    /// Carbon dioxide released by decomposition (carbon only).
+    /// Carbon dioxide released by decomposition, and the carbon and nitrogen that left burnt
+    /// plants as gas.
     pub co2_out: [u128; ELEMENTS],
+    /// Living tissue taken out of the plants and out of the world: chopped, picked or dug up
+    /// (it is in the inventory of whoever took it).
+    pub harvested: [u128; ELEMENTS],
+    /// Phosphorus and potassium that left burnt plants; they come back as `ash_in`.
+    pub combusted: [u128; ELEMENTS],
 }
 
 impl NutrientLedger {
@@ -236,7 +242,10 @@ impl NutrientLedger {
             + self.weathering[element]
             + self.ash_in[element]
             + self.co2_in[element]) as i128
-            - (self.leached[element] + self.co2_out[element]) as i128
+            - (self.leached[element]
+                + self.co2_out[element]
+                + self.harvested[element]
+                + self.combusted[element]) as i128
     }
 
     /// The violations of the identity against the stocks actually found, one text per element

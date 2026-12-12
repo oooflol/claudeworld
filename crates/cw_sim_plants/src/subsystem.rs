@@ -67,6 +67,15 @@ impl Plants {
         self.port = Some(port);
     }
 
+    /// Turns on the voxel plans: stands are drawn into the world in stages, and chopping,
+    /// picking and fire are read back (see [`crate::PlantLayer::materialize_slice`]).
+    pub fn set_materials(
+        &mut self,
+        materials: Arc<cw_data::MaterialRegistry>,
+    ) -> Result<(), String> {
+        self.layer.set_materials(materials)
+    }
+
     /// Limits where seeds may establish.
     pub fn set_habitat(&mut self, habitat: Option<Arc<dyn Habitat>>) {
         self.layer.set_habitat(habitat);
@@ -121,9 +130,9 @@ impl Subsystem for Plants {
     }
 
     fn tick(&mut self, ctx: &mut SimContext<'_>) {
-        // The plants read no voxels: they have nothing to do in any chunk. A chunk that is not
-        // settled stays awake for every subsystem (granular matter and the fluids then rescan it
-        // every tick).
+        // The plants look at their voxels on their own schedule (one slice per tick), not when a
+        // chunk changes: they have nothing to do in any chunk. A chunk that is not settled stays
+        // awake for every subsystem (granular matter and the fluids then rescan it every tick).
         for c in ctx.pending_chunks() {
             ctx.settle(c);
         }
@@ -184,6 +193,7 @@ impl Subsystem for Plants {
         let mut rng: Pcg32 = ctx.rng(&[tick % period]);
         let stats = self.layer.update_slice(tick, &env, &mut rng);
         self.acc.merge(&stats);
+        self.layer.materialize_slice(tick, ctx.world);
 
         // The water that was transpired goes to the climate's vapour (the hydro does not take
         // it from its soil store yet).
