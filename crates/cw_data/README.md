@@ -54,3 +54,7 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 ## M7a look: surface detail
 
 - `Material::detail` (`SurfaceDetail`, optional, defaults to flat colour with roughness 0.85): `pattern` (`DetailPattern`: `None`, `Grain`, `Speckle`, `Banded`, `Streak`; `gpu_index()` is what the shader switches on), `contrast` (amplitude of the 2.5 cm micro-texel variation, `[0, 0.5]`, default 0.12) and `roughness` (specular and Fresnel response, `[0.05, 1]`, default 0.85). Render only: simulation never reads it. Out-of-range values fail with `ValidationKind::BadDetail`. Tests: `tests/detail.rs`.
+
+## Canopy-permeable materials
+
+- `Material::canopy_permeable` (optional, default `false`): top-down surface hydrology (`cw_sim_hydro::columns`, `cw_sim_fluid3d::ground`) sees through the material when it looks for the ground, so an overhanging crown or bush neither raises the 2D ground nor makes a cave under it. Set on `foliage` and `berries`; the voxels stay solid for everything else (structure, fire, 3D water walls).

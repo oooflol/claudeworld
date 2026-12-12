@@ -1,4 +1,5 @@
-//! Ground of the voxel columns: the height above the first solid or granular voxel found when
+//! Ground of the voxel columns: the height above the first solid or granular voxel (canopy-permeable
+//! matter such as foliage excepted) found when
 //! scanning down from the top of the world. Liquid above it is sky-exposed (the hydro grid owns
 //! it inside the window); everything open below it is cave space and belongs to the voxel water
 //! (ADR 0003).
@@ -8,7 +9,7 @@
 //! recorded with [`GroundCache::guard`] and do not invalidate anything; every other edit changes
 //! a chunk's stamp and the column is scanned again.
 
-use crate::props::{Props, WALL};
+use crate::props::Props;
 use cw_core::consts::CHUNK_SIZE;
 use cw_core::coords::ChunkPos;
 use cw_core::glam::UVec3;
@@ -101,7 +102,7 @@ fn scan(
         }
         seen_loaded = true;
         if let Some(v) = uniform {
-            if props.class_of(v) == WALL {
+            if props.is_ground(v) {
                 for g in y.iter_mut().filter(|g| **g == i32::MIN) {
                     *g = y_base + CHUNK_SIZE;
                 }
@@ -122,7 +123,7 @@ fn scan(
                     let brick =
                         chunk.brick(UVec3::new((lx >> 3) as u32, by as u32, (lz >> 3) as u32));
                     if let Some(v) = brick.is_uniform() {
-                        if props.class_of(v) == WALL {
+                        if props.is_ground(v) {
                             y[k] = y_base + by * 8 + 8;
                             open -= 1;
                             break 'bricks;
@@ -131,7 +132,7 @@ fn scan(
                     }
                     for ly in (0..8).rev() {
                         let v = brick.get(UVec3::new((lx & 7) as u32, ly as u32, (lz & 7) as u32));
-                        if props.class_of(v) == WALL {
+                        if props.is_ground(v) {
                             y[k] = y_base + by * 8 + ly + 1;
                             open -= 1;
                             break 'bricks;
@@ -209,5 +210,68 @@ impl GroundCache {
     /// Whether the cache is empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+    use super::*;
+    use crate::interface::Interface;
+    use cw_core::coords::VoxelPos;
+    use cw_data::MaterialRegistry;
+    use cw_sim::WindowInfo;
+    use cw_voxel::VoxelBounds;
+
+    fn p(x: i32, y: i32, z: i32) -> VoxelPos {
+        VoxelPos::new(x, y, z)
+    }
+
+    /// Flat granite ground at y 64 over 2 x 2 chunk columns, with a crown of `crown` 2 m above
+    /// it that straddles the corner where the four chunk columns meet.
+    fn world(reg: &MaterialRegistry, crown: Option<&str>) -> VoxelWorld {
+        let mut w = VoxelWorld::new(VoxelBounds::new(p(0, 0, 0), p(64, 128, 64)));
+        let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+        w.fill_box(p(0, 0, 0), p(64, 64, 64), granite);
+        if let Some(name) = crown {
+            let v = Voxel::from_material(reg.id_of(name).expect("crown material"));
+            w.fill_box(p(28, 84, 28), p(36, 86, 36), v);
+        }
+        w
+    }
+
+    /// The ground maps of the four chunk columns and the number of interface faces.
+    fn survey(reg: &MaterialRegistry, w: &VoxelWorld) -> (Vec<Vec<i32>>, usize) {
+        let props = Props::new(reg).expect("props");
+        let window = WindowInfo {
+            origin_cell: (0, 0),
+            cells: 16,
+        };
+        let mut grounds = GroundCache::default();
+        let mut iface = Interface::default();
+        let mut maps = Vec::new();
+        for cz in 0..2 {
+            for cx in 0..2 {
+                iface.refresh_column(w, &props, &mut grounds, &window, (cx, cz), 0);
+                maps.push(grounds.get(w, &props, (cx, cz), 0).expect("map").y.clone());
+            }
+        }
+        (maps, iface.stats().faces)
+    }
+
+    #[test]
+    fn a_canopy_makes_no_cave_and_no_interface_faces() {
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        let (bare_maps, bare_faces) = survey(&reg, &world(&reg, None));
+        assert_eq!(bare_faces, 0);
+        for name in ["foliage", "berries"] {
+            let (maps, faces) = survey(&reg, &world(&reg, Some(name)));
+            assert_eq!(faces, 0, "{name} canopy created faces");
+            assert_eq!(maps, bare_maps, "{name} canopy changed the ground map");
+        }
+        // Control: a crown of rock does raise the ground and open a cave under it.
+        let (maps, faces) = survey(&reg, &world(&reg, Some("granite")));
+        assert_ne!(maps, bare_maps);
+        assert!(faces > 0);
     }
 }

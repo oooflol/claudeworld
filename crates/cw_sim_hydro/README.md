@@ -65,3 +65,7 @@ Sediment transport on the grid, voxel bed edits and the soil moisture mirror (AD
 - GPU: `HydroGpu::set_source_field(layout, values)` uploads `[rain um, evaporation um]` per block (binding 16, read by the `sources` kernel when `field_stride != 0`; the uniform path is unchanged); `TickOutput::tile_sources` returns the rain and evaporation HU per 16 x 16 tile, read with the existing per-tile partials (no new readback). The hydro adds the tiles per block and posts `BlockFlow`s one tick late; a tick whose tile sums differ from the totals is a ledger violation.
 - Cost: the field adds one 8-byte read per source cell (napkin +0.04 ms per tick at 960 cells); measured below the noise of the benchmark (`tests/climate_field.rs`, `bench_field_cost`, median of 7 interleaved pairs).
 - Tests: `tests/climate_field.rs` (rain per block and per tile, evaporation per block, uniform rates return), `tests/climate.rs` (flows posted per block equal the hydro's ledger; a storm over half the window with a real climate: rain only there, `climate.to_hydro == hydro.rain_hu` exactly).
+
+## Canopy-permeable ground scan
+
+- `MaterialTables` classifies a `Material::canopy_permeable` material as gas for the top-down scan: it does not stop the ground search, is no soil, and does not trap sky-exposed water above it. A crown 2 m above loam leaves `ground_y` at the soil and rain is poured onto the soil with exact accounting (`tests/canopy.rs`). Water that rises into a crown's voxels overwrites them (a pour is a box fill), as it already does for any gas-classed voxel.

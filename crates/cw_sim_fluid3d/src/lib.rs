@@ -22,6 +22,8 @@
 pub mod ca;
 mod ground;
 pub mod interface;
+#[cfg(test)]
+mod interface_bench;
 mod props;
 
 pub use ground::{GroundCache, GroundMap};
