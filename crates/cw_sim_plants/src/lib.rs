@@ -8,9 +8,11 @@
 //!   for, and publishes a snapshot through its [`PlantsHandle`].
 //! - [`soil`] holds the nutrient stocks, their rates and the [`NutrientLedger`].
 //!
+//! - `materialize` (task C) draws the stands as voxels in stages, with exact mass accounting, and
+//!   reads chopping, picking and fire back from the world into the nutrient ledger.
+//!
 //! Species are data (`assets/data/plants.ron`, `cw_data::PlantRegistry`); nothing here names a
-//! species or a material. Voxel trees, chopping and fire come with task C; root cohesion with
-//! task D.
+//! species or a material. Root cohesion comes with task D.
 
 // Loops over the four elements index several parallel arrays at once; an index is the clearest.
 #![allow(clippy::needless_range_loop)]
@@ -24,8 +26,8 @@ mod subsystem;
 pub use config::{DAY_LENGTH_FACTOR, GAME_DAY_S, PlantsConfig};
 pub use handle::{Controls, PlantsHandle, PlantsSnapshot, SpeciesStat};
 pub use plants::{
-    CELL_VOXELS, Cell, Column, Environment, Habitat, Moisture, NL_PER_HU, PlantLayer, SliceStats,
-    Stand, WaterLedger, tolerance_response,
+    CELL_VOXELS, Cell, Column, Environment, Habitat, MaterializeStats, Moisture, NL_PER_HU, Placed,
+    PlantLayer, SliceStats, Stand, WaterLedger, tolerance_response,
 };
 pub use soil::{NutrientLedger, SoilColumn, SoilRates, SoilStock, Totals};
 pub use subsystem::Plants;

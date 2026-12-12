@@ -402,12 +402,14 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// forest biomes grow berry bushes on their ground (both recorded hashes changed).
 /// Re-recorded for M7a task R2: the new `grass` and `wildflower` materials shift the ids of the materials
 /// after them (ids follow sorted names); the terrain itself is unchanged.
+/// Re-recorded for M7a task C: the forest biomes grow trees (the surface sample crosses forest;
+/// the underground sample has no trees and keeps its value).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x9ede_eb77_6f5d_ae4a, 0x7a8d_31da_cd03_aa4f];
+    let expected: [u64; 2] = [0x9ede_eb77_6f5d_ae4a, 0xeeed_7900_6352_6bd7];
     assert_eq!(got, expected);
 }
 
@@ -537,6 +539,114 @@ fn berry_bushes_stand_on_the_ground_of_forest_biomes() {
     assert!(samples > 50, "{samples} forest samples");
     println!("{berry_voxels} berry voxels in {samples} forest samples");
     assert!(berry_voxels > 50, "{berry_voxels} berry voxels");
+}
+
+/// Trees (M7a task C): the forest biomes carry them, a trunk stands on solid ground (never on
+/// water, never floating), crowns hang over chunk borders without a seam (the voxel on both sides
+/// of a border belongs to the same crown) and generation is a pure function, whatever the number
+/// of threads.
+#[test]
+fn trees_stand_on_the_ground_of_forest_biomes_and_cross_chunk_borders() {
+    use std::collections::HashMap;
+    let f = fixture();
+    let wood = f.registry.id_of("oak_wood").expect("oak_wood");
+    let leaves = f.registry.id_of("foliage").expect("foliage");
+    let water = f.source.water_material();
+    let names = f.plan.biome_names();
+    let forest: Vec<u8> = (0..names.len())
+        .filter(|&i| {
+            f.data
+                .biomes
+                .biomes
+                .iter()
+                .any(|b| b.name == names[i] && b.trees.is_some())
+        })
+        .map(|i| i as u8)
+        .collect();
+    assert!(!forest.is_empty(), "some biome has trees in the data");
+    let biomes = f.plan.biome_grid();
+    let cell = f.plan.config().plan_cell_m;
+    let mut cache: HashMap<ChunkPos, Option<Chunk>> = HashMap::new();
+    let voxel = |cache: &mut HashMap<ChunkPos, Option<Chunk>>, x: i32, y: i32, z: i32| {
+        let p = ChunkPos::new(x.div_euclid(32), y.div_euclid(32), z.div_euclid(32));
+        let ch = cache.entry(p).or_insert_with(|| f.source.generate_chunk(p));
+        ch.as_ref().map_or(cw_voxel::Voxel::AIR, |c| {
+            c.get(UVec3::new(
+                x.rem_euclid(32) as u32,
+                y.rem_euclid(32) as u32,
+                z.rem_euclid(32) as u32,
+            ))
+        })
+    };
+    let (mut trunks, mut crown_across_border, mut samples) = (0usize, 0usize, 0usize);
+    let mut forest_chunks: Vec<ChunkPos> = Vec::new();
+    for cz in (20..460).step_by(11) {
+        for cx in (20..460).step_by(11) {
+            let (xm, zm) = ((cx as f32 + 0.5) * 3.2, (cz as f32 + 0.5) * 3.2);
+            let b = biomes.at((xm / cell) as usize, (zm / cell) as usize);
+            if !forest.contains(&b) || !f.plan.water_level_m(xm, zm).is_nan() {
+                continue;
+            }
+            samples += 1;
+            if samples > 150 {
+                break;
+            }
+            let cy = (f.source.surface_height_m(xm, zm) / 3.2) as i32;
+            for y in cy - 1..=cy + 3 {
+                forest_chunks.push(ChunkPos::new(cx, y, cz));
+                for lz in 0..32 {
+                    for lx in 0..32 {
+                        let (vx, vz) = (cx * 32 + lx, cz * 32 + lz);
+                        for ly in 0..32 {
+                            let vy = y * 32 + ly;
+                            let v = voxel(&mut cache, vx, vy, vz);
+                            if v.material() == wood {
+                                let below = voxel(&mut cache, vx, vy - 1, vz);
+                                if below.material() != wood {
+                                    // The foot of a trunk: solid ground, not water or a crown.
+                                    trunks += 1;
+                                    assert!(
+                                        !below.is_air()
+                                            && below.material() != water
+                                            && below.material() != leaves,
+                                        "trunk foot at ({vx}, {vy}, {vz}) floats"
+                                    );
+                                }
+                            } else if v.material() == leaves && (lx == 31 || lz == 31) {
+                                let next = if lx == 31 {
+                                    voxel(&mut cache, vx + 1, vy, vz)
+                                } else {
+                                    voxel(&mut cache, vx, vy, vz + 1)
+                                };
+                                crown_across_border += usize::from(next.material() == leaves);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{trunks} trunk feet, {crown_across_border} crown voxels continue over a border");
+    assert!(trunks > 10, "{trunks} trunks");
+    assert!(
+        crown_across_border > 20,
+        "{crown_across_border} crown voxels across borders"
+    );
+    // The same chunks generated on pools of one and of four threads are identical.
+    let hash_on = |threads: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("pool")
+            .install(|| {
+                use rayon::prelude::*;
+                forest_chunks
+                    .par_iter()
+                    .map(|&p| chunk_hash(&f.source.generate_chunk(p)))
+                    .collect::<Vec<_>>()
+            })
+    };
+    assert_eq!(hash_on(1), hash_on(4));
 }
 
 /// What the berry bushes cost the chunk generator (M6 task D): the same forest chunks generated
