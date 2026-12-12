@@ -121,7 +121,10 @@ pub struct BlockFlow {
     pub liquid_hu: u64,
     /// Water that evaporated from the block's surface water.
     pub evaporated_hu: u64,
-    /// Water the plants drew from the soil of the block (task B of M7a; the hydro posts 0).
+    /// Water that left the soil store of the block through plants. With a hydro attached this is
+    /// what the hydro really debited from its soil store (task D of M7a); the plants only post
+    /// a *demand* ([`ClimatePort::post_transpiration`]). Without a hydro the plants post it
+    /// here directly.
     pub transpired_hu: u64,
 }
 
@@ -150,6 +153,7 @@ pub struct AmbientAir {
 struct PortState {
     field: Arc<SourceField>,
     flows: BTreeMap<(i32, i32), BlockFlow>,
+    transpiration_demand: BTreeMap<(i32, i32), u64>,
     window: Option<ClimateWindow>,
     hydro_attached: bool,
     storms: Vec<StormRequest>,
@@ -236,6 +240,14 @@ impl ClimatePort {
         }
     }
 
+    /// Hydro side: takes the transpiration the plants asked for since the last call, per block
+    /// (sorted by block), in HU. What the hydro cannot debit from its soil is not transpired.
+    pub fn take_transpiration_demand(&self) -> Vec<((i32, i32), u64)> {
+        std::mem::take(&mut self.lock().transpiration_demand)
+            .into_iter()
+            .collect()
+    }
+
     /// Hydro side: the window the hydro owns now.
     pub fn set_hydro_window(&self, window: Option<ClimateWindow>) {
         self.lock().window = window;
@@ -247,6 +259,29 @@ impl ClimatePort {
             peak_mm_h,
             duration_s,
         });
+    }
+
+    // ---- plants side ------------------------------------------------------------------------
+
+    /// Plants side: asks for `hu` of water to be transpired in `block`. With a hydro attached
+    /// the demand waits for it ([`ClimatePort::take_transpiration_demand`]): the hydro debits
+    /// its soil store and posts the amount it really took as `transpired_hu` of a
+    /// [`BlockFlow`], so the vapour of the climate only ever gains what left the soil. Without
+    /// a hydro there is no soil store to debit and the water is posted as a flow directly.
+    pub fn post_transpiration(&self, block: (i32, i32), hu: u64) {
+        if hu == 0 {
+            return;
+        }
+        let mut s = self.lock();
+        if s.hydro_attached {
+            *s.transpiration_demand.entry(block).or_default() += hu;
+        } else {
+            let e = s.flows.entry(block).or_insert(BlockFlow {
+                block,
+                ..BlockFlow::default()
+            });
+            e.transpired_hu += hu;
+        }
     }
 
     // ---- atmosphere side --------------------------------------------------------------------
@@ -289,6 +324,23 @@ mod tests {
         let out = p.take_flows();
         assert_eq!(out, vec![f(12, 3)]);
         assert!(p.take_flows().is_empty());
+    }
+
+    #[test]
+    fn transpiration_waits_for_an_attached_hydro_and_is_a_flow_without_one() {
+        let p = ClimatePort::new();
+        p.post_transpiration((0, 0), 5);
+        assert!(p.take_transpiration_demand().is_empty());
+        let flows = p.take_flows();
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].transpired_hu, 5);
+        p.attach_hydro();
+        p.post_transpiration((1, 0), 3);
+        p.post_transpiration((1, 0), 4);
+        p.post_transpiration((0, 2), 0);
+        assert!(p.take_flows().is_empty());
+        assert_eq!(p.take_transpiration_demand(), vec![((1, 0), 7)]);
+        assert!(p.take_transpiration_demand().is_empty());
     }
 
     #[test]

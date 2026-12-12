@@ -21,6 +21,12 @@
 //           minimum light for growth (as a share of full sun) 1 to 3 % for the most tolerant
 //           trees, 10 to 30 % for light-demanding herbs.
 //   [Mo98]  Monsi and Saeki 1953 (Beer-Lambert canopy), extinction coefficient 0.4 to 0.7.
+//   [Wu79]  Wu, McKinnell and Swanston 1979, Can. Geotech. J. 16:19: root cohesion of conifer
+//           roots 3 to 17.5 kPa (the model of added cohesion `c_r = T_r (A_r / A)`).
+//   [Sc01]  Schmidt et al. 2001, Can. Geotech. J. 38:995: root reinforcement of forest soil
+//           1.5 to 9.4 kPa at the roots' depth, up to 94 kPa in the densest root mats.
+//   [Po05]  Pollen and Simon 2005, Water Resour. Res. 41:W07025: riparian grasses and
+//           shrubs add 2 to 8 kPa to the bank soil (the root-reinforced soil of a stream bank).
 //   [Jo13]  Jones et al. 2013 / Brady and Weil 2016: soil organic N 0.1 to 0.5 % of the topsoil
 //           mass, mineralisation 1 to 5 % of the organic N per year, Q10 about 2.
 (
@@ -47,6 +53,11 @@
         light_extinction: 0.5, // [Mo98] 0.4 to 0.7 for broadleaf and mixed canopies
         stress_mortality_gain: 5.0, // CHECK: a fully stressed stand dies six times faster
         maturity_fraction: 0.25, // CHECK: a stand seeds above a quarter of its carrying capacity
+        // CHECK: the cohesion of dead roots falls with this e-fold time (game days). Real roots
+        // lose their tensile strength over 1 to 10 years [Sc01]; one game year is 120 days and
+        // a game day is 40 minutes of play, so 60 days (half a game year, 40 hours of play) is
+        // taken to make the effect of a clear-cut show within a play session.
+        root_decay_days: 60.0,
     ),
     species: [
         (
@@ -69,6 +80,7 @@
             canopy_height_m: 20.0,
             lai_per_kg_m2: 0.2, // LAI 5 at full stand
             root_depth_m: 3.0,
+            root_cohesion_max_pa: 12000.0, // [Wu79] [Sc01] trees 8 to 15 kPa
             seed_radius_cells: 25, // acorns carried by jays up to tens of metres
             seed_rate_per_day: 0.01,
             seed_biomass_kg: 0.003, // an acorn about 3 g of dry mass
@@ -101,6 +113,7 @@
             canopy_height_m: 25.0,
             lai_per_kg_m2: 0.25, // dense evergreen crown, LAI 7 at full stand
             root_depth_m: 2.0,
+            root_cohesion_max_pa: 10000.0, // [Wu79] conifer roots 3 to 17.5 kPa, mid-range
             seed_radius_cells: 20, // wind-dispersed seed
             seed_rate_per_day: 0.015,
             seed_biomass_kg: 0.001, // a pine seed with its wing, 5 to 10 mg: a seedling 1 g
@@ -133,6 +146,7 @@
             canopy_height_m: 0.35,
             lai_per_kg_m2: 5.0, // LAI 4 at full stand
             root_depth_m: 0.6,
+            root_cohesion_max_pa: 3000.0, // [Po05] grass 2 to 5 kPa
             seed_radius_cells: 3, // seed and tillers, about a metre
             seed_rate_per_day: 0.05,
             seed_biomass_kg: 0.002,
@@ -165,6 +179,7 @@
             canopy_height_m: 0.6, // flower stems overtop the grass
             lai_per_kg_m2: 4.0,
             root_depth_m: 0.5,
+            root_cohesion_max_pa: 2000.0, // [Po05] CHECK: forbs at the low end of the grasses
             seed_radius_cells: 4,
             seed_rate_per_day: 0.06,
             seed_biomass_kg: 0.0006,
@@ -197,6 +212,7 @@
             canopy_height_m: 1.5,
             lai_per_kg_m2: 1.2, // LAI 4.8 at full stand
             root_depth_m: 1.0,
+            root_cohesion_max_pa: 6000.0, // [Sc01] [Po05] shrubs 5 to 8 kPa
             seed_radius_cells: 5, // birds drop the seed within a few metres of the bush
             seed_rate_per_day: 0.01,
             seed_biomass_kg: 0.02,

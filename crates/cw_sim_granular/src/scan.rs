@@ -7,11 +7,11 @@ use crate::rules::{
     CrestColumn, DIRS, MAX_FACE_DROP_CELLS, MIN_WATER_FRACTION, VoxelStrength, WEDGE_REACH_CELLS,
     Wedge, find_slip, find_wedge_in, slide_target, unstable_dirs,
 };
-use cw_core::consts::{BRICK_SIZE, CHUNK_SIZE, CHUNK_VOLUME};
+use cw_core::consts::{BRICK_SIZE, CHUNK_SIZE, CHUNK_VOLUME, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos, chunk_brick_coords};
 use cw_core::glam::{IVec3, UVec3};
 use cw_core::rng::Pcg32;
-use cw_sim::SoilMoisture;
+use cw_sim::{RootCohesion, SoilMoisture};
 use cw_voxel::{Brick, BrickArray, ChunkSlot, Voxel, VoxelWorld};
 use std::cell::Cell;
 
@@ -102,7 +102,7 @@ enum Below {
 }
 
 /// Whether the chunk holds any granular matter (otherwise a scan has nothing to do).
-fn has_granular(world: &VoxelWorld, props: &Props, pos: ChunkPos) -> bool {
+pub(crate) fn has_granular(world: &VoxelWorld, props: &Props, pos: ChunkPos) -> bool {
     let granular = |v: Voxel| props.class_of(v) == Class::Granular;
     match world.slot(pos) {
         None => false,
@@ -172,15 +172,16 @@ const READ_CHUNKS_ABOVE: i32 = 1;
 /// covers the slope reach and the slip stencil.
 const READ_REACH_VOXELS: i32 = WEDGE_REACH_CELLS;
 
-/// A fingerprint of the world and the moisture as a scan of `pos` can see them: for the
+/// A fingerprint of the world, the moisture and the roots as a scan of `pos` can see them: for the
 /// neighbourhood of chunks that it reads, the kind, the version and the replacement epoch of
-/// every slot, and the moisture field over the columns it reads. Equal keys mean equal inputs
-/// (up to 64-bit hash collisions in the moisture signature and 128-bit ones in the rest), so
-/// equal results. `None` if the moisture field cannot fingerprint itself.
+/// every slot, and the moisture and root fields over the columns it reads. Equal keys mean equal
+/// inputs (up to 64-bit hash collisions in the field signatures and 128-bit ones in the rest),
+/// so equal results. `None` if a field cannot fingerprint itself.
 fn input_key(
     world: &VoxelWorld,
     pos: ChunkPos,
     moisture: Option<&dyn SoilMoisture>,
+    roots: Option<&dyn RootCohesion>,
 ) -> Option<InputKey> {
     let (mut a, mut b) = (0x9e37_79b9_7f4a_7c15u64, 0xc2b2_ae3d_27d4_eb4fu64);
     let mut put = |x: u64| {
@@ -213,13 +214,25 @@ fn input_key(
         )?,
     };
     put(m);
+    let r = match roots {
+        None => 0,
+        Some(r) => r.columns_signature(
+            o.x - READ_REACH_VOXELS,
+            o.z - READ_REACH_VOXELS,
+            o.x + CHUNK_SIZE + READ_REACH_VOXELS,
+            o.z + CHUNK_SIZE + READ_REACH_VOXELS,
+        )?,
+    };
+    put(r);
     Some(u128::from(a) << 64 | u128::from(b))
 }
 
 /// Scans one chunk. `rng` is the chunk's stream for this tick; every random draw is made in
 /// scan order, so results are a pure function of the world, the tick, the chunk and the
 /// moisture field. `moisture` makes cohesion depend on the saturation of the soil and enables
-/// the shallow slip test of wet slopes (without it all soil is dry).
+/// the shallow slip test of wet slopes (without it all soil is dry). `roots` adds the cohesion
+/// of plant roots to intact cohesive soil down to the root depth (without it there are none).
+#[allow(clippy::too_many_arguments)]
 pub fn scan_chunk(
     world: &VoxelWorld,
     props: &Props,
@@ -228,6 +241,7 @@ pub fn scan_chunk(
     rng: &mut Pcg32,
     slide_probability: f32,
     moisture: Option<&dyn SoilMoisture>,
+    roots: Option<&dyn RootCohesion>,
 ) -> ChunkProposals {
     scan_impl(
         world,
@@ -237,6 +251,7 @@ pub fn scan_chunk(
         rng,
         slide_probability,
         moisture,
+        roots,
         None,
     )
     .0
@@ -258,6 +273,7 @@ pub fn scan_chunk_memo(
     rng: &mut Pcg32,
     slide_probability: f32,
     moisture: Option<&dyn SoilMoisture>,
+    roots: Option<&dyn RootCohesion>,
     stable_at: Option<InputKey>,
 ) -> (ChunkProposals, Option<InputKey>) {
     scan_impl(
@@ -268,6 +284,7 @@ pub fn scan_chunk_memo(
         rng,
         slide_probability,
         moisture,
+        roots,
         Some(stable_at),
     )
 }
@@ -282,13 +299,14 @@ fn scan_impl(
     rng: &mut Pcg32,
     slide_probability: f32,
     moisture: Option<&dyn SoilMoisture>,
+    roots: Option<&dyn RootCohesion>,
     memo: Option<Option<InputKey>>,
 ) -> (ChunkProposals, Option<InputKey>) {
     let mut out = ChunkProposals::default();
     if !has_granular(world, props, pos) {
         return (out, None);
     }
-    let key = memo.and_then(|_| input_key(world, pos, moisture));
+    let key = memo.and_then(|_| input_key(world, pos, moisture, roots));
     if key.is_some() && key == memo.flatten() {
         out.skipped = true;
         return (out, key);
@@ -319,6 +337,37 @@ fn scan_impl(
         column_saturation.set((p.x, p.z, s));
         s
     };
+    // The roots of a column (cohesion in Pa, depth in voxels) likewise.
+    let column_roots = Cell::new((i32::MIN, i32::MIN, 0.0f32, 0i32));
+    let roots_at = |p: IVec3| -> f32 {
+        let Some(r) = roots else { return 0.0 };
+        let (cx, cz, c, depth_voxels) = column_roots.get();
+        let (c, depth_voxels) = if cx == p.x && cz == p.z {
+            (c, depth_voxels)
+        } else {
+            let c = r.cohesion_pa_at_voxel(p.x, p.z).max(0.0);
+            let depth_m = r.root_depth_m_at_voxel(p.x, p.z);
+            // Depth zero: not specified, the roots act at every depth.
+            let depth_voxels = if c <= 0.0 {
+                0
+            } else if depth_m > 0.0 {
+                (depth_m / VOXEL_SIZE_M).ceil() as i32
+            } else {
+                i32::MAX
+            };
+            column_roots.set((p.x, p.z, c, depth_voxels));
+            (c, depth_voxels)
+        };
+        if c <= 0.0 {
+            return 0.0;
+        }
+        // The voxel is rooted when fewer soil voxels than the root depth lie above it.
+        let mut above = 0;
+        while above < depth_voxels && class_at(p + IVec3::Y * (above + 1)) == Class::Granular {
+            above += 1;
+        }
+        if above < depth_voxels { c } else { 0.0 }
+    };
     let strength_at = |p: IVec3| -> Option<VoxelStrength> {
         let l = p - origin;
         let v = if in_chunk(l) {
@@ -328,16 +377,23 @@ fn scan_impl(
         };
         props.granular(v.material()).map(|g| {
             let saturation = saturation_at(p);
+            // Roots reinforce the intact soil fabric only; remolded debris has none.
+            let intact = v.state() & REMOLDED_STATE_BIT == 0;
+            let root_pa = if intact && g.is_cohesive(v.state()) {
+                roots_at(p)
+            } else {
+                0.0
+            };
             VoxelStrength {
-                cohesion_pa: if v.state() & REMOLDED_STATE_BIT == 0 {
-                    g.cohesion_at(saturation)
+                cohesion_pa: if intact {
+                    g.cohesion_at(saturation) + root_pa
                 } else {
                     0.0
                 },
                 unit_weight_n_m3: g.wet_unit_weight_n_m3(saturation) as f32,
                 repose_rad: g.repose_rad,
-                submerged_cohesion_pa: if v.state() & REMOLDED_STATE_BIT == 0 {
-                    g.cohesion_at(1.0)
+                submerged_cohesion_pa: if intact {
+                    g.cohesion_at(1.0) + root_pa
                 } else {
                     0.0
                 },

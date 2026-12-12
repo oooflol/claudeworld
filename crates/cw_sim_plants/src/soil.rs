@@ -286,6 +286,7 @@ mod tests {
             light_extinction: 0.5,
             stress_mortality_gain: 5.0,
             maturity_fraction: 0.25,
+            root_decay_days: 60.0,
         }
     }
 

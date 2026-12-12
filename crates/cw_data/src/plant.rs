@@ -65,6 +65,9 @@ pub struct PlantSpecies {
     pub lai_per_kg_m2: f32,
     /// Depth of the roots, m.
     pub root_depth_m: f32,
+    /// Cohesion in Pa the roots of a full stand add to the soil down to `root_depth_m`
+    /// (root-reinforcement literature: grasses 2 to 5 kPa, shrubs 5 to 8, trees 8 to 15).
+    pub root_cohesion_max_pa: f32,
     /// Seeds land within this many cells of a mature stand.
     pub seed_radius_cells: u32,
     /// Expected seeding events per mature stand per game day.
@@ -145,6 +148,9 @@ pub struct SoilData {
     pub stress_mortality_gain: f32,
     /// Share of the carrying capacity above which a stand is mature and seeds.
     pub maturity_fraction: f32,
+    /// Game days in which the cohesion of the roots of removed or dead plants decays by a factor
+    /// of `e` (the roots rot: exponential decay with this time constant).
+    pub root_decay_days: f32,
 }
 
 /// Contents of `plants.ron`.
@@ -244,6 +250,7 @@ impl SoilData {
             1.0e3,
         )?;
         finite_in("soil.maturity_fraction", self.maturity_fraction, 0.0, 1.0)?;
+        positive_up_to("soil.root_decay_days", self.root_decay_days, 1.0e4)?;
         Ok(())
     }
 }
@@ -305,6 +312,13 @@ impl PlantSpecies {
         positive_up_to(&format!("{n}.canopy_height_m"), self.canopy_height_m, 150.0)?;
         finite_in(&format!("{n}.lai_per_kg_m2"), self.lai_per_kg_m2, 0.0, 50.0)?;
         positive_up_to(&format!("{n}.root_depth_m"), self.root_depth_m, 30.0)?;
+        // 25 kPa is the largest value the byte-quantised root field of the plants can carry.
+        finite_in(
+            &format!("{n}.root_cohesion_max_pa"),
+            self.root_cohesion_max_pa,
+            0.0,
+            25_000.0,
+        )?;
         if self.seed_radius_cells > 64 {
             return Err(format!("{n}.seed_radius_cells must be at most 64"));
         }

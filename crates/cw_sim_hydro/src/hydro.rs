@@ -15,13 +15,18 @@ use crate::inflow::{
 };
 use crate::moisture::{MoistureField, MoistureGrid, NO_SURFACE_WATER};
 use crate::persist::{HydroState, SOIL_UNKNOWN, SoilColumn};
-use crate::sediment::{MAX_CHANNELS, SOIL_DEPTH_SHIFT, SURFACE_CHANNEL_SHIFT, SedimentParams};
+use crate::sediment::{
+    MAX_CHANNELS, ROOT_SHIFT, SOIL_DEPTH_SHIFT, SURFACE_CHANNEL_SHIFT, SedimentParams,
+    root_flag_bits,
+};
 use cw_core::coords::ChunkPos;
 use cw_core::time::TICK_DT_S;
 use cw_sim::climate::{BLOCK_CELLS, BlockFlow, ClimatePort, ClimateWindow, block_of_cell};
 use cw_sim::coupling::{CellState, CouplingPort, ExchangeResult, WindowInfo};
-use cw_sim::units::{CELL_SIZE_M, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, cell_of_m};
-use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy};
+use cw_sim::units::{
+    CELL_SIZE_M, CELL_VOXELS, CELLS_PER_CHUNK, GRAVITY_M_S2, HU_M3, W_PER_HU, cell_of_m,
+};
+use cw_sim::{InvariantReport, RootCohesion, SimContext, SoilMoisture, Subsystem, WakePolicy};
 use cw_sim_climate::Weather;
 use cw_voxel::VoxelWorld;
 use rayon::prelude::*;
@@ -67,6 +72,12 @@ const SATURATION_WAKE_DELTA: u8 = 26;
 const DRAWDOWN_WAKE_UM: i32 = 50_000;
 /// Height in voxels above the ground that is woken together with it on drawdown (1.6 m).
 const DRAWDOWN_WAKE_RISE_VOXELS: i32 = 16;
+/// Ticks between two looks at the roots field of the plants, and the blocks of 16 x 16 cells
+/// each look covers (8 blocks per tick on average: the whole 960-cell window in 450 ticks).
+const ROOT_REFRESH_TICKS: u64 = 5;
+const ROOT_BLOCKS_PER_REFRESH: usize = 40;
+/// Cells along a block of the root refresh (the blocks of the plants' root snapshot).
+const ROOT_BLOCK_CELLS: i32 = 16;
 /// Ticks between the rounds in which the voxel debts of the bed are settled. An edit wakes its
 /// chunk and the 26 around it for the granular simulation (5 quiet ticks each); settling the
 /// debts once a second instead of whenever a cell reaches a voxel keeps those chunks asleep
@@ -121,6 +132,8 @@ pub struct HydroStats {
     pub rain_m3: f64,
     /// See `rain_m3`.
     pub evaporated_m3: f64,
+    /// Cumulative water the plants took from the soil store, in cubic metres.
+    pub transpired_m3: f64,
     /// See `rain_m3`.
     pub drained_m3: f64,
     /// See `rain_m3`.
@@ -376,6 +389,9 @@ pub struct Ledger {
     pub inflow_hu: u64,
     /// Evaporation.
     pub evaporated_hu: u64,
+    /// Water the plants took from the soil store (what the plants asked for through the
+    /// climate port, as far as the soil held it).
+    pub transpired_hu: u64,
     /// Drainage from the soil to the groundwater sink.
     pub drained_hu: u64,
     /// Free outflow through the border.
@@ -724,6 +740,19 @@ pub struct Hydro {
     climate_applied: Option<(u64, (i32, i32))>,
     /// The window last posted to the climate.
     climate_window: Option<ClimateWindow>,
+    /// Whether the transpiration lane of the GPU's source field holds anything (it is then
+    /// rewritten every tick until it is all zero again).
+    transpiration_applied: bool,
+    /// The root cohesion field of the plants (M7a task D), if one is attached.
+    roots: Option<Arc<dyn RootCohesion>>,
+    /// A lock-free copy of `roots` taken at the start of the tick.
+    roots_now: Option<Arc<dyn RootCohesion>>,
+    /// The root bits (see `sediment::root_flag_bits`, unshifted) the GPU holds per slot.
+    root_bits: Vec<u8>,
+    /// Per block of 16 x 16 cells: the signature of the roots at the last refresh.
+    root_blocks: BTreeMap<(i32, i32), u64>,
+    /// Where the refresh of the roots goes on (an index into the blocks of the window).
+    root_cursor: usize,
     shared: Arc<Mutex<Shared>>,
     inflow_source: Arc<dyn InflowSource>,
     inflow: InflowState,
@@ -810,6 +839,12 @@ impl Hydro {
             coupling_switches: ClimateSwitches::default(),
             climate_applied: None,
             climate_window: None,
+            transpiration_applied: false,
+            roots: None,
+            roots_now: None,
+            root_bits: vec![0; n * n],
+            root_blocks: BTreeMap::new(),
+            root_cursor: 0,
             cfg,
             seed,
             gpu,
@@ -872,6 +907,17 @@ impl Hydro {
     pub fn set_climate(&mut self, port: ClimatePort) {
         port.attach_hydro();
         self.climate = Some(port);
+    }
+
+    /// Connects the root cohesion of the plants (M7a task D): the roots raise the critical shear
+    /// stress of the soil surface of their cells (`sediment::ROOT_TAU_PER_PA` per Pa of
+    /// cohesion), for the bed and for bank faces, so vegetated ground erodes less. The field is
+    /// sampled when a cell enters the window and later by a walk over the 16 x 16 cell blocks
+    /// of the window (8 per tick) that samples those whose `columns_signature` changed; only
+    /// the cells whose bits changed are uploaded.
+    pub fn set_root_cohesion(&mut self, field: Arc<dyn RootCohesion>) {
+        self.roots = Some(field);
+        self.root_blocks.clear();
     }
 
     /// Switches single couplings to the climate off, to find which one costs (diagnostics).
@@ -1033,18 +1079,22 @@ impl Hydro {
     }
 
     /// Puts the climate's field on the GPU laid out for the current window (when the field or
-    /// the origin changed), or returns the GPU to the uniform rates.
-    fn sync_climate_field(&mut self, use_field: bool) {
+    /// the origin changed, or while the plants' `demand` for transpiration is not zero), or
+    /// returns the GPU to the uniform rates. The demand of a block in HU becomes an expected
+    /// depth per cell of the block (spread over the cells of the block that lie in the window).
+    fn sync_climate_field(&mut self, use_field: bool, demand: &[((i32, i32), u64)]) {
         let Some(port) = &self.climate else { return };
         if !use_field {
             if self.climate_applied.take().is_some() {
                 self.gpu.set_source_field(None, &[]);
             }
+            self.transpiration_applied = false;
             return;
         }
         let Some(origin) = self.origin else { return };
         let field = port.field();
-        if self.climate_applied == Some((field.version, origin)) {
+        let current = self.climate_applied == Some((field.version, origin));
+        if current && demand.is_empty() && !self.transpiration_applied {
             return;
         }
         let window = ClimateWindow {
@@ -1052,15 +1102,26 @@ impl Hydro {
             cells: self.n,
         };
         let (first, nb) = (window.first_block(), window.blocks());
+        let demand: BTreeMap<(i32, i32), u64> = demand.iter().copied().collect();
         let mut values = Vec::with_capacity((nb.0 * nb.1) as usize);
         for bz in 0..nb.1 {
             for bx in 0..nb.0 {
                 let block = (first.0 + bx, first.1 + bz);
-                values.push(
-                    field
-                        .index(block)
-                        .map_or([0.0, 0.0], |i| [field.liquid_um[i], field.evap_um[i]]),
-                );
+                let [liquid, evap] = field
+                    .index(block)
+                    .map_or([0.0, 0.0], |i| [field.liquid_um[i], field.evap_um[i]]);
+                // Cells of the block inside the window.
+                let overlap = |b: i32, o: i32| -> i64 {
+                    let lo = (b * BLOCK_CELLS).max(o);
+                    let hi = ((b + 1) * BLOCK_CELLS).min(o + self.n);
+                    i64::from((hi - lo).max(0))
+                };
+                let cells = overlap(block.0, origin.0) * overlap(block.1, origin.1);
+                let transp = match demand.get(&block) {
+                    Some(&hu) if cells > 0 => (hu as f64 / cells as f64) as f32,
+                    _ => 0.0,
+                };
+                values.push([liquid, evap, transp]);
             }
         }
         let offset = (
@@ -1070,6 +1131,7 @@ impl Hydro {
         self.gpu
             .set_source_field(Some((offset, nb.0 as u32)), &values);
         self.climate_applied = Some((field.version, origin));
+        self.transpiration_applied = !demand.is_empty();
     }
 
     /// Posts the rain and evaporation of a finished tick to the climate, per block, from the
@@ -1087,9 +1149,9 @@ impl Hydro {
         }
         let tiles = out.tiles_per_side as i32;
         let mut per_block: BTreeMap<(i32, i32), BlockFlow> = BTreeMap::new();
-        let (mut rain, mut evap) = (0u64, 0u64);
+        let (mut rain, mut evap, mut transp) = (0u64, 0u64, 0u64);
         for (t, s) in out.tile_sources.iter().enumerate() {
-            if s[0] == 0 && s[1] == 0 {
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 {
                 continue;
             }
             let (tx, tz) = (t as i32 % tiles, t as i32 / tiles);
@@ -1100,14 +1162,19 @@ impl Hydro {
             });
             f.liquid_hu += u64::from(s[0]);
             f.evaporated_hu += u64::from(s[1]);
+            f.transpired_hu += u64::from(s[2]);
             rain += u64::from(s[0]);
             evap += u64::from(s[1]);
+            transp += u64::from(s[2]);
         }
         port.post_flows(per_block.into_values());
-        if rain != out.counters.rain_hu || evap != out.counters.evaporated_hu {
+        if rain != out.counters.rain_hu
+            || evap != out.counters.evaporated_hu
+            || transp != out.counters.transpired_hu
+        {
             self.violation(format!(
-                "the per-tile source counters ({rain} HU rain, {evap} HU evaporated) differ from the totals ({}, {})",
-                out.counters.rain_hu, out.counters.evaporated_hu
+                "the per-tile source counters ({rain} HU rain, {evap} HU evaporated, {transp} HU transpired) differ from the totals ({}, {}, {})",
+                out.counters.rain_hu, out.counters.evaporated_hu, out.counters.transpired_hu
             ));
         }
     }
@@ -1132,6 +1199,7 @@ impl Hydro {
             storm_active: storm,
             rain_m3: to_m3(self.ledger.rain_hu),
             evaporated_m3: to_m3(self.ledger.evaporated_hu),
+            transpired_m3: to_m3(self.ledger.transpired_hu),
             drained_m3: to_m3(self.ledger.drained_hu),
             boundary_out_m3: to_m3(self.ledger.boundary_out_hu),
             inflow_m3: to_m3(self.ledger.inflow_hu),
@@ -1237,13 +1305,14 @@ impl Hydro {
                 exited_surface
                     + exited_soil
                     + c.evaporated_hu
+                    + c.transpired_hu
                     + c.drained_hu
                     + c.boundary_out_hu
                     + record.exchange_out_hu,
             );
         if expected != Some(total) {
             self.violation(format!(
-                "tick {}: grid holds {} HU, ledger expects {:?} (entered {}, added {}, exited {}, rain {}, evaporated {}, drained {}, out {})",
+                "tick {}: grid holds {} HU, ledger expects {:?} (entered {}, added {}, exited {}, rain {}, evaporated {}, transpired {}, drained {}, out {})",
                 record.tick,
                 total,
                 expected,
@@ -1252,6 +1321,7 @@ impl Hydro {
                 exited_surface + exited_soil,
                 c.rain_hu,
                 c.evaporated_hu,
+                c.transpired_hu,
                 c.drained_hu,
                 c.boundary_out_hu
             ));
@@ -1267,6 +1337,7 @@ impl Hydro {
         l.rain_hu += c.rain_hu;
         l.inflow_hu += record.inflow_hu;
         l.evaporated_hu += c.evaporated_hu;
+        l.transpired_hu += c.transpired_hu;
         l.drained_hu += c.drained_hu;
         l.boundary_out_hu += c.boundary_out_hu;
         l.entered_surface_hu += record.entered_surface_hu;
@@ -1662,7 +1733,7 @@ impl Hydro {
             soil_cap_hu: self.held_cap(cell, ground_um, scan.soil_cap_hu),
             ks_bits: scan.ks_um_s.to_bits(),
             kb_bits: scan.kb_um_s.to_bits(),
-            flags: self.cell_flags(scan, blocked),
+            flags: self.cell_flags(cell, scan, blocked),
             ..CellUpdate::default()
         }
     }
@@ -1684,7 +1755,7 @@ impl Hydro {
 
     /// The flags of a cell: blocked, the sediment channel of the surface material plus one
     /// (bits 8..12) and the depth of the soil store in mm (bits 16..32, for the lateral seepage).
-    fn cell_flags(&self, scan: &crate::columns::CellScan, blocked: bool) -> u32 {
+    fn cell_flags(&self, cell: (i32, i32), scan: &crate::columns::CellScan, blocked: bool) -> u32 {
         if blocked {
             return CellUpdate::FLAG_BLOCKED;
         }
@@ -1695,7 +1766,83 @@ impl Hydro {
                 .map_or(0, |c| (c as u32 + 1) << SURFACE_CHANNEL_SHIFT),
             _ => 0,
         };
-        channel | ((scan.soil_depth_um / 1000).min(0xFFFF) << SOIL_DEPTH_SHIFT)
+        channel
+            | ((scan.soil_depth_um / 1000).min(0xFFFF) << SOIL_DEPTH_SHIFT)
+            | self.root_bits_of(cell)
+    }
+
+    /// The root flag bits (shifted) the roots field gives the cell now.
+    fn root_bits_of(&self, cell: (i32, i32)) -> u32 {
+        let Some(r) = &self.roots_now else { return 0 };
+        let v = CELL_VOXELS;
+        root_flag_bits(r.cohesion_pa_at_voxel(cell.0 * v + v / 2, cell.1 * v + v / 2))
+    }
+
+    /// Looks at the next [`ROOT_BLOCKS_PER_REFRESH`] blocks of the window every
+    /// [`ROOT_REFRESH_TICKS`] ticks (a cursor walks the window, so the cost per tick is bounded
+    /// however much changes) and queues a root-bits record for every ready cell whose bits
+    /// changed. Only blocks whose signature changed are sampled.
+    fn refresh_roots(&mut self, t: u64, updates: &mut BTreeMap<u32, CellUpdate>) {
+        let (Some(roots), Some((ox, oz))) = (self.roots_now.clone(), self.origin) else {
+            return;
+        };
+        if !t.is_multiple_of(ROOT_REFRESH_TICKS) {
+            return;
+        }
+        let n = self.n;
+        let block = ROOT_BLOCK_CELLS;
+        let (bx0, bx1) = (ox.div_euclid(block), (ox + n - 1).div_euclid(block));
+        let (bz0, bz1) = (oz.div_euclid(block), (oz + n - 1).div_euclid(block));
+        let per_row = (bx1 - bx0 + 1) as usize;
+        let total = per_row * (bz1 - bz0 + 1) as usize;
+        self.root_blocks
+            .retain(|&(bx, bz), _| (bx0..=bx1).contains(&bx) && (bz0..=bz1).contains(&bz));
+        let v = CELL_VOXELS * block;
+        for _ in 0..ROOT_BLOCKS_PER_REFRESH.min(total) {
+            self.root_cursor = (self.root_cursor + 1) % total;
+            let bx = bx0 + (self.root_cursor % per_row) as i32;
+            let bz = bz0 + (self.root_cursor / per_row) as i32;
+            let sig = roots.columns_signature(bx * v, bz * v, (bx + 1) * v, (bz + 1) * v);
+            if sig.is_some() && self.root_blocks.get(&(bx, bz)) == sig.as_ref() {
+                continue;
+            }
+            // Readiness is a property of the chunk column: look it up once per run of cells.
+            let mut ready = (i32::MIN, i32::MIN, false);
+            for cz in (bz * block).max(oz)..((bz + 1) * block).min(oz + n) {
+                for cx in (bx * block).max(ox)..((bx + 1) * block).min(ox + n) {
+                    let cc = (
+                        cx.div_euclid(CELLS_PER_CHUNK),
+                        cz.div_euclid(CELLS_PER_CHUNK),
+                    );
+                    if (ready.0, ready.1) != cc {
+                        ready = (cc.0, cc.1, self.columns.get(&cc).is_some_and(|c| c.ready));
+                    }
+                    if !ready.2 {
+                        continue;
+                    }
+                    let slot = self.slot(cx, cz);
+                    let bits = self.root_bits_of((cx, cz));
+                    let q = (bits >> ROOT_SHIFT) as u8;
+                    if q != self.root_bits[slot as usize] {
+                        self.root_bits[slot as usize] = q;
+                        updates.entry(slot).or_insert(CellUpdate {
+                            slot,
+                            mode: CellUpdate::ROOTS,
+                            flags: bits,
+                            ..CellUpdate::default()
+                        });
+                    }
+                }
+            }
+            match sig {
+                Some(s) => {
+                    self.root_blocks.insert((bx, bz), s);
+                }
+                None => {
+                    self.root_blocks.remove(&(bx, bz));
+                }
+            }
+        }
     }
 
     /// The chunk column at the centre of the window.
@@ -1809,6 +1956,7 @@ impl Hydro {
                 let slot = self.slot(cx, cz);
                 self.ground_um[slot as usize] = 0;
                 self.soil_cap_hu[slot as usize] = 0;
+                self.root_bits[slot as usize] = 0;
                 if fresh {
                     continue;
                 }
@@ -1852,6 +2000,7 @@ impl Hydro {
                 }
                 self.ground_um[slot as usize] = u.ground_um;
                 self.soil_cap_hu[slot as usize] = u.soil_cap_hu;
+                self.root_bits[slot as usize] = (u.flags >> ROOT_SHIFT) as u8 & 0x7F;
                 updates.insert(slot, u);
             }
             self.remove_water(world, profile);
@@ -1942,6 +2091,7 @@ impl Hydro {
                         u.mode |= CellUpdate::STATIC;
                         u.ground_um = self.ground_um[slot as usize];
                         u.flags = CellUpdate::FLAG_BLOCKED;
+                        self.root_bits[slot as usize] = 0;
                         updates.insert(slot, u);
                     }
                     continue;
@@ -1962,7 +2112,8 @@ impl Hydro {
                 u.soil_cap_hu = self.held_cap((cx, cz), u.ground_um, scan.soil_cap_hu);
                 u.ks_bits = scan.ks_um_s.to_bits();
                 u.kb_bits = scan.kb_um_s.to_bits();
-                u.flags = self.cell_flags(&scan, false);
+                u.flags = self.cell_flags((cx, cz), &scan, false);
+                self.root_bits[slot as usize] = (u.flags >> ROOT_SHIFT) as u8 & 0x7F;
                 if !ever_ready {
                     u.mode |= CellUpdate::INIT;
                     u.soil_w_hu = self.entry_soil((cx, cz), u.soil_cap_hu);
@@ -2322,6 +2473,10 @@ impl Subsystem for Hydro {
             }
             return;
         }
+        self.roots_now = self
+            .roots
+            .as_ref()
+            .map(|r| r.frozen().unwrap_or_else(|| Arc::clone(r)));
         if self.tables.is_none() {
             match MaterialTables::new(ctx.registry) {
                 Ok(t) => self.tables = Some(t),
@@ -2622,6 +2777,7 @@ impl Subsystem for Hydro {
         }
 
         self.exchange_with_voxels(t, &mut updates, &exits, &mut record);
+        self.refresh_roots(t, &mut updates);
         self.prof.mark(4);
         // Upload (gather first, scatter second) and remember who left.
         let list: Vec<CellUpdate> = updates.values().copied().collect();
@@ -2661,7 +2817,20 @@ impl Subsystem for Hydro {
             if self.bed.is_some() && t.is_multiple_of(MOISTURE_INTERVAL_TICKS) {
                 self.gpu.request_moisture();
             }
-            self.sync_climate_field(use_field);
+            // What the plants want to transpire: taken every tick (it must not pile up in the
+            // port), put on the GPU when the field is in use and the flows are reported (the
+            // vapour of the climate must gain what the soil loses, nothing else).
+            let demand = self
+                .climate
+                .as_ref()
+                .map(ClimatePort::take_transpiration_demand)
+                .unwrap_or_default();
+            let demand = if use_field && self.coupling_switches.flows {
+                demand
+            } else {
+                Vec::new()
+            };
+            self.sync_climate_field(use_field, &demand);
             let evap_um = self.cfg.evaporation_mm_per_day * 1.0e3 / 86_400.0 * TICK_DT_S;
             let want_minimap = minimap_mode.filter(|_| t.is_multiple_of(MINIMAP_INTERVAL_TICKS));
             let pending = self.gpu.step(&TickInput {

@@ -12,7 +12,13 @@
 //!   reads chopping, picking and fire back from the world into the nutrient ledger.
 //!
 //! Species are data (`assets/data/plants.ron`, `cw_data::PlantRegistry`); nothing here names a
-//! species or a material. Root cohesion comes with task D.
+//! species or a material.
+//!
+//! Roots (task D): every column holds the cohesion its living stands add to the soil (a species
+//! constant times the square root of the filled share of the carrying capacity) and a pool of
+//! dead-root cohesion that takes what the live roots lose (chopping, fire, death) and decays
+//! exponentially with the root decay time of the data. Once per period the layer publishes the
+//! sum as a [`RootSnapshot`] through [`PlantsHandle::root_cohesion_source`].
 
 // Loops over the four elements index several parallel arrays at once; an index is the clearest.
 #![allow(clippy::needless_range_loop)]
@@ -20,6 +26,7 @@
 mod config;
 mod handle;
 mod plants;
+mod roots;
 pub mod soil;
 mod subsystem;
 
@@ -27,7 +34,8 @@ pub use config::{DAY_LENGTH_FACTOR, GAME_DAY_S, PlantsConfig};
 pub use handle::{Controls, PlantsHandle, PlantsSnapshot, SpeciesStat};
 pub use plants::{
     CELL_VOXELS, Cell, Column, Environment, Habitat, MaterializeStats, Moisture, NL_PER_HU, Placed,
-    PlantLayer, SliceStats, Stand, WaterLedger, tolerance_response,
+    PlantLayer, ROOT_COHESION_CEILING_PA, SliceStats, Stand, WaterLedger, tolerance_response,
 };
+pub use roots::{COHESION_STEP_PA, DEPTH_STEP_M, RootSnapshot, RootStore};
 pub use soil::{NutrientLedger, SoilColumn, SoilRates, SoilStock, Totals};
 pub use subsystem::Plants;

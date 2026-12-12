@@ -8,7 +8,9 @@ mod common;
 
 use common::headless;
 use cw_data::MaterialRegistry;
-use cw_sim_hydro::sediment::{MAX_CHANNELS, SURFACE_CHANNEL_SHIFT, SedimentParams};
+use cw_sim_hydro::sediment::{
+    MAX_CHANNELS, SURFACE_CHANNEL_SHIFT, SedimentParams, root_flag_bits, root_tau_pa,
+};
 use cw_sim_hydro::{CellUpdate, HydroGpu, TickInput};
 
 const N: u32 = 48;
@@ -34,6 +36,11 @@ struct Banks {
 impl Banks {
     /// River of `depth_m` and discharge `q_m2_s` along +z, bank of `bank` soil.
     fn new(bank: &str, depth_m: f64, q_m2_s: f32) -> Option<Self> {
+        Self::with_roots(bank, depth_m, q_m2_s, 0.0)
+    }
+
+    /// Like [`Banks::new`] with `root_pa` Pa of root cohesion in the bank soil.
+    fn with_roots(bank: &str, depth_m: f64, q_m2_s: f32, root_pa: f32) -> Option<Self> {
         let gpu = headless()?;
         let reg = MaterialRegistry::load_bundled().expect("materials");
         let params = SedimentParams::new(&reg).expect("params");
@@ -54,7 +61,7 @@ impl Banks {
                     flags: if river {
                         0
                     } else {
-                        ((channel as u32) + 1) << SURFACE_CHANNEL_SHIFT
+                        ((channel as u32) + 1) << SURFACE_CHANNEL_SHIFT | root_flag_bits(root_pa)
                     },
                     pad: [0.0f32.to_bits(), if river { q_m2_s } else { 0.0 }.to_bits()],
                     ..CellUpdate::default()
@@ -153,16 +160,23 @@ fn river_tau_pa(depth_m: f64, q: f64) -> f64 {
 
 /// BU per tick and bank cell that the law `E = k_d (tau - tau_c)` over the submerged face gives.
 fn expected_bu_per_tick(name: &str, depth_m: f64, q: f64) -> f64 {
+    expected_bu_per_tick_rooted(name, depth_m, q, 0.0)
+}
+
+/// The same for a bank with `root_pa` Pa of root cohesion: the roots add to the critical shear
+/// stress and `k_d = 0.2 tau_c^-0.5` follows it.
+fn expected_bu_per_tick_rooted(name: &str, depth_m: f64, q: f64, root_pa: f32) -> f64 {
     let reg = MaterialRegistry::load_bundled().expect("materials");
     let params = SedimentParams::new(&reg).expect("params");
     let c = params.channels()[params
         .channel_of(reg.id_of(name).expect("material"))
         .expect("c")];
-    let excess = river_tau_pa(depth_m, q) - c.critical_shear_pa;
+    let tau_c = c.critical_shear_pa + f64::from(root_tau_pa(root_flag_bits(root_pa)));
+    let excess = river_tau_pa(depth_m, q) - tau_c;
     if excess <= 0.0 {
         return 0.0;
     }
-    let rate_m_s = c.detachment_m3_n_s * excess;
+    let rate_m_s = 0.2e-6 / tau_c.sqrt() * excess;
     // face height (the water depth, the bank stands higher), cell width 0.4 m, 1.6e-7 m3 per BU
     rate_m_s * depth_m * 0.4 / 1.6e-7 * 0.05
 }
@@ -261,4 +275,46 @@ fn face_erosion_is_deterministic_and_conserves_every_channel() {
     let Some(a) = run() else { return };
     let Some(b) = run() else { return };
     assert_eq!(a, b, "bit-identical");
+}
+
+#[test]
+fn roots_raise_the_critical_shear_stress_of_a_bank_and_protect_it() {
+    // Loam, tau_c 12 Pa; 10 kPa of roots add 10 Pa.
+    let ticks = 60;
+    let measure = |q: f32, root_pa: f32| -> Option<f64> {
+        let mut f = Banks::with_roots("loam", DEPTH_M, q, root_pa)?;
+        for _ in 0..ticks {
+            f.step();
+        }
+        assert_eq!(f.balance(), 0, "conservation, q {q}, roots {root_pa}");
+        Some(-f.pending().0 as f64)
+    };
+    // 18 Pa: above the bare soil, below the rooted one: the roots stop the erosion exactly.
+    let q = 0.55f32;
+    assert!(river_tau_pa(DEPTH_M, f64::from(q)) > 12.0);
+    assert!(river_tau_pa(DEPTH_M, f64::from(q)) < 22.0);
+    let (Some(bare), Some(rooted)) = (measure(q, 0.0), measure(q, 10_000.0)) else {
+        return;
+    };
+    assert!(bare > 0.0, "the bare bank erodes at q {q}");
+    assert_eq!(rooted, 0.0, "the rooted bank holds at q {q}");
+
+    // 49 Pa: both erode, the rooted bank by the law with the raised tau_c, less than the bare.
+    let q = 0.9f32;
+    let (Some(bare), Some(rooted)) = (measure(q, 0.0), measure(q, 10_000.0)) else {
+        return;
+    };
+    let law = |root_pa: f32| {
+        expected_bu_per_tick_rooted("loam", DEPTH_M, f64::from(q), root_pa)
+            * f64::from(ticks)
+            * ROWS.len() as f64
+    };
+    eprintln!(
+        "bare {bare} BU (law {}), rooted {rooted} BU (law {})",
+        law(0.0),
+        law(10_000.0)
+    );
+    assert!((bare - law(0.0)).abs() < 0.08 * law(0.0) + 10.0);
+    assert!((rooted - law(10_000.0)).abs() < 0.08 * law(10_000.0) + 10.0);
+    assert!(bare > 1.5 * rooted, "bare {bare} against rooted {rooted}");
 }

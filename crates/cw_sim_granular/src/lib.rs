@@ -60,7 +60,9 @@ use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Vec3};
 use cw_core::ids::MaterialId;
-use cw_sim::{InvariantReport, SimContext, SimEvent, SoilMoisture, Subsystem, WakePolicy};
+use cw_sim::{
+    InvariantReport, RootCohesion, SimContext, SimEvent, SoilMoisture, Subsystem, WakePolicy,
+};
 use cw_voxel::{Voxel, VoxelWorld};
 use grain::{Grain, Outcome, step_grain};
 use props::{Class, GRAVITY_M_S2, Props, REMOLDED_STATE_BIT, Reader};
@@ -82,6 +84,11 @@ pub const WAKE_REACH_VOXELS: i32 = 16;
 /// The same for edits made by this subsystem (matter moving downhill, which cannot make a
 /// neighbour's face taller): the reach of the slope rules plus the slope stencil.
 pub const OWN_WAKE_REACH_VOXELS: i32 = props::REACH_CELLS as i32 + rules::SLOPE_STENCIL_CELLS;
+/// Ticks between two looks at the roots around the chunks that went to sleep (see
+/// `Granular::root_watch`).
+const ROOT_WATCH_TICKS: u64 = 20;
+/// A sleeping chunk wakes when the roots over it have lost this share of their cohesion.
+const ROOT_WATCH_LOSS: f32 = 0.1;
 /// Voxels a landing grain may roll down the surface in one tick.
 pub const ROLL_STEPS: usize = 3;
 /// Cells searched upwards for a free deposit cell when the landing cell is occupied.
@@ -157,6 +164,7 @@ struct Shared {
     grains: Mutex<Arc<Vec<GrainView>>>,
     snapshots: AtomicBool,
     moisture: Mutex<Option<Arc<dyn SoilMoisture>>>,
+    roots: Mutex<Option<Arc<dyn RootCohesion>>>,
 }
 
 /// A cheap, thread-safe view of a [`Granular`] subsystem that has been handed to the `Sim`:
@@ -184,6 +192,18 @@ impl GranularHandle {
         *self
             .shared
             .moisture
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(field);
+    }
+
+    /// Connects a root cohesion field (the plants, M7a task D): the cohesion of the roots is
+    /// added to the intact cohesive soil down to the root depth, so vegetated slopes hold
+    /// where bare ones fail. Chunk scans that were found stable are repeated when the roots
+    /// around them change. May be called at any time; the field is read from the next tick on.
+    pub fn set_root_cohesion(&self, field: Arc<dyn RootCohesion>) {
+        *self
+            .shared
+            .roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(field);
     }
@@ -233,9 +253,30 @@ pub struct Granular {
     /// A pure memo (never part of the state hash): a scan whose inputs are unchanged would
     /// find nothing again.
     stable_at: BTreeMap<ChunkPos, u128>,
+    /// Per chunk that went to sleep with granular matter under roots: the summed root cohesion
+    /// over its columns at that time. A sleeping chunk is not scanned, so the memo cannot see
+    /// the roots rot; every [`ROOT_WATCH_TICKS`] the sum is taken again and a chunk whose roots
+    /// lost [`ROOT_WATCH_LOSS`] of it is woken. A watch list only (never part of the state hash).
+    root_watch: BTreeMap<ChunkPos, f32>,
     ledger: Ledger,
     stats: GranularStats,
     shared: Arc<Shared>,
+}
+
+/// Cohesion of the roots summed over the columns of a chunk at their centres (one sample per
+/// 0.4 m cell of the roots field), in Pa.
+fn chunk_root_sum_pa(roots: &dyn RootCohesion, chunk: ChunkPos) -> f32 {
+    let o = chunk.origin().0;
+    let step = 4;
+    let mut sum = 0.0;
+    for dz in 0..cw_core::consts::CHUNK_SIZE / step {
+        for dx in 0..cw_core::consts::CHUNK_SIZE / step {
+            sum += roots
+                .cohesion_pa_at_voxel(o.x + dx * step + step / 2, o.z + dz * step + step / 2)
+                .max(0.0);
+        }
+    }
+    sum
 }
 
 impl Default for Granular {
@@ -255,6 +296,7 @@ impl Granular {
             next_source_id: 0,
             quiet: BTreeMap::new(),
             stable_at: BTreeMap::new(),
+            root_watch: BTreeMap::new(),
             ledger: Vec::new(),
             stats: GranularStats::default(),
             shared: Arc::new(Shared {
@@ -262,8 +304,15 @@ impl Granular {
                 grains: Mutex::new(Arc::new(Vec::new())),
                 snapshots: AtomicBool::new(false),
                 moisture: Mutex::new(None),
+                roots: Mutex::new(None),
             }),
         }
+    }
+
+    /// Connects a root cohesion field before the subsystem is boxed (the same as
+    /// [`GranularHandle::set_root_cohesion`], which also works afterwards).
+    pub fn set_root_cohesion(&mut self, field: Arc<dyn RootCohesion>) {
+        self.handle().set_root_cohesion(field);
     }
 
     /// A handle for statistics and rendering; take it before boxing the subsystem.
@@ -655,9 +704,39 @@ impl Subsystem for Granular {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .map(|m| m.frozen().unwrap_or(m));
+        let roots: Option<Arc<dyn RootCohesion>> = self
+            .shared
+            .roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .map(|r| r.frozen().unwrap_or(r));
+        // Chunks that sleep under roots that rot are woken (see `root_watch`).
+        self.root_watch
+            .retain(|c, _| chunks.binary_search(c).is_err());
+        match roots.as_deref() {
+            Some(r) if ctx.tick.0.is_multiple_of(ROOT_WATCH_TICKS) => {
+                let mut wake = Vec::new();
+                for (c, then) in &mut self.root_watch {
+                    let now = chunk_root_sum_pa(r, *c);
+                    if now < *then * (1.0 - ROOT_WATCH_LOSS) {
+                        wake.push(*c);
+                    } else if now > *then {
+                        *then = now;
+                    }
+                }
+                for c in wake {
+                    self.root_watch.remove(&c);
+                    ctx.wake(c);
+                }
+            }
+            Some(_) => {}
+            None => self.root_watch.clear(),
+        }
         let results: Vec<(ChunkProposals, Option<u128>)> = {
             let shared_ctx: &SimContext<'_> = ctx;
             let field = moisture.as_deref();
+            let root_field = roots.as_deref();
             let stable_at = &self.stable_at;
             chunks
                 .par_iter()
@@ -671,6 +750,7 @@ impl Subsystem for Granular {
                         &mut rng,
                         p_move,
                         field,
+                        root_field,
                         stable_at.get(&c).copied(),
                     )
                 })
@@ -710,6 +790,12 @@ impl Subsystem for Granular {
                 if *n >= QUIET_TICKS {
                     self.quiet.remove(c);
                     ctx.settle(*c);
+                    if let Some(r) = roots.as_deref() {
+                        let sum = chunk_root_sum_pa(r, *c);
+                        if sum > 0.0 && scan::has_granular(ctx.world, &props, *c) {
+                            self.root_watch.insert(*c, sum);
+                        }
+                    }
                 }
             }
         }

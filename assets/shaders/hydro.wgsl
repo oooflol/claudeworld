@@ -82,9 +82,10 @@ struct Params {
 // south neighbour in the lateral seepage of this tick
 @group(0) @binding(15) var<storage, read_write> seepv: array<vec4<i32>>;
 // source field of the climate: per block of 32 x 32 cells (in local window coordinates, the first
-// block starts fld_ox / fld_oz cells before local cell 0): expected rain and snowmelt (x) and
-// evaporation (y) in um per tick
-@group(0) @binding(16) var<storage, read> fld: array<vec2<f32>>;
+// block starts fld_ox / fld_oz cells before local cell 0): expected rain and snowmelt (x),
+// evaporation (y) and transpiration of plants (z, HU taken from the soil store of each cell) in
+// um per tick
+@group(0) @binding(16) var<storage, read> fld: array<vec4<f32>>;
 
 // Hydraulic gradient of the water table below the soil store (regional gradients are
 // 0.001 to 0.05, Freeze & Cherry 1979, chapter 6).
@@ -95,6 +96,9 @@ const UPD_WORDS: u32 = 12u;
 const UPD_INIT: u32 = 1u;    // set depth, soil water, clear fluxes
 const UPD_STATIC: u32 = 2u;  // set ground, soil parameters, flags
 const UPD_FLUX: u32 = 4u;    // set the face discharges (words 10, 11 as f32 bits)
+// set only the root cohesion bits (1..7) of the flags (word 8); nothing else of the cell changes
+const UPD_ROOTS: u32 = 8u;
+const ROOT_BITS: u32 = 254u;
 // Words per tile in the partial-sum buffers (keep in sync with the Rust side).
 const LANES: u32 = 10u;
 const TILE: u32 = 16u;
@@ -158,6 +162,12 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = k * UPD_WORDS;
     let slot = updates[b];
     let mode = updates[b + 1u];
+    if (mode == UPD_ROOTS) {
+        let fl = (soilp[slot].w & ~ROOT_BITS) | (updates[b + 8u] & ROOT_BITS);
+        soilp[slot].w = fl;
+        cflags[slot] = fl;
+        return;
+    }
     var g = gd[slot];
     if ((mode & UPD_STATIC) != 0u) {
         g.x = bitcast<i32>(updates[b + 2u]);
@@ -220,9 +230,14 @@ fn write_partials(tid: u32, t: u32) {
 // ---------------------------------------------------------------------------------------------
 // Sources: rain, evaporation, infiltration, soil drainage. Once per tick.
 
+// Water the plants took from the soil store of the cell in the last `source_cell` call (HU; a
+// second result, which the lanes 8 and 9 of the tile sums carry).
+var<private> transpired_hu: u32;
+
 // Rain, evaporation, infiltration and drainage of the cell in slot i: (rain, evaporated,
-// drained, infiltrated) in HU.
+// drained, infiltrated) in HU; the transpiration is left in `transpired_hu`.
 fn source_cell(i: u32, lx: u32, lz: u32) -> vec4<u32> {
+    transpired_hu = 0u;
     let sp = soilp[i];
     if ((sp.w & FLAG_BLOCKED) != 0u) { return vec4<u32>(0u); }
     var d = u32(gd[i].y);
@@ -234,10 +249,12 @@ fn source_cell(i: u32, lx: u32, lz: u32) -> vec4<u32> {
     }
     var rain_um = P.rain_um;
     var evap_um = P.evap_um;
+    var transp_um = 0.0;
     if (P.fld_stride != 0u) {
         let f = fld[((P.fld_oz + lz) / 32u) * P.fld_stride + (P.fld_ox + lx) / 32u];
         rain_um = f.x;
         evap_um = f.y;
+        transp_um = f.z;
     }
     let rain = dither(rain_um, hash3(i, P.tick, P.seed ^ 0x1u));
     d = d + rain;
@@ -247,6 +264,12 @@ fn source_cell(i: u32, lx: u32, lz: u32) -> vec4<u32> {
     let infil = min(dither(ks * P.tick_dt, hash3(i, P.tick, P.seed ^ 0x3u)), min(d, cap - sw));
     d = d - infil;
     sw = sw + infil;
+    // Plants draw on the soil store: never more than it holds (water that is not there cannot be
+    // transpired, so the vapour of the climate gains exactly what left the store).
+    if (transp_um > 0.0) {
+        transpired_hu = min(dither(transp_um, hash3(i, P.tick, P.seed ^ 0x5u)), sw);
+        sw = sw - transpired_hu;
+    }
     var drain = 0u;
     if (cap > 0u && sw > 0u) {
         // The store rests on the water table: drainage is Darcy flow under the gradient of the
@@ -271,6 +294,8 @@ fn sources(
     let st = tile_word(tid, t);
     var lo = vec4<u32>(0u);
     var hi = vec4<u32>(0u);
+    var tr_lo = 0u;
+    var tr_hi = 0u;
     if ((st & 2u) != 0u) {
         for (var dz = 0u; dz < 2u; dz = dz + 1u) {
             for (var dx = 0u; dx < 2u; dx = dx + 1u) {
@@ -280,6 +305,8 @@ fn sources(
                     let s = source_cell(slot_i(i32(lx), i32(lz)), lx, lz);
                     lo = lo + (s & vec4<u32>(0xFFFFu));
                     hi = hi + (s >> vec4<u32>(16u));
+                    tr_lo = tr_lo + (transpired_hu & 0xFFFFu);
+                    tr_hi = tr_hi + (transpired_hu >> 16u);
                 }
             }
         }
@@ -293,8 +320,8 @@ fn sources(
     red[b + 5u] = hi.z;
     red[b + 6u] = lo.w;
     red[b + 7u] = hi.w;
-    red[b + 8u] = 0u;
-    red[b + 9u] = 0u;
+    red[b + 8u] = tr_lo;
+    red[b + 9u] = tr_hi;
     reduce_lanes(tid, 0u);
     write_partials(tid, t);
 }

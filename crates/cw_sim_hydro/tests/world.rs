@@ -493,7 +493,13 @@ fn ledger_is_exact_over_ten_thousand_ticks() {
     let rhs = i128::from(v1)
         + i128::from(store)
         + i128::from(W_PER_HU)
-            * i128::from(l.evaporated_hu + l.drained_hu + l.boundary_out_hu + l.exited_soil_hu);
+            * i128::from(
+                l.evaporated_hu
+                    + l.transpired_hu
+                    + l.drained_hu
+                    + l.boundary_out_hu
+                    + l.exited_soil_hu,
+            );
     assert_eq!(lhs, rhs, "water balance of voxels, store and flows");
 }
 

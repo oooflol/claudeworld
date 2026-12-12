@@ -5,7 +5,7 @@
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::rng::Pcg32;
 use cw_data::MaterialRegistry;
-use cw_sim::{ConstantMoisture, SoilMoisture};
+use cw_sim::{ConstantMoisture, ConstantRootCohesion, RootCohesion, SoilMoisture};
 use cw_sim_granular::props::Props;
 use cw_sim_granular::scan::{Scratch, scan_chunk_memo};
 use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
@@ -61,6 +61,16 @@ impl Scene {
         field: Option<&dyn SoilMoisture>,
         stable_at: Option<u128>,
     ) -> (bool, bool, Option<u128>) {
+        self.scan_with_roots(field, None, stable_at)
+    }
+
+    /// [`Scene::scan`] with a root cohesion field.
+    fn scan_with_roots(
+        &mut self,
+        field: Option<&dyn SoilMoisture>,
+        roots: Option<&dyn RootCohesion>,
+        stable_at: Option<u128>,
+    ) -> (bool, bool, Option<u128>) {
         let mut rng = Pcg32::from_seed(1);
         let (r, key) = scan_chunk_memo(
             &self.world,
@@ -70,6 +80,7 @@ impl Scene {
             &mut rng,
             0.7,
             field,
+            roots,
             stable_at,
         );
         (r.skipped, r.is_stable(), key)
@@ -129,4 +140,40 @@ fn the_memo_follows_the_moisture_field() {
     let (_, stable, key) = s.scan(Some(&Opaque), None);
     assert!(stable);
     assert_eq!(key, None);
+}
+
+/// A root field that cannot fingerprint itself.
+struct OpaqueRoots;
+
+impl RootCohesion for OpaqueRoots {
+    fn cohesion_pa_at_voxel(&self, _x: i32, _z: i32) -> f32 {
+        1000.0
+    }
+}
+
+#[test]
+fn the_memo_follows_the_root_field() {
+    let mut s = Scene::new();
+    let roots = ConstantRootCohesion(5000.0, 1.0);
+    let (_, stable, key) = s.scan_with_roots(None, Some(&roots), None);
+    assert!(stable && key.is_some());
+    assert!(
+        s.scan_with_roots(None, Some(&roots), key).0,
+        "same roots: skipped"
+    );
+    assert!(
+        !s.scan_with_roots(None, Some(&ConstantRootCohesion(2500.0, 1.0)), key)
+            .0,
+        "weaker roots scan again"
+    );
+    assert!(
+        !s.scan_with_roots(None, None, key).0,
+        "no roots is another input"
+    );
+    let (_, stable, key) = s.scan_with_roots(None, Some(&OpaqueRoots), None);
+    assert!(stable);
+    assert_eq!(
+        key, None,
+        "a field that cannot fingerprint itself is never cached"
+    );
 }

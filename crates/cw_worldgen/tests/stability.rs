@@ -692,7 +692,16 @@ fn report_scan_cost() {
                 let t = std::time::Instant::now();
                 for &c in loaded {
                     let mut rng = cw_core::rng::Pcg32::from_seed(round * 1000 + c.0.x as u64);
-                    let r = scan_chunk(world, &props, c, &mut scratch, &mut rng, 0.7, moisture);
+                    let r = scan_chunk(
+                        world,
+                        &props,
+                        c,
+                        &mut scratch,
+                        &mut rng,
+                        0.7,
+                        moisture,
+                        None,
+                    );
                     if round == 0 {
                         total_hash = total_hash.rotate_left(7) ^ proposals_hash(&r);
                         busy += usize::from(r.busy);

@@ -435,6 +435,7 @@ mod tests {
                 + l.added_hu
                 + l.exchange_in_hu) as i64
                 - (l.evaporated_hu
+                    + l.transpired_hu
                     + l.drained_hu
                     + l.boundary_out_hu
                     + l.exchange_out_hu

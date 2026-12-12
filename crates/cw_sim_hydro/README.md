@@ -69,3 +69,11 @@ Sediment transport on the grid, voxel bed edits and the soil moisture mirror (AD
 ## Canopy-permeable ground scan
 
 - `MaterialTables` classifies a `Material::canopy_permeable` material as gas for the top-down scan: it does not stop the ground search, is no soil, and does not trap sky-exposed water above it. A crown 2 m above loam leaves `ground_y` at the soil and rain is poured onto the soil with exact accounting (`tests/canopy.rs`). Water that rises into a crown's voxels overwrites them (a pour is a box fill), as it already does for any gas-classed voxel.
+
+## M7a task D: roots and transpiration
+
+`Hydro::set_root_cohesion` (and the subsystem's) takes a `RootCohesion`. The extra critical shear stress is `tau_c_eff = tau_c + 0.001 * c_r` (10 kPa of roots gives +10 Pa; Hanson & Simon scaling of the erodibility `k_d ~ tau_c^-0.5` follows, and the bed threshold `theta_c` is raised the same way). The quantised value (7 bits x 200 Pa, up to 25.4 kPa) rides in bits 1..7 of the cell flags word, because the erode kernel already uses all 8 storage buffers; the new update mode `UPD_ROOTS` patches only those bits without waking tiles. `refresh_roots` runs every 5 ticks over a cursor of 40 blocks (16 x 16 cells), re-samples only blocks whose signature changed and uploads the changed cells, so the cost is bounded (about 0.02-0.06 ms/tick worst case, estimated, not measured on the GPU; none at steady state).
+
+Transpiration: the demand taken from the `ClimatePort` is spread over the cells of its block (`fld.z`, micrometres), and `source_cell` debits `min(demand, soil store)` after infiltration. The actual debit is summed in lanes 8/9 of the source partials, enters the ledger (`transpired_hu`, `HydroStats::transpired_m3`) and is posted back as `BlockFlow::transpired_hu`. Unmet demand is dropped, not carried; without the climate field or flows the demand is discarded, so no water is created. `set_source_field` takes `[f32; 3]` per block (rain, evaporation, transpiration).
+
+Tests: `tests/roots.rs` (a river cuts bare loam deeper than rooted loam; clearing the forest lets it cut; exact sediment and water ledgers), kernel level in `tests/erosion.rs` and `tests/banks.rs`, transpiration cap in `tests/climate_field.rs`; the closed water loop of hydro + climate + plants is in `cw_app/src/root_water.rs` (0 HU).

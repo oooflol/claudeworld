@@ -13,6 +13,7 @@ mod m6_demo;
 mod needs_world;
 mod png;
 mod power;
+mod root_water;
 mod sim_atmos;
 mod sim_climate;
 mod sim_erosion;

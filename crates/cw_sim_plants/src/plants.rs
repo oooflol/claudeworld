@@ -39,6 +39,11 @@ pub use materialize::MaterializeStats;
 pub type Cell = (i32, i32);
 /// Voxel columns along one side of a cell.
 pub const CELL_VOXELS: i32 = 4;
+/// Largest root cohesion a column can have, live and dead roots together, in Pa (M7a task D:
+/// root reinforcement of forest soil is 1.5 to 15 kPa [Schmidt et al. 2001]).
+pub const ROOT_COHESION_CEILING_PA: f32 = 20_000.0;
+/// Milli-pascals per pascal (the roots of a column are kept in integers).
+const MPA_PER_PA: f64 = 1000.0;
 /// Nanolitres in one hydro unit of water (1.6e-7 m^3 = 0.16 mL).
 pub const NL_PER_HU: u64 = 160_000;
 
@@ -174,9 +179,32 @@ pub struct Column {
     pub stands: Vec<Stand>,
     /// Transpired water not yet a whole hydro unit, nanolitres.
     water_rem_nl: u64,
+    /// Cohesion of the living roots at the last update, milli-pascals.
+    live_root_mpa: u32,
+    /// Cohesion of the roots of plants that died or were removed, milli-pascals, decaying.
+    dead_root_mpa: u32,
+    /// Depth of the deepest roots the column has had, in steps of [`crate::DEPTH_STEP_M`].
+    root_depth_q: u8,
 }
 
 impl Column {
+    /// Cohesion the roots add to the soil of the column in Pa, live and dead roots together
+    /// (as of the last update of the column).
+    pub fn root_cohesion_pa(&self) -> f32 {
+        let total = u64::from(self.live_root_mpa) + u64::from(self.dead_root_mpa);
+        ((total as f64 / MPA_PER_PA) as f32).min(ROOT_COHESION_CEILING_PA)
+    }
+
+    /// The part of [`Column::root_cohesion_pa`] that belongs to dead roots, in Pa.
+    pub fn dead_root_cohesion_pa(&self) -> f32 {
+        (f64::from(self.dead_root_mpa) / MPA_PER_PA) as f32
+    }
+
+    /// Depth of the roots in m.
+    pub fn root_depth_m(&self) -> f32 {
+        f32::from(self.root_depth_q) * crate::roots::DEPTH_STEP_M
+    }
+
     /// The stand of `species`, if any.
     pub fn stand(&self, species: SpeciesId) -> Option<&Stand> {
         self.stands.iter().find(|s| s.species == species)
@@ -200,6 +228,8 @@ struct Books {
     water: WaterLedger,
     /// Transpired hydro units per climate block that were not released yet.
     pending_hu: BTreeMap<(i32, i32), u64>,
+    /// The quantised roots of the columns, as last updated (see `update_roots`).
+    roots: crate::roots::RootStore,
 }
 
 struct SpeciesCache {
@@ -208,6 +238,8 @@ struct SpeciesCache {
     bmax_mg: f64,
     seed_mg: u64,
     height_m: f32,
+    root_max_mpa: f64,
+    root_depth_q: u8,
 }
 
 struct Params {
@@ -219,6 +251,8 @@ struct Params {
     k_ext: f64,
     stress_gain: f64,
     maturity: f64,
+    /// Share of the dead-root cohesion left after one update.
+    root_decay_factor: f64,
 }
 
 impl Params {
@@ -241,6 +275,10 @@ impl Params {
                     bmax_mg: s.max_biomass_mg_per_cell(),
                     seed_mg: (f64::from(s.seed_biomass_kg) * 1.0e6).round() as u64,
                     height_m: s.canopy_height_m,
+                    root_max_mpa: f64::from(s.root_cohesion_max_pa) * MPA_PER_PA,
+                    root_depth_q: (s.root_depth_m / crate::roots::DEPTH_STEP_M)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
                 }
             })
             .collect();
@@ -249,6 +287,7 @@ impl Params {
             k_ext: f64::from(soil.light_extinction),
             stress_gain: f64::from(soil.stress_mortality_gain),
             maturity: f64::from(soil.maturity_fraction),
+            root_decay_factor: (-dt_days / f64::from(soil.root_decay_days)).exp(),
             species,
             registry,
             dt_days,
@@ -539,6 +578,12 @@ impl PlantLayer {
         out
     }
 
+    /// The root cohesion of every column as of its last update (live and dead roots), for
+    /// publication. Only what changed since the last call costs anything.
+    pub fn root_snapshot(&mut self) -> crate::roots::RootSnapshot {
+        self.books.roots.publish()
+    }
+
     /// The nutrient ledger (sources and sinks).
     pub fn ledger(&self) -> &NutrientLedger {
         &self.books.ledger
@@ -642,6 +687,8 @@ impl PlantLayer {
                     h.u64(col.soil.organic_ug[e]);
                 }
                 h.u64(col.water_rem_nl);
+                h.u64(u64::from(col.live_root_mpa) << 32 | u64::from(col.dead_root_mpa));
+                h.u64(u64::from(col.root_depth_q));
                 for s in &col.stands {
                     h.u64(u64::from(s.species.0));
                     h.u64(s.biomass_mg);
@@ -989,6 +1036,10 @@ fn update_column(
         }
     }
     col.stands.retain(|s| s.biomass_mg > 0);
+    update_roots(params, col);
+    books
+        .roots
+        .set(cell, col.root_cohesion_pa(), col.root_depth_m());
 
     stats.columns += 1;
     for e in 0..ELEMENTS {
@@ -1001,6 +1052,28 @@ fn update_column(
             stats.biomass_mg[s.species.index()] += s.biomass_mg;
             stats.species_columns[s.species.index()] += 1;
         }
+    }
+}
+
+/// Roots of one column after an update: the living roots follow the stands (the root mass of a
+/// stand grows with its biomass, the cohesion with the square root of the filled share of its
+/// carrying capacity, which saturates early like the root area ratio of a young stand); what the
+/// living roots lost since the last update (chopping, fire, death) moves to the dead pool, and
+/// the dead pool decays exponentially.
+fn update_roots(params: &Params, col: &mut Column) {
+    let mut live = 0.0f64;
+    for s in &col.stands {
+        let cache = &params.species[s.species.index()];
+        let fill = (s.biomass_mg as f64 / cache.bmax_mg).clamp(0.0, 1.0);
+        live += cache.root_max_mpa * fill.sqrt();
+        col.root_depth_q = col.root_depth_q.max(cache.root_depth_q);
+    }
+    let live = (live as u64).min((f64::from(ROOT_COHESION_CEILING_PA) * MPA_PER_PA) as u64) as u32;
+    let decayed = (f64::from(col.dead_root_mpa) * params.root_decay_factor) as u32;
+    col.dead_root_mpa = decayed.saturating_add(col.live_root_mpa.saturating_sub(live));
+    col.live_root_mpa = live;
+    if col.live_root_mpa == 0 && col.dead_root_mpa == 0 {
+        col.root_depth_q = 0;
     }
 }
 

@@ -53,7 +53,7 @@ pub enum HydroError {
 pub struct CellUpdate {
     /// Slot of the cell in the toroidal grid (`z * n + x`).
     pub slot: u32,
-    /// `UPDATE_INIT` and / or `UPDATE_STATIC`.
+    /// `UPDATE_INIT` and / or `UPDATE_STATIC`, or `UPDATE_ROOTS` alone.
     pub mode: u32,
     /// Ground height in um (with `UPDATE_STATIC`).
     pub ground_um: i32,
@@ -67,7 +67,7 @@ pub struct CellUpdate {
     pub ks_bits: u32,
     /// Conductivity below the soil store in um/s as `f32` bits (with `UPDATE_STATIC`).
     pub kb_bits: u32,
-    /// Cell flags (with `UPDATE_STATIC`); bit 0 = blocked.
+    /// Cell flags (with `UPDATE_STATIC`, or the root bits with `ROOTS`); bit 0 = blocked.
     pub flags: u32,
     /// Water added to the depth in HU, always applied (inflow, promotion of new water).
     pub add_depth_hu: i32,
@@ -82,6 +82,10 @@ impl CellUpdate {
     pub const STATIC: u32 = 2;
     /// Set the face discharges `qx`, `qz` to the `f32` bits in `pad` (tests, scripted scenes).
     pub const FLUX: u32 = 4;
+    /// Set only the root cohesion bits (bits 1..8, see `sediment::root_flag_bits`) of the flags;
+    /// nothing else of the cell changes and its tile is not woken. Used alone, not with the
+    /// other modes.
+    pub const ROOTS: u32 = 8;
     /// Flag bit: the cell is inactive (its chunks are not loaded).
     pub const FLAG_BLOCKED: u32 = 1;
 }
@@ -182,6 +186,8 @@ pub struct SourceCounters {
     pub rain_hu: u64,
     /// Evaporation.
     pub evaporated_hu: u64,
+    /// Water the plants took from the soil store (only with a source field that asks for it).
+    pub transpired_hu: u64,
     /// Drainage from the soil store to the groundwater sink.
     pub drained_hu: u64,
     /// Infiltration from the surface into the soil (internal transfer).
@@ -213,10 +219,10 @@ pub struct TickOutput {
     /// Elevation of the surface water in um per slot with [`crate::moisture::NO_SURFACE_WATER`]
     /// for cells that are not submerged, delivered with `moisture`.
     pub water_surface_um: Option<Vec<i32>>,
-    /// With a source field (see [`HydroGpu::set_source_field`]): rain and evaporation of the tick
-    /// per 16 x 16 tile of local cells in HU, `[rain, evaporated]`, row-major with
-    /// `tiles_per_side` tiles per row. Empty otherwise.
-    pub tile_sources: Vec<[u32; 2]>,
+    /// With a source field (see [`HydroGpu::set_source_field`]): rain, evaporation and
+    /// transpiration of the tick per 16 x 16 tile of local cells in HU, `[rain, evaporated,
+    /// transpired]`, row-major with `tiles_per_side` tiles per row. Empty otherwise.
+    pub tile_sources: Vec<[u32; 3]>,
     /// Tiles per side of the window.
     pub tiles_per_side: u32,
 }
@@ -596,7 +602,7 @@ impl HydroGpu {
             field: storage(
                 &device,
                 "hydro source field",
-                u64::from(n / 32 + 2) * u64::from(n / 32 + 2) * 8,
+                u64::from(n / 32 + 2) * u64::from(n / 32 + 2) * 16,
             ),
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -833,19 +839,25 @@ impl HydroGpu {
         }
     }
 
-    /// Uses a field of rain and evaporation per block of 32 x 32 local cells instead of the
-    /// uniform rates of [`TickInput`]: `offset` is the number of cells that local cell 0 lies
-    /// past the start of the first block, `stride` the blocks per row, and `values` holds
-    /// `[rain um, evaporation um]` expected per tick for every block, row-major. `None` returns
+    /// Uses a field of rain, evaporation and transpiration per block of 32 x 32 local cells
+    /// instead of the uniform rates of [`TickInput`]: `offset` is the number of cells that local
+    /// cell 0 lies past the start of the first block, `stride` the blocks per row, and `values`
+    /// holds `[rain um, evaporation um, transpiration um]` expected per tick for every cell of
+    /// the block, row-major. The transpiration is taken from the soil store of each cell (never
+    /// more than it holds) and counted in [`SourceCounters::transpired_hu`]. `None` returns
     /// to the uniform rates. The per-tile source counters of the ticks are then read back too
     /// ([`TickOutput::tile_sources`]).
-    pub fn set_source_field(&mut self, layout: Option<((u32, u32), u32)>, values: &[[f32; 2]]) {
+    pub fn set_source_field(&mut self, layout: Option<((u32, u32), u32)>, values: &[[f32; 3]]) {
         self.field = layout.map(|((x, z), stride)| (x, z, stride));
         if layout.is_some() {
             let cap = (self.n / 32 + 2) as usize;
-            let values = &values[..values.len().min(cap * cap)];
+            let values: Vec<[f32; 4]> = values
+                .iter()
+                .take(cap * cap)
+                .map(|v| [v[0], v[1], v[2], 0.0])
+                .collect();
             self.queue
-                .write_buffer(&self.buf.field, 0, bytemuck::cast_slice(values));
+                .write_buffer(&self.buf.field, 0, bytemuck::cast_slice(&values));
         }
     }
 
@@ -1413,6 +1425,7 @@ impl HydroGpu {
             let counters = SourceCounters {
                 rain_hu: sum_lanes(src, 0, 1),
                 evaporated_hu: sum_lanes(src, 2, 3),
+                transpired_hu: sum_lanes(src, 8, 9),
                 drained_hu: sum_lanes(src, 4, 5),
                 infiltrated_hu: sum_lanes(src, 6, 7),
                 boundary_out_hu,
@@ -1449,7 +1462,11 @@ impl HydroGpu {
                     (0..wgs)
                         .map(|w| {
                             let lane = |k: usize| words[src + w * LANES + k];
-                            [lane(0) + (lane(1) << 16), lane(2) + (lane(3) << 16)]
+                            [
+                                lane(0) + (lane(1) << 16),
+                                lane(2) + (lane(3) << 16),
+                                lane(8) + (lane(9) << 16),
+                            ]
                         })
                         .collect()
                 } else {

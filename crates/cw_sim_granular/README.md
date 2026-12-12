@@ -38,3 +38,7 @@ on the layer under an exposed voxel (at most 1 m, depth averages as for wedges),
 ## M5 task P2: scan cost
 
 `rules::CrestColumn` shares lazily built strength sums between the directions tested at a crest voxel (no allocation). `scan::scan_chunk_memo` skips a chunk whose last scan was stable when nothing it reads has changed: the key is the kind, `Chunk::version` and `VoxelWorld::slot_epoch` of the 3 x 3 x 13 chunks around it plus `SoilMoisture::columns_signature` of the columns within 32 voxels (a field without a signature is never cached). It is a pure memo: results are identical with and without it (`GranularStats::skipped_chunks` counts the skips).
+
+## M7a task D: root cohesion
+
+`GranularHandle::set_root_cohesion` / `Granular::set_root_cohesion` take a `RootCohesion`. The scan adds its cohesion to the intact cohesive soil voxels (dry and submerged) when they lie within the root depth of the surface (depth <= 0: every depth); cohesionless grains and already failed voxels get nothing. `columns_signature` of the field is part of the scan memo key (a field without one is never cached), so the memo stays a pure memo. Settled chunks never rescan by themselves, so a `root_watch` list (checked every 20 ticks) wakes a chunk whose root sum dropped by 10 % or more: a rooted slope that holds comes down once the roots have decayed (`tests/granular.rs`, `roots_hold_a_saturated_slope_until_they_decay`). The public `scan_chunk` and `scan_chunk_memo` take an extra `roots: Option<&dyn RootCohesion>`.
