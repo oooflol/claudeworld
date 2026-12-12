@@ -8,6 +8,8 @@ use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
 use crate::gpu_bench::{GPU_WARMUP_FRAMES, GpuBench, report_line};
+use crate::lab::{self, LabState};
+use crate::lab_reload;
 use crate::sim_atmos::{self, AtmosTool};
 use crate::sim_climate::{self, ClimateTool};
 use crate::sim_erosion::{self, Trench};
@@ -124,6 +126,10 @@ pub struct Options {
     pub seed: Option<u64>,
     /// Run the M1 test scene instead of a persistent world.
     pub test_scene: bool,
+    /// Run the flora and fauna lab (a small fast-loading diorama, nothing is saved).
+    pub lab: bool,
+    /// Lab camera preset 1 to 4 to start in.
+    pub lab_preset: Option<u8>,
     /// With `--screenshot`: also save the hydro minimap here.
     pub hydro_png: Option<PathBuf>,
     /// With `--screenshot`: also save the atmosphere slice here.
@@ -202,6 +208,8 @@ struct Game {
     demo6: Option<crate::m6_demo::M6Demo>,
     /// Scratch for the structural subsystem's boxes.
     body_boxes: Vec<cw_sim_structural::BodyBox>,
+    /// `--lab`: presets, clock, reload and the Lab panel.
+    lab: Option<LabState>,
 }
 
 /// A persistent world: its save, plan and streamer.
@@ -692,7 +700,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
 impl Game {
     /// Starts the persistent world, or the test scene with `--test-scene`.
     fn new(gpu: &GpuContext, opts: &Options) -> Result<Self> {
-        if opts.test_scene {
+        if opts.test_scene || opts.lab {
             Self::new_scene(gpu, opts)
         } else {
             Self::new_world(gpu, opts)
@@ -956,6 +964,7 @@ impl Game {
             dyn_demo_count: dyn_demo_count(opts),
             dyn_demo_time_s: 0.0,
             dyn_boxes: Vec::new(),
+            lab: None,
             session: Some(Session {
                 streamer,
                 setup,
@@ -970,11 +979,15 @@ impl Game {
     fn new_scene(gpu: &GpuContext, opts: &Options) -> Result<Self> {
         let registry = Arc::new(MaterialRegistry::load_bundled().context("cannot load materials")?);
         let gen_start = Instant::now();
-        let mut world = cw_worldgen::generate(&registry, SCENE_SEED, cw_worldgen::DEFAULT_SIZE_M)
-            .context("cannot generate the test scene")?;
+        let mut world = if opts.lab {
+            cw_worldgen::generate_lab(&registry).context("cannot generate the lab scene")?
+        } else {
+            cw_worldgen::generate(&registry, SCENE_SEED, cw_worldgen::DEFAULT_SIZE_M)
+                .context("cannot generate the test scene")?
+        };
         let scene_gen_s = gen_start.elapsed().as_secs_f64();
 
-        let settings = make_settings(opts);
+        let mut settings = make_settings(opts);
         let internal =
             Renderer::internal_size((gpu.config.width, gpu.config.height), settings.render_scale);
         let upload_start = Instant::now();
@@ -1003,6 +1016,19 @@ impl Game {
                 )
             }
         };
+        let mut fly_camera = fly_camera;
+        let lab = opts.lab.then(|| {
+            let mut lab = LabState::new();
+            lab.apply_preset(opts.lab_preset.unwrap_or(1), &mut fly_camera, &mut settings);
+            if let Some(c) = opts.camera {
+                fly_camera =
+                    FlyCamera::new(DVec3::from_array(c.position_m), c.yaw_deg, c.pitch_deg);
+            }
+            if let Some((az, el)) = opts.sun {
+                (settings.sun_azimuth_deg, settings.sun_elevation_deg) = (az, el);
+            }
+            lab
+        });
         let spawn_ground = DVec3::new(cx, terrain_top_m(&world, cx, cz), cz);
         let (player, camera) = PlayerTool::start(opts, &registry, spawn_ground, fly_camera, None)?;
         let ground = terrain_top_m(&world, camera.position_m.x, camera.position_m.z);
@@ -1063,6 +1089,7 @@ impl Game {
             dyn_demo_time_s: 0.0,
             dyn_boxes: Vec::new(),
             session: None,
+            lab,
         })
     }
 
@@ -1845,12 +1872,29 @@ impl App {
                     .map_or_else(|| "?".to_owned(), |m| m.display_name.clone())
             })
             .collect();
+        if let Some(lab) = game.lab.as_mut() {
+            lab.advance(demo_dt_s, &mut game.settings);
+            if std::mem::take(&mut lab.speed_dirty) {
+                game.sim.set_speed(lab.speed().max(0.0));
+            }
+            lab_reload::process(
+                lab,
+                !(self.opts.screenshot.is_some() || self.opts.bench_gpu_headless),
+                &mut game.renderer,
+                &gfx.gpu.device,
+                &gfx.gpu.queue,
+                &game.registry,
+            );
+        }
         let adapter = gfx.gpu.adapter_info();
         let input = gfx.egui_state.take_egui_input(&gfx.window);
         let output = gfx.egui_ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             draw_crosshair(&ctx);
             game.player.hud(&ctx);
+            if let Some(lab) = game.lab.as_mut() {
+                lab.ui(&ctx, &mut game.camera, &mut game.settings);
+            }
             egui::Window::new("Debug")
                 .resizable(false)
                 .show(&ctx, |ui| {
@@ -2238,6 +2282,19 @@ impl App {
             self.screenshot_done = true;
             self.opts.screenshot = None;
         }
+        if let Some(lab) = game.lab.as_mut()
+            && std::mem::take(&mut lab.shot_requested)
+        {
+            let path = lab::screenshot_path();
+            let (w, h, rgba) = game.renderer.read_lit_image_srgb8(device, queue);
+            match crate::png::write_rgba8(&path, w, h, &rgba) {
+                Ok(()) => {
+                    tracing::info!(path = %path.display(), "lab screenshot saved");
+                    lab.status = format!("saved {}", path.display());
+                }
+                Err(e) => lab.error = Some(format!("screenshot failed: {e:#}")),
+            }
+        }
         if game.demo.is_some() || game.demo6.is_some() {
             for t in game.renderer.drain_gpu_timings() {
                 if let Some(demo) = game.demo.as_mut() {
@@ -2481,7 +2538,30 @@ impl App {
         event_loop.exit();
     }
 
+    /// Lab keys (work with or without the mouse grabbed): 1-4 presets, R reload, F12 screenshot.
+    fn lab_key(&mut self, key: KeyCode) -> bool {
+        let Some(g) = self.game.as_mut() else {
+            return false;
+        };
+        let Some(lab) = g.lab.as_mut() else {
+            return false;
+        };
+        match key {
+            KeyCode::Digit1 => lab.apply_preset(1, &mut g.camera, &mut g.settings),
+            KeyCode::Digit2 => lab.apply_preset(2, &mut g.camera, &mut g.settings),
+            KeyCode::Digit3 => lab.apply_preset(3, &mut g.camera, &mut g.settings),
+            KeyCode::Digit4 => lab.apply_preset(4, &mut g.camera, &mut g.settings),
+            KeyCode::KeyR => lab.reload_requested = true,
+            KeyCode::F12 => lab.shot_requested = true,
+            _ => return false,
+        }
+        true
+    }
+
     fn key_pressed(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
+        if self.lab_key(key) {
+            return;
+        }
         match key {
             KeyCode::Escape => event_loop.exit(),
             KeyCode::Tab => self.set_grab(false),

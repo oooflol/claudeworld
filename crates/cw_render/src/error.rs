@@ -27,4 +27,14 @@ pub enum RenderError {
     /// The pool allocator ran out of slots during the initial upload (internal sizing bug).
     #[error("brick pool exhausted during the initial upload")]
     PoolExhausted,
+    /// A reloaded material registry has more materials than the GPU table was sized for.
+    #[error(
+        "the material table holds {capacity} materials but the registry now has {needed}; restart to resize it"
+    )]
+    MaterialTableTooSmall {
+        /// Materials the GPU table can hold.
+        capacity: usize,
+        /// Materials in the new registry.
+        needed: usize,
+    },
 }

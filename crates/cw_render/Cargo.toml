@@ -18,11 +18,11 @@ rayon.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+naga.workspace = true
+pollster.workspace = true
 
 [dev-dependencies]
-naga.workspace = true
 cw_worldgen.workspace = true
-pollster.workspace = true
 
 [lints]
 workspace = true

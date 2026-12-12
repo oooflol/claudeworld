@@ -198,6 +198,8 @@ pub struct WorldUploader {
     pool: wgpu::Buffer,
     dense_pool: wgpu::Buffer,
     materials: wgpu::Buffer,
+    /// Materials the table buffer was sized for.
+    material_capacity: usize,
     far: Option<FarState>,
     needs_rebuild: bool,
     report: UploadReport,
@@ -496,6 +498,7 @@ impl WorldUploader {
             pool: make_buffer(device, "brick pool", pool_bytes),
             dense_pool: make_buffer(device, "dense brick pool", dense_bytes),
             materials,
+            material_capacity: materials_cpu.len(),
             far: None,
             needs_rebuild: false,
             report: UploadReport {
@@ -1183,6 +1186,25 @@ impl WorldUploader {
     /// Material table buffer.
     pub fn material_buffer(&self) -> &wgpu::Buffer {
         &self.materials
+    }
+
+    /// Rewrites the material table from `registry` in place (colours, detail, flags), so the
+    /// bind groups stay valid. Fails when the registry holds more materials than the buffer.
+    pub fn reload_materials(
+        &mut self,
+        queue: &wgpu::Queue,
+        registry: &MaterialRegistry,
+    ) -> Result<(), RenderError> {
+        let mut table = build_material_table(registry);
+        if table.len() > self.material_capacity {
+            return Err(RenderError::MaterialTableTooSmall {
+                capacity: self.material_capacity,
+                needed: table.len(),
+            });
+        }
+        table.resize(self.material_capacity, MaterialGpu::default());
+        queue.write_buffer(&self.materials, 0, bytemuck::cast_slice(&table));
+        Ok(())
     }
 
     /// Far terrain cell buffer, `None` until [`WorldUploader::set_far_terrain`].

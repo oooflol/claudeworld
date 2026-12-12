@@ -265,6 +265,8 @@ struct PrevFrame {
     view_proj: Mat4,
 }
 
+mod reload;
+
 /// Brick-map ray marcher.
 pub struct Renderer {
     uploader: WorldUploader,
@@ -423,6 +425,44 @@ fn halton(mut index: u32, base: u32) -> f32 {
 pub fn taa_jitter(frame_index: u32) -> [f32; 2] {
     let i = frame_index % TAA_JITTER_PERIOD + 1;
     [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
+}
+
+/// Builds one voxel compute pipeline (group 0 is the scene, `group1` the pass, `group2` optional).
+fn make_compute(
+    device: &wgpu::Device,
+    scene_bgl: &wgpu::BindGroupLayout,
+    label: &str,
+    source: String,
+    group1: &wgpu::BindGroupLayout,
+    group2: Option<&wgpu::BindGroupLayout>,
+) -> wgpu::ComputePipeline {
+    // SAFETY: the voxel shaders only index with values derived from the uploaded grid
+    // layout (cell coordinates are clamped to the volume, pool slots come from the
+    // allocator and stay below the pool capacity), and the `gpu_march` test compares
+    // their rays against the CPU reference.
+    #[allow(unsafe_code)]
+    let module = unsafe {
+        cw_gpu::create_unchecked_shader_module(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            },
+        )
+    };
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(scene_bgl), Some(group1), group2],
+        immediate_size: 0,
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    })
 }
 
 impl Renderer {
@@ -592,43 +632,33 @@ impl Renderer {
 
         let water = WaterPass::new(device);
         let smoke = SmokePass::new(device, &scene_bgl);
-        let make_compute = |label: &str,
-                            source: String,
-                            group1: &wgpu::BindGroupLayout,
-                            group2: Option<&wgpu::BindGroupLayout>| {
-            // SAFETY: the voxel shaders only index with values derived from the uploaded grid
-            // layout (cell coordinates are clamped to the volume, pool slots come from the
-            // allocator and stay below the pool capacity), and the `gpu_march` test compares
-            // their rays against the CPU reference.
-            #[allow(unsafe_code)]
-            let module = unsafe {
-                cw_gpu::create_unchecked_shader_module(
-                    device,
-                    wgpu::ShaderModuleDescriptor {
-                        label: Some(label),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    },
-                )
-            };
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(&scene_bgl), Some(group1), group2],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            })
-        };
-        let primary_pipeline =
-            make_compute("primary rays", shaders::primary(), &layouts.primary, None);
-        let far_pipeline = make_compute("far terrain", shaders::far(), &layouts.far, None);
-        let shadow_pipeline = make_compute("sun shadows", shaders::shadow(), &layouts.shadow, None);
+        let primary_pipeline = make_compute(
+            device,
+            &scene_bgl,
+            "primary rays",
+            shaders::primary(),
+            &layouts.primary,
+            None,
+        );
+        let far_pipeline = make_compute(
+            device,
+            &scene_bgl,
+            "far terrain",
+            shaders::far(),
+            &layouts.far,
+            None,
+        );
+        let shadow_pipeline = make_compute(
+            device,
+            &scene_bgl,
+            "sun shadows",
+            shaders::shadow(),
+            &layouts.shadow,
+            None,
+        );
         let lighting_pipeline = make_compute(
+            device,
+            &scene_bgl,
             "lighting",
             shaders::lighting(),
             &layouts.lighting,
