@@ -40,6 +40,8 @@ pub(crate) struct Mats {
     pub(crate) wood: Voxel,
     pub(crate) foliage: Voxel,
     pub(crate) berries: Voxel,
+    pub(crate) grass: Voxel,
+    pub(crate) wildflower: Voxel,
 }
 
 impl Mats {
@@ -66,6 +68,8 @@ impl Mats {
             wood: get("oak_wood", "wood")?,
             foliage: get("foliage", "foliage")?,
             berries: get("berries", "berries")?,
+            grass: get("grass", "grass")?,
+            wildflower: get("wildflower", "flower")?,
         })
     }
 
@@ -158,7 +162,7 @@ fn generate_brick(m: &Mats, cols: &[Column], bx: i32, by: i32, bz: i32) -> Brick
 /// Generates the lab world: the terrain by bricks (in parallel), then trees and bushes.
 ///
 /// Requires the materials `water`, `topsoil`, `loam`, `sand`, `gravel`, `granite`, `sandstone`,
-/// `limestone`, `oak_wood`, `foliage` and `berries` (each falls back to a material with a
+/// `limestone`, `oak_wood`, `foliage`, `berries`, `grass` and `wildflower` (each falls back to a material with a
 /// matching tag); a missing one is an error, never a panic.
 pub fn generate_lab(registry: &MaterialRegistry) -> Result<VoxelWorld, WorldgenError> {
     let started = std::time::Instant::now();
@@ -194,6 +198,7 @@ pub fn generate_lab(registry: &MaterialRegistry) -> Result<VoxelWorld, WorldgenE
         }
     }
     flora::plant(&mut world, &terrain, &mats);
+    flora::meadow(&mut world, &terrain, &mats);
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "generated the lab scene"
@@ -235,6 +240,8 @@ mod tests {
             "oak_wood",
             "foliage",
             "berries",
+            "grass",
+            "wildflower",
         ] {
             let id = reg.id_of(name).expect(name);
             assert!(seen.contains(&id), "{name} missing from the lab");

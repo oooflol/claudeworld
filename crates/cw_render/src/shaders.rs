@@ -10,7 +10,12 @@ use crate::layout::{
 };
 use crate::shader_files::ShaderFiles;
 
-const COMMON: &str = include_str!("../../../assets/shaders/common.wgsl");
+/// `common.wgsl` followed by `micro_voxels.wgsl` (the traversal calls the micro-voxel functions).
+const COMMON: &str = concat!(
+    include_str!("../../../assets/shaders/common.wgsl"),
+    "\n",
+    include_str!("../../../assets/shaders/micro_voxels.wgsl")
+);
 const PRIMARY: &str = include_str!("../../../assets/shaders/primary.wgsl");
 const SHADOW: &str = include_str!("../../../assets/shaders/shadow.wgsl");
 const LIGHTING: &str = include_str!("../../../assets/shaders/lighting.wgsl");

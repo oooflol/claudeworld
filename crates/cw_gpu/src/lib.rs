@@ -24,9 +24,9 @@ pub enum GpuError {
     SurfaceValidation,
 }
 
-/// Storage buffers per shader stage the renderer asks for: its scene bindings (8) plus the hydro
-/// water bindings of the lighting pass (3), with some room.
-pub const RENDER_STORAGE_BUFFERS_PER_STAGE: u32 = 12;
+/// Storage buffers per shader stage the renderer asks for: its scene bindings (9, with the
+/// micro-voxel templates) plus the hydro water bindings of the lighting pass (3), with some room.
+pub const RENDER_STORAGE_BUFFERS_PER_STAGE: u32 = 14;
 
 /// The device limits the renderer needs, given what the adapter supports: the largest storage
 /// bindings and buffers (the multi-GB voxel brick pool) and more storage buffers per shader

@@ -271,6 +271,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let extent = gb_extent(g.w);
     let is_lod = extent > 1.5;
     let ncode = (u32(g.w) >> 16u) & 0xFFu;
+    let micro_code = (u32(g.w) >> 28u) & 3u;
     var n = decode_normal(ncode);
     var nf = vec3<f32>(n);
     var p = frame.camera_pos.xyz + d * t_vox;
@@ -289,6 +290,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         nf = gb_dyn_normal(g);
         v = vec3<i32>(0);
         shadow_bias = DYN_SHADOW_BIAS_VOXELS;
+    } else if (micro_code > 0u) {
+        // 1 cm micro-voxel hit: the point lies inside the voxel, the face normal is the exact one.
+        p = clamp(p, vec3<f32>(v) + vec3<f32>(0.001), vec3<f32>(v) + vec3<f32>(0.999));
     } else {
         p = surface_point(v, n, d, t_vox, extent);
         nf = lod_shading_normal(nf, extent);
@@ -308,11 +312,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Beyond AO_MAX_VOXELS a voxel is under two pixels wide and its AO is just noise; use the
     // mean value of a flat surface there (saves eight brick lookups per pixel).
     var ao_f = DYN_AO;
-    if (!is_lod && !is_far && !is_dyn && t_vox < AO_MAX_VOXELS) {
+    if (!is_lod && !is_far && !is_dyn && micro_code == 0u && t_vox < AO_MAX_VOXELS) {
         ao_f = face_ao(v, n, p);
         if (look >= 1u) {
             // Gentle terrain steps: lift the AO floor so slopes do not show zebra contours.
             ao_f = mix(ao_f, 0.35 + 0.65 * ao_f, smooth_w);
+        }
+    }
+    let m = materials[mat];
+    let micro_shape = u32(m.detail.w + 0.5);
+    var micro_cell = vec3<i32>(0);
+    var micro_rel_y = 0.0;
+    if (micro_code > 0u) {
+        // Soft ambient on 1 cm geometry; grass darkens towards the roots for depth.
+        micro_rel_y = clamp(p.y - f32(v.y), 0.0, 1.0);
+        micro_cell = clamp(vec3<i32>(floor((p - vec3<f32>(v) - nf * 0.01) * 8.0)), vec3<i32>(0), vec3<i32>(7));
+        ao_f = 0.85;
+        if (micro_shape == MICRO_GRASS) {
+            ao_f *= mix(0.6, 1.0, micro_rel_y);
         }
     }
     if (view == VIEW_AO) {
@@ -320,7 +337,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let m = materials[mat];
     let abs_voxel = v + frame.origin_brick.xyz * 8;
     var jitter = 1.0 + (hash3(abs_voxel) - 0.5) * 2.0 * JITTER;
     if (is_dyn) {
@@ -330,7 +346,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (look >= 1u && !is_dyn) {
         let wp_m = (p + vec3<f32>(frame.origin_brick.xyz * 8)) * VOXEL_M;
         albedo = m.albedo_flags.rgb * macro_variation(wp_m);
-        if (look >= 2u && !is_far && !is_lod && m.albedo_flags.w < 0.5) {
+        if (micro_code > 0u) {
+            albedo = micro_albedo(micro_shape, micro_code, albedo, abs_voxel, micro_cell, micro_rel_y);
+        } else if (look >= 2u && !is_far && !is_lod && m.albedo_flags.w < 0.5) {
             albedo *= micro_texels(abs_voxel, p - vec3<f32>(v), n, mat, m.detail, depth_m);
         }
     }
@@ -348,8 +366,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ndl = dot(nf, sun);
     var vis = 0.0;
     if (ndl > 0.0) {
-        vis = sun_visibility(px, depth_m, ncode,
-            p + select(nf, vec3<f32>(n), shadow_lift > 0.0) * shadow_bias + vec3<f32>(0.0, shadow_lift, 0.0));
+        var s_origin = p + select(nf, vec3<f32>(n), shadow_lift > 0.0) * shadow_bias + vec3<f32>(0.0, shadow_lift, 0.0);
+        if (micro_code > 0u) {
+            s_origin = micro_shadow_origin(p, v, sun);
+        }
+        vis = sun_visibility(px, depth_m, ncode, s_origin);
     }
     let sun_light = max(ndl, 0.0) * frame.sun_dir.w * vis;
     let ao = mix(1.0 - frame.params.z, 1.0, ao_f);

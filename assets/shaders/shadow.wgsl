@@ -70,6 +70,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
         let n = decode_normal(ncode);
         let extent = gb_extent(g.w);
+        if (((u32(g.w) >> 28u) & 3u) > 0u) {
+            // 1 cm micro-voxel hit: face normal, the ray starts where it leaves the voxel.
+            let pm = clamp(frame.camera_pos.xyz + d * (depth_m / VOXEL_M), vec3<f32>(g.xyz) + vec3<f32>(0.001), vec3<f32>(g.xyz) + vec3<f32>(0.999));
+            if (dot(vec3<f32>(n), sun) > 0.0) {
+                let po = micro_shadow_origin(pm, g.xyz, sun);
+                let sh = trace(po, sun, SHADOW_MAX_VOXELS, vec4<f32>(frame.lod.zw, SHADOW_LOD_MIN_T_VOXELS, SHADOW_LOD_SOLID_VOXELS), NO_MID);
+                vis = select(1.0, 0.0, sh.hit || far_shadow_hit(po, sun));
+            }
+            textureStore(out_shadow, out_px, vec4<f32>(vis, depth_m, f32(ncode), 0.0));
+            return;
+        }
         let p = surface_point(g.xyz, n, d, depth_m / VOXEL_M, extent);
         let sm = terrain_smooth_normal(p, n);
         var nf = lod_shading_normal(vec3<f32>(n), extent);

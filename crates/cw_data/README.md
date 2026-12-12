@@ -58,3 +58,7 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 ## Canopy-permeable materials
 
 - `Material::canopy_permeable` (optional, default `false`): top-down surface hydrology (`cw_sim_hydro::columns`, `cw_sim_fluid3d::ground`) sees through the material when it looks for the ground, so an overhanging crown or bush neither raises the 2D ground nor makes a cave under it. Set on `foliage` and `berries`; the voxels stay solid for everything else (structure, fire, 3D water walls).
+
+## M7a task R2: micro shapes
+
+- `SurfaceDetail::micro_shape` (`MicroShape`: `None` default, `Grass`, `Leaves`, `Flower`, `Berries`; `gpu_index()` is what the shader switches on) names the render-only 1.25 cm geometry a plant voxel is drawn with close to the camera. Nothing is stored and the simulation never reads it. Set on `foliage` (`Leaves`), `berries` and the new `grass` and `wildflower` materials (`wildflower` is meadow green: the petals come from the shader, so far away it blends into the grass). Material ids follow sorted names, so the two new materials shifted the ids after them (the recorded worldgen chunk hashes were re-recorded).

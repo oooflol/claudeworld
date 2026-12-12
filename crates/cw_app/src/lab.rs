@@ -31,11 +31,11 @@ struct Preset {
 const DEFAULT_SUN: (f32, f32) = (215.0, 38.0);
 
 const PRESETS: [Preset; 4] = [
-    // 1: close-up of loam, bush and trunk.
+    // 1: grass, wildflowers, a berry bush, soil, a tree crown and the outcrop in one view.
     Preset {
-        eye_m: [11.0, 11.2, 27.5],
+        eye_m: [9.5, 11.75, 24.5],
         yaw_deg: 25.0,
-        pitch_deg: -22.0,
+        pitch_deg: -6.0,
         sun: DEFAULT_SUN,
     },
     // 2: across the stream to the outcrop.

@@ -5,6 +5,7 @@ pub mod dynamic;
 pub mod error;
 pub mod far;
 pub mod layout;
+pub mod micro;
 pub mod renderer;
 pub mod shader_files;
 pub mod shaders;
