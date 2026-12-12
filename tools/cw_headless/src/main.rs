@@ -4,6 +4,7 @@
 
 mod bank;
 mod erosion;
+mod m7a;
 mod player;
 mod script;
 mod subsystems;
@@ -37,6 +38,15 @@ cw_headless [options]
                          retreat, wedge failures, thalweg shift and the conservation check;
                          --bank-quick runs the short variant, --png PREFIX writes height maps and
                          cross sections
+  --m7-water-year        M7a acceptance demo: a scripted game year of climate + hydro + plants in a
+                         compact window (seasons, snow, storms, soil-debited transpiration), CSV and
+                         the exactness checks of the water books
+  --m7-greening          M7a acceptance demo: a bare fertile valley fast-forwarded through a season,
+                         wet (regular storms) against a dry control, CSV, cover maps, exact ledgers
+  --m7-erosion           M7a acceptance demo: the same storm on a forested, a deforested and a
+                         root-blind forested loam slope, CSV and exact water / sediment / nutrient books
+  --m7-out DIR           output directory of the M7a demos (default target/demo/m7a/<demo>)
+  --m7-quick             short variants of the M7a demos (smoke tests)
   --player-script FILE   a player with the character controller on the scene, driven by the input
                          script of cw_game::PlayerScript (see tools/cw_headless/README.md); prints
                          its pose every --print-every ticks and a hash of every pose at the end
@@ -66,6 +76,9 @@ struct Options {
     erosion: Option<erosion::Options>,
     bank: Option<bank::Options>,
     png: Option<std::path::PathBuf>,
+    m7a: Option<m7a::Demo>,
+    m7a_out: Option<std::path::PathBuf>,
+    m7a_quick: bool,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
@@ -85,6 +98,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
         erosion: None,
         bank: None,
         png: None,
+        m7a: None,
+        m7a_out: None,
+        m7a_quick: false,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -159,6 +175,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                 let e = o.erosion.get_or_insert_with(erosion::Options::default);
                 e.size_m = value("--valley-size")?.parse().context("--valley-size")?;
             }
+            "--m7-water-year" => o.m7a = Some(m7a::Demo::WaterYear),
+            "--m7-greening" => o.m7a = Some(m7a::Demo::Greening),
+            "--m7-erosion" => o.m7a = Some(m7a::Demo::Erosion),
+            "--m7-out" => o.m7a_out = Some(value("--m7-out")?.into()),
+            "--m7-quick" => o.m7a_quick = true,
             "--png" => o.png = Some(value("--png")?.into()),
             "--bank-scenario" => o.bank = Some(o.bank.take().unwrap_or_else(bank::Options::full)),
             "--bank-quick" => o.bank = Some(bank::Options::quick()),
@@ -185,6 +206,18 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn run(o: &Options) -> Result<()> {
     let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
+    if let Some(demo) = o.m7a {
+        let registry = std::sync::Arc::new(registry);
+        return m7a::run(
+            &m7a::Options {
+                demo,
+                out: o.m7a_out.clone(),
+                seed: o.seed,
+                quick: o.m7a_quick,
+            },
+            &registry,
+        );
+    }
     if let Some(b) = &o.bank {
         let mut b = b.clone();
         b.seed = o.seed;

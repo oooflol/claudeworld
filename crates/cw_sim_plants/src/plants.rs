@@ -568,6 +568,43 @@ impl PlantLayer {
         grown
     }
 
+    /// Clear-fells the stand of `species` in `cell` (deforestation of a scene): its whole biomass
+    /// and elements leave the layer as `harvested`, and its roots become dead roots that decay
+    /// with the root decay time of the data. Returns the biomass removed in mg. Voxels the stand
+    /// placed stay where they are (chop them in the world to remove them); for the stands of a
+    /// layer without materials there are none.
+    pub fn fell(&mut self, cell: Cell, species: SpeciesId) -> u64 {
+        let i = self.slice_of(cell);
+        let Some(col) = self.slices[i].get_mut(&cell) else {
+            return 0;
+        };
+        let Some(at) = col.stands.iter().position(|s| s.species == species) else {
+            return 0;
+        };
+        let stand = col.stands.remove(at);
+        for e in 0..ELEMENTS {
+            self.books.ledger.harvested[e] += u128::from(stand.living_ug[e]);
+        }
+        stand.biomass_mg
+    }
+
+    /// Clear-fells every stand of the layer (see [`PlantLayer::fell`]); returns the biomass
+    /// removed in mg.
+    pub fn fell_all(&mut self) -> u64 {
+        let mut felled = 0;
+        for slice in &mut self.slices {
+            for col in slice.values_mut() {
+                for stand in std::mem::take(&mut col.stands) {
+                    for e in 0..ELEMENTS {
+                        self.books.ledger.harvested[e] += u128::from(stand.living_ug[e]);
+                    }
+                    felled += stand.biomass_mg;
+                }
+            }
+        }
+        felled
+    }
+
     /// The transpired water per climate block since the last call, in hydro units. The caller
     /// hands it to the climate (or discards it); either way it is booked as released.
     pub fn take_transpired(&mut self) -> Vec<((i32, i32), u64)> {

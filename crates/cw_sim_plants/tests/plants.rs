@@ -559,6 +559,55 @@ fn roots_of_dying_plants_decay_exponentially_with_the_data_time() {
 }
 
 #[test]
+fn felling_a_forest_books_it_as_harvested_and_its_roots_decay() {
+    let reg = registry();
+    let dt = 0.12;
+    let mut layer = PlantLayer::new(Arc::clone(&reg), config(dt));
+    let (oak, grass) = (id(&reg, "oak"), id(&reg, "meadow_grass"));
+    for x in 0..4 {
+        layer.add_column((x, 0), rich());
+        layer.plant((x, 0), oak, 400_000);
+        layer.plant((x, 0), grass, 60_000);
+    }
+    let good = env(291.0, 0.5);
+    let mut tick = 0;
+    for _ in 0..20 {
+        step(&mut layer, tick, &good);
+        tick += 1;
+    }
+    let live = layer.column((1, 0)).expect("column").root_cohesion_pa();
+    assert!(live > 3000.0, "{live}");
+    let before = layer.ledger().harvested;
+    let felled_mg = layer.fell_all();
+    assert!(felled_mg > 1_000_000, "{felled_mg}");
+    assert_eq!(layer.fell((0, 0), oak), 0, "nothing left to fell");
+    assert!(
+        layer.ledger().harvested[N] > before[N] && layer.ledger().harvested[C] > before[C],
+        "the elements left as harvested"
+    );
+    assert!(layer.check().is_empty(), "{:?}", layer.check());
+    // The next update moves the live roots to the dead pool, which then decays.
+    step(&mut layer, tick, &good);
+    tick += 1;
+    let first = layer.column((1, 0)).expect("column").root_cohesion_pa();
+    assert!(
+        first > 0.8 * live,
+        "roots stay as dead roots: {first} of {live}"
+    );
+    // Three root decay times later (180 game days of 60) about 5 % is left.
+    for _ in 0..1500 {
+        step(&mut layer, tick, &good);
+        tick += 1;
+    }
+    let later = layer.column((1, 0)).expect("column").root_cohesion_pa();
+    assert!(
+        later < 0.07 * live && later > 0.03 * live,
+        "{later} of {live} after 180 game days"
+    );
+    assert!(layer.check().is_empty());
+}
+
+#[test]
 fn the_handle_publishes_the_roots_as_a_field() {
     let reg = materials();
     let plant_reg = registry();

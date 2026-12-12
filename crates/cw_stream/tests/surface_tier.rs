@@ -113,3 +113,49 @@ fn surface_tier_holds_the_visible_surface_of_every_sampled_column() {
         "water columns were sampled: {wet_checked}"
     );
 }
+
+/// No crown is cut flat at a chunk border: the chunks the streamer calls certainly air (from
+/// `air_lo` up) really hold nothing, in forest columns too (trees stand on the surface).
+#[test]
+fn chunks_above_the_air_line_hold_no_tree() {
+    let registry = MaterialRegistry::load_bundled().expect("materials");
+    let data = WorldgenData::load_bundled(&registry).expect("data");
+    let config = WorldConfig {
+        seed: 7,
+        size_m: (1536.0, 1536.0),
+        ..WorldConfig::default()
+    };
+    let plan = Arc::new(WorldPlan::generate(&config, &registry, &data).expect("plan"));
+    let source = PlanChunkSource::new(plan, &registry, &data).expect("source");
+    let leaves = registry.id_of("foliage").expect("foliage");
+    let cfg = StreamConfig::default();
+    let (sx, size_y, sz) = source.size_chunks();
+    let (mut crowns, mut checked) = (0, 0);
+    for cz in (4..sz - 4).step_by(2) {
+        for cx in (4..sx - 4).step_by(2) {
+            let Some(col) = source.column(cx, cz) else {
+                continue;
+            };
+            let air_lo = i32::from(cfg.tier_chunk_ranges(&col, size_y).air_lo);
+            for y in air_lo..(air_lo + 3).min(size_y) {
+                let Some(chunk) = source.generate_chunk(ChunkPos::new(cx, y, cz)) else {
+                    continue;
+                };
+                checked += 1;
+                for ly in 0..32u32 {
+                    for lz in 0..32u32 {
+                        for lx in 0..32u32 {
+                            let v = chunk.get(UVec3::new(lx, ly, lz));
+                            assert!(
+                                v.is_air(),
+                                "chunk ({cx},{y},{cz}) above the air line {air_lo} holds a voxel"
+                            );
+                            crowns += usize::from(v.material() == leaves);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{checked} generated chunks above the air line, {crowns} crown voxels");
+}
