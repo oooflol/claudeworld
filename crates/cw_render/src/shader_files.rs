@@ -6,8 +6,9 @@ use std::borrow::Cow;
 use std::path::Path;
 
 /// Names of the files [`ShaderFiles::read_dir`] reads from `assets/shaders/`.
-pub const RELOADABLE_FILES: [&str; 8] = [
+pub const RELOADABLE_FILES: [&str; 9] = [
     "common.wgsl",
+    "micro_voxels.wgsl",
     "primary.wgsl",
     "far.wgsl",
     "shadow.wgsl",
@@ -74,7 +75,11 @@ impl ShaderFiles {
                 .map_err(|source| ShaderReloadError::Io { file, source })
         };
         Ok(Self {
-            common: read("common.wgsl")?,
+            common: Cow::Owned(format!(
+                "{}\n{}",
+                read("common.wgsl")?,
+                read("micro_voxels.wgsl")?
+            )),
             primary: read("primary.wgsl")?,
             far: read("far.wgsl")?,
             shadow: read("shadow.wgsl")?,

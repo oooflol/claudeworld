@@ -76,7 +76,7 @@
         // of digestible organic matter because of the fibre. Per kg of the fresh fruit.
         food_energy_j_kg: 2.39e6,
         tags: ["food", "berries", "combustible", "organic"],
-        detail: (pattern: Speckle, contrast: 0.16, roughness: 0.55),
+        detail: (pattern: Speckle, contrast: 0.16, roughness: 0.55, micro_shape: Berries),
     ),
     (
         name: "oak_wood",
@@ -133,7 +133,7 @@
         // times that of wood) that stays behind as ash.
         elements: [("C", 0.48), ("H", 0.058), ("O", 0.40), ("N", 0.012)],
         tags: ["foliage", "combustible", "organic"],
-        detail: (pattern: Streak, contrast: 0.16, roughness: 0.8),
+        detail: (pattern: Streak, contrast: 0.16, roughness: 0.8, micro_shape: Leaves),
     ),
     (
         // What a burnt voxel of wood leaves: a crumbly cake of char and ash that keeps the shape of
@@ -158,5 +158,51 @@
         composition: [("CaCO3", 0.60), ("CaO", 0.07), ("K2CO3", 0.10), ("MgO", 0.08), ("SiO2", 0.10), ("P2O5", 0.05)],
         tags: ["ash", "residue"],
         detail: (pattern: Speckle, contrast: 0.1, roughness: 0.95),
+    ),
+    (
+        // A voxel of meadow grass: blades and the air between them (bulk density of a dense sward, not of the tissue). Drawn as 1.25 cm blades close to the camera.
+        name: "grass",
+        canopy_permeable: true,
+        display_name: "Grass",
+        phase: Solid,
+        density_kg_m3: 80.0,
+        color_srgb: (78, 128, 44),
+        hardness_mohs: 0.5, // nominal, soft
+        // Intact-solid bound for the soil water model, like foliage: a block water runs off.
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.8),
+        // The lower bound the data accepts for solids (a modelling choice like foliage and ash).
+        strength: (compressive_pa: 1.0e6, tensile_pa: 5.0e5),
+        thermal: (
+            specific_heat_j_kgk: 1800.0, // plant matter, see foliage
+            conductivity_w_mk: 0.05, // loose, mostly air between the stems and leaves
+        ),
+        composition: [("cellulose", 0.40), ("hemicellulose", 0.20), ("lignin", 0.10), ("H2O", 0.25), ("mineral", 0.05)],
+        // Ultimate analysis of dry herbaceous plant matter (Phyllis2, typical grass): C 46 %, H 5.8 %, O 41 %, N 1.5 %.
+        elements: [("C", 0.46), ("H", 0.058), ("O", 0.41), ("N", 0.015)],
+        tags: ["grass", "foliage", "combustible", "organic"],
+        detail: (pattern: Streak, contrast: 0.14, roughness: 0.78, micro_shape: Grass),
+    ),
+    (
+        // A voxel of wildflowers: stems and petals in air. Drawn as 1.25 cm stems with petal heads close to the camera.
+        name: "wildflower",
+        canopy_permeable: true,
+        display_name: "Wildflower",
+        phase: Solid,
+        density_kg_m3: 60.0,
+        color_srgb: (88, 132, 50), // meadow green: the blossoms are drawn by the micro-voxel shader, so far away the voxel blends into the grass
+        hardness_mohs: 0.5, // nominal, soft
+        // Intact-solid bound for the soil water model, like foliage: a block water runs off.
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.8),
+        // The lower bound the data accepts for solids (a modelling choice like foliage and ash).
+        strength: (compressive_pa: 1.0e6, tensile_pa: 5.0e5),
+        thermal: (
+            specific_heat_j_kgk: 1800.0, // plant matter, see foliage
+            conductivity_w_mk: 0.05, // loose, mostly air between the stems and leaves
+        ),
+        composition: [("cellulose", 0.40), ("hemicellulose", 0.20), ("lignin", 0.10), ("H2O", 0.25), ("mineral", 0.05)],
+        // Ultimate analysis of dry herbaceous plant matter (Phyllis2, typical grass): C 46 %, H 5.8 %, O 41 %, N 1.5 %.
+        elements: [("C", 0.46), ("H", 0.058), ("O", 0.41), ("N", 0.015)],
+        tags: ["flower", "foliage", "combustible", "organic"],
+        detail: (pattern: Speckle, contrast: 0.16, roughness: 0.72, micro_shape: Flower),
     ),
 ]

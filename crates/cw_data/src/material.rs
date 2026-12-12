@@ -168,6 +168,37 @@ impl DetailPattern {
     }
 }
 
+/// Render-only 1 cm geometry a plant voxel is drawn with close to the camera (a 10 x 10 x 10
+/// sub-grid generated procedurally from the voxel position; nothing is stored and the simulation
+/// never reads it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MicroShape {
+    /// An ordinary solid 10 cm voxel.
+    #[default]
+    None,
+    /// Thin 1 cm blades rising from the bottom of the voxel.
+    Grass,
+    /// A perforated cluster of 1 cm leaves.
+    Leaves,
+    /// Green 1 cm stems topped with small petal heads.
+    Flower,
+    /// A perforated leafy bush studded with 1 to 2 cm berries.
+    Berries,
+}
+
+impl MicroShape {
+    /// Index the shader switches on (0 = none).
+    pub fn gpu_index(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Grass => 1,
+            Self::Leaves => 2,
+            Self::Flower => 3,
+            Self::Berries => 4,
+        }
+    }
+}
+
 /// Default amplitude of the micro-texel variation.
 pub const DEFAULT_DETAIL_CONTRAST: f32 = 0.12;
 /// Default surface roughness.
@@ -194,6 +225,9 @@ pub struct SurfaceDetail {
     /// Microfacet roughness for specular and Fresnel response, in `[0.05, 1]`.
     #[serde(default = "default_roughness")]
     pub roughness: f32,
+    /// Render-only 1 cm geometry close to the camera (plants).
+    #[serde(default)]
+    pub micro_shape: MicroShape,
 }
 
 impl Default for SurfaceDetail {
@@ -202,6 +236,7 @@ impl Default for SurfaceDetail {
             pattern: DetailPattern::None,
             contrast: DEFAULT_DETAIL_CONTRAST,
             roughness: DEFAULT_DETAIL_ROUGHNESS,
+            micro_shape: MicroShape::None,
         }
     }
 }

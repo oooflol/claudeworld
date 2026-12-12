@@ -41,7 +41,7 @@ pub struct FrameUniform {
     pub far_a: [u32; 4],
     /// x: plan cell size in metres. y, z: world size in metres. w: highest terrain or water point.
     pub far_b: [f32; 4],
-    /// xyz: window origin in world metres.
+    /// xyz: window origin in world metres. w: 1 = render plants as 1 cm micro-voxels near the camera.
     pub far_origin: [f32; 4],
     /// Offsets of the far max-height mip levels (levels 0..3, then 4..7).
     pub far_levels: [[u32; 4]; 2],
@@ -55,7 +55,7 @@ pub struct FrameUniform {
 pub struct MaterialGpu {
     /// rgb: linear albedo. w: flags (1.0 = liquid).
     pub albedo_flags: [f32; 4],
-    /// x: detail pattern index. y: micro-texel contrast. z: roughness. w: unused.
+    /// x: detail pattern index. y: micro-texel contrast. z: roughness. w: micro shape (0 none, 1 grass, 2 leaves, 3 flower, 4 berries).
     pub detail: [f32; 4],
 }
 

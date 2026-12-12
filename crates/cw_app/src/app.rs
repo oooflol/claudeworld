@@ -384,6 +384,7 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
         "fog" => settings.fog_density_per_m = value,
         "water" => settings.water = value > 0.5,
         "look_mode" => settings.look_mode = value.max(0.0) as u32,
+        "micro_voxels" => settings.micro_voxels = value > 0.5,
         "smoke" => settings.smoke = value > 0.5,
         "smoke_phases" => settings.smoke_sweep_phases = value.max(1.0) as u32,
         _ => return false,

@@ -139,6 +139,7 @@ fn trace_pixel(gid: vec2<u32>) -> PixelResult {
     let d = ray_dir(ndc);
     // Stable per-pixel threshold (interleaved gradient noise) for the dithered LOD switches.
     r_thr = fract(52.9829189 * fract(0.06711056 * f32(gid.x) + 0.00583715 * f32(gid.y)));
+    r_micro = frame.far_origin.w > 0.5;
     let h = trace(frame.camera_pos.xyz, d, 1.0e5, vec4<f32>(frame.lod.xy, 0.0, 256.0), frame.lod_mid.xy);
     var depth_m = -1.0;
     var packed = vec4<i32>(0);
@@ -150,7 +151,7 @@ fn trace_pixel(gid: vec2<u32>) -> PixelResult {
                 i32(h.material | (FAR_NORMAL_CODE << 16u)));
         } else {
             // Bits 24..27: fill code of a liquid voxel (smooth water surface in the lighting pass).
-            packed = vec4<i32>(h.voxel, i32(h.material | (normal_code(h.normal) << 16u) | (h.fill << 24u)));
+            packed = vec4<i32>(h.voxel, i32(h.material | (normal_code(h.normal) << 16u) | (h.fill << 24u) | (h.micro << 28u)));
         }
     }
     return PixelResult(depth_m, packed, h.steps);

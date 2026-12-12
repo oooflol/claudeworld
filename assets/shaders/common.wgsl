@@ -66,6 +66,8 @@ struct MaterialGpu {
 // Far terrain: per plan cell (height, water surface, surface material), and the max-height mip chain.
 @group(0) @binding(7) var<storage, read> far_cells: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read> far_max: array<f32>;
+// Micro-voxel templates (cw_render::micro): 32 shapes x variants of 8 x 8 x 8 cells, 2 bits each.
+@group(0) @binding(9) var<storage, read> micro_tpl: array<u32>;
 
 // Set on the material of a primary hit that came from a coarse (LOD) brick.
 const LOD_HIT_FLAG: u32 = 0x8000u;
@@ -98,6 +100,8 @@ struct Hit {
     fill: u32,
     // Number of cell visits over all levels (debug heat map).
     steps: u32,
+    // Micro-voxel code of the hit (0 = an ordinary voxel face, 1 or 2: see micro_voxels.wgsl).
+    micro: u32,
 }
 
 // Toroidal slot: window-relative coordinate + origin offset, wrapped once (rel < dims, off < dims).
@@ -253,6 +257,8 @@ var<private> r_mid: vec2<f32>;
 var<private> r_thr: f32;
 // Smooth normal of the last height field hit (placeholder chunks).
 var<private> r_far_n: vec3<f32>;
+// Primary rays only: draw plant voxels as 1 cm micro-voxels (see micro_voxels.wgsl).
+var<private> r_micro: bool;
 
 fn set_hit(t: f32, voxel: vec3<i32>, axis: u32, material: u32) {
     r_hit.hit = true;
@@ -261,6 +267,47 @@ fn set_hit(t: f32, voxel: vec3<i32>, axis: u32, material: u32) {
     r_hit.normal = -axis_unit(axis) * step_vec(r_stp, axis);
     r_hit.material = material;
     r_hit.fill = 0u;
+}
+
+// Time at which the ray leaves voxel `vc`.
+fn v_out_of(vc: vec3<i32>, fwd: vec3<bool>) -> f32 {
+    return min3((vec3<f32>(vc + select(vec3<i32>(0), vec3<i32>(1), fwd)) - r_o) * r_inv);
+}
+
+// Marches the 8 x 8 x 8 sub-grid of the plant voxel `vc` from t_in to t_vexit (voxel exit). The
+// voxel's position picks a template and a rotation once; each step is one table read. A hit
+// sets r_hit with the exact distance and sub-voxel face; a miss lets the caller go on.
+fn trace_micro(shape: u32, vc: vec3<i32>, mat: u32, t_in: f32, t_vexit: f32, axis_in: u32) -> bool {
+    let o_l = r_o - vec3<f32>(vc);
+    let seed = micro_seed(vc + frame.origin_brick.xyz * 8);
+    let tpl = ((shape - 1u) * 8u + (seed & 7u)) * 32u;
+    let rot = (seed >> 3u) & 3u;
+    let fwd = r_stp > vec3<i32>(0);
+    var sc = clamp(vec3<i32>(floor((o_l + r_d * t_in) * 8.0)), vec3<i32>(0), vec3<i32>(7));
+    var t_cur = t_in;
+    var axis = axis_in;
+    for (var i = 0u; i < 24u; i++) {
+        let code = micro_lookup(tpl, sc, rot);
+        if (code > 0u) {
+            set_hit(t_cur, vc, axis, mat);
+            r_hit.micro = code;
+            r_hit.steps += i + 1u;
+            return true;
+        }
+        let tn = (vec3<f32>(sc + select(vec3<i32>(0), vec3<i32>(1), fwd)) * 0.125 - o_l) * r_inv;
+        let t_next = min3(tn);
+        if (t_next >= t_vexit) {
+            break;
+        }
+        axis = argmin3(tn);
+        t_cur = max(t_cur, t_next);
+        if (axis == 0u) { sc.x += r_stp.x; } else if (axis == 1u) { sc.y += r_stp.y; } else { sc.z += r_stp.z; }
+        if (any(sc < vec3<i32>(0)) || any(sc > vec3<i32>(7))) {
+            break;
+        }
+    }
+    r_hit.steps += 24u;
+    return false;
 }
 
 // Walks the 512 voxels of one data brick. Sets r_hit and returns true if any solid voxel is
@@ -279,10 +326,34 @@ fn trace_brick(bc: vec3<i32>, slot_base: u32, t_in: f32, t_out: f32, axis_in: u3
         let local = vc - vmin;
         if (voxel_bit(slot_base, local)) {
             let entry = voxel_palette_at(slot_base, local);
-            set_hit(t_cur, vc, axis, entry & MATERIAL_MASK);
-            r_hit.fill = entry >> FILL_SHIFT;
-            r_hit.steps += n;
-            return true;
+            let mat = entry & MATERIAL_MASK;
+            let primary = r_micro && t_cur < MICRO_MAX_T;
+            // Sun rays (r_thr < 0) pass grass and flower voxels: their blades are too thin to
+            // shade the ground like a 10 cm block would.
+            let sun_ray = r_thr < 0.0 && frame.far_origin.w > 0.5;
+            var shape = 0u;
+            if (primary || sun_ray) {
+                shape = u32(materials[mat].detail.w + 0.5);
+            }
+            var blocked = true;
+            if (shape != 0u) {
+                if (primary) {
+                    if (trace_micro(shape, vc, mat, t_cur, v_out_of(vc, fwd), axis)) {
+                        r_hit.fill = entry >> FILL_SHIFT;
+                        r_hit.steps += n;
+                        return true;
+                    }
+                    blocked = false;
+                } else if (shape == MICRO_GRASS || shape == MICRO_FLOWER) {
+                    blocked = false;
+                }
+            }
+            if (blocked) {
+                set_hit(t_cur, vc, axis, mat);
+                r_hit.fill = entry >> FILL_SHIFT;
+                r_hit.steps += n;
+                return true;
+            }
         }
         let tn = (vec3<f32>(vc + select(vec3<i32>(0), vec3<i32>(1), fwd)) - r_o) * r_inv;
         let ax = argmin3(tn);
@@ -509,6 +580,7 @@ fn trace(o: vec3<f32>, d: vec3<f32>, t_max: f32, lod: vec4<f32>, mid: vec2<f32>)
     r_hit.steps = 0u;
     r_hit.material = 0u;
     r_hit.fill = 0u;
+    r_hit.micro = 0u;
     r_hit.voxel = vec3<i32>(0);
     r_hit.normal = vec3<i32>(0, 1, 0);
     r_far_n = vec3<f32>(0.0, 1.0, 0.0);

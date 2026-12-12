@@ -158,6 +158,9 @@ pub struct RenderSettings {
     pub smoke_sweep_phases: u32,
     /// Look prototype: 0 baseline, 1 clean voxels + rich lighting, 2 = 1 plus crisp 2.5 cm micro-texels.
     pub look_mode: u32,
+    /// Draw plant voxels (grass, leaves, flowers, berries) as procedural 1 cm geometry within
+    /// about 25 m of the camera. Render only; costs no voxel memory.
+    pub micro_voxels: bool,
 }
 
 impl Default for RenderSettings {
@@ -186,6 +189,7 @@ impl Default for RenderSettings {
             smoke: true,
             smoke_sweep_phases: DEFAULT_SWEEP_PHASES,
             look_mode: 2,
+            micro_voxels: true,
         }
     }
 }
@@ -275,6 +279,8 @@ pub struct Renderer {
     scene_bind: wgpu::BindGroup,
     /// Stand-in for the far terrain bindings until a far terrain is set.
     placeholder_buffer: wgpu::Buffer,
+    /// The micro-voxel template table (`crate::micro`), bound at 9 of the scene group.
+    micro_buffer: wgpu::Buffer,
     layouts: Layouts,
     primary_pipeline: wgpu::ComputePipeline,
     far_pipeline: wgpu::ComputePipeline,
@@ -553,6 +559,7 @@ impl Renderer {
                 storage_buffer_entry(6, true),
                 storage_buffer_entry(7, true),
                 storage_buffer_entry(8, true),
+                storage_buffer_entry(9, true),
             ],
         });
         let placeholder_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -561,12 +568,24 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let micro_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("micro-voxel templates"),
+            size: (crate::micro::TABLE_WORDS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &micro_buffer,
+            0,
+            bytemuck::cast_slice(&crate::micro::template_table()),
+        );
         let scene_bind = Self::make_scene_bind(
             device,
             &scene_bgl,
             &frame_buffer,
             &uploader,
             &placeholder_buffer,
+            &micro_buffer,
         );
 
         let compute = wgpu::ShaderStages::COMPUTE;
@@ -742,6 +761,7 @@ impl Renderer {
             scene_bgl,
             scene_bind,
             placeholder_buffer,
+            micro_buffer,
             layouts,
             primary_pipeline,
             far_pipeline,
@@ -1074,6 +1094,7 @@ impl Renderer {
         frame_buffer: &wgpu::Buffer,
         uploader: &WorldUploader,
         placeholder: &wgpu::Buffer,
+        micro: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
@@ -1094,6 +1115,7 @@ impl Renderer {
                 entry(6, uploader.dense_pool_buffer()),
                 entry(7, uploader.far_cells_buffer().unwrap_or(placeholder)),
                 entry(8, uploader.far_max_buffer().unwrap_or(placeholder)),
+                entry(9, micro),
             ],
         })
     }
@@ -1138,6 +1160,7 @@ impl Renderer {
             &self.frame_buffer,
             &self.uploader,
             &self.placeholder_buffer,
+            &self.micro_buffer,
         );
         Ok(())
     }
@@ -1345,7 +1368,12 @@ impl Renderer {
             far_b: far.map_or([0.0; 4], |f| {
                 [f.cell_m, f.size_m.0, f.size_m.1, f.max_top_m]
             }),
-            far_origin: [origin_m.x, origin_m.y, origin_m.z, 0.0],
+            far_origin: [
+                origin_m.x,
+                origin_m.y,
+                origin_m.z,
+                f32::from(u8::from(settings.micro_voxels)),
+            ],
             far_levels: far.map_or([[0; 4]; 2], |f| {
                 let o = f.level_offsets;
                 [[o[0], o[1], o[2], o[3]], [o[4], o[5], o[6], o[7]]]

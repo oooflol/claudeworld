@@ -73,7 +73,7 @@ impl LabTerrain {
         let ends = smoothstep(2.0, 8.0, z) * (1.0 - smoothstep(32.0, 38.0, z));
         let rise = OUTCROP_RISE_M * smoothstep(0.0, 1.0, edge) * ends;
         // Terraces: part of the rise snaps to ledges so the face has steps and overhang lines.
-        let ledged = 0.55 * rise + 0.45 * (rise / 1.6).floor() * 1.6;
+        let ledged = 0.35 * rise + 0.65 * (rise / 1.6).floor() * 1.6;
         let rough =
             0.18 * self.roughness.get_noise_2d(x * 3.0, z * 3.0) * smoothstep(0.2, 2.0, rise);
         let h = meadow + ledged + rough;
@@ -87,7 +87,7 @@ impl LabTerrain {
 
     /// Zone of the column at `(x, z)` given its slope (metres per metre).
     pub fn zone(&self, x: f32, z: f32, slope: f32) -> Zone {
-        if slope > 0.9 && x > 33.0 {
+        if slope > 0.55 && x > 33.0 {
             Zone::Rock
         } else if Self::stream_edge_m(x, z) < 1.6 && self.ground_m(x, z) < WATER_LEVEL_M + 0.9 {
             Zone::Bank
