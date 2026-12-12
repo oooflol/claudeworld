@@ -21,6 +21,7 @@
         ),
         composition: [("SiO2", 0.72), ("Al2O3", 0.14), ("K2O", 0.045), ("Na2O", 0.035), ("CaO", 0.02), ("FeO", 0.025), ("MgO", 0.01), ("TiO2", 0.005)],
         tags: ["rock", "igneous", "stone"],
+        detail: (pattern: Grain, contrast: 0.14, roughness: 0.65),
     ),
     (
         name: "basalt",
@@ -43,6 +44,7 @@
         // (Oldowan and Acheulean sites on lava flows: Toth and Schick 2006), so it carries the
         // tag the stone-tool recipes ask for.
         tags: ["rock", "igneous", "stone", "knappable"],
+        detail: (pattern: Grain, contrast: 0.12, roughness: 0.62),
     ),
     (
         name: "limestone",
@@ -62,6 +64,7 @@
         ),
         composition: [("CaCO3", 0.95), ("SiO2", 0.03), ("MgCO3", 0.02)],
         tags: ["rock", "sedimentary", "stone", "carbonate"],
+        detail: (pattern: Banded, contrast: 0.12, roughness: 0.72),
     ),
     (
         name: "sandstone",
@@ -81,6 +84,7 @@
         ),
         composition: [("SiO2", 0.90), ("Al2O3", 0.04), ("Fe2O3", 0.02), ("CaCO3", 0.04)],
         tags: ["rock", "sedimentary", "stone"],
+        detail: (pattern: Banded, contrast: 0.13, roughness: 0.75),
     ),
     (
         name: "shale",
@@ -100,5 +104,6 @@
         ),
         composition: [("SiO2", 0.58), ("Al2O3", 0.17), ("Fe2O3", 0.07), ("CaCO3", 0.06), ("K2O", 0.04), ("MgO", 0.03), ("H2O", 0.05)],
         tags: ["rock", "sedimentary", "stone", "clastic"],
+        detail: (pattern: Banded, contrast: 0.12, roughness: 0.7),
     ),
 ]

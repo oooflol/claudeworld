@@ -19,6 +19,7 @@
         ),
         composition: [("Fe2O3", 0.90), ("SiO2", 0.06), ("Al2O3", 0.02), ("CaO", 0.02)],
         tags: ["ore", "iron"],
+        detail: (pattern: Grain, contrast: 0.1, roughness: 0.55),
     ),
     (
         name: "coal",
@@ -38,6 +39,7 @@
         ),
         composition: [("C", 0.78), ("H", 0.05), ("O", 0.08), ("N", 0.015), ("S", 0.015), ("ash", 0.06)],
         tags: ["fuel", "combustible", "ore"],
+        detail: (pattern: Grain, contrast: 0.14, roughness: 0.6),
     ),
     (
         // The fruiting top of a berry bush (the food of M6 before plants grow in M7; decision 2).
@@ -73,6 +75,7 @@
         // of digestible organic matter because of the fibre. Per kg of the fresh fruit.
         food_energy_j_kg: 2.39e6,
         tags: ["food", "berries", "combustible", "organic"],
+        detail: (pattern: Speckle, contrast: 0.16, roughness: 0.55),
     ),
     (
         name: "oak_wood",
@@ -96,6 +99,7 @@
         // mineral matter that stays behind as ash (hardwood ash content 0.3-1.5 %).
         elements: [("C", 0.495), ("H", 0.060), ("O", 0.435), ("N", 0.002)],
         tags: ["wood", "combustible", "organic"],
+        detail: (pattern: Streak, contrast: 0.14, roughness: 0.8),
     ),
     (
         // Dry broadleaf foliage as a fuel: the leaves and twigs of a crown, or a packed layer of leaf
@@ -127,6 +131,7 @@
         // times that of wood) that stays behind as ash.
         elements: [("C", 0.48), ("H", 0.058), ("O", 0.40), ("N", 0.012)],
         tags: ["foliage", "combustible", "organic"],
+        detail: (pattern: Streak, contrast: 0.16, roughness: 0.8),
     ),
     (
         // What a burnt voxel of wood leaves: a crumbly cake of char and ash that keeps the shape of
@@ -150,5 +155,6 @@
         ),
         composition: [("CaCO3", 0.60), ("CaO", 0.07), ("K2CO3", 0.10), ("MgO", 0.08), ("SiO2", 0.10), ("P2O5", 0.05)],
         tags: ["ash", "residue"],
+        detail: (pattern: Speckle, contrast: 0.1, roughness: 0.95),
     ),
 ]

@@ -9,9 +9,9 @@
 // Absorption of liquid water in 1/m for red, green and blue (pure water 0.35 / 0.05 / 0.01 at
 // 650 / 550 / 450 nm, Pope and Fry 1997; raised towards the blue for dissolved organic matter and
 // silt of natural rivers, Kirk 1994).
-const W_ABSORB: vec3<f32> = vec3<f32>(0.30, 0.11, 0.08);
+const W_ABSORB: vec3<f32> = vec3<f32>(0.48, 0.22, 0.18);
 // Reflectance of the water body (light scattered back out of the volume) per colour channel.
-const W_BODY: vec3<f32> = vec3<f32>(0.012, 0.030, 0.030);
+const W_BODY: vec3<f32> = vec3<f32>(0.015, 0.042, 0.048);
 // Reflectance of water at normal incidence ((n - 1)^2 / (n + 1)^2 for n = 1.33).
 const W_F0: f32 = 0.02;
 const W_FOAM_ALBEDO: vec3<f32> = vec3<f32>(0.85, 0.87, 0.90);
@@ -71,7 +71,7 @@ fn water_surface(n_geo: vec3<f32>, pw: vec2<f32>, vel: vec2<f32>, h: f32, dist_m
     let a_shallow = smoothstep(0.30, 0.05, h) * smoothstep(1.5, 3.5, speed) * W_FOAM_SHALLOW_MAX;
     // The wet rim of a body of water. Rain films (a millimetre or two over all the ground) are
     // thinner than the rim band and get none, else the whole terrain is speckled white in rain.
-    let a_edge = smoothstep(0.02, 0.008, h) * smoothstep(0.003, 0.006, h) * 0.45;
+    let a_edge = smoothstep(0.02, 0.008, h) * smoothstep(0.003, 0.006, h) * 0.25;
     let amount = clamp(max(max(a_flow, a_shallow), a_edge), 0.0, 1.0);
     if (amount > 0.01) {
         let thr = mix(0.72, 0.38, amount);

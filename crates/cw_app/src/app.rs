@@ -7,6 +7,7 @@ use crate::bench::{
 use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
+use crate::gpu_bench::{GPU_WARMUP_FRAMES, GpuBench, report_line};
 use crate::sim_atmos::{self, AtmosTool};
 use crate::sim_climate::{self, ClimateTool};
 use crate::sim_erosion::{self, Trench};
@@ -97,6 +98,8 @@ pub struct Options {
     pub smoke_test: bool,
     /// Scripted flight with timing report.
     pub bench_render: bool,
+    /// Render the settled view offscreen and report GPU pass timings (p50 / p95).
+    pub bench_gpu_headless: bool,
     /// Start camera override.
     pub camera: Option<StartCamera>,
     /// Initial debug view.
@@ -278,6 +281,8 @@ struct App {
     demo_done: bool,
     /// GPU pass timings of the most recent frames while waiting for a screenshot.
     recent_gpu: std::collections::VecDeque<cw_render::GpuTimings>,
+    /// Progress of `--bench-gpu-headless`.
+    gpu_bench: Option<GpuBench>,
 }
 
 /// Chunks with mixed content per surface-tier column (a thin shell: soil, strata boundaries).
@@ -370,6 +375,7 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
         "sun_intensity" => settings.sun_intensity = value,
         "fog" => settings.fog_density_per_m = value,
         "water" => settings.water = value > 0.5,
+        "look_mode" => settings.look_mode = value.max(0.0) as u32,
         "smoke" => settings.smoke = value > 0.5,
         "smoke_phases" => settings.smoke_sweep_phases = value.max(1.0) as u32,
         _ => return false,
@@ -410,6 +416,7 @@ fn use_sim_thread(opts: &Options) -> bool {
 fn is_scripted(opts: &Options) -> bool {
     opts.smoke_test
         || opts.bench_render
+        || opts.bench_gpu_headless
         || opts.screenshot.is_some()
         || opts.debug_dig
         || opts
@@ -469,6 +476,7 @@ pub fn run(opts: Options) -> Result<()> {
     let event_loop = EventLoop::new().context("cannot create event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let (smoke_test, bench_render) = (opts.smoke_test, opts.bench_render);
+    let opts_gpu_bench = opts.bench_gpu_headless;
     let opts_overrides = opts.overrides.clone();
     let scripted = is_scripted(&opts);
     let mut app = App {
@@ -503,6 +511,7 @@ pub fn run(opts: Options) -> Result<()> {
         screenshot_done: false,
         demo_done: false,
         recent_gpu: std::collections::VecDeque::new(),
+        gpu_bench: opts_gpu_bench.then(GpuBench::default),
     };
     tracing::info!(
         smoke_test,
@@ -1192,7 +1201,7 @@ impl App {
             size.width,
             size.height,
             GpuConfig {
-                vsync: !self.opts.bench_render,
+                vsync: !(self.opts.bench_render || self.opts.bench_gpu_headless),
                 optional_features: wgpu::Features::TIMESTAMP_QUERY,
                 max_buffer_limits: true,
             },
@@ -1254,6 +1263,7 @@ impl App {
         // Scripted runs step the simulation in fixed 1/60 s frames so they are reproducible.
         let scripted = self.opts.smoke_test
             || self.opts.bench_render
+            || self.opts.bench_gpu_headless
             || self.opts.screenshot.is_some()
             || self.game.as_ref().is_some_and(|g| g.demo.is_some());
         let dt_s = if scripted { 1.0 / 60.0 } else { dt_s };
@@ -1354,6 +1364,7 @@ impl App {
         let demo_run = self.game.as_ref().is_some_and(|g| g.demo.is_some());
         let demo_dt_s = if self.opts.smoke_test
             || self.opts.bench_render
+            || self.opts.bench_gpu_headless
             || self.opts.screenshot.is_some()
             || demo_run
         {
@@ -2012,12 +2023,19 @@ impl App {
         // into an offscreen target and only skip the present.
         let headless_ok = self.opts.smoke_test
             || self.opts.bench_render
+            || self.opts.bench_gpu_headless
             || self.opts.screenshot.is_some()
             || self.span.is_some()
             || demo_run;
         self.phases.egui_ms = egui_started.elapsed().as_secs_f64() * 1000.0;
         let acquire_started = Instant::now();
-        let frame = match gfx.gpu.acquire_frame()? {
+        // The headless GPU benchmark never touches the swapchain (no vsync, no occlusion).
+        let acquired = if self.opts.bench_gpu_headless {
+            Frame::Skip
+        } else {
+            gfx.gpu.acquire_frame()?
+        };
+        let frame = match acquired {
             Frame::Ready(frame) => Some(frame),
             Frame::Skip if headless_ok => None,
             Frame::Skip => {
@@ -2146,6 +2164,21 @@ impl App {
                 }
                 _ => self.frames_presented + 1 >= want_frames,
             };
+        if let Some(b) = self.gpu_bench.as_mut() {
+            b.settled |= screenshot_ready;
+            if b.settled {
+                b.frames += 1;
+                if b.frames == GPU_WARMUP_FRAMES {
+                    // Drop the warm-up timings (and any still in flight).
+                    game.renderer.flush_gpu_timings(device);
+                }
+                if b.done() {
+                    let samples = game.renderer.flush_gpu_timings(device);
+                    tracing::info!("{}", report_line(&samples));
+                    self.screenshot_done = true;
+                }
+            }
+        }
         if self.opts.screenshot.is_some() && self.bench.is_none() {
             self.recent_gpu.extend(game.renderer.drain_gpu_timings());
             while self.recent_gpu.len() > SCREENSHOT_TIMING_FRAMES {

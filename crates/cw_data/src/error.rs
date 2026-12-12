@@ -57,6 +57,9 @@ pub enum ValidationKind {
     /// A conductivity or porosity is out of range.
     #[error("invalid hydraulic property: {0}")]
     BadHydraulic(String),
+    /// A surface detail value is out of range.
+    #[error("invalid surface detail: {0}")]
+    BadDetail(String),
     /// Melting point is not below boiling point.
     #[error("melting point {melting_k} K must be below boiling point {boiling_k} K")]
     MeltingNotBelowBoiling {

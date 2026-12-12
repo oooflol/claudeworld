@@ -156,6 +156,8 @@ pub struct RenderSettings {
     /// Frames a full sweep of the smoke over the atmosphere window takes (1 refreshes all of it
     /// every frame; the default spreads the cost).
     pub smoke_sweep_phases: u32,
+    /// Look prototype: 0 baseline, 1 clean voxels + rich lighting, 2 = 1 plus crisp 2.5 cm micro-texels.
+    pub look_mode: u32,
 }
 
 impl Default for RenderSettings {
@@ -183,6 +185,7 @@ impl Default for RenderSettings {
             water: true,
             smoke: true,
             smoke_sweep_phases: DEFAULT_SWEEP_PHASES,
+            look_mode: 2,
         }
     }
 }
@@ -1167,6 +1170,16 @@ impl Renderer {
             .unwrap_or_default()
     }
 
+    /// Waits for the GPU to finish, collects every outstanding timestamp read-back and drains
+    /// the timings (for headless benchmarks that must not lose the last frames).
+    pub fn flush_gpu_timings(&mut self, device: &wgpu::Device) -> Vec<GpuTimings> {
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if let Some(timer) = self.timer.as_mut() {
+            timer.after_submit(device);
+        }
+        self.drain_gpu_timings()
+    }
+
     /// Camera basis for the projection: `(forward, right, up, tan(fov/2), aspect)`.
     fn camera_basis(
         &self,
@@ -1262,7 +1275,12 @@ impl Renderer {
                 layout.dims.z * 4,
                 self.uploader.pool_capacity(),
             ],
-            chunk_dims: [layout.dims.x, layout.dims.y, layout.dims.z, 0],
+            chunk_dims: [
+                layout.dims.x,
+                layout.dims.y,
+                layout.dims.z,
+                settings.look_mode,
+            ],
             screen: [w, h, settings.view_mode.shader_value(), self.frame_index],
             params: [
                 settings.exposure,

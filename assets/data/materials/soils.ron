@@ -45,6 +45,7 @@
         ),
         composition: [("kaolinite", 0.70), ("SiO2", 0.25), ("Fe2O3", 0.05)],
         tags: ["soil", "clay"],
+        detail: (pattern: Speckle, contrast: 0.08, roughness: 0.88),
     ),
     (
         name: "sand",
@@ -71,6 +72,7 @@
         ),
         composition: [("SiO2", 0.95), ("Al2O3", 0.02), ("Fe2O3", 0.01), ("KAlSi3O8", 0.02)],
         tags: ["sand", "sediment"],
+        detail: (pattern: Speckle, contrast: 0.12, roughness: 0.92),
     ),
     (
         name: "gravel",
@@ -99,6 +101,7 @@
         // Pebbles and cobbles of hard rock (quartz and feldspar, Mohs 6): the first stone tools
         // were struck from river cobbles (Oldowan: Toth and Schick 2006), so it is knappable.
         tags: ["gravel", "sediment", "knappable"],
+        detail: (pattern: Grain, contrast: 0.16, roughness: 0.85),
     ),
     (
         name: "loam",
@@ -124,6 +127,7 @@
         ),
         composition: [("SiO2", 0.65), ("Al2O3", 0.15), ("Fe2O3", 0.05), ("CaO", 0.04), ("organic_matter", 0.04), ("K2O", 0.03), ("MgO", 0.02), ("H2O", 0.02)],
         tags: ["soil"],
+        detail: (pattern: Speckle, contrast: 0.12, roughness: 0.92),
     ),
     (
         name: "topsoil",
@@ -149,6 +153,7 @@
         ),
         composition: [("SiO2", 0.58), ("Al2O3", 0.12), ("organic_matter", 0.15), ("Fe2O3", 0.04), ("H2O", 0.04), ("CaO", 0.03), ("K2O", 0.02), ("MgO", 0.02)],
         tags: ["soil", "topsoil", "organic"],
+        detail: (pattern: Speckle, contrast: 0.14, roughness: 0.95),
     ),
     (
         name: "silt",
@@ -174,6 +179,7 @@
         ),
         composition: [("SiO2", 0.75), ("Al2O3", 0.12), ("Fe2O3", 0.04), ("K2O", 0.03), ("CaO", 0.03), ("MgO", 0.02), ("H2O", 0.01)],
         tags: ["soil", "silt", "sediment"],
+        detail: (pattern: Speckle, contrast: 0.08, roughness: 0.9),
     ),
     (
         name: "peat",
@@ -199,5 +205,6 @@
         ),
         composition: [("C", 0.55), ("O", 0.33), ("H", 0.06), ("N", 0.02), ("ash", 0.04)],
         tags: ["soil", "organic", "fuel", "peat"],
+        detail: (pattern: Speckle, contrast: 0.14, roughness: 0.95),
     ),
 ]
