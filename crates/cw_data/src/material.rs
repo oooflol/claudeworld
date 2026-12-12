@@ -139,6 +139,73 @@ pub struct Hydraulic {
     pub porosity: f32,
 }
 
+/// Pattern of the discrete micro-texel variation drawn on the faces of a material.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DetailPattern {
+    /// Flat colour.
+    #[default]
+    None,
+    /// Two-tone grain with bright and dark flecks (hard minerals).
+    Grain,
+    /// Soft speckles with occasional dark specks (soil, sand).
+    Speckle,
+    /// Grain plus discrete horizontal strata on vertical faces (layered rock).
+    Banded,
+    /// Elongated soft variation (wood, organic matter).
+    Streak,
+}
+
+impl DetailPattern {
+    /// Index the shader switches on.
+    pub fn gpu_index(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Grain => 1,
+            Self::Speckle => 2,
+            Self::Banded => 3,
+            Self::Streak => 4,
+        }
+    }
+}
+
+/// Default amplitude of the micro-texel variation.
+pub const DEFAULT_DETAIL_CONTRAST: f32 = 0.12;
+/// Default surface roughness.
+pub const DEFAULT_DETAIL_ROUGHNESS: f32 = 0.85;
+
+fn default_contrast() -> f32 {
+    DEFAULT_DETAIL_CONTRAST
+}
+
+fn default_roughness() -> f32 {
+    DEFAULT_DETAIL_ROUGHNESS
+}
+
+/// How the surface of a material looks up close. Purely visual: simulation never reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceDetail {
+    /// Micro-texel pattern.
+    #[serde(default)]
+    pub pattern: DetailPattern,
+    /// Amplitude of the 2.5 cm micro-texel variation, in `[0, 0.5]`.
+    #[serde(default = "default_contrast")]
+    pub contrast: f32,
+    /// Microfacet roughness for specular and Fresnel response, in `[0.05, 1]`.
+    #[serde(default = "default_roughness")]
+    pub roughness: f32,
+}
+
+impl Default for SurfaceDetail {
+    fn default() -> Self {
+        Self {
+            pattern: DetailPattern::None,
+            contrast: DEFAULT_DETAIL_CONTRAST,
+            roughness: DEFAULT_DETAIL_ROUGHNESS,
+        }
+    }
+}
+
 /// A material definition as authored in RON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +254,9 @@ pub struct Material {
     /// its elements takes. `None` for everything that cannot be eaten.
     #[serde(default)]
     pub food_energy_j_kg: Option<f32>,
+    /// Close-up surface look (render only). Defaults to flat colour with rough shading.
+    #[serde(default)]
+    pub detail: SurfaceDetail,
 }
 
 const COMPOSITION_TOLERANCE: f32 = 0.01;
@@ -241,6 +311,19 @@ impl Material {
         }
         if !(self.density_kg_m3.is_finite() && self.density_kg_m3 > 0.0) {
             return Err(V::NonPositiveDensity(self.density_kg_m3));
+        }
+        let d = &self.detail;
+        if !(0.0..=0.5).contains(&d.contrast) {
+            return Err(V::BadDetail(format!(
+                "contrast must be within [0, 0.5], got {}",
+                d.contrast
+            )));
+        }
+        if !(0.05..=1.0).contains(&d.roughness) {
+            return Err(V::BadDetail(format!(
+                "roughness must be within [0.05, 1], got {}",
+                d.roughness
+            )));
         }
 
         let t = &self.thermal;

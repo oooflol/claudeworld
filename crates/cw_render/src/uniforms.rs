@@ -18,7 +18,7 @@ pub struct FrameUniform {
     pub origin_brick: [i32; 4],
     /// xyz: brick grid size. w: total pool slots.
     pub brick_dims: [u32; 4],
-    /// xyz: chunk occupancy grid size. w: unused.
+    /// xyz: chunk occupancy grid size. w: look mode (0 baseline, 1 option A, 2 option B).
     pub chunk_dims: [u32; 4],
     /// x, y: internal render size in pixels. z: debug view mode. w: frame index.
     pub screen: [u32; 4],
@@ -55,6 +55,8 @@ pub struct FrameUniform {
 pub struct MaterialGpu {
     /// rgb: linear albedo. w: flags (1.0 = liquid).
     pub albedo_flags: [f32; 4],
+    /// x: detail pattern index. y: micro-texel contrast. z: roughness. w: unused.
+    pub detail: [f32; 4],
 }
 
 /// One instance of the dynamic box pass (`struct DynBox` in `dynamic.wgsl`).
@@ -83,7 +85,7 @@ mod tests {
             std::mem::size_of::<FrameUniform>(),
             176 + 16 + 16 + 64 + 16 + 16 + 16 * 4 + 32 + 16
         );
-        assert_eq!(std::mem::size_of::<MaterialGpu>(), 16);
+        assert_eq!(std::mem::size_of::<MaterialGpu>(), 32);
         assert_eq!(std::mem::size_of::<DynamicBoxGpu>(), 80);
         assert_eq!(std::mem::offset_of!(FrameUniform, camera_pos), 64);
         assert_eq!(std::mem::offset_of!(FrameUniform, params), 160);

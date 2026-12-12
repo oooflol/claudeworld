@@ -17,7 +17,8 @@ pub use gas::{
     GasValidation, MAX_GAS_SPECIES, MAX_MASS_EXTINCTION_M2_KG, Particle, atomic_mass_g_mol,
 };
 pub use material::{
-    DEFAULT_EMISSIVITY, Granular, Hydraulic, Magnus, Material, Phase, Strength, Thermal,
+    DEFAULT_EMISSIVITY, DetailPattern, Granular, Hydraulic, Magnus, Material, Phase, Strength,
+    SurfaceDetail, Thermal,
 };
 pub use needs::{
     ActivityFactors, AirData, FoodData, HealthData, HeatData, MetabolismData, NeedsData,

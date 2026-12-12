@@ -49,6 +49,8 @@ struct Frame {
 
 struct MaterialGpu {
     albedo_flags: vec4<f32>,
+    // x: detail pattern (0 none, 1 grain, 2 speckle, 3 banded, 4 streak). y: contrast. z: roughness.
+    detail: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -957,6 +959,14 @@ fn far_shadow_hit(o_vox: vec3<f32>, d: vec3<f32>) -> bool {
 // far field shows neither square colour blocks nor flat colour.
 const FAR_VARIATION: f32 = 0.08;
 
+// Cubic B-spline weights of the four nodes around fractional position f.
+fn bspline_w(f: f32) -> vec4<f32> {
+    let g = 1.0 - f;
+    return vec4<f32>(g * g * g, 3.0 * f * f * f - 6.0 * f * f + 4.0, 3.0 * g * g * g - 6.0 * g * g + 4.0, f * f * f) / 6.0;
+}
+
+// Smooth colour of the far terrain: a 4 x 4 cubic B-spline over the coarse nodes, so material
+// ids that jump across steep strata blend over several cells instead of sawtoothing.
 fn far_albedo(p: vec3<f32>) -> vec3<f32> {
     let cs = frame.far_b.x;
     let u = p.x / cs - 0.5;
@@ -965,15 +975,17 @@ fn far_albedo(p: vec3<f32>) -> vec3<f32> {
     let fv = floor(v);
     let i = i32(fu);
     let j = i32(fv);
-    let f = vec2<f32>(u - fu, v - fv);
+    let wx = bspline_w(u - fu);
+    let wy = bspline_w(v - fv);
     var acc = vec3<f32>(0.0);
     var var_acc = 0.0;
-    for (var k = 0; k < 4; k++) {
-        let o = vec2<i32>(k & 1, k >> 1);
-        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
-        let node = far_node(i + o.x, j + o.y);
+    for (var k = 0; k < 16; k++) {
+        let o = vec2<i32>(k & 3, k >> 2);
+        let w = wx[o.x] * wy[o.y];
+        let n = vec2<i32>(i + o.x - 1, j + o.y - 1);
+        let node = far_node(n.x, n.y);
         acc += w * materials[u32(node.z)].albedo_flags.rgb;
-        var_acc += w * hash3(vec3<i32>(i + o.x, j + o.y, 17));
+        var_acc += w * hash3(vec3<i32>(n.x, n.y, 17));
     }
     return acc * (1.0 + (var_acc - 0.5) * 2.0 * FAR_VARIATION);
 }

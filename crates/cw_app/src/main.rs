@@ -5,6 +5,7 @@ mod bench;
 mod camera;
 mod dyn_demo;
 mod editing;
+mod gpu_bench;
 mod m5_demo;
 mod m6_demo;
 mod needs_world;
@@ -88,6 +89,9 @@ claudeworld [options]
                              3 melt) and writes screenshots, a CSV time series and the books to the directory;
                              see crates/cw_app/src/m5_demo.rs for its options (demo_end_s, demo_sample_ticks,
                              demo_snapshot, demo_shots, demo_perf_from_s, demo_perf_to_s, burn_rate_scale, cave_*)
+  --bench-gpu-headless       settle the view (--camera, --sun, --set), render 20 warm-up + 120 measured frames
+                             offscreen (no present, no vsync) and log gpu_bench p50/p95 ms of total, primary,
+                             shadow, lighting and taa; exits 0
   --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
 
@@ -124,6 +128,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
         match arg.as_str() {
             "--smoke-test" => opts.smoke_test = true,
             "--bench-render" => opts.bench_render = true,
+            "--bench-gpu-headless" => opts.bench_gpu_headless = true,
             "--debug-dig" => opts.debug_dig = true,
             "--test-scene" => opts.test_scene = true,
             "--survival" => opts.survival = true,

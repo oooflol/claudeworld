@@ -233,6 +233,12 @@ pub fn build_material_table(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
                 lin(b),
                 if m.phase == Phase::Liquid { 1.0 } else { 0.0 },
             ],
+            detail: [
+                m.detail.pattern.gpu_index() as f32,
+                m.detail.contrast,
+                m.detail.roughness,
+                0.0,
+            ],
         };
     }
     out

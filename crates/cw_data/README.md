@@ -50,3 +50,7 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 - `RecipesData` (`assets/data/recipes.ron`): `time` (`Physical`: seconds of work, run at game time over `ToolsData::game_time_factor`, or `Game`) and `recipes` (`RecipeDef`: inputs of a `MaterialRole` and a mass, an output `Tool(name)` or `Material(name)`, a time). A tool recipe has a `Head` and a `Handle` input whose roles and masses are the tool's own (`tools.ron`); a material recipe gives exactly the mass it takes. `game_time_s(recipe, factor)`.
 - `ToolDef::action` (`Dig` by default, `Ignite` for the fire starter). `MaterialRole::matches` accepts solids and granular materials (the pebbles of `gravel`, tagged `knappable` with `basalt`), never liquids or gases. New tools `stone_axe` and `fire_starter`.
 - Tests: `tests/food.rs`.
+
+## M7a look: surface detail
+
+- `Material::detail` (`SurfaceDetail`, optional, defaults to flat colour with roughness 0.85): `pattern` (`DetailPattern`: `None`, `Grain`, `Speckle`, `Banded`, `Streak`; `gpu_index()` is what the shader switches on), `contrast` (amplitude of the 2.5 cm micro-texel variation, `[0, 0.5]`, default 0.12) and `roughness` (specular and Fresnel response, `[0.05, 1]`, default 0.85). Render only: simulation never reads it. Out-of-range values fail with `ValidationKind::BadDetail`. Tests: `tests/detail.rs`.

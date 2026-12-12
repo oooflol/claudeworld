@@ -150,8 +150,9 @@ fn material_struct_matches_shader() {
     let module = parse("primary", &shaders::primary());
     let (span, members) = struct_layout(&module, "MaterialGpu");
     assert_eq!(span as usize, size_of::<MaterialGpu>());
-    assert_eq!(members.len(), 1);
+    assert_eq!(members.len(), 2);
     assert_eq!(members[0].1 as usize, offset_of!(MaterialGpu, albedo_flags));
+    assert_eq!(members[1].1 as usize, offset_of!(MaterialGpu, detail));
 }
 
 #[test]

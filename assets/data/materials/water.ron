@@ -48,6 +48,7 @@
         ),
         composition: [("H2O", 1.0)],
         tags: ["ice", "water"],
+        detail: (pattern: Grain, contrast: 0.04, roughness: 0.15),
     ),
     (
         name: "snow",
@@ -76,5 +77,6 @@
         ),
         composition: [("H2O", 1.0)],
         tags: ["snow", "water", "ice"],
+        detail: (pattern: Speckle, contrast: 0.05, roughness: 0.9),
     ),
 ]

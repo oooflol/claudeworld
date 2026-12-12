@@ -27,6 +27,95 @@ const SHADOW_LOD_SOLID_VOXELS: f32 = 448.0;
 const JITTER: f32 = 0.06;
 const AO_MAX_VOXELS: f32 = 300.0;
 
+// ---- Look prototype (frame.chunk_dims.w: 0 baseline, 1 option A, 2 option B) ----
+const LOOK_SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.93, 0.82);
+const LOOK_SKY_IRR: vec3<f32> = vec3<f32>(0.38, 0.58, 0.92);
+const LOOK_GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.32, 0.23, 0.14);
+
+fn vnoise3(x: vec3<f32>) -> f32 {
+    let i = floor(x);
+    let f = x - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let b = vec3<i32>(i);
+    let c000 = hash3(b);
+    let c100 = hash3(b + vec3<i32>(1, 0, 0));
+    let c010 = hash3(b + vec3<i32>(0, 1, 0));
+    let c110 = hash3(b + vec3<i32>(1, 1, 0));
+    let c001 = hash3(b + vec3<i32>(0, 0, 1));
+    let c101 = hash3(b + vec3<i32>(1, 0, 1));
+    let c011 = hash3(b + vec3<i32>(0, 1, 1));
+    let c111 = hash3(b + vec3<i32>(1, 1, 1));
+    return mix(mix(mix(c000, c100, u.x), mix(c010, c110, u.x), u.y),
+        mix(mix(c001, c101, u.x), mix(c011, c111, u.x), u.y), u.z);
+}
+
+// Smooth low-frequency colour variation (6 m and 18 m wavelengths): +-8 % value, slight warm/cool shift.
+fn macro_variation(wp_m: vec3<f32>) -> vec3<f32> {
+    let n1 = vnoise3(wp_m / 6.0);
+    let n2 = vnoise3(wp_m / 18.0 + vec3<f32>(17.3, 5.1, 9.7));
+    let m = (n1 * 0.55 + n2 * 0.45 - 0.5) * 2.0;
+    let h = (n2 - 0.5) * 2.0;
+    return (1.0 + 0.08 * clamp(m * 1.6, -1.0, 1.0)) * vec3<f32>(1.0 + 0.035 * h, 1.0, 1.0 - 0.035 * h);
+}
+
+// Option B: crisp 4 x 4 micro-texels (2.5 cm) per voxel face. Returns a multiplicative albedo
+// factor. Pattern, contrast and roughness come from the material's `detail` data
+// (x: pattern, y: contrast).
+fn micro_texels(abs_voxel: vec3<i32>, rel: vec3<f32>, n: vec3<i32>, mat: u32, detail: vec4<f32>, t_m: f32) -> f32 {
+    let pattern = u32(detail.x + 0.5);
+    let fade = 1.0 - smoothstep(8.0, 22.0, t_m);
+    if (fade <= 0.0 || pattern == 0u) {
+        return 1.0;
+    }
+    var uv = rel.xy;
+    var axis = 2;
+    if (n.x != 0) {
+        uv = rel.yz;
+        axis = 0;
+    } else if (n.y != 0) {
+        uv = rel.zx;
+        axis = 1;
+    }
+    uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.9999));
+    var cell = vec2<i32>(floor(uv * 4.0));
+    if (pattern == 4u) {
+        // Streaks: elongated along the cell's first axis.
+        cell.x = cell.x / 2;
+    }
+    let key = vec3<i32>(abs_voxel.x * 4 + cell.x, abs_voxel.y * 4 + cell.y, abs_voxel.z * 4 + axis * 1031);
+    let h1 = hash3(key);
+    let h2 = hash3(key + vec3<i32>(7919, 104729, 1299709));
+    let k = detail.y / 0.12;
+    var v = 0.0;
+    if (pattern == 2u || pattern == 4u) {
+        // Soft: speckles with occasional dark specks.
+        v = (h1 - 0.5) * 0.20;
+        if (h2 > 0.93) {
+            v -= 0.10;
+        }
+    } else {
+        // Hard: two-tone grain and bright flecks.
+        v = (h2 - 0.5) * 0.08;
+        if (h1 < 0.16) {
+            v += 0.15;
+        } else if (h1 > 0.86) {
+            v -= 0.14;
+        }
+    }
+    v *= k;
+    // Discrete horizontal strata on vertical faces.
+    if (pattern == 3u && n.y == 0) {
+        let band = floor(rel.y * 4.0);
+        v += (hash3(vec3<i32>(abs_voxel.y * 4 + i32(band), 5, i32(mat))) - 0.5) * 0.14 * k;
+    }
+    // Micro-bevel between neighbouring cells at close range.
+    let f = fract(uv * 4.0);
+    let lit = step(f.x, 0.14) + step(f.y, 0.14);
+    let dark = step(0.86, f.x) + step(0.86, f.y);
+    v += (lit - dark) * 0.035 * k * (1.0 - smoothstep(5.0, 10.0, t_m));
+    return 1.0 + v * fade;
+}
+
 fn sky(dir: vec3<f32>) -> vec3<f32> {
     let sd = max(dot(dir, frame.sun_dir.xyz), 0.0);
     var col = sky_base(dir);
@@ -187,6 +276,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var p = frame.camera_pos.xyz + d * t_vox;
     var shadow_bias = SHADOW_BIAS_VOXELS;
     var shadow_lift = 0.0;
+    var smooth_w = 0.0;
+    let look = frame.chunk_dims.w;
     if (is_far) {
         // Plan height field hit: smooth normal, the hit voxel is just the cell the point is in.
         nf = gb_far_normal(g);
@@ -205,6 +296,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (sm.w > 0.0) {
             nf = sm.xyz;
             shadow_lift = SMOOTH_LIFT_VOXELS * sm.w;
+            smooth_w = sm.w;
         }
     }
 
@@ -218,6 +310,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ao_f = DYN_AO;
     if (!is_lod && !is_far && !is_dyn && t_vox < AO_MAX_VOXELS) {
         ao_f = face_ao(v, n, p);
+        if (look >= 1u) {
+            // Gentle terrain steps: lift the AO floor so slopes do not show zebra contours.
+            ao_f = mix(ao_f, 0.35 + 0.65 * ao_f, smooth_w);
+        }
     }
     if (view == VIEW_AO) {
         textureStore(out_color, px, vec4<f32>(vec3<f32>(ao_f),depth_m));
@@ -231,6 +327,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         jitter = gb_dyn_jitter(g);
     }
     var albedo = m.albedo_flags.rgb * jitter;
+    if (look >= 1u && !is_dyn) {
+        let wp_m = (p + vec3<f32>(frame.origin_brick.xyz * 8)) * VOXEL_M;
+        albedo = m.albedo_flags.rgb * macro_variation(wp_m);
+        if (look >= 2u && !is_far && !is_lod && m.albedo_flags.w < 0.5) {
+            albedo *= micro_texels(abs_voxel, p - vec3<f32>(v), n, mat, m.detail, depth_m);
+        }
+    }
     if (is_far && mat != frame.far_a.w) {
         albedo = far_albedo(p * VOXEL_M + frame.far_origin.xyz);
     }
@@ -251,11 +354,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sun_light = max(ndl, 0.0) * frame.sun_dir.w * vis;
     let ao = mix(1.0 - frame.params.z, 1.0, ao_f);
     // Hemisphere ambient: sky from above, a bounce off the (sunlit) ground from below.
-    let sky_irr = SKY_IRRADIANCE_UP * frame.params.w * night_scale();
-    let sun_horizontal = SUN_COLOR * (sun.y * frame.sun_dir.w);
-    let ground_bounce = GROUND_ALBEDO * (sun_horizontal + sky_irr);
+    var sky_irr = SKY_IRRADIANCE_UP * frame.params.w * night_scale();
+    var sun_col = SUN_COLOR;
+    var gnd_alb = GROUND_ALBEDO;
+    if (look >= 1u) {
+        sky_irr = LOOK_SKY_IRR * frame.params.w * night_scale();
+        sun_col = LOOK_SUN_COLOR;
+        gnd_alb = LOOK_GROUND_ALBEDO;
+    }
+    let sun_horizontal = sun_col * (sun.y * frame.sun_dir.w);
+    let ground_bounce = gnd_alb * (sun_horizontal + sky_irr);
     let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * nf.y) * ao;
-    var col = albedo * (SUN_COLOR * sun_light + ambient);
+    var col = albedo * (sun_col * sun_light + ambient);
+    if (look >= 1u && !is_dyn) {
+        // GGX specular + Fresnel rim; roughness from the material data.
+        let rough = m.detail.z;
+        let a2 = pow(rough, 4.0);
+        let vdir = -d;
+        let hv = normalize(sun + vdir);
+        let ndh = max(dot(nf, hv), 0.0);
+        let ndv = max(dot(nf, vdir), 1.0e-3);
+        let dd = ndh * ndh * (a2 - 1.0) + 1.0;
+        let D = a2 / (3.14159 * dd * dd);
+        let fres_h = 0.04 + 0.96 * pow(1.0 - max(dot(hv, vdir), 0.0), 5.0);
+        let spec = min(D * fres_h * 0.25, 4.0) * max(ndl, 0.0) * frame.sun_dir.w * vis;
+        let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough * 0.5);
+        col += sun_col * spec + sky_irr * rim * ao * max(nf.y * 0.5 + 0.5, 0.0);
+    }
     var out_depth = depth_m;
     var fog_t = t_vox;
 
@@ -340,7 +465,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         col = col * FIRE_CHAR + fire_emission(abs_voxel, wp.geom.z);
     }
 
-    let fog = 1.0 - exp(-fog_t * frame.params.y);
-    col = mix(col, sky_base(d), fog);
+    var fog = 1.0 - exp(-fog_t * frame.params.y);
+    var fog_col = sky_base(d);
+    if (look >= 1u) {
+        fog = 1.0 - exp(-fog_t * frame.params.y * 1.35);
+        fog_col = fog_col * vec3<f32>(0.90, 0.98, 1.12);
+    }
+    col = mix(col, fog_col, fog);
     textureStore(out_color, px, vec4<f32>(aces(col * exposure),out_depth));
 }
