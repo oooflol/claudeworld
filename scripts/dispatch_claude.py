@@ -78,6 +78,9 @@ def run_claude(
     else:
         cmd += ["--model", model, "--effort", effort, "--name", f"cw:{branch}"]
 
+    if sys.platform == "darwin":
+        cmd = ["caffeinate", "-i", "--", *cmd]
+
     env = os.environ.copy()
     env.pop("CARGO_TARGET_DIR", None)  # Each worktree keeps its own target/
 
