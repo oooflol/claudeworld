@@ -473,6 +473,132 @@ fn the_handle_publishes_biomass_and_a_clean_ledger() {
     assert!(s.mean_available_g_m2[N] > 0.0);
 }
 
+// ---- roots (task D) -------------------------------------------------------------------------
+
+#[test]
+fn live_roots_follow_the_stand_and_stay_below_the_ceiling() {
+    let reg = registry();
+    let mut layer = PlantLayer::new(Arc::clone(&reg), config(0.12));
+    let oak = id(&reg, "oak");
+    let grass = id(&reg, "meadow_grass");
+    layer.add_column((0, 0), rich());
+    layer.add_column((1, 0), rich());
+    layer.add_column((2, 0), rich());
+    // A seedling, a stand at half its carrying capacity and a full stand.
+    layer.plant((0, 0), oak, 100_000);
+    layer.plant((1, 0), grass, 20_000);
+    layer.plant((2, 0), grass, 90_000_000);
+    let cap_oak = f64::from(reg.species()[oak.index()].root_cohesion_max_pa);
+    for tick in 0..2 {
+        step(&mut layer, tick, &env(291.0, 0.5));
+    }
+    let seedling = layer.column((0, 0)).expect("column").root_cohesion_pa();
+    let small_grass = layer.column((1, 0)).expect("column").root_cohesion_pa();
+    let full_grass = layer.column((2, 0)).expect("column").root_cohesion_pa();
+    assert!(
+        seedling > 0.0 && f64::from(seedling) < cap_oak,
+        "{seedling}"
+    );
+    // Square root of the filled share: a thirtieth of the stand already holds a fifth of the roots.
+    assert!(small_grass > 0.0 && small_grass < full_grass);
+    let grass_max = reg.species()[grass.index()].root_cohesion_max_pa;
+    assert!(
+        full_grass <= grass_max * 1.001 && full_grass > 0.9 * grass_max,
+        "{full_grass}"
+    );
+    assert!(full_grass <= cw_sim_plants::ROOT_COHESION_CEILING_PA);
+    let c = layer.column((2, 0)).expect("column");
+    // Senescence moves a little of the live roots to the dead pool, never most of them.
+    assert!(c.dead_root_cohesion_pa() < 0.1 * full_grass);
+    assert!(c.root_depth_m() > 0.5);
+}
+
+#[test]
+fn roots_of_dying_plants_decay_exponentially_with_the_data_time() {
+    let reg = registry();
+    let dt = 0.12;
+    let mut layer = PlantLayer::new(Arc::clone(&reg), config(dt));
+    let grass = id(&reg, "meadow_grass");
+    layer.add_column((0, 0), rich());
+    layer.plant((0, 0), grass, 100_000);
+    let good = env(291.0, 0.5);
+    let mut tick = 0;
+    for _ in 0..40 {
+        step(&mut layer, tick, &good);
+        tick += 1;
+    }
+    let before = layer.column((0, 0)).expect("column").root_cohesion_pa();
+    assert!(before > 1000.0, "{before}");
+    // A killing frost: no growth, stress mortality. The lost live roots move to the dead pool.
+    let frost = env(200.0, 0.5);
+    let mut dead_seen = 0.0f32;
+    while layer.column((0, 0)).is_some_and(|c| !c.stands.is_empty()) {
+        step(&mut layer, tick, &frost);
+        tick += 1;
+        assert!(tick < 40_000, "the stand never died");
+        let c = layer.column((0, 0)).expect("column");
+        dead_seen = dead_seen.max(c.dead_root_cohesion_pa());
+    }
+    assert!(
+        dead_seen > 0.1 * before,
+        "dead roots kept {dead_seen} of {before}"
+    );
+    // With nothing alive, the cohesion is the dead pool and shrinks by exp(-dt / tau) per update.
+    let tau = f64::from(reg.soil().root_decay_days);
+    let mut last = layer.column((0, 0)).expect("column").root_cohesion_pa();
+    assert!(last > 0.0);
+    for _ in 0..30 {
+        step(&mut layer, tick, &frost);
+        tick += 1;
+        let now = layer.column((0, 0)).expect("column").root_cohesion_pa();
+        let ratio = f64::from(now) / f64::from(last);
+        assert!((ratio - (-dt / tau).exp()).abs() < 2.0e-3, "{ratio}");
+        last = now;
+    }
+    assert!(layer.check().is_empty());
+}
+
+#[test]
+fn the_handle_publishes_the_roots_as_a_field() {
+    let reg = materials();
+    let plant_reg = registry();
+    let cfg = PlantsConfig {
+        period_ticks: 4,
+        time_factor: 0.3 * 86_400.0 / (TICK_S * 4.0),
+        ..PlantsConfig::default()
+    };
+    let (mut plants, handle) = Plants::new(Arc::clone(&plant_reg), cfg);
+    plants.layer_mut().add_column((2, 3), rich());
+    plants
+        .layer_mut()
+        .plant((2, 3), id(&plant_reg, "meadow_grass"), 400_000);
+    let source = handle.root_cohesion_source();
+    assert_eq!(
+        source.cohesion_pa_at_voxel(9, 13),
+        0.0,
+        "nothing published yet"
+    );
+    let sig0 = source.columns_signature(0, 0, 64, 64);
+    let mut sim = Sim::new(3);
+    sim.add_subsystem(Box::new(plants), 1);
+    let mut w = world();
+    for _ in 0..40 {
+        sim.tick(&mut w, &reg);
+    }
+    // Cell (2, 3) is voxel columns 8..12 by 12..16.
+    let c = source.cohesion_pa_at_voxel(9, 13);
+    assert!(c > 500.0, "{c}");
+    assert_eq!(
+        source.cohesion_pa_at_voxel(12, 13),
+        0.0,
+        "the next cell has no roots"
+    );
+    assert!(source.root_depth_m_at_voxel(9, 13) > 0.3);
+    assert_ne!(source.columns_signature(0, 0, 64, 64), sig0);
+    let frozen = source.frozen().expect("a lock-free copy");
+    assert_eq!(frozen.cohesion_pa_at_voxel(9, 13), c);
+}
+
 /// Napkin bound and measurement of the cost per tick on a realistic vegetated window.
 ///
 /// Napkin (CLAUDE.md): one column update is about 250 B of column state, 2 stands with 3
@@ -536,4 +662,78 @@ fn bench_plants_tick() {
         mean * 1e6 * 100.0 / columns as f64
     );
     assert!(layer.check().is_empty());
+}
+
+/// Cost of the root field (task D). Run with `cargo test -p cw_sim_plants --release --test plants
+/// bench_roots -- --ignored --nocapture`.
+///
+/// Napkin: one root update of a column is a block lookup (a hash of two integers, about 10 ns), a
+/// compare and two byte writes: 20 to 30 ns. 100 000 vegetated columns are updated per period of
+/// 100 ticks, 1000 per tick: 0.02 to 0.03 ms per tick. A publication copies the table of 16 x 16
+/// cell blocks (100 000 columns are about 400 blocks if they are packed, up to 6000 if they are
+/// scattered, 16 bytes per entry and a reference count each: 0.1 ms per period at the most) and
+/// seals the blocks that changed (512 bytes hashed each, about 0.3 us per block). The reads are
+/// a lookup, 10 to 20 ns per voxel column and 30 ns per signature of a chunk's neighbourhood.
+/// The budget is 0.05 ms per tick.
+#[test]
+#[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+fn bench_roots() {
+    use cw_sim::RootCohesion;
+    use cw_sim_plants::RootStore;
+    use std::time::Instant;
+    // 100 000 cells in a 320 x 320 patch (a forest of 128 m).
+    let cells: Vec<Cell> = (0..100_000).map(|i| (i % 320, i / 320)).collect();
+    let mut store = RootStore::default();
+    let t0 = Instant::now();
+    for (i, &c) in cells.iter().enumerate() {
+        store.set(c, 3_000.0 + (i % 7) as f32 * 1_000.0, 1.0);
+    }
+    let first = t0.elapsed();
+    let t0 = Instant::now();
+    let snap = store.publish();
+    let publish_all = t0.elapsed();
+    // A period later: every cell is set again, a tenth of them with another value.
+    let t0 = Instant::now();
+    for (i, &c) in cells.iter().enumerate() {
+        let wobble = if i % 10 == 0 { 100.0 } else { 0.0 };
+        store.set(c, 3_000.0 + (i % 7) as f32 * 1_000.0 + wobble, 1.0);
+    }
+    let again = t0.elapsed();
+    let t0 = Instant::now();
+    let snap2 = store.publish();
+    let publish_changed = t0.elapsed();
+    let t0 = Instant::now();
+    let mut sum = 0.0f32;
+    for &c in &cells {
+        sum += snap2.cohesion_pa_at_voxel(c.0 * 4 + 2, c.1 * 4 + 2);
+    }
+    let reads = t0.elapsed();
+    let t0 = Instant::now();
+    let mut acc = 0u64;
+    for bz in 0..60 {
+        for bx in 0..60 {
+            acc ^= snap2
+                .columns_signature(bx * 64, bz * 64, bx * 64 + 64, bz * 64 + 64)
+                .unwrap_or(0);
+        }
+    }
+    let sigs = t0.elapsed();
+    std::hint::black_box((sum, acc, &snap));
+    let per_tick = |d: std::time::Duration, per: f64| d.as_secs_f64() * 1e3 / per;
+    eprintln!(
+        "100k columns: first set {:.2} ms ({:.0} ns each), publish all {:.2} ms; second set {:.2} ms ({:.0} ns each), publish with a tenth changed {:.2} ms",
+        first.as_secs_f64() * 1e3,
+        first.as_secs_f64() * 1e9 / 100_000.0,
+        publish_all.as_secs_f64() * 1e3,
+        again.as_secs_f64() * 1e3,
+        again.as_secs_f64() * 1e9 / 100_000.0,
+        publish_changed.as_secs_f64() * 1e3,
+    );
+    eprintln!(
+        "per tick over a period of 100 ticks: {:.4} ms (updates) + {:.4} ms (publish); reads {:.0} ns each; 3600 block signatures {:.3} ms",
+        per_tick(again, 100.0),
+        per_tick(publish_changed, 100.0),
+        reads.as_secs_f64() * 1e9 / 100_000.0,
+        sigs.as_secs_f64() * 1e3,
+    );
 }

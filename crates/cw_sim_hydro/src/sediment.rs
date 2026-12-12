@@ -41,6 +41,32 @@ pub const SOIL_DEPTH_SHIFT: u32 = 16;
 /// Bits of the cell flags that hold the surface channel plus one (0 = no erodible surface).
 pub const SURFACE_CHANNEL_SHIFT: u32 = 8;
 
+/// First bit of the cell flags that hold the root cohesion of the cell (7 bits, task D of M7a).
+pub const ROOT_SHIFT: u32 = 1;
+/// Mask of the root cohesion steps (after shifting by [`ROOT_SHIFT`]).
+pub const ROOT_MASK: u32 = 127;
+/// Pascals of root cohesion per step of the flag bits (0 to 25.4 kPa).
+pub const ROOT_STEP_PA: f32 = 200.0;
+/// Critical shear stress the roots add per Pa of root cohesion, in Pa/Pa: the shear strength
+/// of root-permeated soil follows the root cohesion and the detachment resistance of the
+/// surface follows the strength (Pollen and Simon 2005 find root-reinforced bank soil needing
+/// 5 to 50 Pa more than bare soil; 10 kPa of roots add 10 Pa here, which nearly doubles the
+/// 12 Pa of loam). The shader has the same constant per step (`ROOT_TAU_STEP_PA`).
+pub const ROOT_TAU_PER_PA: f32 = 0.001;
+
+/// The flag bits (already shifted) for `cohesion_pa` of root cohesion.
+pub fn root_flag_bits(cohesion_pa: f32) -> u32 {
+    let steps = (cohesion_pa / ROOT_STEP_PA)
+        .round()
+        .clamp(0.0, ROOT_MASK as f32) as u32;
+    steps << ROOT_SHIFT
+}
+
+/// Critical shear stress in Pa that the root cohesion in the flag bits `flags` adds.
+pub fn root_tau_pa(flags: u32) -> f32 {
+    ((flags >> ROOT_SHIFT) & ROOT_MASK) as f32 * ROOT_STEP_PA * ROOT_TAU_PER_PA
+}
+
 /// `vec4`s per channel in the table of the kernels.
 pub const TABLE_VECS_PER_CHANNEL: usize = 3;
 
@@ -249,6 +275,19 @@ impl SedimentParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_bits_round_trip_and_raise_tau_by_a_tenth_of_a_percent_of_the_cohesion() {
+        assert_eq!(root_flag_bits(0.0), 0);
+        let bits = root_flag_bits(10_000.0);
+        assert_eq!(bits & 1, 0, "bit 0 is the blocked flag");
+        assert!((root_tau_pa(bits) - 10.0).abs() < 1e-4);
+        // The ceiling of the field (20 kPa) and anything above saturates at 127 steps.
+        assert!((root_tau_pa(root_flag_bits(20_000.0)) - 20.0).abs() < 1e-4);
+        assert_eq!(root_flag_bits(1.0e9), 127 << ROOT_SHIFT);
+        // The bits stay clear of the surface channel (8..12) and the soil depth (16..32).
+        assert_eq!(root_flag_bits(1.0e9) & !0xFE, 0);
+    }
 
     fn registry() -> MaterialRegistry {
         MaterialRegistry::load_bundled().expect("bundled materials")

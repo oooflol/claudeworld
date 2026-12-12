@@ -1,8 +1,10 @@
 //! The thread-safe handle of the plant layer: controls from the app and the statistics it
 //! publishes for the Lab panel.
 
+use crate::roots::{LiveRoots, RootSnapshot};
 use crate::soil::{ELEMENTS, NutrientLedger};
 use cw_data::PlantRegistry;
+use cw_sim::RootCohesion;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Totals of one species.
@@ -71,6 +73,7 @@ pub struct Controls {
 #[derive(Default)]
 pub(crate) struct Shared {
     pub snapshot: Arc<PlantsSnapshot>,
+    pub roots: Arc<RootSnapshot>,
     pub controls: Controls,
     pub new_registry: Option<Arc<PlantRegistry>>,
     pub reload_result: Option<Result<(), String>>,
@@ -96,6 +99,15 @@ impl PlantsHandle {
     /// The statistics of the last completed period.
     pub fn snapshot(&self) -> Arc<PlantsSnapshot> {
         Arc::clone(&lock(&self.shared).snapshot)
+    }
+
+    /// The root cohesion of the soil as a field for granular matter and the hydro erosion: it
+    /// always answers from the latest snapshot the plants published (once per period). Readers
+    /// call [`RootCohesion::frozen`] once per tick and query the lock-free copy.
+    pub fn root_cohesion_source(&self) -> Arc<dyn RootCohesion> {
+        Arc::new(LiveRoots {
+            shared: Arc::clone(&self.shared),
+        })
     }
 
     /// The overrides in force.

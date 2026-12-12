@@ -864,9 +864,22 @@ impl Game {
             }
             None => None,
         };
+        // The plants are created before the hydro is registered: their roots hold the soil of
+        // the hydro (erosion) and of granular matter (slopes), and the plants read the hydro's
+        // soil moisture (they are registered after it, below).
+        let plants_created = sim_plants::create(&opts.overrides, &registry, false)?;
+        let roots = plants_created
+            .as_ref()
+            .map(|(_, tool)| tool.handle.root_cohesion_source());
+        if let Some(r) = &roots {
+            sim.granular().set_root_cohesion(r.clone());
+        }
         let hydro = match hydro_created {
             Some((mut subsystem, tool)) => {
                 subsystem.set_coupling(port.clone());
+                if let Some(r) = &roots {
+                    subsystem.set_root_cohesion(r.clone());
+                }
                 if let Some(p) = &climate_port
                     && sim_climate::coupling_on(&opts.overrides, "climate_hydro")
                 {
@@ -931,7 +944,7 @@ impl Game {
         };
         // The plants read the soil moisture of the hydro window and the air of the climate, so
         // they run after both.
-        let plants = match sim_plants::create(&opts.overrides, &registry, false)? {
+        let plants = match plants_created {
             Some((mut subsystem, tool)) => {
                 if let Some(h) = hydro.as_ref() {
                     subsystem.set_soil_moisture(h.handle.moisture_source());
@@ -1078,6 +1091,8 @@ impl Game {
         // (the Lab panel overrides them).
         let plants = match sim_plants::create(&opts.overrides, &registry, opts.lab)? {
             Some((subsystem, tool)) => {
+                sim.granular()
+                    .set_root_cohesion(tool.handle.root_cohesion_source());
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }

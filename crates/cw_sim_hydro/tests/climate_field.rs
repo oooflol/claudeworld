@@ -36,12 +36,12 @@ fn rain_falls_where_the_field_says_and_tiles_add_up() {
     let stride = blocks_per_row(offset);
     assert_eq!(stride, 4);
     // Rain of 5 um per tick on blocks with an even index, nothing on the others.
-    let values: Vec<[f32; 2]> = (0..stride * stride)
+    let values: Vec<[f32; 3]> = (0..stride * stride)
         .map(|i| {
             if (i % stride).is_multiple_of(2) {
-                [5.0, 0.0]
+                [5.0, 0.0, 0.0]
             } else {
-                [0.0, 0.0]
+                [0.0, 0.0, 0.0]
             }
         })
         .collect();
@@ -86,13 +86,13 @@ fn evaporation_follows_the_field_and_the_uniform_rates_return_without_it() {
     let Some(mut rig) = flat_rig() else { return };
     // Pre-wet nothing: put water by raining first, then evaporate everywhere.
     let stride = blocks_per_row(0);
-    let rain: Vec<[f32; 2]> = vec![[50.0, 0.0]; (stride * stride) as usize];
+    let rain: Vec<[f32; 3]> = vec![[50.0, 0.0, 0.0]; (stride * stride) as usize];
     rig.gpu.set_source_field(Some(((0, 0), stride)), &rain);
     let wet = rig.step(1, 0.0, 0.0);
     assert!(wet.counters.rain_hu > 0);
     // Evaporation 4 um per tick on block (1, 1) only.
-    let mut values = vec![[0.0f32, 0.0]; (stride * stride) as usize];
-    values[(stride + 1) as usize] = [0.0, 4.0];
+    let mut values = vec![[0.0f32, 0.0, 0.0]; (stride * stride) as usize];
+    values[(stride + 1) as usize] = [0.0, 4.0, 0.0];
     rig.gpu.set_source_field(Some(((0, 0), stride)), &values);
     let out = rig.step(1, 0.0, 0.0);
     let cells = f64::from(BLOCK * BLOCK);
@@ -119,6 +119,83 @@ fn evaporation_follows_the_field_and_the_uniform_rates_return_without_it() {
     assert!((out.counters.rain_hu as f64 / (n_cells * 3.0) - 1.0).abs() < 0.03);
 }
 
+/// A flat rig whose cells hold soil (so that rain infiltrates and plants have water to draw).
+fn soil_rig() -> Option<Rig> {
+    let gpu = headless()?;
+    Some(Rig::new(gpu, N, 0.035, |_, _| {
+        (
+            1_000_000,
+            0,
+            Soil {
+                cap_hu: 2000,
+                ks_um_s: 5000.0,
+                kb_um_s: 0.0,
+            },
+        )
+    }))
+}
+
+#[test]
+fn transpiration_is_taken_from_the_soil_store_and_never_exceeds_it() {
+    let Some(mut rig) = soil_rig() else { return };
+    let stride = blocks_per_row(0);
+    let cells = |blocks: u32| f64::from(blocks * BLOCK * BLOCK);
+    // Fill the soil: 200 um of rain per tick over every block for a few ticks.
+    let rain = vec![[200.0, 0.0, 0.0]; (stride * stride) as usize];
+    rig.gpu.set_source_field(Some(((0, 0), stride)), &rain);
+    let mut soil = 0;
+    for _ in 0..4 {
+        let out = rig.step(1, 0.0, 0.0);
+        soil = out.totals.soil_hu;
+    }
+    assert!(soil > 0);
+
+    // Transpiration of 30 um per tick from block (1, 1) only.
+    let mut values = vec![[0.0f32, 0.0, 0.0]; (stride * stride) as usize];
+    values[(stride + 1) as usize][2] = 30.0;
+    rig.gpu.set_source_field(Some(((0, 0), stride)), &values);
+    let before = rig.step(1, 0.0, 0.0);
+    let out = rig.step(1, 0.0, 0.0);
+    let got = out.counters.transpired_hu as f64;
+    assert!(
+        (got / (cells(1) * 30.0) - 1.0).abs() < 0.05,
+        "transpired {got} HU, expected {}",
+        cells(1) * 30.0
+    );
+    // Exactly that much left the soil store (no rain, no evaporation; surface water drains in
+    // by infiltration, soil to groundwater is off: kb = 0), and the tiles add up.
+    assert_eq!(
+        out.totals.soil_hu + out.totals.surface_hu + out.counters.transpired_hu,
+        before.totals.soil_hu + before.totals.surface_hu,
+    );
+    let tiles_per_side = N / 16;
+    let sum: u64 = out.tile_sources.iter().map(|t| u64::from(t[2])).sum();
+    assert_eq!(sum, out.counters.transpired_hu);
+    for tz in 0..tiles_per_side {
+        for tx in 0..tiles_per_side {
+            let t = out.tile_sources[(tz * tiles_per_side + tx) as usize][2];
+            let inside = (tx / 2 == 1) && (tz / 2 == 1);
+            assert_eq!(t > 0, inside, "tile ({tx},{tz}) transpired {t}");
+        }
+    }
+
+    // A demand far beyond the water in the soil takes what is there and not a unit more.
+    let mut greedy = vec![[0.0f32, 0.0, 0.0]; (stride * stride) as usize];
+    greedy[(stride + 1) as usize][2] = 1.0e6;
+    rig.gpu.set_source_field(Some(((0, 0), stride)), &greedy);
+    let pre = rig.step(1, 0.0, 0.0);
+    let out = rig.step(1, 0.0, 0.0);
+    assert!(out.counters.transpired_hu <= pre.totals.soil_hu);
+    assert_eq!(
+        out.totals.soil_hu + out.totals.surface_hu + out.counters.transpired_hu,
+        pre.totals.soil_hu + pre.totals.surface_hu,
+    );
+    // The block is emptied of soil water; the others keep theirs.
+    let again = rig.step(1, 0.0, 0.0);
+    assert_eq!(again.counters.transpired_hu, 0, "nothing is left to draw");
+    assert!(again.totals.soil_hu > 0);
+}
+
 /// Cost of the source field on the GPU and in the readback for a whole 960-cell window: pairs of
 /// runs with the uniform rates (A) and with the field (B), interleaved, median of the
 /// differences. `cargo test -p cw_sim_hydro --test climate_field bench_field_cost -- --ignored
@@ -141,7 +218,7 @@ fn bench_field_cost() {
         )
     });
     let stride = n / 32 + 1;
-    let values: Vec<[f32; 2]> = vec![[0.5, 0.002]; (stride * stride) as usize];
+    let values: Vec<[f32; 3]> = vec![[0.5, 0.002, 0.0]; (stride * stride) as usize];
     let ticks = 60u32;
     // Returns (wall ms per tick, GPU ms of the sources pass per tick).
     let run = |rig: &mut Rig, field: bool| -> (f64, f64) {

@@ -12,7 +12,7 @@ use cw_core::coords::VoxelPos;
 use cw_data::MaterialRegistry;
 use cw_sim::Sim;
 use cw_sim_hydro::columns::{MaterialTables, apply_bed_debt, scan_column};
-use cw_sim_hydro::sediment::{MAX_CHANNELS, SedimentParams};
+use cw_sim_hydro::sediment::{MAX_CHANNELS, SedimentParams, root_flag_bits};
 use cw_sim_hydro::{
     CellUpdate, Edge, Hydro, HydroConfig, HydroGpu, HydroHandle, InflowSource, RiverCrossing,
     TickInput,
@@ -49,6 +49,11 @@ struct Bare {
 impl Bare {
     /// Flat bed of the material `name` under `depth_m` of water flowing east at `q_m2_s`.
     fn new(name: &str, depth_m: f64, q_m2_s: f32) -> Option<Self> {
+        Self::with_roots(name, depth_m, q_m2_s, 0.0)
+    }
+
+    /// Like [`Bare::new`] with `root_pa` Pa of root cohesion in the bed soil.
+    fn with_roots(name: &str, depth_m: f64, q_m2_s: f32, root_pa: f32) -> Option<Self> {
         let gpu = headless()?;
         let reg = registry();
         let params = SedimentParams::new(&reg).expect("params");
@@ -63,7 +68,8 @@ impl Bare {
                 mode: CellUpdate::INIT | CellUpdate::STATIC | CellUpdate::FLUX,
                 ground_um: 0,
                 depth_hu: (depth_m * 1.0e6) as i32,
-                flags: ((sand as u32) + 1) << cw_sim_hydro::sediment::SURFACE_CHANNEL_SHIFT,
+                flags: ((sand as u32) + 1) << cw_sim_hydro::sediment::SURFACE_CHANNEL_SHIFT
+                    | root_flag_bits(root_pa),
                 pad: [q_m2_s.to_bits(), 0.0f32.to_bits()],
                 ..CellUpdate::default()
             })
@@ -182,6 +188,59 @@ fn gravel_needs_a_stronger_flow_than_sand() {
     gravel.step();
     assert!(sand.block_pending() < 0, "sand moves at q = {q}");
     assert_eq!(gravel.block_pending(), 0, "gravel stays at q = {q}");
+}
+
+/// Roots raise the critical shear stress of a loam bed: in the same flow the bare bed loses
+/// measurably more sediment than the rooted one, exactly nothing when the roots lift the
+/// threshold above the shear of the flow, and the books of the water and of the sediment close
+/// in integers either way.
+#[test]
+fn a_rooted_bed_erodes_less_than_a_bare_one_in_the_same_flow() {
+    let depth = 0.3;
+    // Manning shear 12 q^2 / h^(7/3) = 20 Pa at q = 0.32 (bare loam 12 Pa, with 10 kPa of roots
+    // 22 Pa) and 31 Pa at q = 0.4.
+    let run = |q: f32, root_pa: f32| -> Option<(i64, i64, u64)> {
+        let mut flow = Bare::with_roots("loam", depth, q, root_pa)?;
+        let mut prev = None;
+        for _ in 0..40 {
+            let out = flow.step();
+            let now = out.totals.surface_hu + out.totals.soil_hu;
+            if let Some(p) = prev {
+                // No rain, no evaporation, no soil: the grid only loses what crosses the border.
+                assert_eq!(now + out.counters.boundary_out_hu, p, "water books");
+            }
+            prev = Some(now);
+        }
+        let snap = flow.gpu.snapshot_sediment().expect("snapshot");
+        let (susp, pend) = snap.totals();
+        assert_eq!(
+            susp[flow.sand] as i64 + pend[flow.sand] + flow.committed_bu + flow.border_out as i64
+                - flow.border_in as i64,
+            0,
+            "sediment books, q {q}, roots {root_pa}"
+        );
+        Some((-flow.block_pending(), -pend[flow.sand], flow.border_out))
+    };
+    let (Some(bare), Some(rooted)) = (run(0.32, 0.0), run(0.32, 10_000.0)) else {
+        return;
+    };
+    assert!(bare.0 > 0, "the bare bed erodes below the rooted threshold");
+    assert_eq!(rooted.0, 0, "the rooted bed holds at 20 Pa");
+
+    let (Some(bare), Some(rooted)) = (run(0.4, 0.0), run(0.4, 10_000.0)) else {
+        return;
+    };
+    eprintln!(
+        "eroded from the block: bare {} BU, rooted {} BU",
+        bare.0, rooted.0
+    );
+    assert!(rooted.0 > 0, "31 Pa is above the rooted threshold too");
+    assert!(
+        bare.0 as f64 > 1.5 * rooted.0 as f64,
+        "bare {} BU against rooted {} BU",
+        bare.0,
+        rooted.0
+    );
 }
 
 /// Sediment that is suspended settles at the settling velocity once the bed stops supplying

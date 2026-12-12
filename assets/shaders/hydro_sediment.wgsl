@@ -75,6 +75,12 @@ struct Params {
 @group(0) @binding(22) var<storage, read_write> updates: array<u32>;
 
 const TILE: u32 = 16u;
+// Root cohesion of the cell (M7a task D): 7 bits (bits 1..7) of the cell flags in steps of
+// 200 Pa, which add `ROOT_TAU_STEP_PA` of critical shear stress each (0.001 Pa per Pa of
+// cohesion: 10 kPa of roots add 10 Pa; keep in sync with `sediment::ROOT_TAU_PER_PA`).
+const ROOT_SHIFT: u32 = 1u;
+const ROOT_MASK: u32 = 127u;
+const ROOT_TAU_STEP_PA: f32 = 0.2;
 const UPD_WORDS: u32 = 12u;
 const UPD_INIT: u32 = 1u;
 const UPD_STATIC: u32 = 2u;
@@ -303,6 +309,11 @@ struct FaceE {
     ch: u32,
 };
 
+// Critical shear stress the roots add to the surface of a cell with flags `fl`, in Pa.
+fn root_tau_pa(fl: u32) -> f32 {
+    return f32((fl >> ROOT_SHIFT) & ROOT_MASK) * ROOT_TAU_STEP_PA;
+}
+
 fn dir_x(d: u32) -> i32 {
     if (d == 0u) { return -1; }
     if (d == 1u) { return 1; }
@@ -361,13 +372,16 @@ fn face_expected(lx: i32, lz: i32, d: u32) -> FaceE {
     let t1 = tab[(chs - 1u) * 3u + 1u];
     if (t1.z <= 0.0) { return r; }
     let t2 = tab[(chs - 1u) * 3u + 2u];
+    // Roots raise the critical shear stress of the soil of C; k_d follows it (0.2 tau_c^-0.5).
+    let tau_c = t2.x + root_tau_pa(sc.w);
+    let k_d = t2.y * sqrt(t2.x / tau_c);
     let q = cell_q(nx, nz);
     let h = f32(gn.y) * 1.0e-6;
     let tau = RHO_WATER * P.gravity * P.manning_n * P.manning_n * q * q / pow(h, 7.0 / 3.0);
-    if (tau <= t2.x) { return r; }
+    if (tau <= tau_c) { return r; }
     let face_um = min(gn.y, gc.x - gn.x);
     // BU per second: E [m/s] * face height [m] * cell width [m] / m3 per BU
-    let rate = t2.y * (tau - t2.x) * f32(face_um) * 1.0e-6 * P.cell_len_m / P.hu_m3;
+    let rate = k_d * (tau - tau_c) * f32(face_um) * 1.0e-6 * P.cell_len_m / P.hu_m3;
     r.expected = rate * P.tick_dt;
     r.room = gc.x - gn.x;
     r.ch = chs - 1u;
@@ -565,8 +579,12 @@ fn sed_erode(
                 if (chs == c + 1u && t1.z > 0.0 && h_um >= ERODE_MIN_DEPTH_UM && qmag > 0.0) {
                     let theta = P.manning_n * P.manning_n * qmag * qmag
                         / (t0.y * t0.x * pow(h, 7.0 / 3.0));
-                    if (theta > t0.w) {
-                        let qs = MPM_COEFF * pow(theta - t0.w, 1.5) * t1.y;
+                    // The entrainment threshold of the table follows the critical shear stress of
+                    // the material; the roots add theirs.
+                    let tau_c = tab[c * 3u + 2u].x + root_tau_pa(sp.w);
+                    let theta_c = max(t0.w, tau_c / (t0.y * t0.x * RHO_WATER * P.gravity));
+                    if (theta > theta_c) {
+                        let qs = MPM_COEFF * pow(theta - theta_c, 1.5) * t1.y;
                         cstar = min(qs / qmag, C_MAX);
                     }
                 }

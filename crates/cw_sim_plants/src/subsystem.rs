@@ -6,7 +6,7 @@ use crate::plants::{CELL_VOXELS, Environment, Habitat, Moisture, PlantLayer, Sli
 use crate::soil::{ELEMENTS, ug_to_g_m2};
 use cw_core::rng::Pcg32;
 use cw_data::PlantRegistry;
-use cw_sim::climate::{BlockFlow, ClimatePort};
+use cw_sim::climate::ClimatePort;
 use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy};
 use std::sync::{Arc, Mutex};
 
@@ -102,7 +102,9 @@ impl Plants {
             })
             .collect();
         let violations = self.last_violations.clone();
+        let roots = Arc::new(self.layer.root_snapshot());
         let mut s = lock(&self.shared);
+        s.roots = roots;
         s.snapshot = Arc::new(PlantsSnapshot {
             tick,
             periods: self.periods,
@@ -195,15 +197,13 @@ impl Subsystem for Plants {
         self.acc.merge(&stats);
         self.layer.materialize_slice(tick, ctx.world);
 
-        // The water that was transpired goes to the climate's vapour (the hydro does not take
-        // it from its soil store yet).
-        let flows = self.layer.take_transpired();
+        // The water the plants want to transpire is asked of the climate port: with a hydro it
+        // debits its soil store and the vapour of the climate gains only what it took.
+        let demand = self.layer.take_transpired();
         if let Some(p) = &self.port {
-            p.post_flows(flows.into_iter().map(|(block, hu)| BlockFlow {
-                block,
-                transpired_hu: hu,
-                ..BlockFlow::default()
-            }));
+            for (block, hu) in demand {
+                p.post_transpiration(block, hu);
+            }
         }
 
         if tick % period == period - 1 {

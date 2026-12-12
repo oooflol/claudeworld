@@ -484,3 +484,58 @@ fn a_wet_slope_fails_where_the_dry_one_stands() {
         "the damp slope must not move"
     );
 }
+
+/// A root field whose cohesion the test changes between ticks (a stand of plants dying).
+struct DecayingRoots(std::sync::atomic::AtomicU32);
+
+impl DecayingRoots {
+    fn set(&self, pa: f32) {
+        self.0
+            .store(pa.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl cw_sim::RootCohesion for DecayingRoots {
+    fn cohesion_pa_at_voxel(&self, _x: i32, _z: i32) -> f32 {
+        f32::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn root_depth_m_at_voxel(&self, _x: i32, _z: i32) -> f32 {
+        1.0
+    }
+
+    fn columns_signature(&self, _x0: i32, _z0: i32, _x1: i32, _z1: i32) -> Option<u64> {
+        Some(u64::from(self.0.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+
+#[test]
+fn roots_hold_a_saturated_slope_until_they_decay() {
+    // The saturated 30 degree loam slope of the test above slips when bare. Ten kilopascals of
+    // root cohesion over the top metre carry it, and it fails again once the roots are gone.
+    let slope = 30.0_f64.to_radians().tan();
+    let mut s = slope_scene("loam", slope, 1.0);
+    let roots = std::sync::Arc::new(DecayingRoots(std::sync::atomic::AtomicU32::new(0)));
+    s.handle.set_root_cohesion(roots.clone());
+    roots.set(10_000.0);
+    let before = middle(s.heights());
+    let matter = wide_matter(&s);
+    s.run(200);
+    assert_eq!(middle(s.heights()), before, "the rooted slope must stand");
+
+    // The roots rot: a tenth of the strength is not enough.
+    roots.set(0.0);
+    s.run(200);
+    assert_ne!(
+        middle(s.heights()),
+        before,
+        "the slope fails once the roots are gone"
+    );
+    assert_eq!(wide_matter(&s), matter, "matter is conserved");
+
+    // Control: the same bare slope from the start.
+    let mut bare = slope_scene("loam", slope, 1.0);
+    let before = middle(bare.heights());
+    bare.run(200);
+    assert_ne!(middle(bare.heights()), before);
+}
