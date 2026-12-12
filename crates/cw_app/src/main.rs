@@ -6,6 +6,8 @@ mod camera;
 mod dyn_demo;
 mod editing;
 mod gpu_bench;
+mod lab;
+mod lab_reload;
 mod m5_demo;
 mod m6_demo;
 mod needs_world;
@@ -46,6 +48,11 @@ claudeworld [options]
                              cw_headless --player-script, ticks counted from the first tick the world is
                              loaded around the body; the view yaw follows the script)
   --test-scene               run the 256 m M1 test scene instead of a world
+  --lab                      the flora and fauna lab: a 48 x 32 x 48 m diorama (meadow, stream, rock
+                             outcrop, trees) that boots in well under 2 s, nothing is saved. Keys 1-4
+                             camera presets, R reloads RON materials and WGSL shaders, F12 saves a
+                             screenshot to target/lab/; the Lab panel has time speed, sun and look_mode
+  --lab-preset N             lab camera preset to start in (1 close-up, 2 stream, 3 overview, 4 low sun)
   --smoke-test               render 120 frames and exit 0
   --bench-render             test scene: scripted lap, 600 frames. World: 2 km flight at 50 m/s,
                              40 m above the terrain, then 60 frames hovering; prints timings, exit 0
@@ -131,6 +138,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--bench-gpu-headless" => opts.bench_gpu_headless = true,
             "--debug-dig" => opts.debug_dig = true,
             "--test-scene" => opts.test_scene = true,
+            "--lab" => opts.lab = true,
+            "--lab-preset" => {
+                let [n] = parse_floats::<1>("--lab-preset", &value("--lab-preset")?)?;
+                if !(1.0..=4.0).contains(&n) {
+                    bail!("--lab-preset: expected 1 to 4, got {n}");
+                }
+                opts.lab_preset = Some(n as u8);
+                opts.lab = true;
+            }
             "--survival" => opts.survival = true,
             "--player-script" => opts.player_script = Some(value("--player-script")?.into()),
             "--world" => opts.world_dir = Some(value("--world")?.into()),
@@ -258,6 +274,14 @@ mod tests {
         assert_eq!(o.view, Some(ViewMode::Steps));
         assert!(o.debug_dig);
         assert_eq!(o.render_scale, Some(1.0));
+    }
+
+    #[test]
+    fn parses_lab_flags() {
+        let o = parse(&["--lab", "--lab-preset", "3"]).expect("valid");
+        assert!(o.lab);
+        assert_eq!(o.lab_preset, Some(3));
+        assert!(parse(&["--lab-preset", "5"]).is_err());
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::layout::{
     GRID_MATERIAL_MASK, GRID_SOLID_FLAG, SLOT_DESC_OFFSET, SLOT_INDEX_OFFSET,
     SLOT_MID_INDEX_OFFSET, SLOT_MID_MASK_OFFSET, SLOT_PALETTE_OFFSET, SLOT_WORDS,
 };
+use crate::shader_files::ShaderFiles;
 
 const COMMON: &str = include_str!("../../../assets/shaders/common.wgsl");
 const PRIMARY: &str = include_str!("../../../assets/shaders/primary.wgsl");
@@ -25,6 +26,20 @@ const SMOKE_GRID: &str = include_str!("../../../assets/shaders/smoke_grid.wgsl")
 const SMOKE: &str = include_str!("../../../assets/shaders/smoke.wgsl");
 const SMOKE_COMPOSITE: &str = include_str!("../../../assets/shaders/smoke_composite.wgsl");
 const WATER_SHADE: &str = include_str!("../../../assets/shaders/water_shade.wgsl");
+
+/// The embedded sources of the reloadable passes.
+pub(crate) fn embedded_files() -> ShaderFiles {
+    ShaderFiles::from_parts([
+        COMMON,
+        PRIMARY,
+        FAR,
+        SHADOW,
+        LIGHTING,
+        WATER_GRID,
+        WATER,
+        WATER_SHADE,
+    ])
+}
 
 /// Constants every voxel shader needs, generated from the Rust layout definitions.
 pub fn header() -> String {
@@ -52,15 +67,12 @@ pub fn header() -> String {
 
 /// Full source of the primary-ray pass.
 pub fn primary() -> String {
-    format!("{}{COMMON}\n{PRIMARY}", header())
+    embedded_files().primary()
 }
 
 /// Full source of the lighting pass.
 pub fn lighting() -> String {
-    format!(
-        "{}{COMMON}\n{WATER_GRID}\n{WATER}\n{LIGHTING}\n{WATER_SHADE}",
-        header()
-    )
+    embedded_files().lighting()
 }
 
 /// Full source of the water block pass (max water level per block of the hydro grid).
@@ -76,12 +88,12 @@ pub fn water_library() -> String {
 
 /// Full source of the far terrain pass (height field march for rays that left the window).
 pub fn far() -> String {
-    format!("{}{COMMON}\n{FAR}", header())
+    embedded_files().far()
 }
 
 /// Full source of the sun-shadow pass.
 pub fn shadow() -> String {
-    format!("{}{COMMON}\n{SHADOW}", header())
+    embedded_files().shadow()
 }
 
 /// Full source of the dynamic box pass (vertex and fragment entry points).
