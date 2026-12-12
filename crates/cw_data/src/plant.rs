@@ -1,0 +1,477 @@
+//! Plant species and soil nutrient data (`assets/data/plants.ron`, M7a task B).
+//!
+//! A species is pure data: tolerances, growth and form, spread, stoichiometry and the materials
+//! it is made of. The plant simulation (`cw_sim_plants`) reads these properties and never
+//! matches on a species name. The file also carries the [`SoilData`] of the nutrient grid.
+
+use crate::error::DataError;
+use crate::registry::MaterialRegistry;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+/// Area of one hydro cell (0.4 m x 0.4 m), the column of the plant layer, in m^2.
+pub const CELL_AREA_M2: f64 = 0.16;
+
+/// Index of a species in the registry (file order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SpeciesId(pub u16);
+
+impl SpeciesId {
+    /// The index as `usize`.
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// One plant species. Values are per the literature ranges quoted in `plants.ron`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlantSpecies {
+    /// Stable snake_case key.
+    pub name: String,
+    /// Name shown to the player.
+    pub display_name: String,
+    /// Lowest air temperature at which it grows, K.
+    pub temp_min_k: f32,
+    /// Optimal air temperature, K.
+    pub temp_opt_k: f32,
+    /// Highest air temperature at which it grows, K.
+    pub temp_max_k: f32,
+    /// Soil saturation (0..1) below which it does not grow.
+    pub moisture_min: f32,
+    /// Optimal soil saturation.
+    pub moisture_opt: f32,
+    /// Saturation above which it drowns (does not grow).
+    pub moisture_max: f32,
+    /// Relative light (0..1 of the open sky) below which it does not grow.
+    pub light_min: f32,
+    /// Half-saturation of available soil nitrogen, g per m^2.
+    pub n_half_sat_g_m2: f32,
+    /// Half-saturation of available soil phosphorus, g per m^2.
+    pub p_half_sat_g_m2: f32,
+    /// Half-saturation of available soil potassium, g per m^2.
+    pub k_half_sat_g_m2: f32,
+    /// Relative growth rate at optimum and no competition, per game day.
+    pub max_growth_rate_per_day: f32,
+    /// Standing dry biomass at carrying capacity, kg per m^2.
+    pub max_biomass_kg_m2: f32,
+    /// Background senescence, fraction of the biomass per game day.
+    pub mortality_rate_per_day: f32,
+    /// Height of the canopy, m: taller species shade shorter ones.
+    pub canopy_height_m: f32,
+    /// Leaf area index per kg/m^2 of standing biomass (shading of shorter species).
+    pub lai_per_kg_m2: f32,
+    /// Depth of the roots, m.
+    pub root_depth_m: f32,
+    /// Seeds land within this many cells of a mature stand.
+    pub seed_radius_cells: u32,
+    /// Expected seeding events per mature stand per game day.
+    pub seed_rate_per_day: f32,
+    /// Dry biomass moved from the parent to the new stand by one seeding event, kg.
+    pub seed_biomass_kg: f32,
+    /// Carbon, mass fraction of the dry biomass.
+    pub c_frac: f32,
+    /// Nitrogen, mass fraction of the dry biomass.
+    pub n_frac: f32,
+    /// Phosphorus, mass fraction of the dry biomass.
+    pub p_frac: f32,
+    /// Potassium, mass fraction of the dry biomass.
+    pub k_frac: f32,
+    /// Water transpired per kg of dry biomass grown, litres per kg.
+    pub transpiration_l_per_kg_growth: f32,
+    /// Material of the leaves or blades.
+    pub foliage_material: String,
+    /// Material of the trunk or stems, for species that have one.
+    pub trunk_material: Option<String>,
+    /// Material of the fruit, for species that bear it.
+    pub fruit_material: Option<String>,
+}
+
+impl PlantSpecies {
+    /// Element content in parts per million of the dry mass, in the order C, N, P, K: 1 mg of
+    /// biomass holds `ppm / 1000` micrograms of the element.
+    pub fn element_ppm(&self) -> [u32; 4] {
+        let ppm = |f: f32| (f64::from(f) * 1.0e6).round() as u32;
+        [
+            ppm(self.c_frac),
+            ppm(self.n_frac),
+            ppm(self.p_frac),
+            ppm(self.k_frac),
+        ]
+    }
+
+    /// Water transpired per milligram of growth in nanolitres (1 L/kg = 1000 nL/mg).
+    pub fn transpiration_nl_per_mg(&self) -> u64 {
+        (f64::from(self.transpiration_l_per_kg_growth) * 1000.0).round() as u64
+    }
+
+    /// Carrying capacity of one cell column in milligrams.
+    pub fn max_biomass_mg_per_cell(&self) -> f64 {
+        f64::from(self.max_biomass_kg_m2) * CELL_AREA_M2 * 1.0e6
+    }
+}
+
+/// Parameters of the soil nutrient grid (one `soil:` group of `plants.ron`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoilData {
+    /// Days per game year (M7a decision 6), turning the yearly rates below into daily ones.
+    pub days_per_year: f32,
+    /// Available mineral N, P and K of a fresh column, g per m^2.
+    pub initial_available_g_m2: [f32; 3],
+    /// Organic N, P, K and C of a fresh column, g per m^2.
+    pub initial_organic_g_m2: [f32; 4],
+    /// Supply of available N (deposition and fixation), P and K (rock weathering), g/m^2/year.
+    pub weathering_g_m2_year: [f32; 3],
+    /// Share of the organic pools mineralised per year at the reference temperature and the
+    /// optimal moisture.
+    pub mineralisation_per_year: f32,
+    /// Factor of the mineralisation rate per 10 K.
+    pub q10: f32,
+    /// Reference temperature of the mineralisation rate, K.
+    pub reference_temperature_k: f32,
+    /// Soil saturation of the fastest mineralisation.
+    pub moisture_opt: f32,
+    /// Saturation above which drainage leaches the available pools.
+    pub field_capacity: f32,
+    /// Share of the available N, P and K leached per year at full saturation.
+    pub leaching_per_year: [f32; 3],
+    /// Beer-Lambert extinction coefficient of a canopy (per unit leaf area index).
+    pub light_extinction: f32,
+    /// Extra mortality per unit of stress (1 - the smallest limiting factor): the rate is
+    /// `mortality * (1 + gain * stress)`.
+    pub stress_mortality_gain: f32,
+    /// Share of the carrying capacity above which a stand is mature and seeds.
+    pub maturity_fraction: f32,
+}
+
+/// Contents of `plants.ron`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlantsFile {
+    /// Soil nutrient parameters.
+    pub soil: SoilData,
+    /// The species, in the order of the file (their index is their [`SpeciesId`]).
+    pub species: Vec<PlantSpecies>,
+}
+
+/// Errors loading the plant data.
+#[derive(Debug, Error)]
+pub enum PlantsError {
+    /// Reading or parsing the file failed.
+    #[error(transparent)]
+    Data(#[from] DataError),
+    /// A value is out of its range or a material is unknown.
+    #[error("{} (plants): {message}", file.display())]
+    Invalid {
+        /// The file.
+        file: PathBuf,
+        /// What is wrong.
+        message: String,
+    },
+}
+
+fn finite_in(name: &str, v: f32, lo: f32, hi: f32) -> Result<(), String> {
+    if v.is_finite() && v >= lo && v <= hi {
+        Ok(())
+    } else {
+        Err(format!("{name} must be within {lo}..={hi}, got {v}"))
+    }
+}
+
+fn positive_up_to(name: &str, v: f32, hi: f32) -> Result<(), String> {
+    if v.is_finite() && v > 0.0 && v <= hi {
+        Ok(())
+    } else {
+        Err(format!("{name} must be within (0, {hi}], got {v}"))
+    }
+}
+
+impl SoilData {
+    /// Checks every value.
+    pub fn validate(&self) -> Result<(), String> {
+        positive_up_to("soil.days_per_year", self.days_per_year, 1000.0)?;
+        for (i, e) in ["n", "p", "k"].iter().enumerate() {
+            finite_in(
+                &format!("soil.initial_available_g_m2[{e}]"),
+                self.initial_available_g_m2[i],
+                0.0,
+                1.0e4,
+            )?;
+            finite_in(
+                &format!("soil.weathering_g_m2_year[{e}]"),
+                self.weathering_g_m2_year[i],
+                0.0,
+                1.0e3,
+            )?;
+            finite_in(
+                &format!("soil.leaching_per_year[{e}]"),
+                self.leaching_per_year[i],
+                0.0,
+                100.0,
+            )?;
+        }
+        for (i, e) in ["n", "p", "k", "c"].iter().enumerate() {
+            finite_in(
+                &format!("soil.initial_organic_g_m2[{e}]"),
+                self.initial_organic_g_m2[i],
+                0.0,
+                1.0e5,
+            )?;
+        }
+        finite_in(
+            "soil.mineralisation_per_year",
+            self.mineralisation_per_year,
+            0.0,
+            100.0,
+        )?;
+        positive_up_to("soil.q10", self.q10, 10.0)?;
+        finite_in(
+            "soil.reference_temperature_k",
+            self.reference_temperature_k,
+            220.0,
+            330.0,
+        )?;
+        finite_in("soil.moisture_opt", self.moisture_opt, 0.0, 1.0)?;
+        finite_in("soil.field_capacity", self.field_capacity, 0.0, 0.999)?;
+        positive_up_to("soil.light_extinction", self.light_extinction, 5.0)?;
+        finite_in(
+            "soil.stress_mortality_gain",
+            self.stress_mortality_gain,
+            0.0,
+            1.0e3,
+        )?;
+        finite_in("soil.maturity_fraction", self.maturity_fraction, 0.0, 1.0)?;
+        Ok(())
+    }
+}
+
+impl PlantSpecies {
+    /// Checks every value and that the named materials exist.
+    pub fn validate(&self, materials: &MaterialRegistry) -> Result<(), String> {
+        let n = &self.name;
+        if n.is_empty() || !n.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+            return Err(format!("species name `{n}` is not snake_case"));
+        }
+        if self.display_name.is_empty() {
+            return Err(format!("{n}.display_name is empty"));
+        }
+        for (what, v) in [
+            ("temp_min_k", self.temp_min_k),
+            ("temp_opt_k", self.temp_opt_k),
+            ("temp_max_k", self.temp_max_k),
+        ] {
+            finite_in(&format!("{n}.{what}"), v, 200.0, 340.0)?;
+        }
+        if !(self.temp_min_k < self.temp_opt_k && self.temp_opt_k < self.temp_max_k) {
+            return Err(format!(
+                "{n}: temp_min_k < temp_opt_k < temp_max_k required"
+            ));
+        }
+        for (what, v) in [
+            ("moisture_min", self.moisture_min),
+            ("moisture_opt", self.moisture_opt),
+            ("moisture_max", self.moisture_max),
+        ] {
+            finite_in(&format!("{n}.{what}"), v, 0.0, 1.0)?;
+        }
+        if !(self.moisture_min < self.moisture_opt && self.moisture_opt < self.moisture_max) {
+            return Err(format!(
+                "{n}: moisture_min < moisture_opt < moisture_max required"
+            ));
+        }
+        finite_in(&format!("{n}.light_min"), self.light_min, 0.0, 0.99)?;
+        positive_up_to(&format!("{n}.n_half_sat_g_m2"), self.n_half_sat_g_m2, 1.0e3)?;
+        positive_up_to(&format!("{n}.p_half_sat_g_m2"), self.p_half_sat_g_m2, 1.0e3)?;
+        positive_up_to(&format!("{n}.k_half_sat_g_m2"), self.k_half_sat_g_m2, 1.0e3)?;
+        positive_up_to(
+            &format!("{n}.max_growth_rate_per_day"),
+            self.max_growth_rate_per_day,
+            5.0,
+        )?;
+        positive_up_to(
+            &format!("{n}.max_biomass_kg_m2"),
+            self.max_biomass_kg_m2,
+            100.0,
+        )?;
+        finite_in(
+            &format!("{n}.mortality_rate_per_day"),
+            self.mortality_rate_per_day,
+            0.0,
+            1.0,
+        )?;
+        positive_up_to(&format!("{n}.canopy_height_m"), self.canopy_height_m, 150.0)?;
+        finite_in(&format!("{n}.lai_per_kg_m2"), self.lai_per_kg_m2, 0.0, 50.0)?;
+        positive_up_to(&format!("{n}.root_depth_m"), self.root_depth_m, 30.0)?;
+        if self.seed_radius_cells > 64 {
+            return Err(format!("{n}.seed_radius_cells must be at most 64"));
+        }
+        finite_in(
+            &format!("{n}.seed_rate_per_day"),
+            self.seed_rate_per_day,
+            0.0,
+            10.0,
+        )?;
+        finite_in(
+            &format!("{n}.seed_biomass_kg"),
+            self.seed_biomass_kg,
+            0.0,
+            100.0,
+        )?;
+        if self.seed_rate_per_day > 0.0 {
+            if self.seed_radius_cells == 0 {
+                return Err(format!(
+                    "{n}: a seeding species needs seed_radius_cells > 0"
+                ));
+            }
+            positive_up_to(&format!("{n}.seed_biomass_kg"), self.seed_biomass_kg, 100.0)?;
+            // The seed must fit in a column with room to spare, or the parent cannot pay for it.
+            if f64::from(self.seed_biomass_kg)
+                > 0.1 * f64::from(self.max_biomass_kg_m2) * CELL_AREA_M2
+            {
+                return Err(format!(
+                    "{n}.seed_biomass_kg exceeds a tenth of the carrying capacity of a cell"
+                ));
+            }
+        }
+        let fracs = [self.c_frac, self.n_frac, self.p_frac, self.k_frac];
+        for (what, v) in ["c_frac", "n_frac", "p_frac", "k_frac"].iter().zip(fracs) {
+            positive_up_to(&format!("{n}.{what}"), v, 1.0)?;
+        }
+        if fracs.iter().sum::<f32>() > 1.0 {
+            return Err(format!("{n}: c, n, p and k fractions sum above 1"));
+        }
+        finite_in(
+            &format!("{n}.transpiration_l_per_kg_growth"),
+            self.transpiration_l_per_kg_growth,
+            0.0,
+            5.0e3,
+        )?;
+        let known = |role: &str, name: &str| -> Result<(), String> {
+            if materials.id_of(name).is_some() {
+                Ok(())
+            } else {
+                Err(format!("{n}.{role} names unknown material `{name}`"))
+            }
+        };
+        known("foliage_material", &self.foliage_material)?;
+        if let Some(m) = &self.trunk_material {
+            known("trunk_material", m)?;
+        }
+        if let Some(m) = &self.fruit_material {
+            known("fruit_material", m)?;
+        }
+        Ok(())
+    }
+}
+
+/// The plant species and soil parameters, validated.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlantRegistry {
+    soil: SoilData,
+    species: Vec<PlantSpecies>,
+    by_name: BTreeMap<String, SpeciesId>,
+}
+
+impl PlantRegistry {
+    /// Validates `file` against `materials` and builds the registry.
+    pub fn from_file_data(file: PlantsFile, materials: &MaterialRegistry) -> Result<Self, String> {
+        file.soil.validate()?;
+        if file.species.is_empty() {
+            return Err("no species defined".to_owned());
+        }
+        if file.species.len() > usize::from(u16::MAX) {
+            return Err("too many species".to_owned());
+        }
+        let mut by_name = BTreeMap::new();
+        for (i, s) in file.species.iter().enumerate() {
+            s.validate(materials)?;
+            if by_name
+                .insert(s.name.clone(), SpeciesId(i as u16))
+                .is_some()
+            {
+                return Err(format!("species `{}` is defined twice", s.name));
+            }
+        }
+        Ok(Self {
+            soil: file.soil,
+            species: file.species,
+            by_name,
+        })
+    }
+
+    /// Parses and validates RON text (`origin` only names the file in errors).
+    pub fn parse(
+        text: &str,
+        origin: &Path,
+        materials: &MaterialRegistry,
+    ) -> Result<Self, PlantsError> {
+        let file: PlantsFile = ron::from_str(text).map_err(|source| DataError::Parse {
+            path: origin.to_path_buf(),
+            source: Box::new(source),
+        })?;
+        Self::from_file_data(file, materials).map_err(|message| PlantsError::Invalid {
+            file: origin.to_path_buf(),
+            message,
+        })
+    }
+
+    /// Loads and validates a plants file.
+    pub fn load_file(path: &Path, materials: &MaterialRegistry) -> Result<Self, PlantsError> {
+        let text = std::fs::read_to_string(path).map_err(|source| DataError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::parse(&text, path, materials)
+    }
+
+    /// Path of the bundled `assets/data/plants.ron`.
+    pub fn bundled_path() -> PathBuf {
+        crate::assets_dir().join("data").join("plants.ron")
+    }
+
+    /// Loads `assets/data/plants.ron`.
+    pub fn load_bundled(materials: &MaterialRegistry) -> Result<Self, PlantsError> {
+        Self::load_file(&Self::bundled_path(), materials)
+    }
+
+    /// The soil nutrient parameters.
+    pub fn soil(&self) -> &SoilData {
+        &self.soil
+    }
+
+    /// Number of species.
+    pub fn len(&self) -> usize {
+        self.species.len()
+    }
+
+    /// Whether there are no species (never true for a loaded registry).
+    pub fn is_empty(&self) -> bool {
+        self.species.is_empty()
+    }
+
+    /// The species with this id.
+    pub fn get(&self, id: SpeciesId) -> Option<&PlantSpecies> {
+        self.species.get(id.index())
+    }
+
+    /// Id of the species called `name`.
+    pub fn id_of(&self, name: &str) -> Option<SpeciesId> {
+        self.by_name.get(name).copied()
+    }
+
+    /// The species in id order.
+    pub fn species(&self) -> &[PlantSpecies] {
+        &self.species
+    }
+
+    /// Iterates `(id, species)` in id order.
+    pub fn iter(&self) -> impl Iterator<Item = (SpeciesId, &PlantSpecies)> {
+        self.species
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (SpeciesId(i as u16), s))
+    }
+}

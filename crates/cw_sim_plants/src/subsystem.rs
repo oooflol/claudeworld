@@ -1,0 +1,253 @@
+//! `cw_sim::Subsystem` for the plants.
+
+use crate::config::PlantsConfig;
+use crate::handle::{PlantsHandle, PlantsSnapshot, Shared, SpeciesStat, lock};
+use crate::plants::{CELL_VOXELS, Environment, Habitat, Moisture, PlantLayer, SliceStats};
+use crate::soil::{ELEMENTS, ug_to_g_m2};
+use cw_core::rng::Pcg32;
+use cw_data::PlantRegistry;
+use cw_sim::climate::{BlockFlow, ClimatePort};
+use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy};
+use std::sync::{Arc, Mutex};
+
+/// The plants (name `plants`, rate 1; register it after the hydro, whose soil moisture it
+/// reads, and the climate, whose air temperature it reads). One slice of the plant layer is
+/// updated per tick.
+pub struct Plants {
+    layer: PlantLayer,
+    shared: Arc<Mutex<Shared>>,
+    moisture: Option<Arc<dyn SoilMoisture>>,
+    port: Option<ClimatePort>,
+    acc: SliceStats,
+    periods: u64,
+    last_violations: Option<Vec<String>>,
+    felt: (f64, Option<f32>, f32),
+}
+
+impl Plants {
+    /// A plant subsystem with an empty layer and its handle.
+    pub fn new(registry: Arc<PlantRegistry>, cfg: PlantsConfig) -> (Self, PlantsHandle) {
+        let n = registry.len();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let handle = PlantsHandle::new(Arc::clone(&shared));
+        let ambient = cfg.ambient_temperature_k;
+        let light = cfg.light;
+        (
+            Self {
+                layer: PlantLayer::new(registry, cfg),
+                shared,
+                moisture: None,
+                port: None,
+                acc: SliceStats::new(n),
+                periods: 0,
+                last_violations: None,
+                felt: (ambient, None, light),
+            },
+            handle,
+        )
+    }
+
+    /// The population layer (to plant the initial patches before the simulation starts).
+    pub fn layer_mut(&mut self) -> &mut PlantLayer {
+        &mut self.layer
+    }
+
+    /// The population layer.
+    pub fn layer(&self) -> &PlantLayer {
+        &self.layer
+    }
+
+    /// Reads the soil saturation of the columns from `field` (the hydro window).
+    pub fn set_soil_moisture(&mut self, field: Arc<dyn SoilMoisture>) {
+        self.moisture = Some(field);
+    }
+
+    /// Couples the plants to the climate: its air temperature in, the transpired water out.
+    pub fn set_climate(&mut self, port: ClimatePort) {
+        self.port = Some(port);
+    }
+
+    /// Limits where seeds may establish.
+    pub fn set_habitat(&mut self, habitat: Option<Arc<dyn Habitat>>) {
+        self.layer.set_habitat(habitat);
+    }
+
+    fn publish(&mut self, tick: u64) {
+        let registry = Arc::clone(self.layer.registry());
+        let a = &self.acc;
+        let n = a.columns.max(1) as f64;
+        let mut mean_avail = [0.0; ELEMENTS];
+        let mut mean_org = [0.0; ELEMENTS];
+        for e in 0..ELEMENTS {
+            mean_avail[e] = ug_to_g_m2((a.available_ug[e] / u128::from(a.columns.max(1))) as u64);
+            mean_org[e] = ug_to_g_m2((a.organic_ug[e] / u128::from(a.columns.max(1))) as u64);
+        }
+        let _ = n;
+        let species = registry
+            .iter()
+            .map(|(id, s)| SpeciesStat {
+                name: s.name.clone(),
+                display_name: s.display_name.clone(),
+                biomass_kg: a.biomass_mg[id.index()] as f64 * 1.0e-6,
+                columns: a.species_columns[id.index()],
+            })
+            .collect();
+        let violations = self.last_violations.clone();
+        let mut s = lock(&self.shared);
+        s.snapshot = Arc::new(PlantsSnapshot {
+            tick,
+            periods: self.periods,
+            game_days: self.periods as f64 * self.layer.dt_days(),
+            soil_columns: a.columns,
+            vegetated_columns: a.vegetated,
+            species,
+            mean_available_g_m2: mean_avail,
+            mean_organic_g_m2: mean_org,
+            ledger_ok: violations.as_ref().is_none_or(Vec::is_empty),
+            ledger_checked: violations.is_some(),
+            violations: violations.unwrap_or_default(),
+            ledger: *self.layer.ledger(),
+            transpired_m3: self.layer.water().transpired_hu as f64 * cw_sim::units::HU_M3,
+            temperature_k: self.felt.0,
+            uniform_moisture: self.felt.1,
+            light: self.felt.2,
+        });
+    }
+}
+
+impl Subsystem for Plants {
+    fn name(&self) -> &str {
+        "plants"
+    }
+
+    fn tick(&mut self, ctx: &mut SimContext<'_>) {
+        // The plants read no voxels: they have nothing to do in any chunk. A chunk that is not
+        // settled stays awake for every subsystem (granular matter and the fluids then rescan it
+        // every tick).
+        for c in ctx.pending_chunks() {
+            ctx.settle(c);
+        }
+        let (controls, new_registry) = {
+            let mut s = lock(&self.shared);
+            (s.controls, s.new_registry.take())
+        };
+        if let Some(r) = new_registry {
+            let result = self.layer.set_registry(r);
+            if let Err(e) = &result {
+                tracing::warn!(error = %e, "plants: reload rejected");
+            }
+            lock(&self.shared).reload_result = Some(result);
+        }
+        let b = ctx.world.bounds();
+        if self.layer.config().bound_to_world {
+            self.layer.set_bounds(Some((
+                (
+                    b.min.0.x.div_euclid(CELL_VOXELS),
+                    b.min.0.z.div_euclid(CELL_VOXELS),
+                ),
+                (
+                    (b.max.0.x + CELL_VOXELS - 1).div_euclid(CELL_VOXELS),
+                    (b.max.0.z + CELL_VOXELS - 1).div_euclid(CELL_VOXELS),
+                ),
+            )));
+        }
+
+        let cfg = self.layer.config();
+        let ambient = self
+            .port
+            .as_ref()
+            .and_then(|p| p.ambient())
+            .map(|a| a.sea_level_temperature_k);
+        let temperature_k = controls
+            .temperature_k
+            .or(ambient)
+            .unwrap_or(cfg.ambient_temperature_k);
+        let light = controls.light.unwrap_or(cfg.light);
+        let frozen = self.moisture.as_ref().and_then(|m| m.frozen());
+        let field = frozen.as_ref().or(self.moisture.as_ref());
+        let uniform = controls
+            .moisture
+            .or_else(|| field.is_none().then_some(cfg.standalone_moisture));
+        let moisture = match (uniform, field) {
+            (Some(s), _) => Moisture::Uniform(s),
+            (None, Some(f)) => Moisture::Field(f.as_ref()),
+            (None, None) => Moisture::Uniform(cfg.standalone_moisture),
+        };
+        self.felt = (temperature_k, uniform, light);
+        let env = Environment {
+            temperature_k,
+            light,
+            moisture,
+        };
+        let period = u64::from(cfg.period_ticks.max(1));
+        let tick = ctx.tick.0;
+        let mut rng: Pcg32 = ctx.rng(&[tick % period]);
+        let stats = self.layer.update_slice(tick, &env, &mut rng);
+        self.acc.merge(&stats);
+
+        // The water that was transpired goes to the climate's vapour (the hydro does not take
+        // it from its soil store yet).
+        let flows = self.layer.take_transpired();
+        if let Some(p) = &self.port {
+            p.post_flows(flows.into_iter().map(|(block, hu)| BlockFlow {
+                block,
+                transpired_hu: hu,
+                ..BlockFlow::default()
+            }));
+        }
+
+        if tick % period == period - 1 {
+            self.periods += 1;
+            let every = u64::from(self.layer.config().check_every_periods.max(1));
+            if self.periods == 1 || self.periods.is_multiple_of(every) {
+                self.last_violations = Some(self.layer.check());
+            }
+            self.publish(tick);
+            let n = self.layer.registry().len();
+            self.acc = SliceStats::new(n);
+        }
+    }
+
+    fn wake_policy(&self) -> WakePolicy {
+        // The plants read no voxels: edits wake nothing for them.
+        WakePolicy {
+            reach_voxels: 0,
+            own_reach_voxels: 0,
+            on_value_changes: false,
+        }
+    }
+
+    fn invariants(&self, _world: &cw_voxel::VoxelWorld) -> InvariantReport {
+        InvariantReport {
+            violations: self.layer.check(),
+        }
+    }
+
+    fn state_hash(&self) -> u64 {
+        self.layer.state_hash()
+    }
+
+    fn summary(&self) -> Option<String> {
+        let t = self.layer.totals();
+        let l = self.layer.ledger();
+        let mg: u64 = self
+            .layer
+            .registry()
+            .iter()
+            .map(|(id, _)| self.layer.total_biomass_mg(id))
+            .sum();
+        Some(format!(
+            "{} columns, {:.3} kg biomass, soil N {:.1} g P {:.2} g K {:.1} g, living N {:.1} g, leached N {:.2} g, CO2 in {:.1} g out {:.1} g, transpired {:.3} m3",
+            self.layer.column_count(),
+            mg as f64 * 1.0e-6,
+            t.available[1] as f64 * 1.0e-6,
+            t.available[2] as f64 * 1.0e-6,
+            t.available[3] as f64 * 1.0e-6,
+            t.living[1] as f64 * 1.0e-6,
+            l.leached[1] as f64 * 1.0e-6,
+            l.co2_in[0] as f64 * 1.0e-6,
+            l.co2_out[0] as f64 * 1.0e-6,
+            self.layer.water().transpired_hu as f64 * cw_sim::units::HU_M3,
+        ))
+    }
+}

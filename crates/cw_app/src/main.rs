@@ -20,6 +20,7 @@ mod sim_fluid3d;
 mod sim_granular;
 mod sim_host;
 mod sim_hydro;
+mod sim_plants;
 mod sim_structural;
 mod stats;
 mod survival;

@@ -3,9 +3,11 @@
 
 use crate::lab::LabState;
 use anyhow::{Result, bail};
-use cw_data::MaterialRegistry;
+use cw_data::{MaterialRegistry, PlantRegistry};
 use cw_render::{Renderer, ShaderFiles};
+use cw_sim_plants::PlantsHandle;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Directory of the WGSL sources (`assets/shaders`).
@@ -29,9 +31,14 @@ fn newest(dir: &Path, extension: &str) -> Option<SystemTime> {
         .max()
 }
 
-/// Newest modification time over the material and shader directories.
+/// Newest modification time over the material and shader directories and `plants.ron`.
 pub fn watched_stamp() -> Option<SystemTime> {
-    newest(&cw_data::materials_dir(), "ron").max(newest(&shader_dir(), "wgsl"))
+    let plants = std::fs::metadata(PlantRegistry::bundled_path())
+        .ok()
+        .and_then(|m| m.modified().ok());
+    newest(&cw_data::materials_dir(), "ron")
+        .max(newest(&shader_dir(), "wgsl"))
+        .max(plants)
 }
 
 /// Checks that every material of `old` still has its id and name in `new`: the world stores ids.
@@ -53,22 +60,30 @@ pub fn check_ids_stable(old: &MaterialRegistry, new: &MaterialRegistry) -> Resul
     Ok(())
 }
 
-/// Reloads materials and shaders. Materials are validated first; shaders are validated and
-/// built inside an error scope. Returns a one-line summary.
+/// Reloads materials, shaders and the plant data. Materials and plants are validated first;
+/// shaders are validated and built inside an error scope. The plants take the new species data
+/// at their next tick (and refuse it if the species changed). Returns a one-line summary.
 pub fn reload(
     renderer: &mut Renderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     current: &MaterialRegistry,
+    plants: Option<&PlantsHandle>,
 ) -> Result<String> {
     let registry = MaterialRegistry::load_bundled()?;
     check_ids_stable(current, &registry)?;
+    let plant_data = plants
+        .map(|_| PlantRegistry::load_bundled(&registry))
+        .transpose()?;
     let files = ShaderFiles::read_dir(&shader_dir())?;
     // Shaders first: if they fail nothing has changed yet.
     renderer.reload_shaders(device, &files)?;
     renderer.reload_materials(queue, &registry)?;
+    if let (Some(handle), Some(data)) = (plants, plant_data) {
+        handle.reload(Arc::new(data));
+    }
     Ok(format!(
-        "reloaded {} materials and the voxel shaders",
+        "reloaded {} materials, the plant data and the voxel shaders",
         registry.len()
     ))
 }
@@ -81,7 +96,12 @@ pub fn process(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     current: &MaterialRegistry,
+    plants: Option<&PlantsHandle>,
 ) {
+    // The plants apply reloaded data at their next tick; a refusal shows up here.
+    if let Some(Err(e)) = plants.and_then(PlantsHandle::take_reload_result) {
+        lab.error = Some(format!("plant data not applied: {e}"));
+    }
     if interactive && lab.watch_due() {
         let stamp = watched_stamp();
         if lab.watch.stamp.is_some() && stamp != lab.watch.stamp {
@@ -92,7 +112,7 @@ pub fn process(
     if !std::mem::take(&mut lab.reload_requested) {
         return;
     }
-    match reload(renderer, device, queue, current) {
+    match reload(renderer, device, queue, current, plants) {
         Ok(msg) => {
             tracing::info!("{msg}");
             lab.status = msg;

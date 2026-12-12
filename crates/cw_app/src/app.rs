@@ -17,6 +17,7 @@ use crate::sim_fluid3d::{self, FluidTool};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
 use crate::sim_host::{Lease, SimHost};
 use crate::sim_hydro::{self, HydroTool};
+use crate::sim_plants::{self, PlantsTool};
 use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, COLLAPSE_DIG_KEY, CollapseDemo};
 use crate::stats::FrameStats;
 use crate::survival::{self, PlayerTool, SharedPlayer};
@@ -196,6 +197,8 @@ struct Game {
     trench: Option<Trench>,
     /// The climate (persistent worlds only).
     climate: Option<ClimateTool>,
+    /// The plants and the soil nutrients.
+    plants: Option<PlantsTool>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// The atmosphere window (persistent worlds only).
@@ -679,6 +682,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == PERF_TO_TICK_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
             || sim_climate::KEYS.contains(&key.as_str())
+            || sim_plants::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -925,6 +929,21 @@ impl Game {
             }
             None => None,
         };
+        // The plants read the soil moisture of the hydro window and the air of the climate, so
+        // they run after both.
+        let plants = match sim_plants::create(&opts.overrides, &registry, false)? {
+            Some((mut subsystem, tool)) => {
+                if let Some(h) = hydro.as_ref() {
+                    subsystem.set_soil_moisture(h.handle.moisture_source());
+                }
+                if let Some(p) = &climate_port {
+                    subsystem.set_climate(p.clone());
+                }
+                sim.add_subsystem(Box::new(subsystem))?;
+                Some(tool)
+            }
+            None => None,
+        };
         if let Some(speed) = sim_hydro::override_value(&opts.overrides, sim_hydro::SPEED_KEY) {
             sim.set_speed(f64::from(speed));
         }
@@ -955,6 +974,7 @@ impl Game {
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
             climate,
+            plants,
             hydro,
             atmos,
             fluid,
@@ -1054,6 +1074,15 @@ impl Game {
         player.attach_structural(sim.structural().clone());
         sim.set_after_tick(player.after_tick())?;
         sim.set_lookahead(true);
+        // No hydro and no climate here: the plants use the standalone moisture and temperature
+        // (the Lab panel overrides them).
+        let plants = match sim_plants::create(&opts.overrides, &registry, opts.lab)? {
+            Some((subsystem, tool)) => {
+                sim.add_subsystem(Box::new(subsystem))?;
+                Some(tool)
+            }
+            None => None,
+        };
         let granular = GranularTool::new(
             sim.granular().clone(),
             sim_granular::demo_kind(&opts.overrides),
@@ -1079,6 +1108,7 @@ impl Game {
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
             climate: None,
+            plants,
             hydro: None,
             atmos: None,
             fluid: None,
@@ -1885,6 +1915,7 @@ impl App {
                 &gfx.gpu.device,
                 &gfx.gpu.queue,
                 &game.registry,
+                game.plants.as_ref().map(|p| &p.handle),
             );
         }
         let adapter = gfx.gpu.adapter_info();
@@ -1894,7 +1925,12 @@ impl App {
             draw_crosshair(&ctx);
             game.player.hud(&ctx);
             if let Some(lab) = game.lab.as_mut() {
-                lab.ui(&ctx, &mut game.camera, &mut game.settings);
+                lab.ui(
+                    &ctx,
+                    &mut game.camera,
+                    &mut game.settings,
+                    game.plants.as_mut(),
+                );
             }
             egui::Window::new("Debug")
                 .resizable(false)
@@ -1911,6 +1947,11 @@ impl App {
                     game.sim.ui(ui);
                     if let Some(climate) = game.climate.as_mut() {
                         climate.ui(ui);
+                    }
+                    if game.lab.is_none()
+                        && let Some(plants) = game.plants.as_mut()
+                    {
+                        plants.ui(ui);
                     }
                     if let Some(hydro) = game.hydro.as_mut() {
                         hydro.ui(ui);
