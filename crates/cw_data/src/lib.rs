@@ -5,6 +5,7 @@ pub mod error;
 pub mod gas;
 pub mod material;
 pub mod needs;
+pub mod plant;
 pub mod player;
 pub mod reaction;
 pub mod recipes;
@@ -23,6 +24,9 @@ pub use material::{
 pub use needs::{
     ActivityFactors, AirData, FoodData, HealthData, HeatData, MetabolismData, NeedsData,
     ReserveData, SmokeData, ToxinData, WaterData,
+};
+pub use plant::{
+    CELL_AREA_M2, PlantRegistry, PlantSpecies, PlantsError, PlantsFile, SoilData, SpeciesId,
 };
 pub use player::{
     BodyData, CarryData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError,

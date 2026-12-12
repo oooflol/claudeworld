@@ -1,0 +1,213 @@
+// Plant species and soil nutrients (M7a task B). Read by `cw_sim_plants`; no species is named in
+// code. Rates are per game day (a day is 40 minutes of play, a year is 120 days, M7a decisions 3
+// and 6): growth, mortality and the nutrient cycle run at game time, while the water and the
+// nutrients per kg grown stay physical.
+//
+// Standing biomass is dry mass per m^2 of ground, stored per 0.4 m x 0.4 m hydro cell (0.16 m^2).
+// Values are the middle of the cited ranges unless a comment says "CHECK" (plausible, needs a
+// source). Sources:
+//   [Po90]  Poorter and Remkes 1990, Oecologia 83:553: relative growth rate of 24 herbaceous
+//           species, 0.1 to 0.35 per day (fast herbs), seedlings of trees 0.01 to 0.05 per day.
+//   [Wh75]  Whittaker and Likens 1975, Primary productivity of the biosphere: standing dry
+//           biomass of temperate deciduous forest 30 kg/m^2 (up to 60), boreal forest 20 kg/m^2,
+//           grassland 1.6 kg/m^2 (incl. roots), shrubland 6 kg/m^2.
+//   [Lar95] Larcher 1995, Physiological Plant Ecology: cardinal temperatures, transpiration
+//           ratio of C3 plants 200 to 1000 kg water per kg dry matter, light compensation.
+//   [Kn05]  Knapp and Smith 2001, Science 291:481: aboveground grassland peak biomass 0.2 to
+//           0.8 kg/m^2.
+//   [Ma95]  Marschner 1995, Mineral Nutrition of Higher Plants: tissue concentrations (N 1 to
+//           5 %, P 0.1 to 0.5 %, K 1 to 5 % of the dry mass in herbs; wood is far lower).
+//   [Ve08]  Valladares and Niinemets 2008, Annu. Rev. Ecol. Evol. Syst. 39:237: shade tolerance,
+//           minimum light for growth (as a share of full sun) 1 to 3 % for the most tolerant
+//           trees, 10 to 30 % for light-demanding herbs.
+//   [Mo98]  Monsi and Saeki 1953 (Beer-Lambert canopy), extinction coefficient 0.4 to 0.7.
+//   [Jo13]  Jones et al. 2013 / Brady and Weil 2016: soil organic N 0.1 to 0.5 % of the topsoil
+//           mass, mineralisation 1 to 5 % of the organic N per year, Q10 about 2.
+(
+    soil: (
+        days_per_year: 120.0, // M7a decision 6
+        // Mineral N (NH4 + NO3) of a topsoil 2 to 10 g/m^2; Olsen P 0.5 to 2 g/m^2 in the
+        // plough layer; exchangeable K 5 to 30 g/m^2 [Jo13].
+        initial_available_g_m2: (4.0, 0.8, 12.0),
+        // Organic N of a loam topsoil 400 g/m^2 (0.15 % of the top 30 cm, 1300 kg/m^3); C:N about
+        // 15; organic P 60 g/m^2, organic (litter-bound) K 10 g/m^2 [Jo13]. The fourth value is
+        // organic C.
+        initial_organic_g_m2: (400.0, 60.0, 10.0, 6000.0),
+        // Atmospheric N deposition and fixation 1 to 10 g/m^2/year (we use 2); P weathering of
+        // primary minerals 0.01 to 0.1 g/m^2/year; K weathering 1 to 5 g/m^2/year [Jo13].
+        weathering_g_m2_year: (2.0, 0.05, 2.0),
+        mineralisation_per_year: 0.05, // [Jo13] 1 to 5 %, grassland at the top of the range
+        q10: 2.0, // [Jo13]
+        reference_temperature_k: 283.15, // 10 C
+        moisture_opt: 0.6, // decomposition peaks at 60 % of the pore space water filled
+        field_capacity: 0.6, // drainage starts above this saturation (loam: 0.5 to 0.7)
+        // N leaching 3 to 10 g/m^2/year of 4 to 20 available: most of the pool per year at
+        // saturation; phosphate is held by the minerals (1 % per year); K between [Jo13].
+        leaching_per_year: (0.8, 0.01, 0.3),
+        light_extinction: 0.5, // [Mo98] 0.4 to 0.7 for broadleaf and mixed canopies
+        stress_mortality_gain: 5.0, // CHECK: a fully stressed stand dies six times faster
+        maturity_fraction: 0.25, // CHECK: a stand seeds above a quarter of its carrying capacity
+    ),
+    species: [
+        (
+            // Pedunculate oak, Quercus robur.
+            name: "oak",
+            display_name: "Oak",
+            temp_min_k: 268.0, // photosynthesis stops near -5 C [Lar95]
+            temp_opt_k: 292.0, // 19 C
+            temp_max_k: 312.0, // 39 C
+            moisture_min: 0.25,
+            moisture_opt: 0.6,
+            moisture_max: 0.92, // tolerates short floods, not standing water
+            light_min: 0.06, // intermediate shade tolerance: saplings survive at 5 to 10 % [Ve08]
+            n_half_sat_g_m2: 1.0,
+            p_half_sat_g_m2: 0.08,
+            k_half_sat_g_m2: 0.8,
+            max_growth_rate_per_day: 0.012, // tree seedlings 0.01 to 0.05 [Po90]
+            max_biomass_kg_m2: 25.0, // temperate deciduous forest 20 to 40 [Wh75]
+            mortality_rate_per_day: 0.0002, // a lifetime of centuries
+            canopy_height_m: 20.0,
+            lai_per_kg_m2: 0.2, // LAI 5 at full stand
+            root_depth_m: 3.0,
+            seed_radius_cells: 25, // acorns carried by jays up to tens of metres
+            seed_rate_per_day: 0.01,
+            seed_biomass_kg: 0.003, // an acorn about 3 g of dry mass
+            c_frac: 0.48,
+            n_frac: 0.005, // stem wood 0.1 to 0.3 %, leaves 2.5 %: mixed stand [Ma95]
+            p_frac: 0.0004,
+            k_frac: 0.003,
+            transpiration_l_per_kg_growth: 350.0, // [Lar95]
+            foliage_material: "foliage",
+            trunk_material: Some("oak_wood"),
+            fruit_material: None,
+        ),
+        (
+            // Scots pine / Norway spruce as one generic conifer.
+            name: "conifer",
+            display_name: "Conifer",
+            temp_min_k: 258.0, // evergreen needles photosynthesise down to -15 C [Lar95]
+            temp_opt_k: 288.0,
+            temp_max_k: 306.0,
+            moisture_min: 0.15, // drought tolerant
+            moisture_opt: 0.45,
+            moisture_max: 0.85,
+            light_min: 0.03, // shade-tolerant spruce 1 to 3 % [Ve08]
+            n_half_sat_g_m2: 0.6,
+            p_half_sat_g_m2: 0.05,
+            k_half_sat_g_m2: 0.5,
+            max_growth_rate_per_day: 0.010,
+            max_biomass_kg_m2: 30.0, // boreal and temperate conifer forest 20 to 40 [Wh75]
+            mortality_rate_per_day: 0.0004,
+            canopy_height_m: 25.0,
+            lai_per_kg_m2: 0.25, // dense evergreen crown, LAI 7 at full stand
+            root_depth_m: 2.0,
+            seed_radius_cells: 20, // wind-dispersed seed
+            seed_rate_per_day: 0.015,
+            seed_biomass_kg: 0.001, // a pine seed with its wing, 5 to 10 mg: a seedling 1 g
+            c_frac: 0.50,
+            n_frac: 0.004, // [Ma95] needles 1 %, wood 0.1 %
+            p_frac: 0.0003,
+            k_frac: 0.002,
+            transpiration_l_per_kg_growth: 300.0, // [Lar95] conifers are the most economical trees
+            foliage_material: "foliage",
+            trunk_material: Some("oak_wood"), // CHECK: no softwood material yet
+            fruit_material: None,
+        ),
+        (
+            // Perennial meadow grass: Poa, Festuca, Lolium.
+            name: "meadow_grass",
+            display_name: "Meadow grass",
+            temp_min_k: 275.0, // 2 C [Lar95]
+            temp_opt_k: 291.0,
+            temp_max_k: 308.0,
+            moisture_min: 0.15,
+            moisture_opt: 0.5,
+            moisture_max: 0.9,
+            light_min: 0.15, // [Ve08]
+            n_half_sat_g_m2: 0.8,
+            p_half_sat_g_m2: 0.05,
+            k_half_sat_g_m2: 0.5,
+            max_growth_rate_per_day: 0.12, // fast grasses 0.1 to 0.35 [Po90]
+            max_biomass_kg_m2: 0.8, // dense sward peak standing crop 0.3 to 0.8 [Kn05]
+            mortality_rate_per_day: 0.01, // leaf lifespan of a few months
+            canopy_height_m: 0.35,
+            lai_per_kg_m2: 5.0, // LAI 4 at full stand
+            root_depth_m: 0.6,
+            seed_radius_cells: 3, // seed and tillers, about a metre
+            seed_rate_per_day: 0.05,
+            seed_biomass_kg: 0.002,
+            c_frac: 0.45,
+            n_frac: 0.02, // herbs 1.5 to 3 % N [Ma95]
+            p_frac: 0.002,
+            k_frac: 0.015,
+            transpiration_l_per_kg_growth: 500.0, // C3 grass 400 to 800 [Lar95]
+            foliage_material: "grass",
+            trunk_material: None,
+            fruit_material: None,
+        ),
+        (
+            // Meadow forbs: yarrow, ox-eye daisy, knapweed.
+            name: "wildflower",
+            display_name: "Wildflower",
+            temp_min_k: 276.0,
+            temp_opt_k: 292.0,
+            temp_max_k: 309.0,
+            moisture_min: 0.2,
+            moisture_opt: 0.45,
+            moisture_max: 0.8,
+            light_min: 0.35, // light-demanding forbs 20 to 40 % [Ve08]
+            n_half_sat_g_m2: 0.7,
+            p_half_sat_g_m2: 0.05,
+            k_half_sat_g_m2: 0.5,
+            max_growth_rate_per_day: 0.10, // [Po90]
+            max_biomass_kg_m2: 0.25, // [Kn05] forbs in a meadow
+            mortality_rate_per_day: 0.012,
+            canopy_height_m: 0.6, // flower stems overtop the grass
+            lai_per_kg_m2: 4.0,
+            root_depth_m: 0.5,
+            seed_radius_cells: 4,
+            seed_rate_per_day: 0.06,
+            seed_biomass_kg: 0.0006,
+            c_frac: 0.45,
+            n_frac: 0.022,
+            p_frac: 0.0025,
+            k_frac: 0.02,
+            transpiration_l_per_kg_growth: 600.0, // [Lar95] forbs use more than grasses
+            foliage_material: "wildflower",
+            trunk_material: None,
+            fruit_material: None,
+        ),
+        (
+            // Berry shrub: bilberry, bramble, hawthorn-sized.
+            name: "berry_bush",
+            display_name: "Berry bush",
+            temp_min_k: 268.0,
+            temp_opt_k: 290.0,
+            temp_max_k: 306.0,
+            moisture_min: 0.3,
+            moisture_opt: 0.55,
+            moisture_max: 0.85,
+            light_min: 0.12,
+            n_half_sat_g_m2: 0.8,
+            p_half_sat_g_m2: 0.06,
+            k_half_sat_g_m2: 0.6,
+            max_growth_rate_per_day: 0.03, // woody shrubs 0.02 to 0.06 [Po90]
+            max_biomass_kg_m2: 4.0, // shrubland 2 to 8 [Wh75]
+            mortality_rate_per_day: 0.0015,
+            canopy_height_m: 1.5,
+            lai_per_kg_m2: 1.2, // LAI 4.8 at full stand
+            root_depth_m: 1.0,
+            seed_radius_cells: 5, // birds drop the seed within a few metres of the bush
+            seed_rate_per_day: 0.01,
+            seed_biomass_kg: 0.02,
+            c_frac: 0.48,
+            n_frac: 0.014,
+            p_frac: 0.0015,
+            k_frac: 0.01,
+            transpiration_l_per_kg_growth: 450.0,
+            foliage_material: "foliage",
+            trunk_material: Some("oak_wood"),
+            fruit_material: Some("berries"),
+        ),
+    ],
+)

@@ -1,0 +1,18 @@
+[package]
+name = "cw_sim_plants"
+description = "Plants: soil nutrients with an exact ledger and a game-time plant population layer per hydro column"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_sim.workspace = true
+cw_voxel.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -3,6 +3,7 @@
 //! Hot reload of data and shaders lives in [`crate::lab_reload`].
 
 use crate::camera::FlyCamera;
+use crate::sim_plants::PlantsTool;
 use cw_core::glam::DVec3;
 use cw_render::RenderSettings;
 use std::path::PathBuf;
@@ -149,12 +150,13 @@ impl LabState {
         due
     }
 
-    /// The Lab panel.
+    /// The Lab panel, with the Plants & Soil section when the plants run.
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
         camera: &mut FlyCamera,
         settings: &mut RenderSettings,
+        plants: Option<&mut PlantsTool>,
     ) {
         egui::Window::new("Lab").resizable(false).show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -201,6 +203,10 @@ impl LabState {
                 ui.colored_label(egui::Color32::LIGHT_RED, e);
             } else if !self.status.is_empty() {
                 ui.label(&self.status);
+            }
+            if let Some(plants) = plants {
+                ui.separator();
+                plants.ui(ui);
             }
         });
     }
