@@ -75,6 +75,7 @@ pub(crate) struct Shared {
     pub snapshot: Arc<PlantsSnapshot>,
     pub roots: Arc<RootSnapshot>,
     pub controls: Controls,
+    pub fell_all: bool,
     pub new_registry: Option<Arc<PlantRegistry>>,
     pub reload_result: Option<Result<(), String>>,
 }
@@ -124,6 +125,12 @@ impl PlantsHandle {
     /// species are the same.
     pub fn reload(&self, registry: Arc<PlantRegistry>) {
         lock(&self.shared).new_registry = Some(registry);
+    }
+
+    /// Clear-fells every stand at the next tick (deforestation of a scene; the roots turn into
+    /// dead roots and decay). The stands' elements are booked as `harvested`.
+    pub fn fell_all(&self) {
+        lock(&self.shared).fell_all = true;
     }
 
     /// The result of the last reload, once the subsystem has applied it (taken: `None` after).

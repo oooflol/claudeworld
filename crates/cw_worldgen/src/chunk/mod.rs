@@ -116,6 +116,20 @@ struct TreeHit {
     rh: i16,
     trunk: Voxel,
     foliage: Voxel,
+    /// Hash of the tree's shape stream: drives the lobes of its crown.
+    shape: u64,
+}
+
+/// A cheap deterministic mix of a tree's shape hash with a few small integers (splitmix64
+/// finaliser), in `0..=255`.
+fn lobe_hash(shape: u64, a: i32, b: i32, c: i32) -> u32 {
+    let mut z = shape
+        ^ (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (c as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) & 0xFF) as u32
 }
 
 impl TreeHit {
@@ -463,6 +477,12 @@ impl PlanChunkSource {
             max_tree_m,
             plan,
         })
+    }
+
+    /// Height of the tallest tree of any biome in metres. Terrain bounds used to decide that a
+    /// chunk is air must add it, or the top of a tall crown is cut off flat.
+    pub fn max_tree_m(&self) -> f32 {
+        self.max_tree_m
     }
 
     /// The plan this generator reads.
@@ -851,6 +871,7 @@ impl PlanChunkSource {
             rh: rh as i16,
             trunk: t.trunk,
             foliage: t.foliage,
+            shape,
         })
     }
 
@@ -1326,6 +1347,12 @@ impl ChunkSource for PlanChunkSource {
 
 /// Writes the voxels of `t` that fall in the chunk starting at voxel row `base_j` into the
 /// column `out`, only where the column is air (terrain beside a tree is never overwritten).
+///
+/// Shape: a tall tree (at least 7 m) has a 2 x 2 trunk for the lower third of its trunk that
+/// narrows to 1 x 1; the crown is an ellipsoid whose horizontal radius varies by layer (three voxels
+/// thick) and by patch of columns (two by two), between 70 and 100 % of the full radius, so
+/// the silhouette has lobes. Everything is a pure function of the tree and the column offset,
+/// so crowns match across chunk borders.
 fn place_tree(t: &TreeHit, base_j: i32, out: &mut [Voxel]) {
     let mut put = |j: i32, v: Voxel| {
         if (base_j..base_j + CS as i32).contains(&j) && out[(j - base_j) as usize] == Voxel::AIR {
@@ -1334,20 +1361,56 @@ fn place_tree(t: &TreeHit, base_j: i32, out: &mut [Voxel]) {
     };
     let (dx, dz) = (i32::from(t.dx), i32::from(t.dz));
     let (c, rv, rh) = (i32::from(t.centre), i32::from(t.rv), i32::from(t.rh));
+    let height = c + rv;
     let on_trunk = dx == 0 && dz == 0;
+    let thick = height >= 70;
     if on_trunk {
         for o in 0..=c {
+            put(t.base_j + o, t.trunk);
+        }
+    } else if thick && (0..=1).contains(&dx) && (0..=1).contains(&dz) {
+        // The wider foot starts one voxel low so it meets ground that falls away.
+        for o in -1..=c / 3 {
             put(t.base_j + o, t.trunk);
         }
     }
     let d2 = dx * dx + dz * dz;
     for o in c - rv..=c + rv {
         let dy = o - c;
-        if d2 * rv * rv + dy * dy * rh * rh <= rh * rh * rv * rv && !(on_trunk && o <= c) {
+        let layer = lobe_hash(t.shape, o.div_euclid(3), 1, 1) as i32;
+        // Radius factor 0.70..=1.00 in 1/256 steps (`f` of 256), on the horizontal radius only,
+        // so the axis of the crown stays solid and every layer is one connected blob.
+        let f = 179 + layer * 77 / 255;
+        let r2 =
+            (rh * rh * (rv * rv - dy * dy)) as f32 * (f * f) as f32 / (65_536.0 * (rv * rv) as f32);
+        let in_core = d2 as f32 <= r2;
+        // A side lobe per group of five layers: a disc of half the radius, centred half a
+        // radius out, so it overlaps the core and the crown stays connected.
+        let dir = (lobe_hash(t.shape, o.div_euclid(5), 2, 2) % 8) as usize;
+        let r = r2.sqrt();
+        let (sx, sz) = (
+            (0.5 * r * LOBE_DIRS[dir].0).round() as i32,
+            (0.5 * r * LOBE_DIRS[dir].1).round() as i32,
+        );
+        let (ex, ez) = (dx - sx, dz - sz);
+        let in_lobe = (4 * (ex * ex + ez * ez)) as f32 <= r2 && r2 >= 4.0;
+        if (in_core || in_lobe) && !(on_trunk && o <= c) {
             put(t.base_j + o, t.foliage);
         }
     }
 }
+
+/// Unit directions of the crown side lobes.
+const LOBE_DIRS: [(f32, f32); 8] = [
+    (1.0, 0.0),
+    (0.707, 0.707),
+    (0.0, 1.0),
+    (-0.707, 0.707),
+    (-1.0, 0.0),
+    (-0.707, -0.707),
+    (0.0, -1.0),
+    (0.707, -0.707),
+];
 
 /// Lattice cells per chunk axis.
 const CELLS: usize = CS / LATTICE_STEP;

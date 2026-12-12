@@ -403,13 +403,14 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// Re-recorded for M7a task R2: the new `grass` and `wildflower` materials shift the ids of the materials
 /// after them (ids follow sorted names); the terrain itself is unchanged.
 /// Re-recorded for M7a task C: the forest biomes grow trees (the surface sample crosses forest;
-/// the underground sample has no trees and keeps its value).
+/// the underground sample has no trees and keeps its value). Re-recorded for M7a task E: tall
+/// trees get a 2 x 2 foot and lobed crowns (surface sample only).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x9ede_eb77_6f5d_ae4a, 0xeeed_7900_6352_6bd7];
+    let expected: [u64; 2] = [0x9ede_eb77_6f5d_ae4a, 0x39f0_097d_1572_ccaf];
     assert_eq!(got, expected);
 }
 
@@ -706,5 +707,66 @@ fn bush_cost() {
         "{} forest chunks; median of the differences {:.2} us per chunk",
         chunks.len(),
         diffs[diffs.len() / 2]
+    );
+}
+
+/// No tree crown is cut flat at a chunk boundary: a tree top is a closed ellipsoid, so a crown
+/// voxel with air above it at the top layer of a chunk (`y % 32 == 31`) is as rare as at any
+/// other layer. A crown whose upper chunk was skipped would show up as a spike there.
+#[test]
+fn tree_crowns_are_not_truncated_at_chunk_boundaries() {
+    let f = fixture();
+    let leaves = f.registry.id_of("foliage").expect("foliage");
+    let names = f.plan.biome_names();
+    let forest: Vec<u8> = (0..names.len())
+        .filter(|&i| {
+            f.data
+                .biomes
+                .biomes
+                .iter()
+                .any(|b| b.name == names[i] && b.trees.is_some())
+        })
+        .map(|i| i as u8)
+        .collect();
+    let biomes = f.plan.biome_grid();
+    let cell = f.plan.config().plan_cell_m;
+    let mut tops_by_layer = [0usize; 32];
+    let mut samples = 0;
+    for cz in (20..460).step_by(7) {
+        for cx in (20..460).step_by(7) {
+            let (xm, zm) = ((cx as f32 + 0.5) * 3.2, (cz as f32 + 0.5) * 3.2);
+            let b = biomes.at((xm / cell) as usize, (zm / cell) as usize);
+            if !forest.contains(&b) || !f.plan.water_level_m(xm, zm).is_nan() {
+                continue;
+            }
+            samples += 1;
+            let cy = (f.source.surface_height_m(xm, zm) / 3.2) as i32;
+            let chunks: Vec<Option<Chunk>> = (cy - 1..=cy + 3)
+                .map(|y| f.source.generate_chunk(ChunkPos::new(cx, y, cz)))
+                .collect();
+            let at = |x: u32, y: u32, z: u32| -> Voxel {
+                let (ci, ly) = ((y / 32) as usize, y % 32);
+                chunks[ci]
+                    .as_ref()
+                    .map_or(Voxel::AIR, |c| c.get(UVec3::new(x, ly, z)))
+            };
+            for z in 0..32 {
+                for x in 0..32 {
+                    for y in 0..32 * 4 {
+                        if at(x, y, z).material() == leaves && at(x, y + 1, z).is_air() {
+                            tops_by_layer[(y % 32) as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{samples} forest columns; crown tops by layer: {tops_by_layer:?}");
+    let others = tops_by_layer[..31].iter().sum::<usize>() as f64 / 31.0;
+    assert!(samples > 20 && others > 20.0, "enough crowns: {others}");
+    let at_border = tops_by_layer[31] as f64;
+    assert!(
+        at_border < 3.0 * others,
+        "{at_border} crown tops at the chunk border against {others:.1} per layer"
     );
 }

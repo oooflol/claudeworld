@@ -299,7 +299,7 @@ pub(crate) fn diff_png(
     write_png(path, n as u32, &rgba)
 }
 
-fn write_png(path: &Path, n: u32, rgba: &[u8]) -> Result<()> {
+pub(crate) fn write_png(path: &Path, n: u32, rgba: &[u8]) -> Result<()> {
     let file =
         std::fs::File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), n, n);

@@ -8,6 +8,7 @@ Where the project stands, for a new session. Read `CLAUDE.md` and `docs/PLAN.md`
   - **M0–M3** (`v0.0-m0`..`v0.3.1`), **M4** (`v0.4.0`, water/erosion/banks/3D fluid), **M5** (`v0.5.0`, atmosphere/heat/fire/smoke).
   - **M6 (survival):** all tasks merged (player body, debris impacts, mass-based inventory, hardness tools, needs, crafting, demos, and Task P: simulation on its own thread, ADR 0004). Only deferred item: 15-minute manual play test + deep-water swimming (`docs/milestones/M6.md`).
   - **M7a Task A (`m7/climate`):** merged into `main` (climate grid, seasons, weather events, closed water cycle, hydro rain field, atmosphere ambient coupling, ADR 0007, plus 4 review fixes).
+  - **M7a Task E (`m7/demos`, staged, not committed):** headless fast-forward and the three acceptance demos (`scripts/demo_m7a.sh water|greening|erosion|forest|all`, `cw_headless --m7-water-year|--m7-greening|--m7-erosion`); verdicts and numbers in `docs/milestones/M7a.md` "Task E outcome". Water year **met** (closed cycle exact in integer HU, 200 of 200 coupling checks, seasonal swing 22.5 K, snow); erosion **met** (deforested x1.66 the soil loss of the forested slope, a root-blind forest x1.00 of the deforested one); greening **partly met** (wet 11.1 kg and 374 plant voxels against dry 1.5 kg and 0, but no colonisation of bare soil). The crown clipping of Task C was the streamer's air line, not the generator (`cw_stream` now adds the tallest tree); trees got 2 x 2 feet and lobed crowns (surface-sample hash re-recorded). Found: the hydro publishes soil moisture only with erosion on.
   - **Look direction (2026-12-12):** smooth value-noise R1 (`m7/surface-detail`) was dropped in favour of **Option B** (crisp `4x4` quantized 2.5 cm sub-voxels + richer lighting + macro variation, recorded in `docs/milestones/M7a.md` decision 10).
   - **Agent orchestration:** `scripts/dispatch_claude.py` dispatches and resumes headless Claude Code workers (`claude -p --strict-mcp-config`) in isolated git worktrees.
 
@@ -16,7 +17,7 @@ Where the project stands, for a new session. Read `CLAUDE.md` and `docs/PLAN.md`
 1. **`m7/look-b`:** ship Option B look (data-driven per material), fix far-mountain strata aliasing & chalky river water, add headless offscreen GPU timestamp benchmark in `cw_render`.
 2. **`m7/sim-headroom`:** canopy-safe 2D hydro heightfield (so overhanging trees do not spawn fake 2D–3D water interfaces) and CPU/GPU sim overlap to reclaim tick headroom before plants/animals/industry.
 3. **`m7/lab` (M7a Task L):** fast-booting Flora & Fauna Lab with fixed cameras, screenshot capture, fast time, and RON/WGSL hot reload.
-4. **M7a Tasks R2, B, C, D, E** (micro-voxel plants prototype, soil nutrients & plant layer, trees, roots, demos) + deferred M6 manual play test.
+4. **M7a Tasks R2, B, C, D** (E: see above; open for M7a: a greening tune so that the valley colonises bare soil, soil evaporation, river freezing) (micro-voxel plants prototype, soil nutrients & plant layer, trees, roots, demos) + deferred M6 manual play test.
 
 ---
 

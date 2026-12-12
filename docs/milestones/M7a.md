@@ -233,3 +233,73 @@ The third A/B (hydro p50 28.5 against 20.5 ms, same rescan work, longer GPU wait
 
 Real-world bisection (table in ADR 0007, review finding 4): only the atmosphere following the climate cost anything. Its first window was built at the default ambient at tick 1, the climate's ambient arrived at tick 20 and was 9 K different: 3600 of 6000 tiles awake, 8 to 15 ms of GPU, a store of 400 000 cells; the hydro waited behind it. Fix: the atmosphere takes the climate's ambient before it builds its window. After the fix the all-on case matches `climate_off=1` (hydro p50 21.3 against 22.2 ms, 1.000x, `sim_ms_per_frame` 0.10 against 0.11). The `climate_*` diagnostic switches stay (app README) and the app logs an `atmosphere load` line every 10 s.
 
+
+## Task E outcome (branch `m7/demos`): fast-forward, tree crowns, acceptance demos
+
+Run 2026-12-12, seed 1, release build, `scripts/demo_m7a.sh water|greening|erosion|forest` (outputs in `target/demo/m7a/`, not in git: CSV, `summary.txt`, `run.log`, maps, screenshot). The three simulation demos are `cw_headless --m7-water-year | --m7-greening | --m7-erosion` (`tools/cw_headless/src/m7a.rs`, `--m7-quick` for the smoke variants).
+
+### Tree crowns clipped at a chunk border: the cause was the streamer
+
+The crowns that Task C saw cut flat were not cut by the generator. `PlanChunkSource` already added the tallest tree to its own "certainly air" test, but `cw_stream`'s `ColumnSurface::max_surface_m` (plan height plus 3.9 m) did not: chunks from `air_lo` up were marked loaded air without being generated, and a 9 to 12 m tree on a column whose ground is near a chunk top lost its crown above that line. Fix: `PlanChunkSource::max_tree_m()` and `max_surface_m = hi + MAX_MARGIN_M + max_tree_m()` in `cw_stream/src/surface.rs`. Regression test `cw_stream/tests/surface_tier.rs::chunks_above_the_air_line_hold_no_tree`: every chunk the streamer calls certainly air, in every other column of the 1536 m test world, generates empty. It fails without the fix (chunk (52,28,100) held a voxel above its air line) and passes with it. A statistical check in `cw_worldgen/tests/worldgen.rs` (`tree_crowns_are_not_truncated_at_chunk_boundaries`: crown tops at `y % 32 == 31` are not a spike against the other layers) passes, but it passed before the fix too, because the generator was never the culprit; the stream test is the real guard.
+
+Shapes (`cw_worldgen/src/chunk/mod.rs::place_tree`): trees of 7 m or more get a 2 x 2 trunk foot for the lower third of the trunk (starting one voxel low to meet falling ground), tapering to 1 x 1; the crown is the same ellipsoid with a horizontal radius of 70 to 100 % per three-voxel layer plus one overlapping side lobe (half the radius, centred half a radius out, direction by layer group). All of it is a pure function of the tree's shape hash and the column offset, so crowns still match across chunk borders. A first version that jittered the radius per 2 x 2 patch left floating leaf islands (the structural test `generated_faces_ledges_and_overhangs_do_not_detach` caught them), hence the layer plus lobe form, which stays connected. The surface-sample hash changed (the underground one did not): now `0x39f0_097d_1572_ccaf`. Screenshot of the result: `target/demo/m7a/forest_fixed.png` (seed 1 world, camera 960,158,2018, yaw 90): round, lobed crowns, no flat tops. It shows the crowns only; the terrain around is the world's own.
+
+### New API for the fast-forward
+
+`PlantLayer::fell` / `fell_all` and `PlantsHandle::fell_all()` clear-fell stands (elements booked as `harvested`, roots turn into dead roots that decay); used to deforest a scene. Test `felling_a_forest_books_it_as_harvested_and_its_roots_decay`. Nothing else in the sim crates changed.
+
+### How the demos compress time
+
+The plants, snow melt and evaporation run at game time; rain, hydro, granular matter stay physical. The game day is 100 s (water year) or 120 s (greening) of simulated time instead of 2400 s, so a storm of minutes is a large part of a game day. Each demo prints its compression. Rain intensities are therefore a design choice of the demo (80 mm/h storms of 200 s every two game days in the greening demo), not a climate of the world.
+
+### Demo 1: a scripted game year of the water cycle (`--m7-water-year`)
+
+Hydro window of 64 cells (25.6 m) on a 3 % loam slope with a 20 x 20 cell meadow, climate (uniform 283 K, 45 N, start day 60), a 60 mm/h storm every ten game days (the three of days 90 to 110 fall as snow), 240 000 ticks = 120 game days.
+- Seasons: daily mean air temperature 271.6 K to 294.0 K (swing 22.5 K); the meadow dies back in the winter (30 kg of living biomass on day 72, 3.8 kg on day 120) and regrows to 44.8 kg by day 180; snow peaks at 4.9 mm of water on day 105.4 and is gone at the end.
+- Water (m3): rain 62.82, evaporated 11.78, transpired and debited from the soil 50.48 (the plants asked 50.47 at the last snapshot), drained 0.27, out of the border 26.18; the climate's border exchange (vapour and events) imported 2947.52 and exported 2920.96 (net 26.56), stores 26.01.
+- Exactness: 21 invariant checks (climate ledger, hydro ledger, plants C N P K and water) clean. At all 200 sampled climate updates the climate's delivered rain, evaporation and transpiration equal the hydro's own totals after the previous tick, in integer HU; at the end the transpiration debit is equal, the rain and evaporation differences are 0 and the whole-system identity (climate stores + hydro grid = border flows) has residual 0.
+- Verdict: **met** for the closed water cycle in the window and for the seasonal swing and snow accumulation and melt. Rivers do not freeze (Task A limit); not shown here.
+- Not independent of the model: the first version of the final check compared the ledgers at an arbitrary tick and found 0.1 to 0.2 % of the rain "missing": that was water the hydro had posted and the climate books at its next update (up to 20 ticks). Comparing at the climate's update tick closes it exactly; the check does that now.
+
+### Demo 2: valley greening, wet against dry (`--m7-greening`)
+
+A 51.2 m bare loam valley floor (0.2 m of loam on granite in a closed bowl; saturation 0.3 at the start), a strip of founder grass and flowers (20 g per 0.16 m2 cell), 8 bushes and 4 young oaks, plants with voxel stands, 60 game days of 120 s. Wet: an 80 mm/h storm of 200 s every two game days (176.6 m3 in the season, soil water 74 to 110 m3); dry control: none (the rain field delivers 3 m3 by itself), soil water constant at 66 m3.
+
+| | wet | dry |
+|---|---|---|
+| living biomass at the end | 11.08 kg | 1.52 kg |
+| plant voxels | 374 | 0 |
+| cover (top voxel is a plant) | 0.14 % | 0 % |
+| ledger checks / violations | 19 / 0 | 19 / 0 |
+
+Start: 10.4 kg, 512 plant voxels, 0.20 % cover in both. Verdict: **partly met.** The contrast is large and measurable (biomass x7.3, 374 plant voxels against none, C N P K, water, climate and hydro ledgers exact at every check), but it is not a valley greening over bare soil: the wet valley loses a third of its founders while its soil is still dry (9.3 kg at day 29, saturation under 0.4), then recovers to 11.1 kg (6 % above the start); no stand reaches the seeding maturity, so the vegetated columns stay 524 in both and the green stays on the founders' strip. The dry control dies back to 15 %. Two attempts to get spreading failed for model reasons, recorded for the tuning pass: with founders above the maturity share (45 g) the strip seeded 524 to 587 columns but both valleys declined to the same level because soil at 0.3 saturation is below what grass lives on; the hydro's soil has no evaporation, so a dry valley never dries further, and only the initial saturation and the rain separate the two. The maps (`{wet,dry}_{before,after}.png`) are top-down albedo maps of the voxel world, not renders of the app; the green strip is a few pixels wide and is poor evidence by eye. Numbers are the evidence.
+
+### Demo 3: forested against deforested slope, same storm (`--m7-erosion`)
+
+A V-shaped loam gully (51.2 m, floor falling 15 % to the east, sides 30 %, loam 1.2 m on granite), hydro with erosion and granular matter, plants as stands without voxel crowns (the hydro still takes crown tops as ground, see STATUS), then a 120 mm/h storm of 20 minutes and 5 minutes of recession. Three runs: forested (stands at 60 to 80 % of capacity of oak, shrub and grass, mean root cohesion 13.7 kPa), deforested (`fell_all`, then 240 game days = four root decay times, 0.3 kPa left) and a control: the same forest with its cohesion not connected to the hydro and granular matter.
+
+| | roots (Pa) | bed removed (voxels) | net soil loss (m3) | out of the border (m3) | wedge failures |
+|---|---|---|---|---|---|
+| forested | 13 736 | 1 303 | 1.265 | 1.285 | 0 |
+| deforested | 300 | 2 224 | 2.094 | 2.119 | 0 |
+| forest without root cohesion | 13 736 | 2 233 | 2.101 | 2.133 | 0 |
+
+The deforested slope loses x1.66 the soil of the forested one (x1.71 in bed voxels), and the forest with the roots switched off loses x1.00 of the deforested slope: the difference is the root cohesion (through the critical shear stress in the hydro; no slope failed in any run). Sediment books exact per channel against the voxel census; water, sediment and plants ledgers: 0 violations. Verdict: **met.** Limits: a gully with concentrated flow, because sheet flow on a loam hillside eroded nothing (0 voxels in a first, planar scene), which is itself the measured effect of the loam's 12 Pa critical shear; the roots decay during the storm too (the plants run at the fast clock); trees are stands, not voxels.
+
+### Acceptance outcome (M7a)
+
+| Sentence | Verdict | Evidence |
+|---|---|---|
+| Closed water cycle exact over a scripted year, border flux included | met | demo 1 |
+| Seasons: temperature, snow and growth follow them; rivers freeze | partly met | temperature swing and snow met; growth follows the seasons: the meadow's living biomass falls from 30 kg (day 72) to 3.8 kg at the coldest (day 120) and regrows to 44.8 kg by day 180 (CSV); rivers do not freeze (Task A limit) |
+| Greening: vegetated cover rises measurably against a dry control | partly met | demo 2: large contrast in biomass and plant voxels, no colonisation of bare soil |
+| Erosion: deforested slope erodes more, the difference is the roots | met | demo 3 and the root-blind control |
+| Trees and plants are real material (chop, fire, ash) | met in Task C tests; not re-run here | `cw_sim_plants/tests/materialize.rs` |
+| Ledgers exact across plants, soil, air and climate | met in the window | all three demos, every check; the atmosphere's own books are not in these scenes |
+| Budgets | not re-measured here | Task B and D benchmarks stand; the water-year rig ran at 1.8 ms per tick with hydro, climate and plants on a 25.6 m window |
+
+### Found on the way
+
+- The hydro publishes its soil moisture mirror (which the plants and granular matter read) only when the sediment bed is on (`collect_sediment` returns early otherwise). A hydro with `erosion: false` gives the plants no moisture. The app always has it on; the demos turn it on.
+- The soil store has no evaporation or root uptake except through the plants' debit, so a soil only dries by drainage above field capacity.
+- Loam under 100 mm/h infiltrates 11 mm/h (K 3e-6 m/s); the rest runs off. A flat bowl keeps it on the map.

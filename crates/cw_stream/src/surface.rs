@@ -64,7 +64,9 @@ impl SurfaceQuery for PlanChunkSource {
         }
         Some(ColumnSurface {
             min_surface_m: lo - MIN_MARGIN_M,
-            max_surface_m: hi + MAX_MARGIN_M,
+            // Trees stand on the surface: without their height the streamer calls the chunks
+            // above a tall crown air and the crown is cut flat at a chunk border.
+            max_surface_m: hi + MAX_MARGIN_M + self.max_tree_m(),
             water_level_m: water,
         })
     }

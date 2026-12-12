@@ -138,10 +138,21 @@ impl Subsystem for Plants {
         for c in ctx.pending_chunks() {
             ctx.settle(c);
         }
-        let (controls, new_registry) = {
+        let (controls, new_registry, fell_all) = {
             let mut s = lock(&self.shared);
-            (s.controls, s.new_registry.take())
+            (
+                s.controls,
+                s.new_registry.take(),
+                std::mem::take(&mut s.fell_all),
+            )
         };
+        if fell_all {
+            let mg = self.layer.fell_all();
+            tracing::info!(
+                biomass_kg = mg as f64 * 1.0e-6,
+                "plants: every stand felled"
+            );
+        }
         if let Some(r) = new_registry {
             let result = self.layer.set_registry(r);
             if let Err(e) = &result {
