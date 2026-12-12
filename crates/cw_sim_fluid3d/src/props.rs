@@ -27,6 +27,8 @@ pub enum FluidError {
 #[derive(Clone, Debug)]
 pub struct Props {
     class: Vec<u8>,
+    /// Materials the top-down ground scan sees through (`Material::canopy_permeable`).
+    canopy: Vec<bool>,
     density: Vec<f32>,
     water: MaterialId,
 }
@@ -40,6 +42,7 @@ impl Props {
             .max()
             .unwrap_or(1);
         let mut class = vec![GAS; n];
+        let mut canopy = vec![false; n];
         let mut density = vec![0.0; n];
         let mut water = None;
         for (id, m) in registry.iter() {
@@ -49,6 +52,7 @@ impl Props {
                 Phase::Liquid => LIQUID,
                 Phase::Solid | Phase::Granular => WALL,
             };
+            canopy[i] = m.canopy_permeable;
             density[i] = m.density_kg_m3;
             if water.is_none() && m.phase == Phase::Liquid && m.tags.iter().any(|t| t == "water") {
                 water = Some(id);
@@ -56,6 +60,7 @@ impl Props {
         }
         Ok(Self {
             class,
+            canopy,
             density,
             water: water.ok_or(FluidError::NoWater)?,
         })
@@ -70,6 +75,19 @@ impl Props {
     #[inline]
     pub(crate) fn class_of(&self, v: Voxel) -> u8 {
         self.class.get(v.material().index()).copied().unwrap_or(GAS)
+    }
+
+    /// Whether a voxel is terrain ground for the top-down ground scan: a wall that is not
+    /// canopy-permeable. Canopy voxels are still walls for the 3D automaton (water cannot enter
+    /// them), they just never make a cave ceiling.
+    #[inline]
+    pub(crate) fn is_ground(&self, v: Voxel) -> bool {
+        self.class_of(v) == WALL
+            && !self
+                .canopy
+                .get(v.material().index())
+                .copied()
+                .unwrap_or(false)
     }
 
     /// Density of a material in kg/m3.

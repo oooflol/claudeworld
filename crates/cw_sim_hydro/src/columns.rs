@@ -59,7 +59,9 @@ impl MaterialTables {
         let mut water = None;
         for (id, m) in registry.iter() {
             let i = id.index();
+            // Canopy-permeable matter is transparent to the top-down ground search.
             class[i] = match m.phase {
+                _ if m.canopy_permeable => Class::Gas,
                 Phase::Gas => Class::Gas,
                 Phase::Liquid => Class::Liquid,
                 Phase::Solid => Class::Solid,

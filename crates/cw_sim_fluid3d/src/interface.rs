@@ -27,7 +27,7 @@ use cw_sim::units::{
 };
 use cw_sim::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 use cw_voxel::{ChunkSlot, VoxelWorld};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -203,9 +203,15 @@ fn push_open_voxels(
 /// cell holds `depth_hu` um of depth (16 `depth_hu` of column depth): the water fills the
 /// columns from the lowest up, so a cell that straddles a cliff edge has the level of its
 /// wet part, not that of the mean ground.
-pub(crate) fn water_level_um(ground_um: &[i64; 16], depth_hu: i64) -> i64 {
+#[cfg(test)]
+fn water_level_um(ground_um: &[i64; 16], depth_hu: i64) -> i64 {
     let mut g = *ground_um;
     g.sort_unstable();
+    water_level_sorted_um(&g, depth_hu)
+}
+
+/// [`water_level_um`] for ground heights that are sorted already.
+fn water_level_sorted_um(g: &[i64; 16], depth_hu: i64) -> i64 {
     let total = depth_hu * 16;
     let mut acc = 0i64;
     for k in 0..16 {
@@ -240,15 +246,22 @@ pub struct Interface {
     /// What the faces of a column were computed from.
     cache: FxHashMap<(i32, i32), FaceEntry>,
     /// Face voxels per grid cell (rebuilt when the faces change).
-    by_cell: BTreeMap<(i32, i32), Vec<IVec3>>,
+    /// Looked up per reported cell and never iterated in an order that reaches the results.
+    by_cell: FxHashMap<(i32, i32), CellFaces>,
     by_cell_dirty: bool,
-    /// Ground height in um of the 16 columns of every cell that has faces.
+    /// Ground height in um of the 16 columns of every cell that has faces, sorted ascending.
     cell_grounds: BTreeMap<(i32, i32), [i64; 16]>,
     /// Smoothed water level in um of the cells that were wet in their last look.
-    smoothed_level: BTreeMap<(i32, i32), i64>,
+    smoothed_level: FxHashMap<(i32, i32), i64>,
     /// Cells that are wet, hold water in their face voxels or have an account: reported every
     /// tick. The others are polled every [`POLL_INTERVAL_TICKS`] ticks.
-    active_cells: BTreeSet<(i32, i32)>,
+    active_cells: FxHashSet<(i32, i32)>,
+}
+
+/// The face voxels of one grid cell (in face order) and the sorted ground of its columns.
+struct CellFaces {
+    positions: Vec<IVec3>,
+    ground_sorted_um: Option<[i64; 16]>,
 }
 
 /// The inputs of a column's faces, to tell whether they are still valid.
@@ -366,6 +379,7 @@ impl Interface {
                         i64::from(map.y[lz * CHUNK_SIZE as usize + lx]) * i64::from(VOXEL_UM);
                 }
             }
+            g.sort_unstable();
             self.cell_grounds.insert(cell, g);
         }
         self.cache.insert(
@@ -468,7 +482,14 @@ impl Interface {
             self.by_cell.clear();
             for faces in self.faces.values() {
                 for f in faces {
-                    self.by_cell.entry(f.cell).or_default().push(f.pos);
+                    self.by_cell
+                        .entry(f.cell)
+                        .or_insert_with(|| CellFaces {
+                            positions: Vec::new(),
+                            ground_sorted_um: self.cell_grounds.get(&f.cell).copied(),
+                        })
+                        .positions
+                        .push(f.pos);
                 }
             }
             self.by_cell_dirty = false;
@@ -483,25 +504,27 @@ impl Interface {
         let streamed = world.edits_need_loaded();
         let water = props.water();
         // Voxels written this tick (face voxels may be shared by two faces): the pending value.
-        let mut written: BTreeMap<(i32, i32, i32), cw_voxel::Voxel> = BTreeMap::new();
-        let read = |written: &BTreeMap<(i32, i32, i32), cw_voxel::Voxel>, p: IVec3| {
+        // Only looked up, never iterated, so the hash order cannot reach the results.
+        let mut written: FxHashMap<IVec3, cw_voxel::Voxel> = FxHashMap::default();
+        let read = |written: &FxHashMap<IVec3, cw_voxel::Voxel>, p: IVec3| {
             written
-                .get(&(p.x, p.y, p.z))
+                .get(&p)
                 .copied()
                 .unwrap_or_else(|| world.get(VoxelPos(p)))
         };
         let mut inflows: Vec<Inflow> = Vec::new();
-        let mut wet_cells: BTreeSet<(i32, i32)> = BTreeSet::new();
+        let mut wet_cells: FxHashSet<(i32, i32)> = FxHashSet::default();
         for state in states.iter() {
-            let Some(positions) = self.by_cell.get(&state.cell) else {
+            let Some(cell_faces) = self.by_cell.get(&state.cell) else {
                 continue;
             };
+            let positions = &cell_faces.positions;
             if state.depth_hu > 0 {
                 wet_cells.insert(state.cell);
             }
             // The level of the cell's water over its 16 columns, smoothed over a few ticks.
-            let raw_level_um = match self.cell_grounds.get(&state.cell) {
-                Some(g) => water_level_um(g, state.depth_hu),
+            let raw_level_um = match &cell_faces.ground_sorted_um {
+                Some(g) => water_level_sorted_um(g, state.depth_hu),
                 None => i64::from(state.ground_um) + state.depth_hu,
             };
             let cell_level_um = if state.depth_hu > 0 {
@@ -515,15 +538,40 @@ impl Interface {
                 self.smoothed_level.remove(&state.cell);
                 raw_level_um
             };
+            // The positions of a cell come in runs inside one chunk: the chunk is looked up
+            // once per run, not once per face.
+            let mut cur: Option<(ChunkPos, Option<&ChunkSlot>)> = None;
             for &pos in positions {
                 let face = Face {
                     pos,
                     cell: state.cell,
                 };
-                if streamed && !world.is_loaded(VoxelPos(face.pos).chunk()) {
+                let cp = VoxelPos(pos).chunk();
+                let slot = match cur {
+                    Some((c, s)) if c == cp => s,
+                    _ => {
+                        let s = world.slot(cp);
+                        cur = Some((cp, s));
+                        s
+                    }
+                };
+                if streamed && slot.is_none() {
                     continue;
                 }
-                let v = read(&written, face.pos);
+                let stored = match slot {
+                    Some(ChunkSlot::Mixed(c)) => c.get(UVec3::new(
+                        pos.x.rem_euclid(CHUNK_SIZE) as u32,
+                        pos.y.rem_euclid(CHUNK_SIZE) as u32,
+                        pos.z.rem_euclid(CHUNK_SIZE) as u32,
+                    )),
+                    Some(ChunkSlot::Uniform(v)) => *v,
+                    None => cw_voxel::Voxel::AIR,
+                };
+                let v = if written.is_empty() {
+                    stored
+                } else {
+                    written.get(&pos).copied().unwrap_or(stored)
+                };
                 let class = props.class_of(v);
                 if class == WALL || (class == LIQUID && v.material() != water) {
                     continue;
@@ -533,6 +581,10 @@ impl Interface {
                     wet_cells.insert(state.cell);
                 }
                 let y0 = i64::from(face.pos.y) * i64::from(VOXEL_UM);
+                if f == 0 && (state.depth_hu <= 0 || cell_level_um <= y0) {
+                    // A dry voxel above the water (target 0): nothing to move.
+                    continue;
+                }
                 let level_v = y0 + i64::from(f) * i64::from(VOXEL_UM) / i64::from(FULL);
                 let (t, level_g) = if state.depth_hu > 0 {
                     let level_g = cell_level_um;
@@ -557,7 +609,7 @@ impl Interface {
                     } else {
                         liquid(water, new_fill)
                     };
-                    written.insert((face.pos.x, face.pos.y, face.pos.z), nv);
+                    written.insert(face.pos, nv);
                     edits.push((face.pos, nv));
                     self.accounts.entry(face.cell).or_default().pool_w +=
                         u64::from(steps) * W_PER_FILL;
@@ -579,7 +631,7 @@ impl Interface {
             let have = (acct.pool_w / W_PER_FILL).min(u64::from(want)) as u32;
             if have > 0 {
                 let nv = liquid(water, f + have);
-                written.insert((inflow.pos.x, inflow.pos.y, inflow.pos.z), nv);
+                written.insert(inflow.pos, nv);
                 edits.push((inflow.pos, nv));
                 acct.pool_w -= u64::from(have) * W_PER_FILL;
                 self.stats.fill_in += u64::from(have);

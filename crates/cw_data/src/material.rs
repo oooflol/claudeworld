@@ -257,6 +257,11 @@ pub struct Material {
     /// Close-up surface look (render only). Defaults to flat colour with rough shading.
     #[serde(default)]
     pub detail: SurfaceDetail,
+    /// When true, top-down surface hydrology ignores this material as terrain ground (e.g.
+    /// tree canopies, foliage, bushes) so rain and 2D ground height pass through to the soil
+    /// beneath without creating fake cave overhangs.
+    #[serde(default)]
+    pub canopy_permeable: bool,
 }
 
 const COMPOSITION_TOLERANCE: f32 = 0.01;
