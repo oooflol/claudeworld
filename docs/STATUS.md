@@ -2,7 +2,25 @@
 
 Where the project stands, for a new session. Read `CLAUDE.md` and `docs/PLAN.md` first; milestone specs and outcomes live in `docs/milestones/`.
 
-## Where we are (2026-11-28)
+## Where we are (2026-12-12)
+
+- **Done:**
+  - **M0–M3** (`v0.0-m0`..`v0.3.1`), **M4** (`v0.4.0`, water/erosion/banks/3D fluid), **M5** (`v0.5.0`, atmosphere/heat/fire/smoke).
+  - **M6 (survival):** all tasks merged (player body, debris impacts, mass-based inventory, hardness tools, needs, crafting, demos, and Task P: simulation on its own thread, ADR 0004). Only deferred item: 15-minute manual play test + deep-water swimming (`docs/milestones/M6.md`).
+  - **M7a Task A (`m7/climate`):** merged into `main` (climate grid, seasons, weather events, closed water cycle, hydro rain field, atmosphere ambient coupling, ADR 0007, plus 4 review fixes).
+  - **Look direction (2026-12-12):** smooth value-noise R1 (`m7/surface-detail`) was dropped in favour of **Option B** (crisp `4x4` quantized 2.5 cm sub-voxels + richer lighting + macro variation, recorded in `docs/milestones/M7a.md` decision 10).
+  - **Agent orchestration:** `scripts/dispatch_claude.py` dispatches and resumes headless Claude Code workers (`claude -p --strict-mcp-config`) in isolated git worktrees.
+
+## Priorities (in progress)
+
+1. **`m7/look-b`:** ship Option B look (data-driven per material), fix far-mountain strata aliasing & chalky river water, add headless offscreen GPU timestamp benchmark in `cw_render`.
+2. **`m7/sim-headroom`:** canopy-safe 2D hydro heightfield (so overhanging trees do not spawn fake 2D–3D water interfaces) and CPU/GPU sim overlap to reclaim tick headroom before plants/animals/industry.
+3. **`m7/lab` (M7a Task L):** fast-booting Flora & Fauna Lab with fixed cameras, screenshot capture, fast time, and RON/WGSL hot reload.
+4. **M7a Tasks R2, B, C, D, E** (micro-voxel plants prototype, soil nutrients & plant layer, trees, roots, demos) + deferred M6 manual play test.
+
+---
+
+## Archive (2026-11-28 notes)
 
 - **Done:** M0-M3 (tags up to `v0.3.1`). M4 tasks A (hydro), A2, A3, B (water rendering), C (sediment, bed edits, soil moisture), C follow-up (wake policies), D (voxel water, coupling), E (worldgen stability), F (bank failure and lateral erosion). All merged into `main`; outcomes and measurements are in `docs/milestones/M4.md`.
 - **M4 acceptance** (M4.md, "M4 acceptance"):
