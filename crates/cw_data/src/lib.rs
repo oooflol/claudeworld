@@ -32,8 +32,8 @@ pub use needs::{
     ReserveData, SmokeData, ToxinData, WaterData,
 };
 pub use plant::{
-    CELL_AREA_M2, PlantRegistry, PlantSpecies, PlantsError, PlantsFile, PollutionData, SoilData,
-    SpeciesId,
+    CELL_AREA_M2, GrowthForm, PlantMorphology, PlantRegistry, PlantSpecies, PlantsError,
+    PlantsFile, PollutionData, SoilData, SpeciesId,
 };
 pub use player::{
     BodyData, CarryData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError,

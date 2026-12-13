@@ -35,7 +35,7 @@ fn message(r: Result<PlantRegistry, PlantsError>) -> String {
 fn bundled_plants_load_and_name_real_materials() {
     let mats = materials();
     let reg = PlantRegistry::load_bundled(&mats).expect("bundled plants.ron");
-    assert_eq!(reg.len(), 5);
+    assert_eq!(reg.len(), 8);
     for name in ["oak", "conifer", "meadow_grass", "wildflower", "berry_bush"] {
         let id = reg.id_of(name).expect(name);
         let s = reg.get(id).expect("species");

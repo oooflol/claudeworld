@@ -93,6 +93,103 @@ pub struct PlantSpecies {
     pub trunk_material: Option<String>,
     /// Material of the fruit, for species that bear it.
     pub fruit_material: Option<String>,
+    /// Shape of the plant for the voxel architecture engine (`cw_flora`); `None` for a species
+    /// that is only simulated and never drawn as an individual.
+    #[serde(default)]
+    pub morphology: Option<PlantMorphology>,
+}
+
+/// Growth form of a plant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrowthForm {
+    /// One dominant woody trunk.
+    Tree,
+    /// Several woody stems from the base.
+    Shrub,
+    /// Soft shoots from a basal rosette (ferns, forbs).
+    Herb,
+}
+
+/// Architecture of a plant, read by `cw_flora` to grow its branching skeleton (a parametric
+/// model after Honda 1971, Prusinkiewicz and Lindenmayer 1990 and the pipe model of Shinozaki
+/// et al. 1964). Lengths are metres, angles degrees.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlantMorphology {
+    /// Growth form.
+    pub form: GrowthForm,
+    /// Height of a mature, open-grown plant, m.
+    pub max_height_m: f32,
+    /// Share of the height that carries live branches in open sun (0.1..=1).
+    pub crown_ratio: f32,
+    /// 0..=1: high gives a single leader (spruce), low a forked, spreading plant (oak).
+    pub apical_dominance: f32,
+    /// Highest branching order (1..=4); the trunk is order 0.
+    pub branch_order_max: u8,
+    /// Mean angle between a child and its parent axis, degrees (5..=110).
+    pub branch_angle_deg: f32,
+    /// Branches per node (1 alternate, 2 opposite, 3..=6 whorled).
+    pub whorl_count: u8,
+    /// Nodes per metre of parent axis.
+    pub branch_density_per_m: f32,
+    /// Length of a child relative to the span left on its parent (0.1..=0.95).
+    pub branch_length_ratio: f32,
+    /// -1..=1: positive curves shoots upward, negative lets them droop.
+    pub gravitropism: f32,
+    /// 0..=1: random bend per segment.
+    pub curviness: f32,
+    /// Exponent `p` of the pipe model `r_parent^p = sum(r_child^p)` (1.5..=3).
+    pub pipe_exponent: f32,
+    /// Radius of a terminal shoot, m (0.02..=0.25).
+    pub twig_radius_m: f32,
+    /// Multiplier of the trunk radius at the base (1..=2.5).
+    pub root_flare: f32,
+    /// Radius of the leaf tuft on a terminal shoot, m (0.1..=1.5).
+    pub foliage_cluster_radius_m: f32,
+    /// Fill probability inside a tuft (0.1..=1).
+    pub foliage_density: f32,
+    /// Share of the foliage that is fruit once the plant is half grown (0..=1).
+    pub fruit_fraction: f32,
+    /// 0..=1: how strongly crowding raises the crown base and the apical dominance.
+    pub crowding_sensitivity: f32,
+    /// 0..=1: how strongly wind tilts shoots downwind and stunts the height.
+    pub wind_sensitivity: f32,
+}
+
+impl PlantMorphology {
+    /// Checks every value against its range.
+    pub fn validate(&self, species: &str) -> Result<(), String> {
+        let n = format!("{species}.morphology");
+        let f = |what: &str, v: f32, lo: f32, hi: f32| finite_in(&format!("{n}.{what}"), v, lo, hi);
+        f("max_height_m", self.max_height_m, 0.05, 150.0)?;
+        f("crown_ratio", self.crown_ratio, 0.1, 1.0)?;
+        f("apical_dominance", self.apical_dominance, 0.0, 1.0)?;
+        f("branch_angle_deg", self.branch_angle_deg, 5.0, 110.0)?;
+        f("branch_density_per_m", self.branch_density_per_m, 0.1, 20.0)?;
+        f("branch_length_ratio", self.branch_length_ratio, 0.1, 0.95)?;
+        f("gravitropism", self.gravitropism, -1.0, 1.0)?;
+        f("curviness", self.curviness, 0.0, 1.0)?;
+        f("pipe_exponent", self.pipe_exponent, 1.5, 3.0)?;
+        f("twig_radius_m", self.twig_radius_m, 0.02, 0.25)?;
+        f("root_flare", self.root_flare, 1.0, 2.5)?;
+        f(
+            "foliage_cluster_radius_m",
+            self.foliage_cluster_radius_m,
+            0.1,
+            1.5,
+        )?;
+        f("foliage_density", self.foliage_density, 0.1, 1.0)?;
+        f("fruit_fraction", self.fruit_fraction, 0.0, 1.0)?;
+        f("crowding_sensitivity", self.crowding_sensitivity, 0.0, 1.0)?;
+        f("wind_sensitivity", self.wind_sensitivity, 0.0, 1.0)?;
+        if !(1..=4).contains(&self.branch_order_max) {
+            return Err(format!("{n}.branch_order_max must be within 1..=4"));
+        }
+        if !(1..=6).contains(&self.whorl_count) {
+            return Err(format!("{n}.whorl_count must be within 1..=6"));
+        }
+        Ok(())
+    }
 }
 
 impl PlantSpecies {
@@ -428,6 +525,9 @@ impl PlantSpecies {
         }
         if let Some(m) = &self.fruit_material {
             known("fruit_material", m)?;
+        }
+        if let Some(m) = &self.morphology {
+            m.validate(n)?;
         }
         Ok(())
     }

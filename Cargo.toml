@@ -13,6 +13,7 @@ version = "0.1.0"
 # Internal crates
 cw_core = { path = "crates/cw_core" }
 cw_data = { path = "crates/cw_data" }
+cw_flora = { path = "crates/cw_flora" }
 cw_game = { path = "crates/cw_game" }
 cw_gpu = { path = "crates/cw_gpu" }
 cw_persist = { path = "crates/cw_persist" }
