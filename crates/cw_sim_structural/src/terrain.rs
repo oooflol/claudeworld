@@ -21,6 +21,7 @@ pub(crate) enum Class {
 /// Material properties flattened into tables indexed by material id.
 pub(crate) struct Props {
     class: Vec<Class>,
+    load_bearing: Vec<bool>,
     liquid: Vec<bool>,
     tensile_pa: Vec<f32>,
     compressive_pa: Vec<f32>,
@@ -36,6 +37,7 @@ impl Props {
             .unwrap_or(1);
         let mut p = Props {
             class: vec![Class::Empty; n],
+            load_bearing: vec![false; n],
             liquid: vec![false; n],
             tensile_pa: vec![0.0; n],
             compressive_pa: vec![0.0; n],
@@ -48,6 +50,7 @@ impl Props {
                 Phase::Granular => Class::Granular,
                 Phase::Liquid | Phase::Gas => Class::Empty,
             };
+            p.load_bearing[i] = m.phase == Phase::Solid && !m.canopy_permeable;
             p.liquid[i] = m.phase == Phase::Liquid;
             p.tensile_pa[i] = m.strength.map_or(0.0, |s| s.tensile_pa);
             p.compressive_pa[i] = m.strength.map_or(0.0, |s| s.compressive_pa);
@@ -62,6 +65,17 @@ impl Props {
             .get(v.material().index())
             .copied()
             .unwrap_or(Class::Empty)
+    }
+
+    /// Whether a solid can carry structural load (non-canopy solids like wood, rock, metal).
+    /// Canopy-permeable solids (foliage, grass) can hang from load-bearing neighbours but cannot
+    /// hold up a severed wooden branch.
+    #[inline]
+    pub(crate) fn is_load_bearing(&self, v: Voxel) -> bool {
+        self.load_bearing
+            .get(v.material().index())
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Whether the voxel's material is a liquid.
@@ -125,6 +139,35 @@ impl<'a> Terrain<'a> {
     #[inline]
     pub(crate) fn is_rigid(&self, p: IVec3) -> bool {
         self.class_at(p) == Class::Rigid
+    }
+
+    #[inline]
+    pub(crate) fn is_load_bearing(&self, p: IVec3) -> bool {
+        self.props.is_load_bearing(self.world.get(VoxelPos(p)))
+    }
+
+    /// Whether `p`'s column of load-bearing solids reaches ground without passing through canopy.
+    pub(crate) fn column_load_anchored(&self, p: IVec3) -> bool {
+        let mut y = p.y;
+        loop {
+            if y <= self.bounds.min.0.y {
+                return true;
+            }
+            let below = VoxelPos::new(p.x, y - 1, p.z);
+            let c = below.chunk();
+            if let Some(ChunkSlot::Uniform(v)) = self.world.slot(c) {
+                if self.props.is_load_bearing(*v) {
+                    y = c.origin().0.y;
+                    continue;
+                }
+                return self.bottom_supported(p.x, y, p.z);
+            }
+            if self.is_load_bearing(below.0) {
+                y -= 1;
+            } else {
+                return self.bottom_supported(p.x, y, p.z);
+            }
+        }
     }
 
     /// Lowest `y0` such that all voxels `(x, y0..=y, z)` are rigid, given that `(x, y, z)` is.
