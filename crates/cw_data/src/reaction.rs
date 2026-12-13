@@ -2,13 +2,13 @@
 //!
 //! The file is a list of rules. A [`Rule::Combustion`] is a reaction of one fuel material (below);
 //! a [`Rule::Respiration`] is the one general rule of how a body burns food (see
-//! [`Respiration`]).
+//! [`Respiration`]); a [`Rule::Process`] is an industrial reaction between solids and gases that
+//! a machine chamber runs when its conditions hold (see [`ProcessReaction`], M8).
 //!
 //! A combustion reaction is data. It names a fuel material, the gas species it consumes and releases per
 //! kilogram of fuel, the solid it leaves, the heat it releases, the temperature at which it
 //! starts, the lowest oxidiser fraction that sustains it and how fast it burns. The systems that
-//! run reactions read these fields and never name a material or a species (M8 extends the
-//! format with reactions between gases and between materials).
+//! run reactions read these fields and never name a material or a species.
 
 use crate::error::DataError;
 use crate::gas::{GasRegistry, atomic_mass_g_mol};
@@ -65,6 +65,229 @@ pub enum Rule {
     Combustion(Reaction),
     /// How a body burns the food in its gut: the general respiration rule.
     Respiration(Respiration),
+    /// A reaction between solids and gases under conditions of temperature, pressure and power
+    /// (pyrolysis, calcination, smelting, electrolysis): what the machines of M8 run.
+    Process(ProcessReaction),
+}
+
+/// Largest relative difference of the mass balance of a [`ProcessReaction`] (looser than a
+/// combustion: the solids are analysed to three or four digits).
+const PROCESS_MASS_TOLERANCE: f64 = 0.02;
+/// Largest relative difference of the atoms of one element in and out of a [`ProcessReaction`].
+const PROCESS_ELEMENT_TOLERANCE: f64 = 0.02;
+/// Largest enthalpy of a batch accepted, in J (a unit mistake guard).
+const MAX_ENTHALPY_J: f32 = 1.0e9;
+
+/// A general industrial reaction: it consumes solids (materials, in kg) and gases (in mol),
+/// makes solids and gases, and absorbs or releases heat, per **batch**. A machine chamber
+/// (see `machine.rs`) provides the conditions (temperature, pressure, power); the reaction
+/// engine runs every rule whose conditions hold, at up to `rate_per_s` batches per second.
+///
+/// The rule balances in mass (2 %) and in every element (2 %): the elements of the solids come
+/// from the `elements` of their materials (all solids of a process need them), those of the
+/// gases from their formulas. The simulation rounds the amounts to whole micromoles and derives
+/// the element inventory from them.
+///
+/// Energy: `enthalpy_j` is the heat the batch takes from the chamber at the reference state
+/// (positive: endothermic, negative: exothermic). The electrical or mechanical work that a batch
+/// consumes is `power_w / rate_per_s` joules; it goes into the chemistry first, so the heat taken
+/// from the chamber is `enthalpy_j - power_w / rate_per_s` (negative when the machine is
+/// inefficient: its waste heat warms the chamber).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessReaction {
+    /// Stable key.
+    pub name: String,
+    /// Materials consumed, in kg per batch.
+    pub solid_reactants: Vec<(String, f32)>,
+    /// Gas species consumed, in mol per batch.
+    pub gas_reactants: Vec<(String, f32)>,
+    /// Materials made, in kg per batch.
+    pub solid_products: Vec<(String, f32)>,
+    /// Gas species made, in mol per batch.
+    pub gas_products: Vec<(String, f32)>,
+    /// Lowest chamber temperature at which the reaction runs, in K.
+    pub min_temp_k: f32,
+    /// Highest chamber temperature at which it runs, in K (`None`: no limit).
+    pub max_temp_k: Option<f32>,
+    /// Lowest chamber pressure at which it runs, in Pa (`None`: no limit).
+    pub min_pressure_pa: Option<f32>,
+    /// Highest mole fraction of the gas species `O2` at which it runs (`None`: no limit); the
+    /// air must be shut out of pyrolysis.
+    pub max_o2_fraction: Option<f32>,
+    /// Electrical or mechanical power drawn at the full rate, in W (0 for a purely thermal
+    /// reaction).
+    pub power_w: f32,
+    /// Heat taken from the chamber per batch before the work is counted, in J (positive:
+    /// endothermic).
+    pub enthalpy_j: f32,
+    /// Most batches per second, at the reference conditions.
+    pub rate_per_s: f32,
+}
+
+impl ProcessReaction {
+    /// Electrical or mechanical work consumed by one batch, in J.
+    pub fn work_per_batch_j(&self) -> f64 {
+        f64::from(self.power_w) / f64::from(self.rate_per_s)
+    }
+
+    /// Heat one batch takes from the chamber in J, the work of the machine counted (negative:
+    /// the batch warms the chamber).
+    pub fn net_heat_j(&self) -> f64 {
+        f64::from(self.enthalpy_j) - self.work_per_batch_j()
+    }
+
+    /// Whether the conditions of a chamber allow the reaction: its temperature in K, pressure in
+    /// Pa and the mole fraction of the species `O2` in its gas.
+    pub fn conditions_hold(&self, temperature_k: f32, pressure_pa: f32, o2_fraction: f32) -> bool {
+        temperature_k >= self.min_temp_k
+            && self.max_temp_k.is_none_or(|t| temperature_k <= t)
+            && self.min_pressure_pa.is_none_or(|p| pressure_pa >= p)
+            && self.max_o2_fraction.is_none_or(|x| o2_fraction <= x)
+    }
+
+    fn validate(&self, materials: &MaterialRegistry, gases: &GasRegistry) -> Result<(), String> {
+        let positive = |v: f32| v.is_finite() && v > 0.0;
+        if self.name.is_empty() {
+            return Err("empty name".into());
+        }
+        if self.solid_reactants.is_empty() && self.gas_reactants.is_empty() {
+            return Err("needs a reactant".into());
+        }
+        if self.solid_products.is_empty() && self.gas_products.is_empty() {
+            return Err("needs a product".into());
+        }
+        for (name, amount) in self.solid_reactants.iter().chain(&self.solid_products) {
+            let m = materials
+                .id_of(name)
+                .and_then(|id| materials.get(id))
+                .ok_or_else(|| format!("`{name}` is not a material"))?;
+            if !positive(*amount) {
+                return Err(format!("mass of `{name}` must be positive"));
+            }
+            if m.elements.is_empty() {
+                return Err(format!("solid `{name}` has no `elements` to balance"));
+            }
+        }
+        for (name, amount) in self.gas_reactants.iter().chain(&self.gas_products) {
+            if gases.id_of(name).is_none() {
+                return Err(format!("`{name}` is not a gas species"));
+            }
+            if !positive(*amount) {
+                return Err(format!("amount of `{name}` must be positive"));
+            }
+        }
+        if !positive(self.min_temp_k) {
+            return Err("min_temp_k must be positive".into());
+        }
+        if let Some(t) = self.max_temp_k
+            && !(t.is_finite() && t > self.min_temp_k)
+        {
+            return Err("max_temp_k must exceed min_temp_k".into());
+        }
+        if let Some(p) = self.min_pressure_pa
+            && !positive(p)
+        {
+            return Err("min_pressure_pa must be positive".into());
+        }
+        if let Some(x) = self.max_o2_fraction {
+            if !(0.0..=1.0).contains(&x) {
+                return Err("max_o2_fraction must be in [0, 1]".into());
+            }
+            if gases.id_of("O2").is_none() {
+                return Err("max_o2_fraction needs the gas species `O2`".into());
+            }
+        }
+        if !(self.power_w.is_finite() && self.power_w >= 0.0) {
+            return Err("power_w must be zero or positive".into());
+        }
+        if !(self.enthalpy_j.is_finite() && self.enthalpy_j.abs() <= MAX_ENTHALPY_J) {
+            return Err(format!(
+                "enthalpy_j must be finite and within {MAX_ENTHALPY_J} J"
+            ));
+        }
+        if !positive(self.rate_per_s) {
+            return Err("rate_per_s must be positive".into());
+        }
+        self.check_balance(materials, gases)
+    }
+
+    /// Mass and element balance per batch.
+    fn check_balance(
+        &self,
+        materials: &MaterialRegistry,
+        gases: &GasRegistry,
+    ) -> Result<(), String> {
+        let gas_mass = |list: &[(String, f32)]| -> f64 {
+            list.iter()
+                .filter_map(|(n, mol)| {
+                    let g = gases.get(gases.id_of(n)?)?;
+                    Some(f64::from(*mol) * g.molar_mass_kg_mol())
+                })
+                .sum()
+        };
+        let solid_mass = |list: &[(String, f32)]| -> f64 {
+            list.iter().map(|(_, kg)| f64::from(*kg)).sum::<f64>()
+        };
+        let mass_in = solid_mass(&self.solid_reactants) + gas_mass(&self.gas_reactants);
+        let mass_out = solid_mass(&self.solid_products) + gas_mass(&self.gas_products);
+        if ((mass_in - mass_out) / mass_in.max(mass_out)).abs() > PROCESS_MASS_TOLERANCE {
+            return Err(format!(
+                "mass balance: {mass_in:.5} kg in, {mass_out:.5} kg out per batch"
+            ));
+        }
+        // Atoms of `element` in a list of solids and gases, in mol.
+        let atoms = |solids: &[(String, f32)], gas: &[(String, f32)], element: &str| -> f64 {
+            let in_solids: f64 = solids
+                .iter()
+                .filter_map(|(n, kg)| {
+                    let m = materials.get(materials.id_of(n)?)?;
+                    let fraction: f64 = m
+                        .elements
+                        .iter()
+                        .filter(|(e, _)| e == element)
+                        .map(|(_, f)| f64::from(*f))
+                        .sum();
+                    Some(f64::from(*kg) * fraction / element_kg_mol(element)?)
+                })
+                .sum();
+            let in_gas: f64 = gas
+                .iter()
+                .filter_map(|(n, mol)| {
+                    let g = gases.get(gases.id_of(n)?)?;
+                    Some(f64::from(*mol) * f64::from(g.element_count(element)))
+                })
+                .sum();
+            in_solids + in_gas
+        };
+        let mut elements: Vec<&str> = Vec::new();
+        for (n, _) in self.solid_reactants.iter().chain(&self.solid_products) {
+            if let Some(m) = materials.id_of(n).and_then(|id| materials.get(id)) {
+                elements.extend(m.elements.iter().map(|(e, _)| e.as_str()));
+            }
+        }
+        for (n, _) in self.gas_reactants.iter().chain(&self.gas_products) {
+            if let Some(g) = gases.id_of(n).and_then(|id| gases.get(id)) {
+                elements.extend(g.formula.iter().map(|(e, _)| e.as_str()));
+            }
+        }
+        elements.sort_unstable();
+        elements.dedup();
+        for element in elements {
+            if element_kg_mol(element).is_none() {
+                return Err(format!("unknown element `{element}`"));
+            }
+            let atoms_in = atoms(&self.solid_reactants, &self.gas_reactants, element);
+            let atoms_out = atoms(&self.solid_products, &self.gas_products, element);
+            let scale = atoms_in.max(atoms_out);
+            if scale > 0.0 && ((atoms_in - atoms_out) / scale).abs() > PROCESS_ELEMENT_TOLERANCE {
+                return Err(format!(
+                    "element balance of {element}: {atoms_in:.4} mol in, {atoms_out:.4} mol out per batch"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The respiration rule: a body burns the carbon, hydrogen and oxygen of what it has eaten with
@@ -464,6 +687,7 @@ pub enum ReactionError {
 pub struct ReactionRegistry {
     reactions: Vec<Reaction>,
     respiration: Option<Respiration>,
+    processes: Vec<ProcessReaction>,
 }
 
 impl ReactionRegistry {
@@ -481,10 +705,29 @@ impl ReactionRegistry {
         })?;
         let mut reactions = Vec::new();
         let mut respirations = Vec::new();
+        let mut processes: Vec<ProcessReaction> = Vec::new();
         for rule in rules {
             match rule {
                 Rule::Combustion(r) => reactions.push(r),
                 Rule::Respiration(r) => respirations.push(r),
+                Rule::Process(r) => processes.push(r),
+            }
+        }
+        for (i, p) in processes.iter().enumerate() {
+            let invalid = |message: String| ReactionError::Invalid {
+                file: origin.to_path_buf(),
+                reaction: p.name.clone(),
+                message,
+            };
+            p.validate(materials, gases).map_err(invalid)?;
+            if processes[..i].iter().any(|o| o.name == p.name)
+                || reactions.iter().any(|o| o.name == p.name)
+            {
+                return Err(ReactionError::Invalid {
+                    file: origin.to_path_buf(),
+                    reaction: p.name.clone(),
+                    message: "another reaction has the same name".into(),
+                });
             }
         }
         if let Some(r) = respirations.get(1) {
@@ -538,6 +781,7 @@ impl ReactionRegistry {
         Ok(Self {
             reactions,
             respiration,
+            processes,
         })
     }
 
@@ -593,6 +837,16 @@ impl ReactionRegistry {
             .as_ref()?
             .stoichiometry(&material.elements, material.food_energy_j_kg?, gases)
             .ok()
+    }
+
+    /// The process reactions (M8), in file order.
+    pub fn processes(&self) -> &[ProcessReaction] {
+        &self.processes
+    }
+
+    /// The process reaction called `name`.
+    pub fn process(&self, name: &str) -> Option<&ProcessReaction> {
+        self.processes.iter().find(|p| p.name == name)
     }
 
     /// Number of combustion reactions.

@@ -18,6 +18,10 @@
             melting_point_k: 1838.0, // Fe2O3 (decomposes to magnetite above ~1730 K)
         ),
         composition: [("Fe2O3", 0.90), ("SiO2", 0.06), ("Al2O3", 0.02), ("CaO", 0.02)],
+        // Ultimate analysis of the composition above (mass fractions from the IUPAC 2021 atomic
+        // weights; M8 smelting balances against it): Fe 62.95 %, O 31.76 %, Si 2.80 %, Al 1.06 %,
+        // Ca 1.43 %.
+        elements: [("Fe", 0.6295), ("O", 0.3176), ("Si", 0.0280), ("Al", 0.0106), ("Ca", 0.0143)],
         tags: ["ore", "iron"],
         detail: (pattern: Grain, contrast: 0.1, roughness: 0.55),
     ),
@@ -204,5 +208,113 @@
         elements: [("C", 0.46), ("H", 0.058), ("O", 0.41), ("N", 0.015)],
         tags: ["flower", "foliage", "combustible", "organic"],
         detail: (pattern: Speckle, contrast: 0.16, roughness: 0.72, micro_shape: Flower),
+    ),
+    (
+        // Charcoal (M8): wood heated without air (pyrolysis). Kiln charcoal is 80-92 % fixed
+        // carbon, 1-4 % ash (Antal and Gronli 2003, Ind. Eng. Chem. Res. 42, 1619; Phyllis2).
+        // A voxel is a 1 dm3 block of lump charcoal, so the density is the bulk density of a
+        // piled lump (apparent density of the lump 250-400, bulk 200-300 kg/m3 for hardwood
+        // charcoal; 300 here, the dense end, because the voxel is a solid block, not a pile).
+        name: "charcoal",
+        display_name: "Charcoal",
+        phase: Solid,
+        density_kg_m3: 300.0,
+        color_srgb: (28, 26, 25),
+        hardness_mohs: 1.5, // brittle, marks paper
+        // Strength: lump charcoal crushing strength 1-3 MPa, tensile 0.5-1 MPa (Antal and Gronli
+        // 2003, table of mechanical properties; a friable material), at the bound the data
+        // accepts for solids.
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.7), // intact-solid bound; lump porosity 0.7-0.8
+        strength: (compressive_pa: 2.0e6, tensile_pa: 7.0e5),
+        thermal: (
+            specific_heat_j_kgk: 1000.0, // charcoal 0.84-1.1 kJ/(kg K) at 300 K (Wood Handbook-type tables for char; Blasi 1993)
+            conductivity_w_mk: 0.10, // lump charcoal 0.05-0.15 W/(m K)
+            // Burns, never melts.
+        ),
+        composition: [("C", 0.90), ("H", 0.03), ("O", 0.04), ("N", 0.003), ("mineral", 0.027)],
+        // Ultimate analysis, mass fractions: C 90 %, H 3 %, O 4 %, N 0.3 %, ash 2.7 % (the
+        // mineral matter of the wood it came from, 0.8 % of the wood in 30 % of the mass).
+        elements: [("C", 0.900), ("H", 0.030), ("O", 0.040), ("N", 0.003)],
+        tags: ["fuel", "combustible", "charcoal"],
+        detail: (pattern: Grain, contrast: 0.08, roughness: 0.7),
+    ),
+    (
+        // Quicklime (M8): calcined limestone, CaO with the impurities of the stone it came from
+        // (calcination of CaCO3 and MgCO3 leaves CaO, MgO and the silica unchanged). Elements:
+        // limestone resources.ron/rocks.ron minus the CO2 driven off (0.4284 kg per kg of stone).
+        name: "quicklime",
+        display_name: "Quicklime",
+        phase: Solid,
+        density_kg_m3: 1500.0, // lump quicklime bulk 1000-1400 kg/m3; a voxel is a solid block of the porous calcine (true CaO 3340), taken at 1500
+        color_srgb: (232, 228, 214),
+        hardness_mohs: 3.0, // CaO, Mohs about 3.5; a porous calcine is softer
+        // Strength: porous lump lime, UCS 5-20 MPa (Boynton, Chemistry and Technology of Lime
+        // and Limestone, 1980; soft-burned lime at the low end), 5 MPa; tensile 0.5 MPa.
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.5), // intact-solid bound; calcine porosity 0.4-0.6
+        strength: (compressive_pa: 5.0e6, tensile_pa: 5.0e5),
+        thermal: (
+            specific_heat_j_kgk: 760.0, // CaO 42.1 J/(mol K) / 56.08 g/mol = 750 at 298 K (NIST-JANAF)
+            conductivity_w_mk: 0.6, // porous lime 0.4-0.9 W/(m K)
+            melting_point_k: 2845.0, // CaO (CRC Handbook)
+        ),
+        composition: [("CaO", 0.931), ("MgO", 0.017), ("SiO2", 0.052)],
+        // Mass fractions of the calcine: Ca 66.6 %, Mg 1.0 %, Si 2.45 %, O 30.0 %.
+        elements: [("Ca", 0.6657), ("Mg", 0.0101), ("Si", 0.0245), ("O", 0.2997)],
+        tags: ["lime", "flux", "construction"],
+        detail: (pattern: Speckle, contrast: 0.07, roughness: 0.85),
+    ),
+    (
+        // Iron ingot (M8): metallic iron from the bloomery, with the carbon it picked up from
+        // the charcoal (bloomery iron 0.02-0.5 % C, pig iron 3.5-4.5 %: 1 % lies between, a
+        // steely bloom). Density of iron 7874 kg/m3 (CRC Handbook, 293 K).
+        name: "iron_ingot",
+        display_name: "Iron ingot",
+        phase: Solid,
+        density_kg_m3: 7874.0,
+        color_srgb: (140, 142, 148),
+        hardness_mohs: 4.0, // iron, Mohs 4
+        // Strength: wrought iron / low-carbon steel yield 200-350 MPa, tensile 330-500 MPa; the
+        // compressive value is the yield (ductile metal, no crushing). Values for annealed
+        // low-carbon steel (Callister, Materials Science and Engineering, table B.4).
+        hydraulic: (hydraulic_conductivity_m_s: 0.0, porosity: 0.0),
+        strength: (compressive_pa: 250.0e6, tensile_pa: 400.0e6),
+        thermal: (
+            specific_heat_j_kgk: 449.0, // iron at 298 K (CRC Handbook)
+            conductivity_w_mk: 80.4, // pure iron at 300 K; 50-60 for carbon steels, 70 taken for 1 % C
+            melting_point_k: 1811.0, // pure iron (CRC); 1 % carbon lowers it to about 1760 K, no melting model here
+            emissivity: 0.3, // oxidised iron/steel, 0.2-0.4 (Incropera table A.11)
+        ),
+        composition: [("Fe", 0.99), ("C", 0.01)],
+        elements: [("Fe", 0.99), ("C", 0.01)],
+        tags: ["metal", "iron", "ingot"],
+        detail: (pattern: Grain, contrast: 0.06, roughness: 0.35),
+    ),
+    (
+        // Slag (M8): the glassy waste of smelting, the silicate and aluminate left when the iron
+        // leaves the ore: here the SiO2, Al2O3 and CaO of the hematite (and the ash of the
+        // charcoal). Blast furnace slag density 2400-2900 kg/m3, solid block 2700 (Proc. of the
+        // Nat. Slag Association; Nippon Slag Assoc. data sheets).
+        name: "slag",
+        display_name: "Slag",
+        phase: Solid,
+        density_kg_m3: 2700.0,
+        color_srgb: (74, 70, 66),
+        hardness_mohs: 5.5, // glassy silicate slag 5-6
+        // Strength: crushed-slag aggregate parent rock UCS 70-170 MPa (Nat. Slag Association);
+        // 80 MPa, tensile 6 MPa for a vesicular block.
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-10, porosity: 0.05), // dense glassy slag
+        strength: (compressive_pa: 80.0e6, tensile_pa: 6.0e6),
+        thermal: (
+            specific_heat_j_kgk: 840.0, // silicate slag 0.8-1.0 kJ/(kg K) below the glass transition
+            conductivity_w_mk: 1.2, // solid slag 1-2 W/(m K)
+            melting_point_k: 1573.0, // CaO-SiO2-Al2O3 slags melt at 1500-1700 K; no melting model here
+        ),
+        composition: [("SiO2", 0.57), ("Al2O3", 0.20), ("CaO", 0.20), ("mineral", 0.03)],
+        // Mass fractions of the oxides of the ore (Si 28.0, Al 10.6, Ca 14.3, O 47.1 per cent of
+        // 0.1 kg per kg of ore), per kg of slag at 0.1 kg of oxide + 0.0059 kg of charcoal ash:
+        // Si 26.5 %, Al 10.0 %, Ca 13.5 %, O 44.4 %; the rest is the charcoal's mineral matter.
+        elements: [("Si", 0.265), ("Al", 0.100), ("Ca", 0.135), ("O", 0.444)],
+        tags: ["slag", "residue", "stone"],
+        detail: (pattern: Speckle, contrast: 0.1, roughness: 0.6),
     ),
 ]

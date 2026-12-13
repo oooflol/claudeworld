@@ -12,7 +12,8 @@ pub const MAX_GAS_SPECIES: usize = 8;
 /// Universal gas constant in J/(mol K) (CODATA 2018, exact since the 2019 SI).
 pub const GAS_CONSTANT_J_MOLK: f64 = 8.314_462_618;
 
-/// Atomic weights in g/mol (IUPAC 2021 standard values) of the elements formulas may use.
+/// Atomic weights in g/mol (IUPAC 2021 standard values) of the elements formulas and material
+/// analyses may use (the gas elements and the metals and minerals of the M8 materials).
 const ATOMIC_MASS_G_MOL: &[(&str, f64)] = &[
     ("H", 1.008),
     ("He", 4.0026),
@@ -20,9 +21,17 @@ const ATOMIC_MASS_G_MOL: &[(&str, f64)] = &[
     ("N", 14.007),
     ("O", 15.999),
     ("Ne", 20.180),
+    ("Na", 22.990),
+    ("Mg", 24.305),
+    ("Al", 26.982),
+    ("Si", 28.085),
+    ("P", 30.974),
     ("S", 32.06),
     ("Cl", 35.45),
     ("Ar", 39.948),
+    ("K", 39.098),
+    ("Ca", 40.078),
+    ("Fe", 55.845),
 ];
 /// Atomic weight of an element in g/mol (`None` for an element the data does not know).
 pub fn atomic_mass_g_mol(element: &str) -> Option<f64> {

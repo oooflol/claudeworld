@@ -1,6 +1,8 @@
-// Reactions (M5 task C, M6 task D): what a material does when it burns or is eaten. Format:
-// `cw_data::reaction`. The list holds `Combustion` reactions (one per fuel) and one general
-// `Respiration` rule, which burns the food in a body's gut.
+// Reactions (M5 task C, M6 task D, M8 task A): what a material does when it burns or is eaten, and
+// what the machines of M8 make. Format: `cw_data::reaction`. The list holds `Combustion` reactions
+// (one per fuel), one general `Respiration` rule, which burns the food in a body's gut, and
+// `Process` rules (industrial reactions: pyrolysis, calcination, smelting, electrolysis).
+#![enable(implicit_some)]
 // All amounts are per kilogram of fuel. The systems that run reactions read these fields; they
 // never name a material or a species. Each reaction balances in mass (1 %) and in every element
 // (1.5 %) against the `elements` of its fuel; the simulation rounds the amounts to whole
@@ -90,6 +92,49 @@
         oxidiser_factor: [(0.14, 0.3), (0.21, 1.0)],
         temperature_factor: [(290.0, 0.15), (600.0, 0.4), (900.0, 0.8), (1200.0, 1.0)],
     )),
+    Combustion((
+        // Flaming combustion of charcoal (M8). Charcoal burns with a glowing surface and a short
+        // blue CO flame, not a smoky one: little soot.
+        //
+        // Elements of the fuel (resources.ron): C 90 %, H 3 %, O 4 %, N 0.3 %, ash 2.7 % -> per
+        // kg: 74.93 mol C, 29.76 mol H, 2.50 mol O, 0.214 mol N.
+        // Products: CO 1.0 mol (a CO/CO2 molar ratio of about 1/70 in an open charcoal fire,
+        // the CO of a well-ventilated bed 1-3 %: Akagi et al. 2011 for charcoal making and
+        // burning, CO emission factor 20-60 g/kg, 0.7-2 mol/kg), no soot; the rest of the carbon
+        // goes to CO2 (73.93 mol), all hydrogen to water vapour (14.88 mol), the nitrogen to
+        // N2 (0.107 mol). Oxygen needed to balance the atoms: 80.62 mol (2.58 kg/kg; the
+        // stoichiometric air-to-fuel ratio of charcoal is 11 kg of air per kg).
+        // Ash: the mineral matter, 0.027 kg/kg.
+        name: "charcoal_flaming",
+        fuel: "charcoal",
+        gas_reactants: [("O2", 80.62)],
+        gas_products: [("CO2", 73.93), ("H2O", 14.88), ("CO", 1.0), ("N2", 0.107)],
+        solid_products: [("ash", 0.027)],
+        // Lower heating value of hardwood charcoal 28-31 MJ/kg (Antal and Gronli 2003, Ind. Eng.
+        // Chem. Res. 42, 1619, table 1: higher heating value 29-33 MJ/kg for 80-92 % fixed
+        // carbon; Phyllis2), less the vapour of the hydrogen (2.44 MJ/kg x 0.27 kg water per kg)
+        // = 30.3 MJ/kg for 31 MJ/kg HHV, times a combustion efficiency of 0.97 (the CO and the
+        // unburnt carbon in the ash carry the rest) = 29.4 MJ/kg.
+        heat_of_reaction_j_kg: 29.4e6,
+        // A glowing bed of charcoal ignites at 520-620 K in prolonged exposure, with an
+        // autoignition of lump charcoal of 620-670 K (Babrauskas, Ignition Handbook 2003, ch. 10
+        // for charcoal; Antal and Gronli 2003: 'charcoal self-heats near 500 K'); as for wood the
+        // value is taken at the bottom of the range, since the gas of a cell is an average of the
+        // embers and the cold gas.
+        ignition_temperature_k: 520.0,
+        oxidiser: "O2",
+        // Glowing combustion goes on at lower oxygen than a flame: char smoulders down to about
+        // 8-10 % oxygen (Rein 2016, "Smouldering fires and natural fuels", in Fire Phenomena and
+        // the Earth System: smouldering limits of 5-12 % for peat and char; recalled, CHECK).
+        min_oxidiser_fraction: 0.08,
+        // Burn rate of a glowing char surface in air: 5-10 g/(m2 s) in the cone calorimeter at
+        // 25-35 kW/m2 (Babrauskas, Heat Release in Fires 1992 for charcoal briquettes: about
+        // half the rate of the wood they came from, taken at 0.006 kg/(m2 s), a modelling choice
+        // like the foliage value).
+        burn_rate_kg_m2s: 0.006,
+        oxidiser_factor: [(0.08, 0.2), (0.21, 1.0)],
+        temperature_factor: [(290.0, 0.2), (600.0, 0.5), (900.0, 0.85), (1200.0, 1.0)],
+    )),
     // Respiration (M6 task D): how a body burns what it has eaten, one rule for every food.
     //
     // The carbon of the food becomes CO2, the hydrogen becomes H2O, and the oxygen needed is
@@ -109,5 +154,132 @@
         residue: "ash",
         min_j_per_mol_oxidiser: 380000.0,
         max_j_per_mol_oxidiser: 520000.0,
+    )),
+    // Process reactions (M8): industrial reactions between solids and gases. A machine chamber
+    // provides the conditions; the reaction engine runs every rule whose conditions hold, at up
+    // to `rate_per_s` batches per second (one batch per kg of the first reactant, except the
+    // electrolysis, one batch per 10 mol of steam). Each rule balances in mass and in every
+    // element (2 %) against the `elements` of its materials. `enthalpy_j` is the heat the batch
+    // takes from the chamber (positive: endothermic); the work `power_w / rate_per_s` is
+    // counted before it (see `ProcessReaction`).
+    Process((
+        // Pyrolysis of wood: heating without air turns wood into charcoal and gas. Per kg of
+        // dry oak (C 49.5 %, H 6.0 %, O 43.5 %, N 0.2 %): 0.30 kg of charcoal (kiln yields of
+        // hardwood are 25-33 % of the dry mass: Antal and Gronli 2003, Ind. Eng. Chem. Res. 42,
+        // 1619, table 3, 'charcoal yield 0.25-0.35 at atmospheric pressure and slow heating').
+        //
+        // The gas of real pyrolysis is CO, CO2, water, methane and tars; the species of the
+        // atmosphere hold no hydrocarbons, so what is left of the hydrogen after the water is
+        // carried as H2, the one fuel gas there is (21.6 mol per kg: about 40 g, the hydrogen of the
+        // methane and tar of the real gas, which would be 5-10 % of the energy of the wood).
+        // CO and CO2 are 14.73 and 4.0 mol, water 3.71 mol, N2 0.039 mol: the split is fixed by
+        // the atom balance (CO and CO2 together carry the 18.73 mol of carbon the charcoal does
+        // not keep, the oxygen left over decides the rest), not fitted to a measured gas.
+        // The atoms of the oak balance against the charcoal (C 90 %, H 3 %, O 4 %, N 0.3 %) and
+        // these gases within 0.1 %; the 0.8 % mineral matter of the wood stays in the charcoal
+        // (2.7 % ash).
+        name: "wood_pyrolysis",
+        solid_reactants: [("oak_wood", 1.0)],
+        gas_reactants: [],
+        solid_products: [("charcoal", 0.30)],
+        gas_products: [("CO", 14.73), ("CO2", 4.0), ("H2O", 3.71), ("H2", 21.585), ("N2", 0.0393)],
+        // Wood starts to lose mass at 500-520 K and pyrolyses quickly above 570 K; charcoal
+        // burners hold the kiln at 573-773 K (Antal and Gronli 2003: 'the reaction starts near
+        // 550 K'); above 1000 K the charcoal gasifies and the yield falls.
+        min_temp_k: 573.0,
+        max_temp_k: 1100.0,
+        // No air: with more than 5 % oxygen in the chamber the wood burns instead.
+        max_o2_fraction: 0.05,
+        power_w: 0.0,
+        // Net enthalpy of slow wood pyrolysis: +0.2 to +0.4 MJ/kg of dry wood at 600-800 K
+        // (Antal and Gronli 2003: 'pyrolysis is slightly endothermic below 0.3-0.5 MJ/kg,
+        // exothermic secondary reactions bring it to zero'; Di Blasi 2008, Prog. Energy Combust.
+        // Sci. 34, 47). Check: the heating values of the products (charcoal 0.30 kg x 30 MJ/kg,
+        // CO 14.73 mol x 283 kJ, H2 21.585 mol x 242 kJ) add to 18.3 MJ against 18.4 MJ of the
+        // wood (the lower heating value in the combustion above).
+        enthalpy_j: 0.3e6,
+        // A kiln that holds 100 kg of wood takes 10-20 hours: 0.003 kg/s per kg of chamber load;
+        // the reference rate is 0.01 batch/s (a 1 dm3 voxel of 0.75 kg of oak in 75 s) for a
+        // chamber of the size of a bloomery.
+        rate_per_s: 0.01,
+    )),
+    Process((
+        // Calcination of limestone: CaCO3 -> CaO + CO2 (and MgCO3 -> MgO + CO2). Per kg of
+        // limestone (CaCO3 95 %, MgCO3 2 %, SiO2 3 %: Ca 38.04 %, C 11.69 %, O 48.29 %, Si 1.40 %,
+        // Mg 0.58 %): 9.733 mol of CO2 and 0.5717 kg of quicklime.
+        name: "limestone_calcination",
+        solid_reactants: [("limestone", 1.0)],
+        gas_reactants: [],
+        solid_products: [("quicklime", 0.5717)],
+        gas_products: [("CO2", 9.7327)],
+        // The equilibrium pressure of CO2 over calcite reaches 1 atm at about 1170 K (Stanmore
+        // and Gilot 2005, Fuel Process. Technol. 86, 1707; value recalled, CHECK); lime kilns work
+        // at 1200-1450 K. The data uses 1100 K as the lowest
+        // temperature at which the decomposition has a usable rate in air (the CO2 of the cell
+        // is thin: the equilibrium pressure at 1100 K is 0.3 atm; the simulation does not model
+        // the back reaction). Dead burning above 1700 K is not modelled.
+        min_temp_k: 1100.0,
+        max_temp_k: 1700.0,
+        // Atmospheric pressure of the process; the CO2 of a pressurised chamber would hold the
+        // reaction back, which the machine model does not need.
+        max_o2_fraction: None,
+        power_w: 0.0,
+        // CaCO3 -> CaO + CO2: +178 kJ/mol at 298 K (JANAF), 9.49 mol of CaCO3 and 0.24 mol of
+        // MgCO3 (+100 kJ/mol) per kg of stone: 1.71 MJ.
+        enthalpy_j: 1.71e6,
+        // A shaft kiln burns 1-3 t/day per m3: 0.02 kg/s per kg of chamber stone; 0.02 batch/s.
+        rate_per_s: 0.02,
+    )),
+    Process((
+        // Smelting of iron in a bloomery: the carbon monoxide of hot charcoal takes the oxygen
+        // of the ore. Per kg of hematite (Fe2O3 90 %, SiO2 6 %, Al2O3 2 %, CaO 2 %) and 0.22 kg
+        // of charcoal: 0.6359 kg of iron (1 % carbon), 0.1057 kg of slag (the oxides of the
+        // ore and the ash of the charcoal), CO 14.442 mol, CO2 1.514 mol, the hydrogen of the
+        // charcoal as H2 (3.274 mol) and its nitrogen as N2 (0.0236 mol). The reduction goes
+        // mostly to CO: above 1200 K the Boudouard equilibrium (C + CO2 = 2 CO) holds the gas of
+        // a charcoal bed at 85-95 % CO (Biswas, Principles of Blast Furnace Ironmaking 1981).
+        // The charcoal here is the reducing carbon only; the heat comes from the machine.
+        name: "hematite_smelting",
+        solid_reactants: [("hematite", 1.0), ("charcoal", 0.22)],
+        gas_reactants: [],
+        solid_products: [("iron_ingot", 0.6359), ("slag", 0.1057)],
+        gas_products: [("CO", 14.442), ("CO2", 1.514), ("H2", 3.274), ("N2", 0.02356)],
+        // The bloomery works at 1273-1473 K: the iron is reduced as a solid sponge (the
+        // melting point of iron is 1811 K); the reduction by CO runs from about 1000 K and is
+        // fast above 1200 K (Rostoker and Bronson 1990, Pre-Industrial Iron; Tylecote 1987).
+        min_temp_k: 1200.0,
+        max_temp_k: 1700.0,
+        max_o2_fraction: 0.05,
+        power_w: 0.0,
+        // From the formation enthalpies (JANAF values, recalled, CHECK: Fe2O3 -824.2 kJ/mol, CO
+        // -110.5, CO2 -393.5): 5.64 mol of Fe2O3 per kg of ore (the gangue oxides are left out)
+        // go to 14.442 mol of CO and 1.514 mol of CO2: -2187 kJ of products against -4648 kJ of
+        // ore = +2.46 MJ per batch (Fe2O3 + 3 C -> 2 Fe + 3 CO alone is +493 kJ/mol Fe2O3).
+        enthalpy_j: 2.46e6,
+        // A bloomery of 10 kg of ore takes 4-6 hours: 5e-4 kg/s per kg; 0.005 batch/s.
+        rate_per_s: 0.005,
+    )),
+    Process((
+        // Electrolysis of water vapour: 2 H2O -> 2 H2 + O2, 10 mol of steam per batch (0.18 kg).
+        // Steam, not liquid water: the liquid has no element analysis, and a boiler in the
+        // chain makes it. Mass: 0.18015 kg in, 0.02016 + 0.15999 kg out.
+        name: "water_electrolysis",
+        solid_reactants: [],
+        gas_reactants: [("H2O", 10.0)],
+        solid_products: [],
+        gas_products: [("H2", 10.0), ("O2", 5.0)],
+        min_temp_k: 373.15,
+        max_temp_k: 1300.0,
+        max_o2_fraction: None,
+        // Industrial alkaline and PEM electrolysers take 4.5-5.5 kWh per normal m3 of H2: about
+        // 18 MJ per 44.6 mol, 400 kJ/mol H2 (IEA, The Future of Hydrogen 2019, chapter 2:
+        // 50-55 kWh/kg, efficiency 65-70 % of the higher heating value; recalled, CHECK):
+        // 4.0 MJ per batch of 10 mol H2.
+        // 10 kW at the full rate of 0.0025 batch/s (0.025 mol/s of H2, 2 Nm3/h).
+        power_w: 10000.0,
+        // H2O(g) -> H2 + 1/2 O2: +241.8 kJ/mol (NIST webbook, lower heating value of H2); 2.418 MJ
+        // per 10 mol. The work of the machine is 4.0 MJ: the 1.58 MJ that remain warm the chamber.
+        enthalpy_j: 2.418e6,
+        rate_per_s: 0.0025,
     )),
 ]

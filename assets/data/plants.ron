@@ -58,6 +58,18 @@
         // a game day is 40 minutes of play, so 60 days (half a game year, 40 hours of play) is
         // taken to make the effect of a clear-cut show within a play session.
         root_decay_days: 60.0,
+        // Industrial pollution (M8): soot and other particulate that settles on the cells around
+        // a furnace or a kiln, in g per m^2 of ground. CHECK: all three are modelling choices
+        // inside the literature ranges, not fits. Dust deposition: 0.1-1 g/m^2 per month near
+        // industry, up to 5-10 g/m^2 per month beside cement works and smelters; foliar dust
+        // loads of a few g/m^2 cut photosynthesis by 10-50 % (Farmer 1993, Environ. Pollut. 79,
+        // 63: effects of dust on vegetation; recalled). A game year is 120 days (a month is
+        // 10 game days), washout by rain and leaf fall takes weeks to months: 30 game days.
+        pollution: (
+            washout_days: 30.0,
+            threshold_g_m2: 2.0, // no effect below about a month of heavy deposition
+            tolerance_g_m2: 20.0, // growth stops at 22 g/m^2: several months of it, unwashed
+        ),
     ),
     species: [
         (

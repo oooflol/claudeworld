@@ -406,12 +406,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// the underground sample has no trees and keeps its value). Re-recorded for M7a task E: tall
 /// trees get a 2 x 2 foot and lobed crowns (surface sample only). Re-recorded for the M7a
 /// polish: the boreal biome grows tiered conifer crowns (surface sample only).
+/// Re-recorded for M8 task A: the new `charcoal`, `iron_ingot`, `quicklime` and `slag` materials
+/// shift the ids of the materials after them (ids follow sorted names); the terrain itself is
+/// unchanged.
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x9ede_eb77_6f5d_ae4a, 0xcb13_311f_714c_8439];
+    let expected: [u64; 2] = [0x51b4_908d_ae66_0fe9, 0x7938_5d66_14a0_7731];
     assert_eq!(got, expected);
 }
 

@@ -124,6 +124,26 @@ impl PlantSpecies {
     }
 }
 
+/// How industrial pollution (soot and toxic deposition posted through `cw_sim::PollutionPort`)
+/// stresses the plants of a cell (the `pollution:` group of `soil:` in `plants.ron`, M8).
+///
+/// The burden of a cell is the deposited mass per area, decaying with the washout time. Below
+/// `threshold_g_m2` nothing happens; above it a stress `s` grows linearly to 1 over
+/// `tolerance_g_m2`. Growth is multiplied by `1 - s` and `s` joins the stresses of temperature,
+/// moisture and light in the stress mortality. It is the same for every species.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PollutionData {
+    /// Game days in which the burden of a cell falls by a factor of `e` (rain and leaf fall
+    /// wash it out).
+    pub washout_days: f32,
+    /// Burden below which the plants are not stressed, g per m^2.
+    pub threshold_g_m2: f32,
+    /// Burden above the threshold at which the stress is complete (growth stops, mortality
+    /// at its highest), g per m^2.
+    pub tolerance_g_m2: f32,
+}
+
 /// Parameters of the soil nutrient grid (one `soil:` group of `plants.ron`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +179,8 @@ pub struct SoilData {
     /// Game days in which the cohesion of the roots of removed or dead plants decays by a factor
     /// of `e` (the roots rot: exponential decay with this time constant).
     pub root_decay_days: f32,
+    /// Stress from industrial pollution (M8).
+    pub pollution: PollutionData,
 }
 
 /// Contents of `plants.ron`.
@@ -259,6 +281,22 @@ impl SoilData {
         )?;
         finite_in("soil.maturity_fraction", self.maturity_fraction, 0.0, 1.0)?;
         positive_up_to("soil.root_decay_days", self.root_decay_days, 1.0e4)?;
+        positive_up_to(
+            "soil.pollution.washout_days",
+            self.pollution.washout_days,
+            1.0e5,
+        )?;
+        finite_in(
+            "soil.pollution.threshold_g_m2",
+            self.pollution.threshold_g_m2,
+            0.0,
+            1.0e5,
+        )?;
+        positive_up_to(
+            "soil.pollution.tolerance_g_m2",
+            self.pollution.tolerance_g_m2,
+            1.0e6,
+        )?;
         Ok(())
     }
 }

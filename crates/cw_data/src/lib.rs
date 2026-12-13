@@ -4,6 +4,7 @@
 pub mod animal;
 pub mod error;
 pub mod gas;
+pub mod machine;
 pub mod material;
 pub mod needs;
 pub mod plant;
@@ -21,6 +22,7 @@ pub use gas::{
     AIR_VISCOSITY_PA_S, GAS_CONSTANT_J_MOLK, Gas, GasError, GasId, GasKind, GasRegistry,
     GasValidation, MAX_GAS_SPECIES, MAX_MASS_EXTINCTION_M2_KG, Particle, atomic_mass_g_mol,
 };
+pub use machine::{MachineDef, MachineError, MachineRegistry, MachineRole};
 pub use material::{
     DEFAULT_EMISSIVITY, DetailPattern, Granular, Hydraulic, Magnus, Material, MicroShape, Phase,
     Strength, SurfaceDetail, Thermal,
@@ -30,12 +32,15 @@ pub use needs::{
     ReserveData, SmokeData, ToxinData, WaterData,
 };
 pub use plant::{
-    CELL_AREA_M2, PlantRegistry, PlantSpecies, PlantsError, PlantsFile, SoilData, SpeciesId,
+    CELL_AREA_M2, PlantRegistry, PlantSpecies, PlantsError, PlantsFile, PollutionData, SoilData,
+    SpeciesId,
 };
 pub use player::{
     BodyData, CarryData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError,
 };
-pub use reaction::{Reaction, ReactionError, ReactionRegistry, Respiration, Rule, Stoichiometry};
+pub use reaction::{
+    ProcessReaction, Reaction, ReactionError, ReactionRegistry, Respiration, Rule, Stoichiometry,
+};
 pub use recipes::{
     PartKind, RecipeDef, RecipeInput, RecipeOutput, RecipeTime, RecipesData, RecipesError,
 };
