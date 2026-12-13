@@ -207,9 +207,11 @@ fn sun_visibility(px: vec2<i32>, depth_m: f32, ncode: u32, shadow_origin: vec3<f
         return textureLoad(shadow_tex, px, 0).x;
     }
     let sdim = vec2<i32>((frame.screen.xy + vec2<u32>((1u << shift) - 1u)) >> vec2<u32>(shift));
-    // Texel (i, j) was traced at pixel (2i + ox, 2j + oy); its bilinear footprint centre is at
-    // pixel coordinate 2i + 0.5 + (ox, oy)-averaged = 2i + 1 in the pixel grid (cell centres).
-    let q = (vec2<f32>(px) + 0.5) * 0.5 - 0.5;
+    // Texel (i, j) was traced at pixel (2i + ox, 2j + oy), so pixel `px` sits at
+    // (px - (ox, oy)) * 0.5 in half-res texel coordinates.
+    let k = select(0u, frame.screen.w & 3u, frame.jitter.z > 0.0);
+    let off = vec2<f32>(f32(k & 1u), f32(k >> 1u));
+    let q = (vec2<f32>(px) - off) * 0.5;
     let base = vec2<i32>(floor(q));
     let fr = q - vec2<f32>(base);
     let tol = 0.03 * depth_m + 0.05;

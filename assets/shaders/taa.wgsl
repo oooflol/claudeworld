@@ -95,8 +95,11 @@ fn fs_main(in: VsOut) -> FsOut {
 
     var out_y = cur;
     if (frame.jitter.z > 0.0) {
-        // Reproject into the previous frame.
-        let dir = pixel_ray(best_px);
+        // Reproject into the previous frame using the exact unjittered ray through this output
+        // pixel (so a stationary camera maps back to `puv == uv` instead of oscillating with the
+        // Halton jitter and quantized `best_px`).
+        let ndc_cur = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let dir = ray_dir(ndc_cur);
         var rel = dir * 1.0e4;
         if (!is_sky) {
             let world = frame.camera_pos.xyz + dir * (best_depth / VOXEL_M);
