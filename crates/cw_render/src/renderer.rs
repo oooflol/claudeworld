@@ -183,7 +183,7 @@ impl Default for RenderSettings {
             shadow_lod_distance_m: 48.0,
             taa: true,
             taa_history_weight: 0.9,
-            shadow_half_res: true,
+            shadow_half_res: false,
             checkerboard: true,
             water: true,
             smoke: true,
@@ -1625,18 +1625,7 @@ impl Renderer {
 
         // Remember this frame's camera for the next frame's reprojection.
         let (forward, right, up, tan_y, aspect) = self.camera_basis(camera, settings);
-        let rows = [
-            (right / (tan_y * aspect)).extend(0.0),
-            (up / tan_y).extend(0.0),
-            Vec4::ZERO,
-            forward.extend(0.0),
-        ];
-        let view_proj = Mat4::from_cols(
-            Vec4::new(rows[0].x, rows[1].x, rows[2].x, rows[3].x),
-            Vec4::new(rows[0].y, rows[1].y, rows[2].y, rows[3].y),
-            Vec4::new(rows[0].z, rows[1].z, rows[2].z, rows[3].z),
-            Vec4::W,
-        );
+        let view_proj = reprojection_view_proj(forward, right, up, tan_y, aspect);
         self.prev = Some(PrevFrame {
             position_m: camera.position_m,
             forward: camera.forward,
@@ -1787,9 +1776,28 @@ pub struct GBufferReadback {
     pub steps: Vec<u32>,
 }
 
+/// Camera-relative voxel offset -> clip space matrix for TAA reprojection (inverse of the
+/// translation-free ray matrix). Column 3 is zero so `clip.w == dot(forward, rel)`.
+fn reprojection_view_proj(forward: Vec3, right: Vec3, up: Vec3, tan_y: f32, aspect: f32) -> Mat4 {
+    let rows = [
+        (right / (tan_y * aspect)).extend(0.0),
+        (up / tan_y).extend(0.0),
+        Vec4::ZERO,
+        forward.extend(0.0),
+    ];
+    Mat4::from_cols(
+        Vec4::new(rows[0].x, rows[1].x, rows[2].x, rows[3].x),
+        Vec4::new(rows[0].y, rows[1].y, rows[2].y, rows[3].y),
+        Vec4::new(rows[0].z, rows[1].z, rows[2].z, rows[3].z),
+        Vec4::ZERO,
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::f16_to_f32;
+    use cw_core::glam::{Mat4, Vec3, Vec4};
+
+    use super::{f16_to_f32, reprojection_view_proj};
 
     #[test]
     fn half_conversion() {
@@ -1799,5 +1807,29 @@ mod tests {
         assert_eq!(f16_to_f32(0), 0.0);
         assert!((f16_to_f32(0x0001) - 5.960_464_5e-8).abs() < 1e-12);
         assert!(f16_to_f32(0x7C00).is_infinite());
+    }
+
+    #[test]
+    fn reprojection_round_trips_stationary_ray_at_all_depths() {
+        let forward = Vec3::new(0.4, -0.2, 0.9).normalize();
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward);
+        let tan_y = 35.0_f32.to_radians().tan();
+        let aspect = 16.0 / 9.0;
+        let inv = Mat4::from_cols(
+            (right * (tan_y * aspect)).extend(0.0),
+            (up * tan_y).extend(0.0),
+            forward.extend(0.0),
+            Vec4::W,
+        );
+        let vp = reprojection_view_proj(forward, right, up, tan_y, aspect);
+        for &(nx, ny) in &[(-0.75, 0.5), (0.0, 0.0), (0.8, -0.6)] {
+            let dir = (inv * Vec4::new(nx, ny, 1.0, 1.0)).truncate().normalize();
+            for &dist_vox in &[5.0_f32, 100.0, 5000.0] {
+                let clip = vp * (dir * dist_vox).extend(1.0);
+                assert!((clip.x / clip.w - nx).abs() < 1e-5);
+                assert!((clip.y / clip.w - ny).abs() < 1e-5);
+            }
+        }
     }
 }

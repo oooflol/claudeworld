@@ -30,7 +30,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     var px = vec2<i32>(gid.xy) << vec2<u32>(shift);
-    if (shift > 0u) {
+    if (shift > 0u && frame.jitter.z > 0.0) {
         let k = frame.screen.w & 3u;
         px += vec2<i32>(i32(k & 1u), i32(k >> 1u));
     }
