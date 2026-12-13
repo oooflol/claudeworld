@@ -39,13 +39,15 @@ impl Industry {
         let shared = Arc::new(Mutex::new(Shared {
             commands: Vec::new(),
             next_id: 0,
+            tables: Arc::clone(&tables),
+            pending_tables: None,
             snapshot: Arc::new(IndustrySnapshot {
                 ledger: factory.books().ledger.clone(),
                 ledger_ok: true,
                 ..IndustrySnapshot::default()
             }),
         }));
-        let handle = IndustryHandle::new(Arc::clone(&shared), tables);
+        let handle = IndustryHandle::new(Arc::clone(&shared));
         Ok((
             Self {
                 factory,
@@ -110,6 +112,19 @@ impl Industry {
             machines,
             pipe_links: self.factory.pipes().len(),
             power_links: self.factory.power().links().len(),
+            pipes: self.factory.pipes().iter().map(|l| (l.a, l.b)).collect(),
+            power_pairs: self
+                .factory
+                .power()
+                .links()
+                .iter()
+                .filter_map(|&(lo, hi)| {
+                    Some((
+                        self.factory.machines().get(lo)?.id,
+                        self.factory.machines().get(hi)?.id,
+                    ))
+                })
+                .collect(),
             ruptures: self.ruptures.clone(),
             ledger: self.factory.books().ledger.clone(),
             energy: self.factory.books().energy,
@@ -131,7 +146,13 @@ impl Subsystem for Industry {
         for c in ctx.pending_chunks() {
             ctx.settle(c);
         }
-        let commands = std::mem::take(&mut lock(&self.shared).commands);
+        let (commands, new_tables) = {
+            let mut s = lock(&self.shared);
+            (std::mem::take(&mut s.commands), s.pending_tables.take())
+        };
+        if let Some(t) = new_tables {
+            self.factory.set_tables(t);
+        }
         for c in commands {
             if !c.apply(&mut self.factory) {
                 self.commands_rejected += 1;

@@ -1,0 +1,572 @@
+//! App side of the industry (`cw_sim_chem`): registration, the industrial testbench of the lab,
+//! the drawing of machines and pipes as `DynamicBox`es, hot reload of `machines.ron` and
+//! `reactions.ron`, and the "Industry" panel.
+
+use anyhow::{Context, Result};
+use cw_core::consts::VOXEL_SIZE_M;
+use cw_core::coords::VoxelPos;
+use cw_core::glam::{DVec3, Quat, Vec3};
+use cw_core::ids::MaterialId;
+use cw_data::{GasRegistry, MachineRegistry, MaterialRegistry, Phase, ReactionRegistry};
+use cw_render::DynamicBox;
+use cw_sim_chem::{
+    Industry, IndustryConfig, IndustryHandle, IndustrySnapshot, MachineId, MachineSnapshot,
+};
+use cw_ui::{IndustryMachineRow, IndustryPanelData, IndustryPanelOutput};
+use cw_voxel::{Voxel, VoxelWorld};
+use std::sync::Arc;
+
+/// `--set` key: 1 turns the industry off (default 0, on).
+pub const OFF_KEY: &str = "industry_off";
+/// All `--set` keys of this module (so the render settings parser skips them).
+pub const KEYS: [&str; 1] = [OFF_KEY];
+
+/// First id of the machine boxes (so they never collide with other dynamic boxes' seeds).
+const BOX_ID_BASE: u32 = 0x5000_0000;
+/// First id of the pipe and wire beams.
+const BEAM_ID_BASE: u32 = 0x5800_0000;
+/// Half thickness of a pipe beam in metres.
+const PIPE_HALF_M: f32 = 0.025;
+/// Half thickness of a power wire in metres.
+const WIRE_HALF_M: f32 = 0.012;
+/// Conductance of the testbench pipes in mol/(s Pa).
+const BENCH_PIPE_CONDUCTANCE: f64 = 5.0e-6;
+/// Share of the maximum pressure above which a vessel is drawn with an alarm light.
+const ALARM_PRESSURE_FRACTION: f64 = 0.8;
+/// Share of the temperature range above which a machine glows.
+const GLOW_FRACTION: f64 = 0.25;
+/// Share of the temperature range above which it glows white-hot.
+const WHITE_HOT_FRACTION: f64 = 0.7;
+/// Colours of the indicators and of a burst vessel (sRGB), matched to the nearest material.
+const GLOW_SRGB: (u8, u8, u8) = (255, 120, 20);
+const WHITE_HOT_SRGB: (u8, u8, u8) = (255, 225, 140);
+const ALARM_SRGB: (u8, u8, u8) = (230, 30, 30);
+const BURST_SRGB: (u8, u8, u8) = (38, 34, 32);
+const WIRE_SRGB: (u8, u8, u8) = (196, 120, 60);
+
+/// Hydrogen the "Test Overpressure" button pushes into the tank, in µmol (60 mol: past the
+/// rating of a 20 L tank at 5 MPa).
+const OVERPRESSURE_UMOL: u64 = 60_000_000;
+/// Ore and fuel the "Load Furnace" button adds, in mg (the stoichiometric ratio of the data).
+const FURNACE_ORE_MG: u64 = 200_000;
+const FURNACE_FUEL_MG: u64 = 44_000;
+
+/// A level pad of gravel for the lab bench, in voxels (x, z of the minimum corner and size).
+#[derive(Clone, Copy, Debug)]
+pub struct Pad {
+    /// Minimum corner (x, z), voxels.
+    pub min_voxel: (i32, i32),
+    /// Size (x, z), voxels.
+    pub size_voxels: (i32, i32),
+}
+
+/// The pad next to the lab stream: 8 x 4 m of meadow west of the water.
+pub const LAB_PAD: Pad = Pad {
+    min_voxel: (170, 40),
+    size_voxels: (80, 40),
+};
+
+/// Levels the pad to the height of its centre column and covers it with `surface`. Returns the
+/// voxel row of the first air voxel above the pad (where machines stand).
+pub fn lay_pad(world: &mut VoxelWorld, pad: Pad, surface: MaterialId) -> i32 {
+    let bounds = world.bounds();
+    let (cx, cz) = (
+        pad.min_voxel.0 + pad.size_voxels.0 / 2,
+        pad.min_voxel.1 + pad.size_voxels.1 / 2,
+    );
+    let top_of = |world: &VoxelWorld, x: i32, z: i32| {
+        (bounds.min.0.y..bounds.max.0.y)
+            .rev()
+            .find(|&y| !world.get(VoxelPos::new(x, y, z)).is_air())
+            .unwrap_or(bounds.min.0.y)
+    };
+    let level = top_of(world, cx, cz);
+    let solid = Voxel::from_material(surface);
+    for z in pad.min_voxel.1..pad.min_voxel.1 + pad.size_voxels.1 {
+        for x in pad.min_voxel.0..pad.min_voxel.0 + pad.size_voxels.0 {
+            let top = top_of(world, x, z);
+            // Cut what rises above the pad, fill what falls below it, one gravel layer on top.
+            for y in (level + 1)..=top.max(level + 1) + 30 {
+                world.set(VoxelPos::new(x, y, z), Voxel::AIR);
+            }
+            for y in top.min(level).saturating_sub(1)..=level {
+                world.set(VoxelPos::new(x, y, z), solid);
+            }
+        }
+    }
+    level + 1
+}
+
+/// How one machine definition is drawn.
+#[derive(Clone, Copy, Debug)]
+struct Skin {
+    body: MaterialId,
+    half_m: Vec3,
+    max_temp_k: f64,
+    max_pressure_pa: f64,
+}
+
+/// The materials of the indicators, chosen once by colour.
+#[derive(Clone, Copy, Debug)]
+struct Palette {
+    glow: MaterialId,
+    white_hot: MaterialId,
+    alarm: MaterialId,
+    burst: MaterialId,
+    wire: MaterialId,
+    pipe: MaterialId,
+}
+
+/// The solid (non-granular, non-fluid) material whose colour is nearest to `rgb`.
+fn nearest_material(materials: &MaterialRegistry, rgb: (u8, u8, u8)) -> MaterialId {
+    let dist = |c: (u8, u8, u8)| {
+        let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+        d(c.0, rgb.0) + d(c.1, rgb.1) + d(c.2, rgb.2)
+    };
+    materials
+        .iter()
+        .filter(|(_, m)| m.phase == Phase::Solid)
+        .min_by_key(|(id, m)| (dist(m.color_srgb), id.0))
+        .map_or(MaterialId::AIR, |(id, _)| id)
+}
+
+fn skins_for(machines: &MachineRegistry, materials: &MaterialRegistry) -> Vec<Skin> {
+    machines
+        .iter()
+        .map(|d| {
+            let [x, y, z] = d.size_voxels.map(f32::from);
+            Skin {
+                body: nearest_material(
+                    materials,
+                    (d.color_srgb[0], d.color_srgb[1], d.color_srgb[2]),
+                ),
+                half_m: Vec3::new(x, y, z) * (VOXEL_SIZE_M * 0.5),
+                max_temp_k: f64::from(d.max_temp_k),
+                max_pressure_pa: f64::from(d.max_pressure_pa),
+            }
+        })
+        .collect()
+}
+
+/// The machines of the lab testbench.
+#[derive(Clone, Copy, Debug)]
+struct Bench {
+    furnace: MachineId,
+    tank: MachineId,
+}
+
+/// The industry as the app uses it.
+pub struct IndustryTool {
+    /// Commands and statistics.
+    pub handle: IndustryHandle,
+    materials: Arc<MaterialRegistry>,
+    skins: Vec<Skin>,
+    palette: Palette,
+    names: Vec<String>,
+    bench: Option<Bench>,
+    reload_error: Option<String>,
+    ambient_k: f64,
+}
+
+/// Creates the industry subsystem, or `None` when `--set industry_off=1`.
+pub fn create(
+    overrides: &[(String, f32)],
+    materials: &Arc<MaterialRegistry>,
+) -> Result<Option<(Industry, IndustryTool)>> {
+    if crate::sim_hydro::override_value(overrides, OFF_KEY).is_some_and(|v| v > 0.5) {
+        return Ok(None);
+    }
+    let gases = Arc::new(GasRegistry::load_bundled().context("cannot load the gases")?);
+    let machines = Arc::new(MachineRegistry::load_bundled().context("cannot load the machines")?);
+    let reactions =
+        ReactionRegistry::load_bundled(materials, &gases).context("cannot load the reactions")?;
+    let config = IndustryConfig::default();
+    let ambient_k = config.ambient_k;
+    let (industry, handle) = Industry::new(
+        Arc::clone(materials),
+        gases,
+        Arc::clone(&machines),
+        &reactions,
+        config,
+    )
+    .map_err(|e| anyhow::anyhow!("cannot create the industry: {e}"))?;
+    let tool = IndustryTool {
+        handle,
+        materials: Arc::clone(materials),
+        skins: skins_for(&machines, materials),
+        palette: Palette {
+            glow: nearest_material(materials, GLOW_SRGB),
+            white_hot: nearest_material(materials, WHITE_HOT_SRGB),
+            alarm: nearest_material(materials, ALARM_SRGB),
+            burst: nearest_material(materials, BURST_SRGB),
+            wire: nearest_material(materials, WIRE_SRGB),
+            pipe: nearest_material(materials, (130, 134, 140)),
+        },
+        names: machines.iter().map(|d| d.display_name.clone()).collect(),
+        bench: None,
+        reload_error: None,
+        ambient_k,
+    };
+    Ok(Some((industry, tool)))
+}
+
+impl IndustryTool {
+    /// Places the lab testbench on the pad whose surface voxel row is `floor_y`: a bloomery
+    /// smelting hematite with charcoal, and a boiler whose steam drives a turbine (wired to an
+    /// electrolyzer) and feeds the electrolyzer, which fills a pressure tank; the turbine
+    /// exhausts through a vented pipe. The plant is pre-warmed so it runs at once.
+    pub fn build_lab_testbench(&mut self, pad: Pad, floor_y: i32) -> Result<()> {
+        let h = &self.handle;
+        let (x0, z0) = pad.min_voxel;
+        let at = |dx: i32, dz: i32| VoxelPos::new(x0 + dx, floor_y, z0 + dz);
+        let furnace = h.place_machine("bloomery_furnace", at(6, 24))?;
+        let boiler = h.place_machine("boiler", at(6, 6))?;
+        let turbine = h.place_machine("steam_turbine", at(16, 6))?;
+        let electrolyzer = h.place_machine("electrolyzer", at(26, 6))?;
+        let tank = h.place_machine("pressure_tank", at(34, 6))?;
+        let exhaust = h.place_machine("gas_pipe", at(16, 14))?;
+        h.connect_pipe(boiler, turbine, BENCH_PIPE_CONDUCTANCE);
+        h.connect_pipe(turbine, exhaust, BENCH_PIPE_CONDUCTANCE);
+        h.connect_pipe(boiler, electrolyzer, BENCH_PIPE_CONDUCTANCE);
+        h.connect_pipe(electrolyzer, tank, BENCH_PIPE_CONDUCTANCE);
+        h.connect_power(turbine, electrolyzer);
+        h.set_vent(exhaust, true);
+        h.set_vent(furnace, true);
+        h.load_solid(boiler, h.material_id("water")?, 2_000_000);
+        h.set_firebox_w(boiler, 20_000.0);
+        // Pre-warmed (heating the walls from cold takes game minutes); steam condenses on cold
+        // pipework, so the plant starts hot.
+        h.add_heat_j(boiler, 1.7e7);
+        h.add_heat_j(turbine, 2.0e6);
+        h.add_heat_j(electrolyzer, 1.0e6);
+        h.add_heat_j(tank, 2.6e6);
+        self.bench = Some(Bench { furnace, tank });
+        self.load_furnace();
+        Ok(())
+    }
+
+    /// Loads ore and charcoal into the bench furnace and heats it (a fresh charge).
+    fn load_furnace(&self) {
+        let (Some(b), h) = (self.bench, &self.handle) else {
+            return;
+        };
+        if let (Ok(ore), Ok(fuel)) = (h.material_id("hematite"), h.material_id("charcoal")) {
+            h.load_solid(b.furnace, ore, FURNACE_ORE_MG);
+            h.load_solid(b.furnace, fuel, FURNACE_FUEL_MG);
+            h.add_heat_j(b.furnace, 1.5e8);
+        }
+    }
+
+    /// Pushes hydrogen into the bench tank beyond its rating.
+    fn test_overpressure(&self) {
+        let Some(b) = self.bench else { return };
+        if let Ok(h2) = self.handle.gas_index("H2") {
+            self.handle.load_gas(b.tank, h2, OVERPRESSURE_UMOL);
+        }
+    }
+
+    /// Reloads `machines.ron` and `reactions.ron`: the running machines take the new rules and
+    /// limits at the next tick, the drawing the new sizes and colours. On failure nothing
+    /// changes and the error is returned (and shown in the panel).
+    pub fn reload(&mut self) -> Result<()> {
+        let result = (|| -> Result<(Arc<MachineRegistry>, Vec<Skin>)> {
+            let gases = GasRegistry::load_bundled().context("gases")?;
+            let machines = Arc::new(MachineRegistry::load_bundled().context("machines")?);
+            let reactions =
+                ReactionRegistry::load_bundled(&self.materials, &gases).context("reactions")?;
+            self.handle
+                .reload(Arc::clone(&machines), &reactions)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let skins = skins_for(&machines, &self.materials);
+            Ok((machines, skins))
+        })();
+        match result {
+            Ok((machines, skins)) => {
+                self.skins = skins;
+                self.names = machines.iter().map(|d| d.display_name.clone()).collect();
+                self.reload_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.reload_error = Some(format!("{e:#}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Appends the boxes of the machines (a body, an indicator light if hot or near the limit,
+    /// a collapsed charred body if ruptured), the pipes and the power wires.
+    pub fn append_boxes(&self, out: &mut Vec<DynamicBox>) {
+        let snap = self.handle.snapshot();
+        append_machine_boxes(&snap, &self.skins, &self.palette, self.ambient_k, out);
+    }
+
+    /// The "Industry" section.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let snap = self.handle.snapshot();
+        let rows = snap
+            .machines
+            .iter()
+            .map(|m| IndustryMachineRow {
+                id: m.id.0,
+                display_name: self
+                    .names
+                    .get(usize::from(m.def_id.0))
+                    .cloned()
+                    .unwrap_or_else(|| m.def_name.clone()),
+                temp_k: m.temp_k,
+                pressure_pa: m.pressure_pa,
+                power_in_w: m.power_in_w,
+                power_out_w: m.power_out_w,
+                vent_open: m.vent_open,
+                ruptured: m.ruptured,
+            })
+            .collect();
+        let data = IndustryPanelData {
+            machines: rows,
+            pipe_links: snap.pipe_links,
+            power_links: snap.power_links,
+            ruptures: snap.ruptures.len(),
+            ledger: cw_ui::ledger_status(snap.tick > 0, snap.ledger_ok),
+            details: snap.violations.join("; "),
+            reload_error: self.reload_error.clone(),
+        };
+        let out = cw_ui::industry_section(ui, &data);
+        self.apply(&snap, &out);
+    }
+
+    fn apply(&self, snap: &IndustrySnapshot, out: &IndustryPanelOutput) {
+        if out.load_furnace {
+            self.load_furnace();
+        }
+        if out.test_overpressure {
+            self.test_overpressure();
+        }
+        let mut toggle = out.toggle_vent_of.clone();
+        if out.toggle_furnace_vent
+            && let Some(b) = self.bench
+        {
+            toggle.push(b.furnace.0);
+        }
+        for id in toggle {
+            if let Some(m) = snap.machine(MachineId(id)) {
+                self.handle.set_vent(m.id, !m.vent_open);
+            }
+        }
+    }
+}
+
+fn heat_fraction(m: &MachineSnapshot, skin: &Skin, ambient_k: f64) -> f64 {
+    ((m.temp_k - ambient_k) / (skin.max_temp_k - ambient_k).max(1.0)).clamp(0.0, 1.0)
+}
+
+/// Appends the boxes of a snapshot (see [`IndustryTool::append_boxes`]).
+fn append_machine_boxes(
+    snap: &IndustrySnapshot,
+    skins: &[Skin],
+    palette: &Palette,
+    ambient_k: f64,
+    out: &mut Vec<DynamicBox>,
+) {
+    let centre = |m: &MachineSnapshot, skin: &Skin| {
+        DVec3::new(
+            m.pos_voxel.0.x as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.x),
+            m.pos_voxel.0.y as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.y),
+            m.pos_voxel.0.z as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.z),
+        )
+    };
+    let find = |id: MachineId| {
+        let m = snap.machine(id)?;
+        let skin = skins.get(usize::from(m.def_id.0))?;
+        Some((m, skin))
+    };
+    for m in &snap.machines {
+        let Some(skin) = skins.get(usize::from(m.def_id.0)) else {
+            continue;
+        };
+        let c = centre(m, skin);
+        let box_id = BOX_ID_BASE.wrapping_add((m.id.0 as u32).wrapping_mul(4));
+        if m.ruptured {
+            // A burst vessel: charred, slumped and tilted.
+            let mut half = skin.half_m;
+            half.y *= 0.7;
+            let drop = f64::from(skin.half_m.y - half.y);
+            out.push(DynamicBox::new(
+                c - DVec3::new(0.0, drop, 0.0),
+                half,
+                Quat::from_rotation_z(0.18),
+                palette.burst,
+                box_id,
+            ));
+            continue;
+        }
+        out.push(DynamicBox::new(
+            c,
+            skin.half_m,
+            Quat::IDENTITY,
+            skin.body,
+            box_id,
+        ));
+        let pressure_fraction = m.pressure_pa / skin.max_pressure_pa.max(1.0);
+        let heat = heat_fraction(m, skin, ambient_k);
+        let light = if pressure_fraction > ALARM_PRESSURE_FRACTION {
+            Some(palette.alarm)
+        } else if heat > WHITE_HOT_FRACTION {
+            Some(palette.white_hot)
+        } else if heat > GLOW_FRACTION {
+            Some(palette.glow)
+        } else {
+            None
+        };
+        if let Some(material) = light {
+            let r = (skin.half_m.min_element() * 0.45).clamp(0.03, 0.12);
+            out.push(DynamicBox::new(
+                c + DVec3::new(0.0, f64::from(skin.half_m.y + r), 0.0),
+                Vec3::splat(r),
+                Quat::IDENTITY,
+                material,
+                box_id.wrapping_add(1),
+            ));
+        }
+    }
+    let mut beam = |a: DVec3, b: DVec3, half: f32, material: MaterialId, id: u32| {
+        let d = b - a;
+        let len = d.length();
+        if len < 1e-6 {
+            return;
+        }
+        out.push(DynamicBox::new(
+            (a + b) * 0.5,
+            Vec3::new(len as f32 * 0.5, half, half),
+            Quat::from_rotation_arc(Vec3::X, (d / len).as_vec3()),
+            material,
+            id,
+        ));
+    };
+    for (i, &(a, b)) in snap.pipes.iter().enumerate() {
+        let (Some((ma, sa)), Some((mb, sb))) = (find(a), find(b)) else {
+            continue;
+        };
+        // Pipes run at a height every machine has: the lower of 0.25 m and the box centres.
+        let y = f64::from(0.25_f32.min(sa.half_m.y).min(sb.half_m.y));
+        let (mut ca, mut cb) = (centre(ma, sa), centre(mb, sb));
+        ca.y = ma.pos_voxel.0.y as f64 * f64::from(VOXEL_SIZE_M) + y;
+        cb.y = mb.pos_voxel.0.y as f64 * f64::from(VOXEL_SIZE_M) + y;
+        beam(
+            ca,
+            cb,
+            PIPE_HALF_M,
+            palette.pipe,
+            BEAM_ID_BASE.wrapping_add(i as u32),
+        );
+    }
+    for (i, &(a, b)) in snap.power_pairs.iter().enumerate() {
+        let (Some((ma, sa)), Some((mb, sb))) = (find(a), find(b)) else {
+            continue;
+        };
+        // Wires run over the tops of the machines.
+        let (mut ca, mut cb) = (centre(ma, sa), centre(mb, sb));
+        ca.y += f64::from(sa.half_m.y) + 0.04;
+        cb.y += f64::from(sb.half_m.y) + 0.04;
+        beam(
+            ca,
+            cb,
+            WIRE_HALF_M,
+            palette.wire,
+            BEAM_ID_BASE.wrapping_add(0x1_0000 + i as u32),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool() -> (Industry, IndustryTool) {
+        let materials = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
+        create(&[], &materials)
+            .expect("create")
+            .expect("on by default")
+    }
+
+    #[test]
+    fn industry_off_creates_nothing() {
+        let materials = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
+        let off = vec![(OFF_KEY.to_owned(), 1.0)];
+        assert!(create(&off, &materials).expect("create").is_none());
+    }
+
+    #[test]
+    fn nearest_material_is_a_solid_close_in_colour() {
+        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let id = nearest_material(&materials, (150, 98, 70));
+        assert_ne!(id, MaterialId::AIR);
+        assert_eq!(materials.get(id).expect("material").phase, Phase::Solid);
+    }
+
+    #[test]
+    fn the_testbench_runs_and_draws_machines_and_pipes() {
+        use cw_core::coords::ChunkPos;
+        use cw_sim::Sim;
+        use cw_voxel::VoxelBounds;
+        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let (industry, mut tool) = tool();
+        tool.build_lab_testbench(LAB_PAD, 100).expect("bench");
+        let mut sim = Sim::new(3);
+        sim.add_subsystem(Box::new(industry), 1);
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(-64, -64, -64),
+            VoxelPos::new(512, 512, 512),
+        ));
+        world.mark_loaded_air(ChunkPos::new(0, 0, 0));
+        for _ in 0..10 {
+            sim.tick(&mut world, &materials);
+        }
+        let mut boxes = Vec::new();
+        tool.append_boxes(&mut boxes);
+        let snap = tool.handle.snapshot();
+        assert_eq!(snap.machines.len(), 6);
+        assert_eq!(snap.pipes.len(), 4);
+        // 6 bodies, 4 pipes, 1 wire and at least the glowing furnace and boiler.
+        assert!(boxes.len() > 6 + 4 + 1, "{} boxes", boxes.len());
+        assert!(snap.ledger_ok, "{:?}", snap.violations);
+    }
+
+    #[test]
+    fn a_ruptured_tank_is_drawn_burst() {
+        use cw_core::coords::ChunkPos;
+        use cw_sim::Sim;
+        use cw_voxel::VoxelBounds;
+        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let (industry, mut tool) = tool();
+        tool.build_lab_testbench(LAB_PAD, 100).expect("bench");
+        let mut sim = Sim::new(3);
+        sim.add_subsystem(Box::new(industry), 1);
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(-64, -64, -64),
+            VoxelPos::new(512, 512, 512),
+        ));
+        world.mark_loaded_air(ChunkPos::new(0, 0, 0));
+        sim.tick(&mut world, &materials);
+        tool.test_overpressure();
+        for _ in 0..5 {
+            sim.tick(&mut world, &materials);
+        }
+        let snap = tool.handle.snapshot();
+        assert_eq!(snap.ruptures.len(), 1, "{:?}", snap.ruptures);
+        let mut boxes = Vec::new();
+        tool.append_boxes(&mut boxes);
+        assert!(
+            boxes
+                .iter()
+                .any(|b| b.material == tool.palette.burst && b.rotation != Quat::IDENTITY)
+        );
+    }
+
+    #[test]
+    fn reload_keeps_the_machines_and_accepts_unchanged_data() {
+        let (_industry, mut tool) = tool();
+        tool.reload().expect("same data reloads");
+        assert!(tool.reload_error.is_none());
+    }
+}

@@ -18,6 +18,7 @@ use crate::sim_fluid3d::{self, FluidTool};
 use crate::sim_granular::{self, DemoFrame, GranularTool};
 use crate::sim_host::{Lease, SimHost};
 use crate::sim_hydro::{self, HydroTool};
+use crate::sim_industry::{self, IndustryTool};
 use crate::sim_plants::{self, PlantsTool};
 use crate::sim_structural::{self, COLLAPSE_DEMO_KEY, COLLAPSE_DIG_KEY, CollapseDemo};
 use crate::stats::FrameStats;
@@ -202,6 +203,8 @@ struct Game {
     plants: Option<PlantsTool>,
     /// The animals (they graze the plants, so they exist only with them).
     animals: Option<AnimalsTool>,
+    /// The industry: machines, pipes and tanks (its soot goes to the plants).
+    industry: Option<IndustryTool>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// The atmosphere window (persistent worlds only).
@@ -687,6 +690,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_climate::KEYS.contains(&key.as_str())
             || sim_plants::KEYS.contains(&key.as_str())
             || sim_animals::KEYS.contains(&key.as_str())
+            || sim_industry::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -949,8 +953,11 @@ impl Game {
         // The plants read the soil moisture of the hydro window and the air of the climate, so
         // they run after both.
         let forage = cw_sim::ForagePort::new();
+        // The soot of the industry settles on the plants through this port.
+        let pollution = cw_sim::PollutionPort::new();
         let plants = match plants_created {
             Some((mut subsystem, tool)) => {
+                subsystem.set_pollution(pollution.clone());
                 if let Some(h) = hydro.as_ref() {
                     subsystem.set_soil_moisture(h.handle.moisture_source());
                 }
@@ -982,6 +989,15 @@ impl Game {
                     spawn_ground,
                     |x, z| f64::from(plan.height_m(x as f32, z as f32)),
                 );
+                sim.add_subsystem(Box::new(subsystem))?;
+                Some(tool)
+            }
+            None => None,
+        };
+        // The industry runs after the plants (its soot is posted for the next tick).
+        let industry = match sim_industry::create(&opts.overrides, &registry)? {
+            Some((mut subsystem, tool)) => {
+                subsystem.set_pollution(pollution);
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
@@ -1019,6 +1035,7 @@ impl Game {
             climate,
             plants,
             animals,
+            industry,
             hydro,
             atmos,
             fluid,
@@ -1105,6 +1122,21 @@ impl Game {
             "scene ready"
         );
         let brush = Brush::new(&registry);
+        // The lab's industrial pad: a level gravel apron west of the stream (before the stats
+        // and the edit log are taken, so it is part of the initial scene).
+        let industry_created = sim_industry::create(&opts.overrides, &registry)?;
+        let pad_floor_y = match (
+            opts.lab,
+            industry_created.is_some(),
+            registry.id_of("gravel"),
+        ) {
+            (true, true, Some(gravel)) => Some(sim_industry::lay_pad(
+                &mut world,
+                sim_industry::LAB_PAD,
+                gravel,
+            )),
+            _ => None,
+        };
         let world_stats_initial = world.stats();
         // The generated scene is the initial state, not an edit: only edits wake chunks.
         let _ = world.take_edited_chunks();
@@ -1136,11 +1168,13 @@ impl Game {
         sim.set_lookahead(true);
         // No hydro and no climate here: the plants use the standalone moisture and temperature
         // (the Lab panel overrides them).
+        let pollution = cw_sim::PollutionPort::new();
         let plants = match sim_plants::create(&opts.overrides, &registry, opts.lab)? {
             Some((mut subsystem, tool)) => {
                 sim.granular()
                     .set_root_cohesion(tool.handle.root_cohesion_source());
                 subsystem.set_forage(forage.clone());
+                subsystem.set_pollution(pollution.clone());
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
@@ -1153,6 +1187,22 @@ impl Game {
                 Some(tool)
             }
             _ => None,
+        };
+        // Industry after the plants; in the lab it stands a working testbench on the pad.
+        let industry = match industry_created {
+            Some((mut subsystem, mut tool)) => {
+                subsystem.set_pollution(pollution);
+                if let Some(floor_y) = pad_floor_y {
+                    tool.build_lab_testbench(sim_industry::LAB_PAD, floor_y)?;
+                }
+                sim.add_subsystem(Box::new(subsystem))?;
+                if pad_floor_y.is_some() {
+                    // Two ticks so the machines exist before the first frame.
+                    sim.lease()?.run_ticks(2);
+                }
+                Some(tool)
+            }
+            None => None,
         };
         let granular = GranularTool::new(
             sim.granular().clone(),
@@ -1181,6 +1231,7 @@ impl Game {
             climate: None,
             plants,
             animals,
+            industry,
             hydro: None,
             atmos: None,
             fluid: None,
@@ -1846,6 +1897,9 @@ impl App {
         if let Some(animals) = game.animals.as_ref() {
             animals.append_boxes(game.camera.position_m, &mut game.dyn_boxes);
         }
+        if let Some(industry) = game.industry.as_ref() {
+            industry.append_boxes(&mut game.dyn_boxes);
+        }
         game.renderer
             .set_dynamic_boxes(&gfx.gpu.device, &game.dyn_boxes, demo_dt_s as f32);
         if stream_ms + sync_ms > 40.0 {
@@ -2004,6 +2058,7 @@ impl App {
                 lab_reload::LiveData {
                     plants: game.plants.as_ref().map(|p| &p.handle),
                     animals: game.animals.as_mut(),
+                    industry: game.industry.as_mut(),
                 },
             );
         }
@@ -2020,6 +2075,7 @@ impl App {
                     &mut game.settings,
                     game.plants.as_mut(),
                     game.animals.as_mut(),
+                    game.industry.as_mut(),
                 );
             }
             egui::Window::new("Debug")
@@ -2047,6 +2103,11 @@ impl App {
                         && let Some(animals) = game.animals.as_mut()
                     {
                         animals.ui(ui);
+                    }
+                    if game.lab.is_none()
+                        && let Some(industry) = game.industry.as_mut()
+                    {
+                        industry.ui(ui);
                     }
                     if let Some(hydro) = game.hydro.as_mut() {
                         hydro.ui(ui);
