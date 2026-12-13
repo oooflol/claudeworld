@@ -84,6 +84,9 @@ pub struct PlantSpecies {
     pub k_frac: f32,
     /// Water transpired per kg of dry biomass grown, litres per kg.
     pub transpiration_l_per_kg_growth: f32,
+    /// Share of the standing biomass that grazers can take (leaves, blades, soft shoots; 0 for
+    /// a species no animal eats). Read by the forage port (M7b).
+    pub edible_fraction: f32,
     /// Material of the leaves or blades.
     pub foliage_material: String,
     /// Material of the trunk or stems, for species that have one.
@@ -108,6 +111,11 @@ impl PlantSpecies {
     /// Water transpired per milligram of growth in nanolitres (1 L/kg = 1000 nL/mg).
     pub fn transpiration_nl_per_mg(&self) -> u64 {
         (f64::from(self.transpiration_l_per_kg_growth) * 1000.0).round() as u64
+    }
+
+    /// Edible share of the biomass in parts per million.
+    pub fn edible_ppm(&self) -> u64 {
+        (f64::from(self.edible_fraction) * 1.0e6).round() as u64
     }
 
     /// Carrying capacity of one cell column in milligrams.
@@ -362,6 +370,12 @@ impl PlantSpecies {
             self.transpiration_l_per_kg_growth,
             0.0,
             5.0e3,
+        )?;
+        finite_in(
+            &format!("{n}.edible_fraction"),
+            self.edible_fraction,
+            0.0,
+            1.0,
         )?;
         let known = |role: &str, name: &str| -> Result<(), String> {
             if materials.id_of(name).is_some() {

@@ -89,6 +89,7 @@
             p_frac: 0.0004,
             k_frac: 0.003,
             transpiration_l_per_kg_growth: 350.0, // [Lar95]
+            edible_fraction: 0.0, // acorns and leaves are not modelled as forage
             foliage_material: "foliage",
             trunk_material: Some("oak_wood"),
             fruit_material: None,
@@ -122,6 +123,7 @@
             p_frac: 0.0003,
             k_frac: 0.002,
             transpiration_l_per_kg_growth: 300.0, // [Lar95] conifers are the most economical trees
+            edible_fraction: 0.0, // needles are poor forage, not modelled
             foliage_material: "foliage",
             trunk_material: Some("oak_wood"), // CHECK: no softwood material yet
             fruit_material: None,
@@ -155,6 +157,7 @@
             p_frac: 0.002,
             k_frac: 0.015,
             transpiration_l_per_kg_growth: 500.0, // C3 grass 400 to 800 [Lar95]
+            edible_fraction: 0.8, // blades above the growing point, grazers take most of the shoot (CHECK: no source)
             foliage_material: "grass",
             trunk_material: None,
             fruit_material: None,
@@ -188,6 +191,7 @@
             p_frac: 0.0025,
             k_frac: 0.02,
             transpiration_l_per_kg_growth: 600.0, // [Lar95] forbs use more than grasses
+            edible_fraction: 0.8, // forbs are palatable (CHECK: no source)
             foliage_material: "wildflower",
             trunk_material: None,
             fruit_material: None,
@@ -221,6 +225,7 @@
             p_frac: 0.0015,
             k_frac: 0.01,
             transpiration_l_per_kg_growth: 450.0,
+            edible_fraction: 0.25, // browse: leaves and twigs, not the stem (CHECK: no source)
             foliage_material: "foliage",
             trunk_material: Some("oak_wood"),
             fruit_material: Some("berries"),

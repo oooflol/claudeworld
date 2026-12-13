@@ -4,13 +4,15 @@
 //! destroyed except through a named source or sink of the [`NutrientLedger`]:
 //!
 //! - sources: the initial stock of a column, mineral supply (weathering, deposition), ash put on
-//!   the soil, carbon dioxide taken up by growing plants;
-//! - sinks: leaching with the drainage water, carbon dioxide released by decomposition;
+//!   the soil, organic matter put on the soil by animals (manure, carcasses), carbon dioxide
+//!   taken up by growing plants;
+//! - sinks: leaching with the drainage water, carbon dioxide released by decomposition, living
+//!   tissue taken out by people (`harvested`) and by grazers (`grazed`);
 //! - transfers (no ledger entry): available soil to living plants (growth), plants to organic
 //!   litter (death), organic litter to available soil (mineralisation), plant to plant (seeds).
 //!
-//! At any time, per element: `initial + weathering + ash_in + co2_in == available + organic +
-//! living + leached + co2_out + harvested + combusted`.
+//! At any time, per element: `initial + weathering + ash_in + organic_in + co2_in == available +
+//! organic + living + leached + co2_out + harvested + combusted + grazed`.
 
 use cw_data::{CELL_AREA_M2, SoilData};
 
@@ -127,6 +129,15 @@ impl SoilColumn {
             ledger.ash_in[e] += u128::from(ash_ug[e]);
         }
     }
+
+    /// Puts organic matter (manure, a carcass) into the organic pool: every element, carbon
+    /// included, joins the litter. Booked as an `organic_in` source.
+    pub fn add_organic(&mut self, organic_ug: [u64; ELEMENTS], ledger: &mut NutrientLedger) {
+        for e in 0..ELEMENTS {
+            self.organic_ug[e] += organic_ug[e];
+            ledger.organic_in[e] += u128::from(organic_ug[e]);
+        }
+    }
 }
 
 /// Per-update rates derived from the soil data and the update interval.
@@ -221,6 +232,9 @@ pub struct NutrientLedger {
     pub weathering: [u128; ELEMENTS],
     /// Ash put on the soil (fire).
     pub ash_in: [u128; ELEMENTS],
+    /// Organic matter put on the soil by animals (manure, carcasses); the animals took it from
+    /// plants (`grazed`) or from other animals.
+    pub organic_in: [u128; ELEMENTS],
     /// Carbon dioxide taken from the air by growing plants (carbon only).
     pub co2_in: [u128; ELEMENTS],
     /// Lost with the drainage water.
@@ -233,6 +247,8 @@ pub struct NutrientLedger {
     pub harvested: [u128; ELEMENTS],
     /// Phosphorus and potassium that left burnt plants; they come back as `ash_in`.
     pub combusted: [u128; ELEMENTS],
+    /// Living tissue taken by grazers through the forage port; the animals own it now.
+    pub grazed: [u128; ELEMENTS],
 }
 
 impl NutrientLedger {
@@ -241,11 +257,13 @@ impl NutrientLedger {
         (self.initial[element]
             + self.weathering[element]
             + self.ash_in[element]
+            + self.organic_in[element]
             + self.co2_in[element]) as i128
             - (self.leached[element]
                 + self.co2_out[element]
                 + self.harvested[element]
-                + self.combusted[element]) as i128
+                + self.combusted[element]
+                + self.grazed[element]) as i128
     }
 
     /// The violations of the identity against the stocks actually found, one text per element

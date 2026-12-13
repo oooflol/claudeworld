@@ -1,0 +1,122 @@
+// Animal species (M7b task A). Read by `cw_sim_animals`; no species is named in code.
+// Metabolism, hunger, thirst, reproduction and ageing run at game time (a day is 40 minutes of
+// play, a year is 120 game days, M7a decisions 3 and 6); speeds are physical (m/s).
+// Values are mid-range of the cited literature unless a comment says "CHECK".
+// Sources:
+//   [Kl32]  Kleiber 1932, Hilgardia 6:315: basal metabolic rate 70 M^0.75 kcal/day
+//           (= 3.39 M^0.75 W, M in kg) for mammals.
+//   [Nag87] Nagy 1987, Ecol. Monogr. 57:111: field metabolic rate and dry-matter intake of
+//           mammals (herbivores about 2 to 3 % of body mass per day, carnivores about 5 to 6 %
+//           of fresh meat).
+//   [Gar82] Garland 1983, J. Zool. 199:157: maximum running speeds of mammals (rabbit 15 to
+//           18 m/s, deer 12 to 18 m/s, wolf 15 to 20 m/s; sustained chase speeds are lower).
+//   [Ste02] Sterner and Elser 2002, Ecological Stoichiometry: animal dry mass C 45 %, N 10 %,
+//           P 1 to 3 %, K about 1 %; fresh bodies are 60 to 70 % water, so about 0.15, 0.03,
+//           0.008 and 0.003 of the fresh mass.
+//   [Fe94]  Fenner 1994 and Myers 1989 (European rabbit): litters of 3 to 7, gestation 30 days,
+//           several litters a season; wild lifespan 1 to 5 years.
+//   [Ca87]  Clutton-Brock and Albon 1989 / Hewison 1996 (roe and red deer): one calf per year
+//           (2 for roe deer), birth mass 5 to 10 % of an adult female, life 12 to 18 years.
+//   [Me03]  Mech and Boitani 2003, Wolves: adults 30 to 50 kg, pups 0.4 to 0.5 kg at birth,
+//           litters of 4 to 6, kills prey up to several times its own mass, needs 2 to 5 kg of
+//           meat a day on average; wild life 6 to 13 years.
+(
+    species: [
+        (
+            // European rabbit, Oryctolagus cuniculus: small, fast breeder, flees everything.
+            name: "rabbit",
+            display_name: "Rabbit",
+            diet: Herbivore,
+            adult_mass_kg: 1.8,
+            birth_mass_kg: 0.05, // [Fe94]
+            max_age_days: 600.0, // 5 years of 120 game days
+            walk_speed_m_s: 1.5,
+            run_speed_m_s: 13.0, // [Gar82] chase speed
+            vision_radius_m: 25.0, // CHECK: wide-set eyes see all around, detection range assumed
+            flee_radius_m: 20.0,
+            basal_metabolic_rate_w: 5.3, // [Kl32]: 3.39 * 1.8^0.75
+            food_need_kg_per_day: 0.055, // dry matter, about 3 % of body mass [Nag87]
+            water_need_l_per_day: 0.2,
+            assimilation_efficiency: 0.6, // [Nag87] herbivore digestion 0.5 to 0.7
+            repro_min_energy_frac: 0.6,
+            repro_cooldown_days: 30.0, // gestation [Fe94]
+            litter_size: 5, // [Fe94] 3 to 7
+            prey_max_mass_kg: 0.0,
+            c_frac: 0.15, // [Ste02]
+            n_frac: 0.03,
+            p_frac: 0.007,
+            k_frac: 0.003,
+            body: (
+                length_m: 0.4,
+                width_m: 0.16,
+                height_m: 0.22,
+                body_color_srgb: (140, 116, 90),
+                accent_color_srgb: (235, 230, 220),
+            ),
+        ),
+        (
+            // Red / fallow deer sized grazer and browser (a 70 kg hind or buck).
+            name: "deer",
+            display_name: "Deer",
+            diet: Herbivore,
+            adult_mass_kg: 70.0,
+            birth_mass_kg: 5.0, // [Ca87]
+            max_age_days: 1800.0, // 15 years of 120 game days
+            walk_speed_m_s: 1.4,
+            run_speed_m_s: 12.0, // [Gar82] sustained flight speed
+            vision_radius_m: 60.0, // CHECK: assumed detection range
+            flee_radius_m: 50.0,
+            basal_metabolic_rate_w: 81.7, // [Kl32]: 3.39 * 70^0.75
+            food_need_kg_per_day: 1.4, // dry matter, 2 % of body mass [Nag87]
+            water_need_l_per_day: 6.0,
+            assimilation_efficiency: 0.55, // [Nag87] ruminant digestion
+            repro_min_energy_frac: 0.7,
+            repro_cooldown_days: 120.0, // one calf per year [Ca87]
+            litter_size: 1,
+            prey_max_mass_kg: 0.0,
+            c_frac: 0.15,
+            n_frac: 0.03,
+            p_frac: 0.009, // heavier skeleton than a rabbit
+            k_frac: 0.003,
+            body: (
+                length_m: 1.5,
+                width_m: 0.4,
+                height_m: 1.0,
+                body_color_srgb: (150, 104, 66),
+                accent_color_srgb: (226, 214, 190),
+            ),
+        ),
+        (
+            // Grey wolf, Canis lupus: hunts herbivores up to the size of a deer.
+            name: "wolf",
+            display_name: "Wolf",
+            diet: Predator,
+            adult_mass_kg: 40.0,
+            birth_mass_kg: 0.45, // [Me03]
+            max_age_days: 1560.0, // 13 years of 120 game days
+            walk_speed_m_s: 1.8,
+            run_speed_m_s: 17.0, // [Gar82] [Me03] bursts of 15 to 20 m/s
+            vision_radius_m: 80.0, // CHECK: assumed detection range, scent not modelled
+            flee_radius_m: 0.0, // an apex predator does not flee
+            basal_metabolic_rate_w: 53.9, // [Kl32]: 3.39 * 40^0.75
+            food_need_kg_per_day: 2.0, // fresh meat [Me03] 2 to 5 kg
+            water_need_l_per_day: 2.5,
+            assimilation_efficiency: 0.8, // [Nag87] carnivore digestion 0.8 to 0.9
+            repro_min_energy_frac: 0.7,
+            repro_cooldown_days: 120.0, // one litter per year [Me03]
+            litter_size: 5, // [Me03] 4 to 6
+            prey_max_mass_kg: 80.0,
+            c_frac: 0.15,
+            n_frac: 0.03,
+            p_frac: 0.008,
+            k_frac: 0.003,
+            body: (
+                length_m: 1.2,
+                width_m: 0.3,
+                height_m: 0.8,
+                body_color_srgb: (110, 108, 104),
+                accent_color_srgb: (200, 196, 186),
+            ),
+        ),
+    ],
+)

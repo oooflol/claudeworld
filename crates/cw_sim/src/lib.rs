@@ -27,6 +27,7 @@ pub mod climate;
 mod context;
 pub mod coupling;
 mod events;
+pub mod forage;
 mod moisture;
 mod partition;
 mod roots;
@@ -39,6 +40,7 @@ pub use climate::{AmbientAir, BlockFlow, ClimatePort, ClimateWindow, SourceField
 pub use context::{InvariantReport, SimContext, Subsystem, SubsystemId, WakePolicy};
 pub use coupling::{CellState, CouplingPort, Exchange, ExchangeResult, WindowInfo};
 pub use events::{SimEvent, VoxelBox};
+pub use forage::{FORAGE_ELEMENTS, ForageCell, ForageMap, ForagePort, GrazeRequest, GrazeResult};
 pub use moisture::{ConstantMoisture, SoilMoisture};
 pub use partition::{CHECKERBOARD_MAX_REACH_VOXELS, checkerboard_phases};
 pub use roots::{ConstantRootCohesion, RootCohesion};
