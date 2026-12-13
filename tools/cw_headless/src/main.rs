@@ -6,6 +6,7 @@ mod bank;
 mod erosion;
 mod m7a;
 mod m7b;
+mod m8;
 mod player;
 mod script;
 mod subsystems;
@@ -54,6 +55,13 @@ cw_headless [options]
                          removed early (overgrazing), side-by-side CSV and exact books
   --m7b-out DIR          output directory of the M7b demos (default target/demo/m7b/<demo>)
   --m7b-quick            short variants of the M7b demos (smoke tests)
+  --m8-smelting          M8 acceptance demo: oak pyrolysed to charcoal in a kiln, hematite and charcoal
+                         smelted to iron and slag in a bloomery, CSV and exact mass / gas books
+  --m8-steam-power       M8 acceptance demo: boiler, steam pipe, turbine, electrolyzer and tank, plus
+                         the rupture of a sealed tank, CSV and exact gas / energy checks
+  --m8-pollution         M8 acceptance demo: a meadow beside smoking furnaces against a clean control
+  --m8-out DIR           output directory of the M8 demos (default target/demo/m8/<demo>)
+  --m8-quick             short variants of the M8 demos (smoke tests)
   --player-script FILE   a player with the character controller on the scene, driven by the input
                          script of cw_game::PlayerScript (see tools/cw_headless/README.md); prints
                          its pose every --print-every ticks and a hash of every pose at the end
@@ -89,6 +97,9 @@ struct Options {
     m7b: Option<m7b::Demo>,
     m7b_out: Option<std::path::PathBuf>,
     m7b_quick: bool,
+    m8: Option<m8::Demo>,
+    m8_out: Option<std::path::PathBuf>,
+    m8_quick: bool,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
@@ -114,6 +125,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
         m7b: None,
         m7b_out: None,
         m7b_quick: false,
+        m8: None,
+        m8_out: None,
+        m8_quick: false,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -197,6 +211,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--m7b-trophic-cascade" => o.m7b = Some(m7b::Demo::TrophicCascade),
             "--m7b-out" => o.m7b_out = Some(value("--m7b-out")?.into()),
             "--m7b-quick" => o.m7b_quick = true,
+            "--m8-smelting" => o.m8 = Some(m8::Demo::Smelting),
+            "--m8-steam-power" => o.m8 = Some(m8::Demo::SteamPower),
+            "--m8-pollution" => o.m8 = Some(m8::Demo::Pollution),
+            "--m8-out" => o.m8_out = Some(value("--m8-out")?.into()),
+            "--m8-quick" => o.m8_quick = true,
             "--png" => o.png = Some(value("--png")?.into()),
             "--bank-scenario" => o.bank = Some(o.bank.take().unwrap_or_else(bank::Options::full)),
             "--bank-quick" => o.bank = Some(bank::Options::quick()),
@@ -223,6 +242,17 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn run(o: &Options) -> Result<()> {
     let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
+    if let Some(demo) = o.m8 {
+        let registry = std::sync::Arc::new(registry);
+        return m8::run(
+            &m8::Options {
+                demo,
+                out: o.m8_out.clone(),
+                quick: o.m8_quick,
+            },
+            &registry,
+        );
+    }
     if let Some(demo) = o.m7b {
         let registry = std::sync::Arc::new(registry);
         return m7b::run(
