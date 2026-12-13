@@ -623,6 +623,67 @@ fn culling_books_the_body_as_soil_or_harvest() {
     s.assert_exact();
 }
 
+#[test]
+fn harvesting_an_animal_takes_its_body_out_of_the_world_without_drift() {
+    let mut s = scene(&Opts::default(), |a, reg| {
+        vec![
+            spawn_at(a, reg, "rabbit", 0.0, 0.0),
+            spawn_at(a, reg, "deer", 20.0, 0.0),
+        ]
+    });
+    s.run(4);
+    let before = s.animals.snapshot();
+    assert_eq!(before.animals.len(), 2);
+    let deer = species(&s.reg, "deer");
+    // Out of reach: nothing happens.
+    assert!(
+        s.animals
+            .harvest_near(DVec3::new(10.0, 0.0, 0.0), 2.0)
+            .is_none()
+    );
+    let near = before.animals[1].pos_m;
+    let got = s.animals.harvest_near(near, 1.0).expect("a deer in reach");
+    assert_eq!(got.species, deer);
+    assert!(got.mass_kg > 1.0 && got.elements_ug[1] > 1_000_000_000);
+    // A second harvest of the same animal before the tick finds it already taken.
+    assert!(s.animals.harvest_id(got.id).is_none());
+    s.run(2);
+    let after = s.animals.snapshot();
+    assert_eq!(after.animals.len(), 1);
+    assert!(after.animals.iter().all(|a| a.id != got.id));
+    // The body left the world as harvested, within one tick of metabolism of the snapshot.
+    for e in 1..4 {
+        assert_eq!(
+            after.ledger.harvested_out_ug[e],
+            u128::from(got.elements_ug[e])
+        );
+    }
+    assert!(after.ledger.harvested_out_ug[0] > 0);
+    assert!(after.ledger_ok);
+    s.run(2);
+    s.assert_exact();
+}
+
+#[test]
+fn reloaded_species_data_is_taken_when_the_species_match() {
+    let mut s = scene(&Opts::default(), |a, reg| {
+        vec![spawn_at(a, reg, "rabbit", 0.0, 0.0)]
+    });
+    s.run(2);
+    s.animals.reload(Arc::new(animals_reg()));
+    s.run(1);
+    assert_eq!(s.animals.take_reload_result(), Some(Ok(())));
+    let mut other = animals_reg();
+    let mut file = other.species().to_vec();
+    file.pop();
+    other =
+        AnimalRegistry::from_file_data(cw_data::AnimalsFile { species: file }).expect("registry");
+    s.animals.reload(Arc::new(other));
+    s.run(1);
+    assert!(matches!(s.animals.take_reload_result(), Some(Err(_))));
+    s.assert_exact();
+}
+
 /// 200 animals on a meadow, release build: `cargo test -p cw_sim_animals --release -- --ignored
 /// --nocapture bench_animals_tick`.
 #[test]

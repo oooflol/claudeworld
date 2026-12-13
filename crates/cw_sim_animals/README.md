@@ -28,3 +28,5 @@ Animals (PLAN section 5; M7b task B): needs-driven agents in the simulated windo
 **Dependencies.** `cw_core`, `cw_data`, `cw_voxel`, `cw_sim`, `glam`. No dependency on `cw_sim_plants`, `cw_sim_hydro` or `cw_render`; the plants are a dev-dependency of the tests only.
 
 **Tests.** `cargo test -p cw_sim_animals`; benchmark: `cargo test -p cw_sim_animals --release --test animals -- --ignored --nocapture bench_animals_tick`.
+
+**Harvesting and reload (M7b task C).** `AnimalsHandle::harvest_id(id)` and `harvest_near(pos_m, radius_m)` queue a `CullMode::Harvest` for the next tick and return a `HarvestedAnimal` (state at the last snapshot; `None` if it is not alive in the snapshot or a harvest of it is already queued). The whole body is booked as `harvested_out_ug`, so the books stay exact. `AnimalView` now carries `elements_ug`. `AnimalsHandle::reload` / `take_reload_result` hand over reloaded `animals.ron` data, applied at the next tick if the species and their order are unchanged. `Animals::publish_initial` publishes animals added before the run, so a paused simulation can still be drawn.

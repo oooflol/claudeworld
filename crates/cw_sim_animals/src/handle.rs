@@ -3,6 +3,7 @@
 
 use crate::agent::{AnimalId, AnimalSpeciesId, BehaviorState};
 use crate::ledger::{AnimalLedger, AnimalStats, ELEMENTS};
+use cw_data::AnimalRegistry;
 use glam::DVec3;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -25,6 +26,25 @@ pub struct AnimalView {
     pub mass_kg: f32,
     /// Energy reserve, 0 to 1.
     pub energy_frac: f32,
+    /// Carbon, nitrogen, phosphorus and potassium of the body, micrograms.
+    pub elements_ug: [u64; ELEMENTS],
+}
+
+/// What the player took when harvesting an animal: its state at the last published tick. The
+/// ledger books the exact stock of the body at the tick that applies the harvest, which can
+/// differ by that tick's metabolism (a few micrograms of carbon).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HarvestedAnimal {
+    /// Identity.
+    pub id: AnimalId,
+    /// Species.
+    pub species: AnimalSpeciesId,
+    /// Where it was, m.
+    pub pos_m: DVec3,
+    /// Body mass, kg.
+    pub mass_kg: f32,
+    /// Carbon, nitrogen, phosphorus and potassium of the body, micrograms.
+    pub elements_ug: [u64; ELEMENTS],
 }
 
 /// Animals of one species.
@@ -86,6 +106,8 @@ pub(crate) enum Command {
 pub(crate) struct Shared {
     pub snapshot: Arc<AnimalsSnapshot>,
     pub commands: Vec<Command>,
+    pub new_registry: Option<Arc<AnimalRegistry>>,
+    pub reload_result: Option<Result<(), String>>,
 }
 
 pub(crate) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -130,5 +152,61 @@ impl AnimalsHandle {
     /// Removes one animal at the next tick.
     pub fn cull(&self, id: AnimalId, mode: CullMode) {
         lock(&self.shared).commands.push(Command::Cull(id, mode));
+    }
+
+    /// Harvests animal `id`: it is removed at the next tick and its whole body is booked as
+    /// `harvested_out_ug` (nothing goes to the soil). Returns what it held at the last tick, or
+    /// `None` if it is not alive in the snapshot or a harvest of it is already queued.
+    pub fn harvest_id(&self, id: AnimalId) -> Option<HarvestedAnimal> {
+        let mut shared = lock(&self.shared);
+        let queued = shared
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::Cull(i, CullMode::Harvest) if *i == id));
+        if queued {
+            return None;
+        }
+        let v = shared
+            .snapshot
+            .animals
+            .binary_search_by_key(&id, |a| a.id)
+            .ok()
+            .map(|i| shared.snapshot.animals[i])?;
+        shared.commands.push(Command::Cull(id, CullMode::Harvest));
+        Some(HarvestedAnimal {
+            id: v.id,
+            species: v.species,
+            pos_m: v.pos_m,
+            mass_kg: v.mass_kg,
+            elements_ug: v.elements_ug,
+        })
+    }
+
+    /// Harvests the animal whose feet are nearest to `pos_m` within `radius_m` (ties go to the
+    /// lowest id), see [`AnimalsHandle::harvest_id`].
+    pub fn harvest_near(&self, pos_m: DVec3, radius_m: f64) -> Option<HarvestedAnimal> {
+        let id = {
+            let shared = lock(&self.shared);
+            shared
+                .snapshot
+                .animals
+                .iter()
+                .map(|a| (a.pos_m.distance(pos_m), a.id))
+                .filter(|&(d, _)| d <= radius_m)
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                .map(|(_, id)| id)?
+        };
+        self.harvest_id(id)
+    }
+
+    /// Hands the animals reloaded species data; the subsystem applies it at its next tick if the
+    /// species are the same, in the same order (the world stores species by index).
+    pub fn reload(&self, registry: Arc<AnimalRegistry>) {
+        lock(&self.shared).new_registry = Some(registry);
+    }
+
+    /// The result of the last reload, once the subsystem has applied it (taken: `None` after).
+    pub fn take_reload_result(&self) -> Option<Result<(), String>> {
+        lock(&self.shared).reload_result.take()
     }
 }

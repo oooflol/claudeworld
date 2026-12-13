@@ -130,6 +130,12 @@ impl Animals {
         Some(id)
     }
 
+    /// Publishes the animals added before the run, so the renderer and the Lab see them before
+    /// the first tick (a paused simulation never ticks).
+    pub fn publish_initial(&self) {
+        self.publish(0);
+    }
+
     pub(crate) fn index_of(&self, id: AnimalId) -> Option<usize> {
         self.agents.binary_search_by_key(&id, |a| a.id).ok()
     }
@@ -144,6 +150,31 @@ impl Animals {
             self.ledger.deposit_in_transit_ug[e] += u128::from(ug[e]);
         }
         self.forage.deposit_organic(cell, ug);
+    }
+
+    /// Takes reloaded species data if it names the same species in the same order, and keeps the
+    /// running data otherwise. Animals hold their elements, so the books are untouched.
+    fn apply_reload(&mut self) {
+        let Some(registry) = lock(&self.shared).new_registry.take() else {
+            return;
+        };
+        let same = registry.len() == self.species.len()
+            && registry
+                .species()
+                .iter()
+                .zip(&self.species)
+                .all(|(new, old)| new.name == old.spec.name);
+        let result = if same {
+            self.species = registry
+                .species()
+                .iter()
+                .map(|s| SpeciesInfo::new(s, &self.cfg))
+                .collect();
+            Ok(())
+        } else {
+            Err("the species or their order changed; restart to apply".to_owned())
+        };
+        lock(&self.shared).reload_result = Some(result);
     }
 
     fn apply_commands(&mut self) {
@@ -252,6 +283,7 @@ impl Animals {
                     state: a.state,
                     mass_kg: mass_kg as f32,
                     energy_frac: a.energy_frac,
+                    elements_ug: a.elements_ug,
                 }
             })
             .collect();
@@ -282,6 +314,7 @@ impl Subsystem for Animals {
         }
         let ctx = &*ctx;
         self.ledger.deposit_in_transit_ug = [0; ELEMENTS];
+        self.apply_reload();
         self.apply_commands();
         self.take_results();
         let dt_days = self.cfg.days(ctx.dt_s);
