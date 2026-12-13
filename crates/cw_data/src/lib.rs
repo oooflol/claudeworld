@@ -1,6 +1,7 @@
 //! Data-driven registries. Game content (materials today; gases, reactions and species later)
 //! lives in RON files under `assets/data/` and is loaded and validated here.
 
+pub mod animal;
 pub mod error;
 pub mod gas;
 pub mod material;
@@ -12,6 +13,9 @@ pub mod recipes;
 pub mod registry;
 pub mod tools;
 
+pub use animal::{
+    AnimalBody, AnimalId, AnimalRegistry, AnimalSpecies, AnimalsError, AnimalsFile, Diet,
+};
 pub use error::{DataError, ValidationKind};
 pub use gas::{
     AIR_VISCOSITY_PA_S, GAS_CONSTANT_J_MOLK, Gas, GasError, GasId, GasKind, GasRegistry,

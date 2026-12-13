@@ -7,6 +7,7 @@ use crate::soil::{ELEMENTS, ug_to_g_m2};
 use cw_core::rng::Pcg32;
 use cw_data::PlantRegistry;
 use cw_sim::climate::ClimatePort;
+use cw_sim::forage::{ForagePort, GrazeResult};
 use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy};
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +19,7 @@ pub struct Plants {
     shared: Arc<Mutex<Shared>>,
     moisture: Option<Arc<dyn SoilMoisture>>,
     port: Option<ClimatePort>,
+    forage: Option<ForagePort>,
     acc: SliceStats,
     periods: u64,
     last_violations: Option<Vec<String>>,
@@ -38,6 +40,7 @@ impl Plants {
                 shared,
                 moisture: None,
                 port: None,
+                forage: None,
                 acc: SliceStats::new(n),
                 periods: 0,
                 last_violations: None,
@@ -65,6 +68,35 @@ impl Plants {
     /// Couples the plants to the climate: its air temperature in, the transpired water out.
     pub fn set_climate(&mut self, port: ClimatePort) {
         self.port = Some(port);
+    }
+
+    /// Couples the plants to the animals: the edible biomass out (once per period), graze
+    /// requests and organic deposits in, graze results back.
+    pub fn set_forage(&mut self, port: ForagePort) {
+        self.forage = Some(port);
+    }
+
+    /// Settles the animals' requests in sorted cell order: deposits first (so manure of this tick
+    /// is soil before anything is grazed), then grazing, whose results go back through the port.
+    fn serve_forage(&mut self) {
+        let Some(port) = &self.forage else { return };
+        for (cell, ug) in port.take_deposits() {
+            self.layer.deposit_organic(cell, ug);
+        }
+        let results: Vec<_> = port
+            .take_graze_requests()
+            .into_iter()
+            .map(|r| {
+                let (biomass_mg, elements_ug) = self.layer.graze(r.cell, r.max_mg);
+                GrazeResult {
+                    cell: r.cell,
+                    biomass_mg,
+                    elements_ug,
+                }
+            })
+            .filter(|r| r.biomass_mg > 0)
+            .collect();
+        port.post_graze_results(results);
     }
 
     /// Turns on the voxel plans: stands are drawn into the world in stages, and chopping,
@@ -160,6 +192,7 @@ impl Subsystem for Plants {
             }
             lock(&self.shared).reload_result = Some(result);
         }
+        self.serve_forage();
         let b = ctx.world.bounds();
         if self.layer.config().bound_to_world {
             self.layer.set_bounds(Some((
@@ -224,6 +257,9 @@ impl Subsystem for Plants {
                 self.last_violations = Some(self.layer.check());
             }
             self.publish(tick);
+            if let Some(f) = &self.forage {
+                f.publish_map(self.layer.edible_map());
+            }
             let n = self.layer.registry().len();
             self.acc = SliceStats::new(n);
         }

@@ -237,6 +237,7 @@ struct SpeciesCache {
     nl_per_mg: u64,
     bmax_mg: f64,
     seed_mg: u64,
+    edible_ppm: u64,
     height_m: f32,
     root_max_mpa: f64,
     root_depth_q: u8,
@@ -274,6 +275,7 @@ impl Params {
                     nl_per_mg: s.transpiration_nl_per_mg(),
                     bmax_mg: s.max_biomass_mg_per_cell(),
                     seed_mg: (f64::from(s.seed_biomass_kg) * 1.0e6).round() as u64,
+                    edible_ppm: s.edible_ppm(),
                     height_m: s.canopy_height_m,
                     root_max_mpa: f64::from(s.root_cohesion_max_pa) * MPA_PER_PA,
                     root_depth_q: (s.root_depth_m / crate::roots::DEPTH_STEP_M)
@@ -519,6 +521,83 @@ impl PlantLayer {
         }
     }
 
+    /// Puts organic matter (manure, a carcass) in micrograms of C, N, P and K into the soil
+    /// organic pool of `cell`, creating the column if needed. Booked as `organic_in`.
+    pub fn deposit_organic(&mut self, cell: Cell, organic_ug: [u64; ELEMENTS]) {
+        self.ensure_column(cell);
+        let i = self.slice_of(cell);
+        if let Some(col) = self.slices[i].get_mut(&cell) {
+            col.soil.add_organic(organic_ug, &mut self.books.ledger);
+        }
+    }
+
+    /// Edible living biomass of `cell` in milligrams: the edible share of every stand.
+    pub fn edible_mg(&self, cell: Cell) -> u64 {
+        self.column(cell).map_or(0, |c| {
+            c.stands
+                .iter()
+                .map(|s| edible_of(&self.params.species[s.species.index()], s))
+                .sum()
+        })
+    }
+
+    /// The edible biomass of every column that has any, sorted by cell.
+    pub fn edible_map(&self) -> BTreeMap<Cell, u64> {
+        let mut out = BTreeMap::new();
+        for (cell, col) in self.columns() {
+            let mg: u64 = col
+                .stands
+                .iter()
+                .map(|s| edible_of(&self.params.species[s.species.index()], s))
+                .sum();
+            if mg > 0 {
+                out.insert(cell, mg);
+            }
+        }
+        out
+    }
+
+    /// Grazes up to `max_mg` milligrams of living biomass from `cell`, taking the edible share of
+    /// the stands in column order (tallest first). The biomass and its exact elements leave the
+    /// living plants and are booked as `grazed`; they are returned to the caller, who owns them.
+    /// Returns the biomass in mg and the C, N, P, K micrograms.
+    pub fn graze(&mut self, cell: Cell, max_mg: u64) -> (u64, [u64; ELEMENTS]) {
+        let i = self.slice_of(cell);
+        let Some(col) = self.slices[i].get_mut(&cell) else {
+            return (0, [0; ELEMENTS]);
+        };
+        let mut left = max_mg;
+        let mut taken_mg = 0u64;
+        let mut taken = [0u64; ELEMENTS];
+        for stand in &mut col.stands {
+            if left == 0 {
+                break;
+            }
+            let take = edible_of(&self.params.species[stand.species.index()], stand).min(left);
+            if take == 0 {
+                continue;
+            }
+            for e in 0..ELEMENTS {
+                let amount = if take >= stand.biomass_mg {
+                    stand.living_ug[e]
+                } else {
+                    (u128::from(stand.living_ug[e]) * u128::from(take)
+                        / u128::from(stand.biomass_mg)) as u64
+                };
+                stand.living_ug[e] -= amount;
+                taken[e] += amount;
+            }
+            stand.biomass_mg -= take;
+            taken_mg += take;
+            left -= take;
+        }
+        col.stands.retain(|s| s.biomass_mg > 0);
+        for e in 0..ELEMENTS {
+            self.books.ledger.grazed[e] += u128::from(taken[e]);
+        }
+        (taken_mg, taken)
+    }
+
     /// Plants `biomass_mg` of `species` in `cell`, as far as the soil can pay for it (the
     /// nutrients come out of the available pools, the carbon from the air). Returns the biomass
     /// really planted.
@@ -703,6 +782,8 @@ impl PlantLayer {
                 self.books.ledger.co2_out[e],
                 self.books.ledger.harvested[e],
                 self.books.ledger.combusted[e],
+                self.books.ledger.organic_in[e],
+                self.books.ledger.grazed[e],
             ] {
                 h.u128(x);
             }
@@ -852,6 +933,11 @@ impl PlantLayer {
 }
 
 /// The index of the stand of `species` in `col`, created (empty) in height order if missing.
+/// Edible share of a stand's biomass in milligrams.
+fn edible_of(cache: &SpeciesCache, stand: &Stand) -> u64 {
+    (u128::from(stand.biomass_mg) * u128::from(cache.edible_ppm) / 1_000_000) as u64
+}
+
 fn insert_stand(params: &Params, col: &mut Column, species: SpeciesId) -> usize {
     if let Some(i) = col.stands.iter().position(|s| s.species == species) {
         return i;
