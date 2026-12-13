@@ -1,0 +1,22 @@
+[package]
+name = "cw_sim_animals"
+description = "Animals: needs-driven agents in the simulated window with exact integer C/N/P/K ledgers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_sim.workspace = true
+cw_voxel.workspace = true
+glam.workspace = true
+
+[dev-dependencies]
+# Tests only: the scenes graze real plants. The crate itself never depends on the plants.
+cw_sim_plants.workspace = true
+
+[lints]
+workspace = true
