@@ -51,9 +51,9 @@ const PRESETS: [Preset; 4] = [
     },
     // 3: elevated three-quarter overview.
     Preset {
-        eye_m: [2.0, 26.0, 0.0],
+        eye_m: [-6.0, 36.0, -6.0],
         yaw_deg: 40.0,
-        pitch_deg: -27.0,
+        pitch_deg: -32.0,
         sun: DEFAULT_SUN,
     },
     // 4: low sun raking over the meadow and the cliff.

@@ -1,5 +1,5 @@
 //! The flora and fauna lab scene: a 48 x 48 x 32 m diorama that generates in a fraction of a
-//! second (meadow, stream and basin, rock outcrop, trees and bushes) for fast visual and
+//! second (meadow, stream and basin, rock outcrop, the `cw_flora` plant showcase) for fast visual and
 //! simulation iteration. Deterministic: every voxel is a pure function of its position.
 
 mod flora;
@@ -9,7 +9,7 @@ use crate::error::WorldgenError;
 use cw_core::consts::{BRICK_SIZE, BRICK_VOLUME, CHUNK_BRICKS, CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{BrickPos, VoxelPos};
 use cw_core::glam::IVec3;
-use cw_data::MaterialRegistry;
+use cw_data::{MaterialRegistry, PlantRegistry};
 use cw_voxel::{Brick, BrickArray, Voxel, VoxelBounds, VoxelWorld};
 use rayon::prelude::*;
 use terrain::{LabTerrain, WATER_LEVEL_M, Zone};
@@ -37,9 +37,6 @@ pub(crate) struct Mats {
     gravel: Voxel,
     granite: Voxel,
     strata: [Voxel; 2],
-    pub(crate) wood: Voxel,
-    pub(crate) foliage: Voxel,
-    pub(crate) berries: Voxel,
     pub(crate) grass: Voxel,
     pub(crate) wildflower: Voxel,
 }
@@ -65,9 +62,6 @@ impl Mats {
             gravel: get("gravel", "gravel")?,
             granite: get("granite", "rock")?,
             strata: [get("sandstone", "rock")?, get("limestone", "rock")?],
-            wood: get("oak_wood", "wood")?,
-            foliage: get("foliage", "foliage")?,
-            berries: get("berries", "berries")?,
             grass: get("grass", "grass")?,
             wildflower: get("wildflower", "flower")?,
         })
@@ -159,11 +153,12 @@ fn generate_brick(m: &Mats, cols: &[Column], bx: i32, by: i32, bz: i32) -> Brick
     Brick::from_array(&a)
 }
 
-/// Generates the lab world: the terrain by bricks (in parallel), then trees and bushes.
+/// Generates the lab world: the terrain by bricks (in parallel), then the plants.
 ///
 /// Requires the materials `water`, `topsoil`, `loam`, `sand`, `gravel`, `granite`, `sandstone`,
-/// `limestone`, `oak_wood`, `foliage`, `berries`, `grass` and `wildflower` (each falls back to a material with a
-/// matching tag); a missing one is an error, never a panic.
+/// `limestone`, `grass` and `wildflower` (each falls back to a material with a matching tag),
+/// the bundled `plants.ron` and the materials its species name; a missing one is an error, never
+/// a panic.
 pub fn generate_lab(registry: &MaterialRegistry) -> Result<VoxelWorld, WorldgenError> {
     let started = std::time::Instant::now();
     let mats = Mats::lookup(registry)?;
@@ -197,7 +192,9 @@ pub fn generate_lab(registry: &MaterialRegistry) -> Result<VoxelWorld, WorldgenE
             world.set_brick(BrickPos::new(bx, by, bz), brick);
         }
     }
-    flora::plant(&mut world, &terrain, &mats);
+    let plants = PlantRegistry::load_bundled(registry)
+        .map_err(|e| WorldgenError::InvalidConfig(e.to_string()))?;
+    flora::plant(&mut world, &terrain, &plants, registry)?;
     flora::meadow(&mut world, &terrain, &mats);
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,

@@ -105,6 +105,28 @@
             foliage_material: "foliage",
             trunk_material: Some("oak_wood"),
             fruit_material: None,
+            // Architecture (sturdy flared trunk, gnarled forking limbs, broad lobed dome).
+            morphology: Some((
+                form: Tree,
+                max_height_m: 18.0,
+                crown_ratio: 0.75,
+                apical_dominance: 0.3,
+                branch_order_max: 4,
+                branch_angle_deg: 50.0,
+                whorl_count: 1,
+                branch_density_per_m: 1.6,
+                branch_length_ratio: 0.5,
+                gravitropism: 0.05,
+                curviness: 0.45,
+                pipe_exponent: 2.7,
+                twig_radius_m: 0.04,
+                root_flare: 1.4,
+                foliage_cluster_radius_m: 0.9,
+                foliage_density: 0.6,
+                fruit_fraction: 0.0,
+                crowding_sensitivity: 0.8,
+                wind_sensitivity: 0.4,
+            )),
         ),
         (
             // Scots pine / Norway spruce as one generic conifer.
@@ -139,6 +161,28 @@
             foliage_material: "foliage",
             trunk_material: Some("oak_wood"), // CHECK: no softwood material yet
             fruit_material: None,
+            // Architecture (single leader, tiered whorls tapering to a spire).
+            morphology: Some((
+                form: Tree,
+                max_height_m: 22.0,
+                crown_ratio: 0.9,
+                apical_dominance: 0.95,
+                branch_order_max: 2,
+                branch_angle_deg: 80.0,
+                whorl_count: 5,
+                branch_density_per_m: 2.5,
+                branch_length_ratio: 0.15,
+                gravitropism: -0.15,
+                curviness: 0.2,
+                pipe_exponent: 2.0,
+                twig_radius_m: 0.03,
+                root_flare: 1.4,
+                foliage_cluster_radius_m: 0.45,
+                foliage_density: 0.85,
+                fruit_fraction: 0.0,
+                crowding_sensitivity: 0.5,
+                wind_sensitivity: 0.5,
+            )),
         ),
         (
             // Perennial meadow grass: Poa, Festuca, Lolium.
@@ -173,6 +217,28 @@
             foliage_material: "grass",
             trunk_material: None,
             fruit_material: None,
+            // Architecture (a tussock of arching blades).
+            morphology: Some((
+                form: Herb,
+                max_height_m: 0.4,
+                crown_ratio: 1.0,
+                apical_dominance: 0.1,
+                branch_order_max: 1,
+                branch_angle_deg: 20.0,
+                whorl_count: 1,
+                branch_density_per_m: 6.0,
+                branch_length_ratio: 0.5,
+                gravitropism: -0.5,
+                curviness: 0.2,
+                pipe_exponent: 2.0,
+                twig_radius_m: 0.02,
+                root_flare: 1.0,
+                foliage_cluster_radius_m: 0.12,
+                foliage_density: 0.9,
+                fruit_fraction: 0.0,
+                crowding_sensitivity: 0.2,
+                wind_sensitivity: 0.6,
+            )),
         ),
         (
             // Meadow forbs: yarrow, ox-eye daisy, knapweed.
@@ -207,6 +273,28 @@
             foliage_material: "wildflower",
             trunk_material: None,
             fruit_material: None,
+            // Architecture (upright flowering stems).
+            morphology: Some((
+                form: Herb,
+                max_height_m: 0.6,
+                crown_ratio: 1.0,
+                apical_dominance: 0.6,
+                branch_order_max: 1,
+                branch_angle_deg: 25.0,
+                whorl_count: 1,
+                branch_density_per_m: 3.0,
+                branch_length_ratio: 0.5,
+                gravitropism: 0.3,
+                curviness: 0.15,
+                pipe_exponent: 2.0,
+                twig_radius_m: 0.02,
+                root_flare: 1.0,
+                foliage_cluster_radius_m: 0.14,
+                foliage_density: 0.8,
+                fruit_fraction: 0.0,
+                crowding_sensitivity: 0.2,
+                wind_sensitivity: 0.5,
+            )),
         ),
         (
             // Berry shrub: bilberry, bramble, hawthorn-sized.
@@ -241,6 +329,197 @@
             foliage_material: "foliage",
             trunk_material: Some("oak_wood"),
             fruit_material: Some("berries"),
+            // Architecture (several stems from the base, dense leafy mound with berries).
+            morphology: Some((
+                form: Shrub,
+                max_height_m: 1.6,
+                crown_ratio: 0.9,
+                apical_dominance: 0.2,
+                branch_order_max: 3,
+                branch_angle_deg: 50.0,
+                whorl_count: 1,
+                branch_density_per_m: 6.0,
+                branch_length_ratio: 0.5,
+                gravitropism: 0.1,
+                curviness: 0.5,
+                pipe_exponent: 2.0,
+                twig_radius_m: 0.02,
+                root_flare: 1.1,
+                foliage_cluster_radius_m: 0.35,
+                foliage_density: 0.8,
+                fruit_fraction: 0.18,
+                crowding_sensitivity: 0.3,
+                wind_sensitivity: 0.3,
+            )),
+        ),
+        (
+            // Silver birch, Betula pendula: a light-demanding pioneer of cool, well-drained
+            // soils. Growth, biomass and light ranges after [Po90] [Wh75] [Ve08].
+            name: "birch",
+            display_name: "Silver birch",
+            temp_min_k: 262.0, // photosynthesis continues near -10 C [Lar95]
+            temp_opt_k: 289.0,
+            temp_max_k: 305.0,
+            moisture_min: 0.2,
+            moisture_opt: 0.5,
+            moisture_max: 0.85,
+            light_min: 0.15, // light-demanding pioneer 10 to 30 % [Ve08]
+            n_half_sat_g_m2: 0.8,
+            p_half_sat_g_m2: 0.06,
+            k_half_sat_g_m2: 0.6,
+            max_growth_rate_per_day: 0.02, // fast-growing pioneer tree, seedlings 0.01 to 0.05 [Po90]
+            max_biomass_kg_m2: 18.0, // young birch stands 10 to 20 [Wh75]
+            mortality_rate_per_day: 0.0006, // short-lived: 60 to 100 years
+            canopy_height_m: 16.0,
+            lai_per_kg_m2: 0.2, // airy crown, LAI 3.5 at full stand
+            root_depth_m: 1.5, // shallow, spreading roots
+            root_cohesion_max_pa: 9000.0, // [Wu79] [Sc01] trees 8 to 15 kPa, lower end
+            seed_radius_cells: 30, // tiny winged seeds blown over tens of metres
+            seed_rate_per_day: 0.02,
+            seed_biomass_kg: 0.0002, // CHECK: a birch seed is 0.2 mg; a seedling takes more
+            c_frac: 0.48,
+            n_frac: 0.007, // leaves 2.5 %, wood 0.2 % [Ma95]
+            p_frac: 0.0005,
+            k_frac: 0.004,
+            transpiration_l_per_kg_growth: 400.0, // [Lar95] fast broadleaf, above oak
+            edible_fraction: 0.0,
+            foliage_material: "foliage",
+            trunk_material: Some("oak_wood"), // CHECK: no birch wood material yet
+            fruit_material: None,
+            // Architecture (slender upright trunk, fine ascending branches with drooping tips, airy crown).
+            morphology: Some((
+                form: Tree,
+                max_height_m: 16.0,
+                crown_ratio: 0.6,
+                apical_dominance: 0.7,
+                branch_order_max: 3,
+                branch_angle_deg: 40.0,
+                whorl_count: 1,
+                branch_density_per_m: 2.0,
+                branch_length_ratio: 0.35,
+                gravitropism: -0.25,
+                curviness: 0.35,
+                pipe_exponent: 2.0,
+                twig_radius_m: 0.025,
+                root_flare: 1.2,
+                foliage_cluster_radius_m: 0.55,
+                foliage_density: 0.5,
+                fruit_fraction: 0.0,
+                crowding_sensitivity: 0.7,
+                wind_sensitivity: 0.6,
+            )),
+        ),
+        (
+            // Weeping willow, Salix babylonica: a moisture-loving tree of stream banks.
+            name: "willow",
+            display_name: "Weeping willow",
+            temp_min_k: 265.0,
+            temp_opt_k: 292.0,
+            temp_max_k: 308.0,
+            moisture_min: 0.4, // riparian: wants a wet soil
+            moisture_opt: 0.8,
+            moisture_max: 0.98, // tolerates waterlogging for weeks
+            light_min: 0.2, // light-demanding [Ve08]
+            n_half_sat_g_m2: 1.0,
+            p_half_sat_g_m2: 0.07,
+            k_half_sat_g_m2: 0.7,
+            max_growth_rate_per_day: 0.03, // willows are among the fastest temperate trees [Po90]
+            max_biomass_kg_m2: 20.0, // riparian forest [Wh75]
+            mortality_rate_per_day: 0.0008, // short-lived, 50 to 80 years
+            canopy_height_m: 12.0,
+            lai_per_kg_m2: 0.25,
+            root_depth_m: 2.0,
+            root_cohesion_max_pa: 12000.0, // [Po05] willow stakes are used to stabilise banks
+            seed_radius_cells: 20,
+            seed_rate_per_day: 0.01,
+            seed_biomass_kg: 0.0005, // CHECK: cottony seeds are tiny; also spreads by broken twigs
+            c_frac: 0.47,
+            n_frac: 0.008,
+            p_frac: 0.0006,
+            k_frac: 0.005,
+            transpiration_l_per_kg_growth: 600.0, // [Lar95] willows transpire heavily
+            edible_fraction: 0.0,
+            foliage_material: "foliage",
+            trunk_material: Some("oak_wood"), // CHECK: no willow wood material yet
+            fruit_material: None,
+            // Architecture (broad gnarled crown, terminal shoots weep into hanging curtains).
+            morphology: Some((
+                form: Tree,
+                max_height_m: 12.0,
+                crown_ratio: 0.8,
+                apical_dominance: 0.2,
+                branch_order_max: 4,
+                branch_angle_deg: 55.0,
+                whorl_count: 1,
+                branch_density_per_m: 1.4,
+                branch_length_ratio: 0.55,
+                gravitropism: -0.85,
+                curviness: 0.5,
+                pipe_exponent: 2.3,
+                twig_radius_m: 0.02,
+                root_flare: 1.8,
+                foliage_cluster_radius_m: 0.5,
+                foliage_density: 0.7,
+                fruit_fraction: 0.0,
+                crowding_sensitivity: 0.5,
+                wind_sensitivity: 0.5,
+            )),
+        ),
+        (
+            // Bracken, Pteridium aquilinum: a woodland fern with arching fronds.
+            name: "fern",
+            display_name: "Fern",
+            temp_min_k: 270.0,
+            temp_opt_k: 288.0,
+            temp_max_k: 303.0,
+            moisture_min: 0.25,
+            moisture_opt: 0.55,
+            moisture_max: 0.85,
+            light_min: 0.04, // understory fern, shade-tolerant [Ve08]
+            n_half_sat_g_m2: 0.6,
+            p_half_sat_g_m2: 0.05,
+            k_half_sat_g_m2: 0.5,
+            max_growth_rate_per_day: 0.06, // [Po90] herbaceous, slower than grasses
+            max_biomass_kg_m2: 1.5, // CHECK: dense bracken stands about 1 to 2
+            mortality_rate_per_day: 0.006, // fronds die back each year
+            canopy_height_m: 1.2,
+            lai_per_kg_m2: 3.0,
+            root_depth_m: 0.8, // deep rhizomes
+            root_cohesion_max_pa: 3000.0, // [Po05] herbaceous
+            seed_radius_cells: 6, // spores drift a few metres, rhizomes creep
+            seed_rate_per_day: 0.03,
+            seed_biomass_kg: 0.0003,
+            c_frac: 0.45,
+            n_frac: 0.018,
+            p_frac: 0.0018,
+            k_frac: 0.015,
+            transpiration_l_per_kg_growth: 400.0,
+            edible_fraction: 0.0, // bracken is toxic to grazers
+            foliage_material: "foliage",
+            trunk_material: None,
+            fruit_material: None,
+            // Architecture (arching fronds from a basal rosette, pinnae along each frond).
+            morphology: Some((
+                form: Herb,
+                max_height_m: 1.2,
+                crown_ratio: 1.0,
+                apical_dominance: 0.1,
+                branch_order_max: 2,
+                branch_angle_deg: 35.0,
+                whorl_count: 1,
+                branch_density_per_m: 7.0,
+                branch_length_ratio: 0.18,
+                gravitropism: -0.7,
+                curviness: 0.15,
+                pipe_exponent: 2.0,
+                twig_radius_m: 0.02,
+                root_flare: 1.0,
+                foliage_cluster_radius_m: 0.14,
+                foliage_density: 0.8,
+                fruit_fraction: 0.0,
+                crowding_sensitivity: 0.3,
+                wind_sensitivity: 0.4,
+            )),
         ),
     ],
 )

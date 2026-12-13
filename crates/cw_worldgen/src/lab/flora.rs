@@ -1,29 +1,19 @@
-//! Trees, bushes, grass and flowers of the lab, written into the world after the terrain.
+//! Plants of the lab (the `cw_flora` showcase), grass and flowers, written into the world after
+//! the terrain.
 
 use super::Mats;
 use super::terrain::{LabTerrain, WATER_LEVEL_M, Zone};
+use crate::error::WorldgenError;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
-use cw_core::rng::Pcg32;
+use cw_core::rng::{Pcg32, derive_seed};
+use cw_data::{MaterialRegistry, PlantRegistry};
+use cw_flora::{EnvFactors, PlantMaterials, generate_skeleton, stamp_into_world, voxelize};
 use cw_voxel::{Voxel, VoxelWorld};
 use fastnoise_lite::{FastNoiseLite, NoiseType};
 
 /// Edge of the lab in voxels (x and z).
 const SIZE_VOX: i32 = super::SIZE_VOX;
-
-/// Tree positions `(x, z, trunk height)` in metres.
-const TREES: [(f32, f32, f32); 3] = [(9.0, 36.0, 5.5), (15.0, 41.0, 4.2), (6.0, 24.0, 6.5)];
-/// Bush positions `(x, z, radius)` in metres.
-const BUSHES: [(f32, f32, f32); 4] = [
-    (13.0, 30.0, 0.8),
-    (19.0, 33.0, 0.6),
-    (11.0, 14.0, 0.9),
-    (20.0, 8.0, 0.7),
-];
-
-fn vox(m: f32) -> i32 {
-    (m / VOXEL_SIZE_M).round() as i32
-}
 
 /// Sets a voxel unless it is outside the world.
 fn put(world: &mut VoxelWorld, p: VoxelPos, v: Voxel) {
@@ -32,64 +22,89 @@ fn put(world: &mut VoxelWorld, p: VoxelPos, v: Voxel) {
     }
 }
 
-/// Fills the ball of `radius_vox` around `c`; `pick` chooses the voxel (or none) per position.
-fn ball(
-    world: &mut VoxelWorld,
-    c: (i32, i32, i32),
-    radius_vox: i32,
-    squash: f32,
-    mut pick: impl FnMut() -> Option<Voxel>,
-) {
-    let r = radius_vox as f32;
-    for dy in -radius_vox..=radius_vox {
-        for dz in -radius_vox..=radius_vox {
-            for dx in -radius_vox..=radius_vox {
-                let d2 = (dx * dx + dz * dz) as f32 + (dy as f32 / squash).powi(2);
-                if d2 <= r * r
-                    && let Some(v) = pick()
-                {
-                    put(world, VoxelPos::new(c.0 + dx, c.1 + dy, c.2 + dz), v);
-                }
-            }
-        }
+/// One plant of the botanical showcase.
+struct Specimen {
+    species: &'static str,
+    /// Position of the base on the ground, metres.
+    at_m: (f32, f32),
+    /// Growth stage, 0..=1.
+    growth_t: f32,
+    /// Crowding by neighbours, 0..=1.
+    crowding: f32,
+}
+
+const fn spec(species: &'static str, x: f32, z: f32, growth_t: f32, crowding: f32) -> Specimen {
+    Specimen {
+        species,
+        at_m: (x, z),
+        growth_t,
+        crowding,
     }
 }
 
-/// Plants the trees (oak trunk, foliage canopy) and berry bushes of the lab.
-pub(super) fn plant(world: &mut VoxelWorld, terrain: &LabTerrain, mats: &Mats) {
-    let mut rng = Pcg32::from_seed(0x7EEE);
-    for (x, z, height_m) in TREES {
-        let (bx, bz) = (vox(x), vox(z));
-        let base = vox(terrain.ground_m(x, z));
-        let top = base + vox(height_m);
-        for y in base - 2..top {
-            // The trunk tapers from 5 to 3 voxels across.
-            let r = if y < base + vox(height_m * 0.5) { 2 } else { 1 };
-            for dz in -r..=r {
-                for dx in -r..=r {
-                    if dx * dx + dz * dz <= r * r + 1 {
-                        put(world, VoxelPos::new(bx + dx, y, bz + dz), mats.wood);
-                    }
-                }
-            }
-        }
-        let canopy_r = vox(height_m * 0.42);
-        // Foliage with about one voxel in six missing, so the crown is not a solid ball.
-        ball(world, (bx, top + canopy_r / 2, bz), canopy_r, 0.8, || {
-            (!rng.next_u32().is_multiple_of(6)).then_some(mats.foliage)
-        });
+/// The showcase: three oaks (open, forest-crowded, sapling), a spruce, a willow on the stream
+/// bank, a birch on the meadow, berry bushes and ferns in the understory. It keeps clear of the
+/// stream, the outcrop and the industrial pad (x 17 to 25 m, z 4 to 8 m).
+const SHOWCASE: [Specimen; 17] = [
+    spec("oak", 9.0, 36.0, 0.95, 0.0),
+    spec("oak", 6.0, 24.0, 0.95, 0.85),
+    spec("oak", 15.0, 41.0, 0.35, 0.0),
+    spec("conifer", 4.0, 9.0, 0.95, 0.0),
+    spec("willow", 23.5, 26.5, 0.9, 0.0),
+    spec("birch", 22.0, 15.0, 0.9, 0.0),
+    spec("berry_bush", 13.0, 30.0, 0.9, 0.0),
+    spec("berry_bush", 19.0, 33.0, 0.9, 0.0),
+    spec("berry_bush", 11.0, 14.0, 0.9, 0.0),
+    spec("berry_bush", 3.0, 17.0, 0.9, 0.0),
+    spec("fern", 21.0, 23.0, 0.9, 0.0),
+    spec("fern", 22.5, 22.0, 0.8, 0.0),
+    spec("fern", 20.5, 28.5, 0.9, 0.0),
+    spec("fern", 24.0, 29.5, 0.7, 0.0),
+    spec("fern", 12.0, 39.0, 0.9, 0.0),
+    spec("fern", 13.5, 38.0, 0.8, 0.0),
+    spec("fern", 5.0, 32.0, 0.9, 0.0),
+];
+
+/// Grows and stamps the botanical showcase (`cw_flora`) onto the terrain.
+pub(super) fn plant(
+    world: &mut VoxelWorld,
+    terrain: &LabTerrain,
+    plants: &PlantRegistry,
+    materials: &MaterialRegistry,
+) -> Result<(), WorldgenError> {
+    for (i, s) in SHOWCASE.iter().enumerate() {
+        let species = plants
+            .id_of(s.species)
+            .and_then(|id| plants.get(id))
+            .ok_or_else(|| WorldgenError::InvalidConfig(format!("no species `{}`", s.species)))?;
+        let (morph, mats) = species
+            .morphology
+            .as_ref()
+            .zip(PlantMaterials::resolve(species, materials))
+            .ok_or_else(|| {
+                WorldgenError::InvalidConfig(format!("`{}` cannot be drawn", s.species))
+            })?;
+        let (x, z) = s.at_m;
+        let ground = |dx: f32, dz: f32| terrain.ground_m(x + dx, z + dz);
+        let env = EnvFactors {
+            crowding: s.crowding,
+            slope: [
+                ground(0.5, 0.0) - ground(-0.5, 0.0),
+                ground(0.0, 0.5) - ground(0.0, -0.5),
+            ],
+            ..EnvFactors::default()
+        };
+        let seed = derive_seed(0x7EEE, &[i as u64]);
+        let skeleton = generate_skeleton(morph, seed, s.growth_t, env);
+        let voxels = voxelize(morph, &skeleton, mats, seed, s.growth_t);
+        let anchor = VoxelPos::new(
+            (x / VOXEL_SIZE_M).round() as i32,
+            (ground(0.0, 0.0) / VOXEL_SIZE_M).floor() as i32,
+            (z / VOXEL_SIZE_M).round() as i32,
+        );
+        stamp_into_world(world, anchor, &voxels);
     }
-    for (x, z, radius_m) in BUSHES {
-        let (bx, bz) = (vox(x), vox(z));
-        let y = vox(terrain.ground_m(x, z)) + vox(radius_m) / 2;
-        ball(world, (bx, y, bz), vox(radius_m), 0.7, || {
-            Some(if rng.next_u32().is_multiple_of(3) {
-                mats.berries
-            } else {
-                mats.foliage
-            })
-        });
-    }
+    Ok(())
 }
 
 fn patch_noise(seed: i32, frequency: f32) -> FastNoiseLite {
