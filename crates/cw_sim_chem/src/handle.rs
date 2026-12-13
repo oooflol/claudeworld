@@ -8,6 +8,7 @@ use crate::ledger::{EnergyLedger, IndustryLedger};
 use crate::machine::{ChemError, ChemTables, Factory, MachineDefId, MachineId, RuptureEvent};
 use cw_core::coords::VoxelPos;
 use cw_core::ids::MaterialId;
+use cw_data::{MachineRegistry, ReactionRegistry};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// One machine as the interface sees it.
@@ -54,6 +55,10 @@ pub struct IndustrySnapshot {
     pub pipe_links: usize,
     /// Power links.
     pub power_links: usize,
+    /// The pipe links as machine id pairs (low, high), in link order (for drawing).
+    pub pipes: Vec<(MachineId, MachineId)>,
+    /// The power links as machine id pairs (low, high).
+    pub power_pairs: Vec<(MachineId, MachineId)>,
     /// Every vessel that failed so far.
     pub ruptures: Vec<RuptureEvent>,
     /// The inventory books.
@@ -154,6 +159,10 @@ pub(crate) struct Shared {
     pub commands: Vec<Command>,
     pub next_id: u64,
     pub snapshot: Arc<IndustrySnapshot>,
+    /// The tables name lookups use (replaced at once by a reload).
+    pub tables: Arc<ChemTables>,
+    /// Reloaded tables the factory takes over at the start of the next tick.
+    pub pending_tables: Option<Arc<ChemTables>>,
 }
 
 pub(crate) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -166,12 +175,45 @@ pub(crate) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 #[derive(Clone)]
 pub struct IndustryHandle {
     shared: Arc<Mutex<Shared>>,
-    tables: Arc<ChemTables>,
 }
 
 impl IndustryHandle {
-    pub(crate) fn new(shared: Arc<Mutex<Shared>>, tables: Arc<ChemTables>) -> Self {
-        Self { shared, tables }
+    pub(crate) fn new(shared: Arc<Mutex<Shared>>) -> Self {
+        Self { shared }
+    }
+
+    fn tables(&self) -> Arc<ChemTables> {
+        Arc::clone(&lock(&self.shared).tables)
+    }
+
+    /// Hot reload: compiles new machine definitions and reactions against the same materials,
+    /// gases and settings, and hands them to the factory for the next tick. Placed machines keep
+    /// their state. The machine names must be the same, in the same order, as before (placed
+    /// machines refer to them by index); otherwise nothing changes and the error says why.
+    pub fn reload(
+        &self,
+        machines: Arc<MachineRegistry>,
+        reactions: &ReactionRegistry,
+    ) -> Result<(), ChemError> {
+        let old = self.tables();
+        let names_old = old.defs.iter().map(|d| d.name.as_str());
+        let names_new = machines.iter().map(|d| d.name.as_str());
+        if !names_old.eq(names_new) {
+            return Err(ChemError::BadData(
+                "the machine names or their order changed; restart to apply".into(),
+            ));
+        }
+        let new = Arc::new(ChemTables::new(
+            Arc::clone(&old.materials),
+            Arc::clone(&old.gases),
+            machines,
+            reactions,
+            old.config.clone(),
+        )?);
+        let mut s = lock(&self.shared);
+        s.tables = Arc::clone(&new);
+        s.pending_tables = Some(new);
+        Ok(())
     }
 
     fn push(&self, c: Command) {
@@ -185,7 +227,7 @@ impl IndustryHandle {
 
     /// Id of a material by name.
     pub fn material_id(&self, name: &str) -> Result<MaterialId, ChemError> {
-        self.tables
+        self.tables()
             .materials
             .id_of(name)
             .ok_or_else(|| ChemError::UnknownMaterial(name.to_owned()))
@@ -193,7 +235,7 @@ impl IndustryHandle {
 
     /// Index of a gas species by name.
     pub fn gas_index(&self, name: &str) -> Result<usize, ChemError> {
-        self.tables
+        self.tables()
             .gases
             .id_of(name)
             .map(|g| g.index())
@@ -208,7 +250,7 @@ impl IndustryHandle {
         pos_voxel: VoxelPos,
     ) -> Result<MachineId, ChemError> {
         let def = self
-            .tables
+            .tables()
             .def_id_of(def_name)
             .ok_or_else(|| ChemError::UnknownMachine(def_name.to_owned()))?;
         let mut s = lock(&self.shared);

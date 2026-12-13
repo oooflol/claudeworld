@@ -4,6 +4,7 @@
 
 use crate::camera::FlyCamera;
 use crate::sim_animals::AnimalsTool;
+use crate::sim_industry::IndustryTool;
 use crate::sim_plants::PlantsTool;
 use cw_core::glam::DVec3;
 use cw_render::RenderSettings;
@@ -152,7 +153,7 @@ impl LabState {
         due
     }
 
-    /// The Lab panel, with the Plants & Soil and Animals sections when they run. The window is drawn by
+    /// The Lab panel, with the Plants & Soil, Animals and Industry sections when they run. The window is drawn by
     /// `cw_ui`; this copies the settings in and applies what the user did.
     pub fn ui(
         &mut self,
@@ -161,6 +162,7 @@ impl LabState {
         settings: &mut RenderSettings,
         plants: Option<&mut PlantsTool>,
         animals: Option<&mut AnimalsTool>,
+        industry: Option<&mut IndustryTool>,
     ) {
         let mut panel = LabPanelState {
             preset: self.preset,
@@ -180,6 +182,10 @@ impl LabState {
             if let Some(animals) = animals {
                 ui.separator();
                 animals.ui(ui);
+            }
+            if let Some(industry) = industry {
+                ui.separator();
+                industry.ui(ui);
             }
         });
         self.status = panel.status;

@@ -3,6 +3,7 @@
 
 use crate::lab::LabState;
 use crate::sim_animals::AnimalsTool;
+use crate::sim_industry::IndustryTool;
 use anyhow::{Result, bail};
 use cw_data::{AnimalRegistry, MaterialRegistry, PlantRegistry};
 use cw_render::{Renderer, ShaderFiles};
@@ -37,13 +38,20 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-/// Newest modification time over the material and shader directories, `plants.ron` and
-/// `animals.ron`.
+/// Newest modification time over the material and shader directories, `plants.ron`,
+/// `animals.ron`, `machines.ron` and `reactions.ron`.
 pub fn watched_stamp() -> Option<SystemTime> {
     newest(&cw_data::materials_dir(), "ron")
         .max(newest(&shader_dir(), "wgsl"))
         .max(modified(&PlantRegistry::bundled_path()))
         .max(modified(&AnimalRegistry::bundled_path()))
+        .max(modified(&data_file("machines.ron")))
+        .max(modified(&data_file("reactions.ron")))
+}
+
+/// A file of `assets/data`.
+fn data_file(name: &str) -> PathBuf {
+    cw_data::assets_dir().join("data").join(name)
 }
 
 /// Checks that every material of `old` still has its id and name in `new`: the world stores ids.
@@ -71,10 +79,12 @@ pub struct LiveData<'a> {
     pub plants: Option<&'a PlantsHandle>,
     /// The animals, if they run.
     pub animals: Option<&'a mut AnimalsTool>,
+    /// The industry, if it runs.
+    pub industry: Option<&'a mut IndustryTool>,
 }
 
-/// Reloads materials, shaders, the plant data and the animal data. Materials, plants and animals
-/// are validated first; shaders are validated and built inside an error scope. The plants and
+/// Reloads materials, shaders, the plant, animal, machine and reaction data. Materials, plants,
+/// animals and the industry data are validated first (a failing industry reload changes nothing); shaders are validated and built inside an error scope. The plants and
 /// the animals take the new species data at their next tick (and refuse it if the species
 /// changed). Returns a one-line summary.
 pub fn reload(
@@ -84,7 +94,11 @@ pub fn reload(
     current: &MaterialRegistry,
     live: LiveData<'_>,
 ) -> Result<String> {
-    let LiveData { plants, animals } = live;
+    let LiveData {
+        plants,
+        animals,
+        industry,
+    } = live;
     let registry = MaterialRegistry::load_bundled()?;
     check_ids_stable(current, &registry)?;
     let plant_data = plants
@@ -94,6 +108,9 @@ pub fn reload(
         .as_ref()
         .map(|_| AnimalRegistry::load_bundled())
         .transpose()?;
+    if let Some(tool) = industry {
+        tool.reload()?;
+    }
     let files = ShaderFiles::read_dir(&shader_dir())?;
     // Shaders first: if they fail nothing has changed yet.
     renderer.reload_shaders(device, &files)?;
@@ -105,7 +122,7 @@ pub fn reload(
         tool.reload(Arc::new(data), &registry);
     }
     Ok(format!(
-        "reloaded {} materials, the plant and animal data and the voxel shaders",
+        "reloaded {} materials, the plant, animal, machine and reaction data and the voxel shaders",
         registry.len()
     ))
 }

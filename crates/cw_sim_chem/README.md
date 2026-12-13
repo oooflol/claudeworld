@@ -6,7 +6,7 @@ Industry (PLAN section 5.7; M8 task B): machines as condition containers, the ge
 
 **Public API**
 - `Industry::new(materials, gases, machines, &reactions, IndustryConfig) -> (Industry, IndustryHandle)`: a `cw_sim::Subsystem` named `industry` (rate 1). It reads no voxels and settles every chunk it is woken for; a rupture wakes the chunk around the vessel. `set_pollution(PollutionPort)` posts the soot of the exhaust. Implements `invariants()` (exact ledgers), `state_hash()` and `summary()`.
-- `IndustryHandle` (thread safe): command queue applied at the start of the next tick (`place_machine`, `connect_pipe`, `connect_power`, `load_solid`, `load_gas`, `extract_solid`, `set_vent`, `set_firebox_w`, `add_heat_j`) and `snapshot() -> Arc<IndustrySnapshot>` (per machine: id, definition, position, `temp_k`, `pressure_pa`, `ruptured`, power in and out, solids and gas inventories and totals; the rupture events; both ledgers; `ledger_ok`).
+- `IndustryHandle` (thread safe): command queue applied at the start of the next tick (`place_machine`, `connect_pipe`, `connect_power`, `load_solid`, `load_gas`, `extract_solid`, `set_vent`, `set_firebox_w`, `add_heat_j`) and `reload(machines, &reactions)` (hot reload: new rules and limits at the next tick, placed machines keep their state; refused if the machine names or their order changed) and `snapshot() -> Arc<IndustrySnapshot>` (the pipe and power links as machine id pairs, for drawing; per machine: id, definition, position, `temp_k`, `pressure_pa`, `ruptured`, power in and out, solids and gas inventories and totals; the rupture events; both ledgers; `ledger_ok`).
 - `Factory`: the engine without the scheduler (tests, benchmarks). `ChemTables`: the compiled data.
 
 **Model**

@@ -363,6 +363,12 @@ impl Factory {
         &self.tables
     }
 
+    /// Replaces the compiled tables (hot reload of the data). The caller has checked that the
+    /// machine definitions and the gas species are the same, so placed machines stay valid.
+    pub fn set_tables(&mut self, tables: Arc<ChemTables>) {
+        self.tables = tables;
+    }
+
     /// The machines, in id order.
     pub fn machines(&self) -> &[Machine] {
         &self.machines

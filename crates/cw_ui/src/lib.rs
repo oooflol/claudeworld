@@ -1,11 +1,15 @@
 //! Pure egui widgets, formatting helpers and panels. Depends only on `egui`.
 
 mod animals_panel;
+mod industry_panel;
 mod lab_panel;
 mod widgets;
 
 pub use animals_panel::{
     AnimalsPanelData, AnimalsPanelOutput, AnimalsSpeciesRow, animals_section, total_animals,
+};
+pub use industry_panel::{
+    IndustryMachineRow, IndustryPanelData, IndustryPanelOutput, industry_section,
 };
 pub use lab_panel::{LabPanelOutput, LabPanelState};
 pub use widgets::{
