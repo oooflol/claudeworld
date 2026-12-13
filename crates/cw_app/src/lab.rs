@@ -6,6 +6,7 @@ use crate::camera::FlyCamera;
 use crate::sim_plants::PlantsTool;
 use cw_core::glam::DVec3;
 use cw_render::RenderSettings;
+use cw_ui::LabPanelState;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -150,7 +151,8 @@ impl LabState {
         due
     }
 
-    /// The Lab panel, with the Plants & Soil section when the plants run.
+    /// The Lab panel, with the Plants & Soil section when the plants run. The window is drawn by
+    /// `cw_ui`; this copies the settings in and applies what the user did.
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
@@ -158,57 +160,34 @@ impl LabState {
         settings: &mut RenderSettings,
         plants: Option<&mut PlantsTool>,
     ) {
-        egui::Window::new("Lab").resizable(false).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for n in 1..=4u8 {
-                    if ui
-                        .selectable_label(self.preset == n, format!("{n}"))
-                        .clicked()
-                    {
-                        self.apply_preset(n, camera, settings);
-                    }
-                }
-                ui.label("camera presets (keys 1-4)");
-            });
-            ui.horizontal(|ui| {
-                ui.label("time");
-                for (i, s) in SPEEDS.iter().enumerate() {
-                    if ui
-                        .selectable_value(&mut self.speed_index, i, format!("{s}x"))
-                        .changed()
-                    {
-                        self.speed_dirty = true;
-                    }
-                }
-            });
-            ui.label(format!("time of day {:.1} h", self.time_h));
-            ui.add(
-                egui::Slider::new(&mut settings.sun_azimuth_deg, 0.0..=360.0).text("sun azimuth"),
-            );
-            ui.add(
-                egui::Slider::new(&mut settings.sun_elevation_deg, -30.0..=90.0)
-                    .text("sun elevation"),
-            );
-            ui.horizontal(|ui| {
-                ui.label("look");
-                for (mode, name) in [(0, "0 Baseline"), (1, "1 Option A"), (2, "2 Option B")] {
-                    ui.selectable_value(&mut settings.look_mode, mode, name);
-                }
-            });
-            ui.horizontal(|ui| {
-                self.reload_requested |= ui.button("Reload Data & Shaders (R)").clicked();
-                self.shot_requested |= ui.button("Save Screenshot (F12)").clicked();
-            });
-            if let Some(e) = &self.error {
-                ui.colored_label(egui::Color32::LIGHT_RED, e);
-            } else if !self.status.is_empty() {
-                ui.label(&self.status);
-            }
+        let mut panel = LabPanelState {
+            preset: self.preset,
+            speed_index: self.speed_index,
+            time_h: self.time_h,
+            sun_azimuth_deg: settings.sun_azimuth_deg,
+            sun_elevation_deg: settings.sun_elevation_deg,
+            look_mode: settings.look_mode,
+            status: std::mem::take(&mut self.status),
+            error: self.error.take(),
+        };
+        let out = panel.show(ctx, &SPEEDS, |ui| {
             if let Some(plants) = plants {
                 ui.separator();
                 plants.ui(ui);
             }
         });
+        self.status = panel.status;
+        self.error = panel.error;
+        self.speed_index = panel.speed_index;
+        settings.sun_azimuth_deg = panel.sun_azimuth_deg;
+        settings.sun_elevation_deg = panel.sun_elevation_deg;
+        settings.look_mode = panel.look_mode;
+        if let Some(n) = out.preset_picked {
+            self.apply_preset(n, camera, settings);
+        }
+        self.speed_dirty |= out.speed_changed;
+        self.reload_requested |= out.reload_requested;
+        self.shot_requested |= out.shot_requested;
     }
 }
 

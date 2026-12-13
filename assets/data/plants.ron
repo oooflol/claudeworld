@@ -52,7 +52,7 @@
         leaching_per_year: (0.8, 0.01, 0.3),
         light_extinction: 0.5, // [Mo98] 0.4 to 0.7 for broadleaf and mixed canopies
         stress_mortality_gain: 5.0, // CHECK: a fully stressed stand dies six times faster
-        maturity_fraction: 0.25, // CHECK: a stand seeds above a quarter of its carrying capacity
+        maturity_fraction: 0.15, // CHECK: a stand seeds above 15 % of its carrying capacity (grasses and forbs set seed well below their peak standing crop)
         // CHECK: the cohesion of dead roots falls with this e-fold time (game days). Real roots
         // lose their tensile strength over 1 to 10 years [Sc01]; one game year is 120 days and
         // a game day is 40 minutes of play, so 60 days (half a game year, 40 hours of play) is
@@ -133,7 +133,7 @@
             temp_min_k: 275.0, // 2 C [Lar95]
             temp_opt_k: 291.0,
             temp_max_k: 308.0,
-            moisture_min: 0.15,
+            moisture_min: 0.10, // fine-rooted grasses keep growing in dry loam (wilting point of a loam is 0.1 to 0.2 of the pore space)
             moisture_opt: 0.5,
             moisture_max: 0.9,
             light_min: 0.15, // [Ve08]
@@ -166,7 +166,7 @@
             temp_min_k: 276.0,
             temp_opt_k: 292.0,
             temp_max_k: 309.0,
-            moisture_min: 0.2,
+            moisture_min: 0.15,
             moisture_opt: 0.45,
             moisture_max: 0.8,
             light_min: 0.35, // light-demanding forbs 20 to 40 % [Ve08]

@@ -129,12 +129,12 @@
             // yields, recalled from memory, CHECK). Bushes are 0.3 m wide clumps of up to nine
             // columns (cells of three voxels), a cell holds one with probability 0.4 %.
             berry_bushes: Some((material: "berries", cover: 0.004, cell_voxels: 3, fill: 0.7, tall: 0.4, max_slope: 0.5)),
-            // Conifer stands (M7a task C): the voxel tree is a stylised 4 to 9 m version of the
+            // Conifer stands (M7a task C; tiered cone silhouette, M7a polish): the voxel tree is a stylised 4 to 9 m version of the
             // species of `plants.ron` (there is no softwood material yet, so the trunk is wood).
             // One tree per 25 m2 cell with probability 0.5: 200 trees per hectare, the
             // density of a young boreal stand (mature stands 300-1000 stems/ha; Peltola 2002,
             // recalled from memory, CHECK).
-            trees: Some((trunk_material: "oak_wood", foliage_material: "foliage", cover: 0.5, cell_voxels: 50, min_height_m: 4.0, max_height_m: 9.0, crown_radius_m: 1.6, max_slope: 0.6)),
+            trees: Some((trunk_material: "oak_wood", foliage_material: "foliage", cover: 0.5, cell_voxels: 50, min_height_m: 4.0, max_height_m: 9.0, crown_radius_m: 1.6, max_slope: 0.6, shape: Conifer)),
         ),
         (
             name: "grassland",

@@ -621,6 +621,7 @@ dependencies = [
  "cw_sim_plants",
  "cw_sim_structural",
  "cw_stream",
+ "cw_ui",
  "cw_voxel",
  "cw_worldgen",
  "egui",
@@ -894,6 +895,13 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "cw_ui"
+version = "0.1.0"
+dependencies = [
+ "egui",
 ]
 
 [[package]]

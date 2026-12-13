@@ -263,16 +263,19 @@ Hydro window of 64 cells (25.6 m) on a 3 % loam slope with a 20 x 20 cell meadow
 
 ### Demo 2: valley greening, wet against dry (`--m7-greening`)
 
-A 51.2 m bare loam valley floor (0.2 m of loam on granite in a closed bowl; saturation 0.3 at the start), a strip of founder grass and flowers (20 g per 0.16 m2 cell), 8 bushes and 4 young oaks, plants with voxel stands, 60 game days of 120 s. Wet: an 80 mm/h storm of 200 s every two game days (176.6 m3 in the season, soil water 74 to 110 m3); dry control: none (the rain field delivers 3 m3 by itself), soil water constant at 66 m3.
+A 51.2 m bare loam valley floor (0.2 m of loam on granite in a closed bowl; saturation 0.3 at the start), a strip of founder grass (30 g per 0.16 m2 cell, a young sward at 23 % of capacity) and flowers (4 g, one cell in five), 8 bushes and 4 young oaks, plants with voxel stands, 60 game days of 120 s. Wet: an 80 mm/h storm of 200 s every two game days (176.9 m3 in the season); dry control: none (the rain field delivers 0.35 m3 by itself).
 
-| | wet | dry |
-|---|---|---|
-| living biomass at the end | 11.08 kg | 1.52 kg |
-| plant voxels | 374 | 0 |
-| cover (top voxel is a plant) | 0.14 % | 0 % |
-| ledger checks / violations | 19 / 0 | 19 / 0 |
+Tuning (M7a polish, `plants.ron`, `m7a.rs`): `soil.maturity_fraction` 0.25 to 0.15 (a stand seeds above 15 % of its carrying capacity; 0.10 made a single wet column of `wet_soil_grows_more_than_dry` give up too much mass to seed and fail that test), `meadow_grass.moisture_min` 0.15 to 0.10, `wildflower.moisture_min` 0.20 to 0.15, founder grass 20 to 30 g. Seed rates and radii are unchanged. The demo's acceptance now also requires the wet valley to hold more than 20 % more vegetated columns than the dry one.
 
-Start: 10.4 kg, 512 plant voxels, 0.20 % cover in both. Verdict: **partly met.** The contrast is large and measurable (biomass x7.3, 374 plant voxels against none, C N P K, water, climate and hydro ledgers exact at every check), but it is not a valley greening over bare soil: the wet valley loses a third of its founders while its soil is still dry (9.3 kg at day 29, saturation under 0.4), then recovers to 11.1 kg (6 % above the start); no stand reaches the seeding maturity, so the vegetated columns stay 524 in both and the green stays on the founders' strip. The dry control dies back to 15 %. Two attempts to get spreading failed for model reasons, recorded for the tuning pass: with founders above the maturity share (45 g) the strip seeded 524 to 587 columns but both valleys declined to the same level because soil at 0.3 saturation is below what grass lives on; the hydro's soil has no evaporation, so a dry valley never dries further, and only the initial saturation and the rain separate the two. The maps (`{wet,dry}_{before,after}.png`) are top-down albedo maps of the voxel world, not renders of the app; the green strip is a few pixels wide and is poor evidence by eye. Numbers are the evidence.
+| | wet (before tuning) | wet | dry (before tuning) | dry |
+|---|---|---|---|---|
+| living biomass at the end | 11.08 kg | 10.59 kg | 1.52 kg | 1.87 kg |
+| vegetated columns | 524 | 839 | 524 | 671 |
+| plant voxels | 374 | 374 | 0 | 0 |
+| cover (top voxel is a plant) | 0.14 % | 0.14 % | 0 % | 0 % |
+| ledger checks / violations | 19 / 0 | 19 / 0 | 19 / 0 | 19 / 0 |
+
+Start (after tuning): 16.1 kg, 512 plant voxels, 524 vegetated columns, 0.20 % cover in both (the "before tuning" start was 10.4 kg). Wet over dry: biomass x5.67, vegetated columns x1.25. Verdict: **met.** The wet valley colonises bare soil: vegetated columns grow from the 524 of the founder strip to 839 (+60 %), steadily over the season (625 at day 11, 786 at day 41), while the dry control reaches 671 and dies back to 12 % of its biomass. Caveats, not hidden: (1) the dry control also gains columns (+28 %): the founders seed in the first days, before the dry soil has thinned them below the seeding share, and a seedling that dies back keeps its column while any biomass is left; the wet-over-dry margin is the extra seeding of stands that stay mature. (2) The wet valley still loses founders early (16.1 kg to 10.5 kg at day 51, then flat): the soil nitrogen the founders take is not replaced at this rate, so biomass is below the start while the area grows. (3) Cover by the voxel top view stays 0.14 % (the new columns hold seedlings too small to have voxels yet). The maps (`{wet,dry}_{before,after}.png`) are top-down albedo maps of the voxel world; the numbers are the evidence. Release run, 547 s wall.
 
 ### Demo 3: forested against deforested slope, same storm (`--m7-erosion`)
 
@@ -292,7 +295,7 @@ The deforested slope loses x1.66 the soil of the forested one (x1.71 in bed voxe
 |---|---|---|
 | Closed water cycle exact over a scripted year, border flux included | met | demo 1 |
 | Seasons: temperature, snow and growth follow them; rivers freeze | partly met | temperature swing and snow met; growth follows the seasons: the meadow's living biomass falls from 30 kg (day 72) to 3.8 kg at the coldest (day 120) and regrows to 44.8 kg by day 180 (CSV); rivers do not freeze (Task A limit) |
-| Greening: vegetated cover rises measurably against a dry control | partly met | demo 2: large contrast in biomass and plant voxels, no colonisation of bare soil |
+| Greening: vegetated cover rises measurably against a dry control | met (polish) | demo 2: vegetated columns 524 to 839 wet against 671 dry, biomass x5.67; voxel cover of the seedlings not yet visible |
 | Erosion: deforested slope erodes more, the difference is the roots | met | demo 3 and the root-blind control |
 | Trees and plants are real material (chop, fire, ash) | met in Task C tests; not re-run here | `cw_sim_plants/tests/materialize.rs` |
 | Ledgers exact across plants, soil, air and climate | met in the window | all three demos, every check; the atmosphere's own books are not in these scenes |
@@ -303,3 +306,10 @@ The deforested slope loses x1.66 the soil of the forested one (x1.71 in bed voxe
 - The hydro publishes its soil moisture mirror (which the plants and granular matter read) only when the sediment bed is on (`collect_sediment` returns early otherwise). A hydro with `erosion: false` gives the plants no moisture. The app always has it on; the demos turn it on.
 - The soil store has no evaporation or root uptake except through the plants' debit, so a soil only dries by drainage above field capacity.
 - Loam under 100 mm/h infiltrates 11 mm/h (K 3e-6 m/s); the rest runs off. A flat bowl keeps it on the map.
+
+
+## M7a polish (branch `m7a/polish`)
+
+- **Conifers:** the boreal biome's trees have `shape: Conifer`: a cone of 6-layer whorls from 30 % of the height to a one-voxel tip, per-whorl width from the tree's shape hash, solid trunk axis (connected, chunk-border safe). Broadleaf stays the default. Surface hash re-recorded `0xcb13_311f_714c_8439`. Screenshot `target/m7a_polish/boreal_conifers.png` (seed 1, camera 1030,102,580, yaw 90, pitch -6: the Task E camera 960,158,2018 is not boreal).
+- **`cw_ui`:** new crate (egui only) with the formatting helpers, `stat_row`, `bar_gauge`, `ledger_badge`, `section_header` and the Lab window (`LabPanelState` / `LabPanelOutput`); `cw_app/src/lab.rs` uses it.
+- **Greening tuning:** see Demo 2.

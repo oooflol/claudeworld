@@ -32,6 +32,7 @@ cw_sim_hydro.workspace = true
 cw_sim_plants.workspace = true
 cw_sim_structural.workspace = true
 cw_stream.workspace = true
+cw_ui.workspace = true
 cw_voxel.workspace = true
 cw_worldgen.workspace = true
 wgpu.workspace = true

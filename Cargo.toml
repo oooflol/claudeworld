@@ -26,6 +26,7 @@ cw_sim_fluid3d = { path = "crates/cw_sim_fluid3d" }
 cw_sim_hydro = { path = "crates/cw_sim_hydro" }
 cw_sim_plants = { path = "crates/cw_sim_plants" }
 cw_sim_structural = { path = "crates/cw_sim_structural" }
+cw_ui = { path = "crates/cw_ui" }
 cw_stream = { path = "crates/cw_stream" }
 cw_voxel = { path = "crates/cw_voxel" }
 cw_worldgen = { path = "crates/cw_worldgen" }

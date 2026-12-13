@@ -630,6 +630,19 @@ pub struct TreeData {
     pub crown_radius_m: f32,
     /// Steepest plan slope (rise/run) a tree stands on.
     pub max_slope: f32,
+    /// Silhouette of the crown (broadleaf if absent).
+    #[serde(default)]
+    pub shape: TreeShape,
+}
+
+/// Silhouette of a tree's crown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub enum TreeShape {
+    /// A rounded, lobed ellipsoid (oaks and other broadleaf trees).
+    #[default]
+    Broadleaf,
+    /// A pointed cone of layered whorls that narrows to the tip (pines and spruces).
+    Conifer,
 }
 
 /// One biome.
