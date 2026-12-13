@@ -10,3 +10,5 @@ Pure egui widgets, formatting helpers and panels (PLAN section 6). Depends only 
 **Dependencies.** `egui`.
 
 New panels (animals, industry) go here as a state struct, an output struct and a `show` function.
+
+**Animals section (M7b task C).** `animals_section(ui, &AnimalsPanelData) -> AnimalsPanelOutput`: living total, one row per species (`AnimalsSpeciesRow`: count and biomass) with `spawn` and `cull` buttons, the harvested mass, the C/N/P/K ledger badge and a red line for a refused data reload. The output lists the species indices whose buttons were clicked; `cw_app` maps them to `AnimalsHandle` commands. `total_animals` is the pure helper behind the total.

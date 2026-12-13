@@ -26,6 +26,8 @@ mod subsystem;
 
 pub use agent::{Animal, AnimalId, AnimalSpeciesId, BehaviorState, DeathCause, SpeciesInfo};
 pub use config::{AnimalsConfig, DAY_LENGTH_FACTOR, FORAGE_CELL_M, GAME_DAY_S};
-pub use handle::{AnimalView, AnimalsHandle, AnimalsSnapshot, CullMode, SpeciesCount};
+pub use handle::{
+    AnimalView, AnimalsHandle, AnimalsSnapshot, CullMode, HarvestedAnimal, SpeciesCount,
+};
 pub use ledger::{Absorbed, AnimalLedger, AnimalStats, split_intake};
 pub use subsystem::Animals;

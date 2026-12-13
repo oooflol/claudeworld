@@ -10,6 +10,7 @@ use crate::editing::{self, Brush};
 use crate::gpu_bench::{GPU_WARMUP_FRAMES, GpuBench, report_line};
 use crate::lab::{self, LabState};
 use crate::lab_reload;
+use crate::sim_animals::{self, AnimalsTool};
 use crate::sim_atmos::{self, AtmosTool};
 use crate::sim_climate::{self, ClimateTool};
 use crate::sim_erosion::{self, Trench};
@@ -199,6 +200,8 @@ struct Game {
     climate: Option<ClimateTool>,
     /// The plants and the soil nutrients.
     plants: Option<PlantsTool>,
+    /// The animals (they graze the plants, so they exist only with them).
+    animals: Option<AnimalsTool>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// The atmosphere window (persistent worlds only).
@@ -683,6 +686,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_hydro::KEYS.contains(&key.as_str())
             || sim_climate::KEYS.contains(&key.as_str())
             || sim_plants::KEYS.contains(&key.as_str())
+            || sim_animals::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -944,6 +948,7 @@ impl Game {
         };
         // The plants read the soil moisture of the hydro window and the air of the climate, so
         // they run after both.
+        let forage = cw_sim::ForagePort::new();
         let plants = match plants_created {
             Some((mut subsystem, tool)) => {
                 if let Some(h) = hydro.as_ref() {
@@ -952,6 +957,31 @@ impl Game {
                 if let Some(p) = &climate_port {
                     subsystem.set_climate(p.clone());
                 }
+                subsystem.set_forage(forage.clone());
+                sim.add_subsystem(Box::new(subsystem))?;
+                Some(tool)
+            }
+            None => None,
+        };
+        // The animals graze what the plants offer through the forage port, so they run after
+        // the plants and exist only with them.
+        let animals = match plants
+            .as_ref()
+            .map(|_| sim_animals::create(&opts.overrides, &registry, forage))
+            .transpose()?
+            .flatten()
+        {
+            Some((mut subsystem, tool)) => {
+                if let Some(h) = hydro.as_ref() {
+                    subsystem.set_soil_moisture(h.handle.moisture_source());
+                }
+                let plan = &setup.plan;
+                sim_animals::populate_world(
+                    &mut subsystem,
+                    tool.registry(),
+                    spawn_ground,
+                    |x, z| f64::from(plan.height_m(x as f32, z as f32)),
+                );
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
@@ -988,6 +1018,7 @@ impl Game {
             trench: Trench::from_overrides(&opts.overrides),
             climate,
             plants,
+            animals,
             hydro,
             atmos,
             fluid,
@@ -1077,6 +1108,22 @@ impl Game {
         let world_stats_initial = world.stats();
         // The generated scene is the initial state, not an edit: only edits wake chunks.
         let _ = world.take_edited_chunks();
+        // The lab fauna stands on the generated meadow; the animals graze what the plants offer,
+        // so they are used only if the plants are (the plain test scene has no meadow).
+        let forage = cw_sim::ForagePort::new();
+        let plants_on = !sim_hydro::override_value(&opts.overrides, sim_plants::OFF_KEY)
+            .is_some_and(|v| v > 0.5);
+        let animals_created = if opts.lab && plants_on {
+            sim_animals::create(&opts.overrides, &registry, forage.clone())?.map(
+                |(mut subsystem, mut tool)| {
+                    sim_animals::populate_lab(&mut subsystem, tool.registry(), &world, &registry);
+                    tool.set_spawn_site(sim_animals::lab_spawn_site());
+                    (subsystem, tool)
+                },
+            )
+        } else {
+            None
+        };
         let player = SharedPlayer::new(player);
         let sim = SimHost::new(
             SCENE_SEED,
@@ -1090,13 +1137,22 @@ impl Game {
         // No hydro and no climate here: the plants use the standalone moisture and temperature
         // (the Lab panel overrides them).
         let plants = match sim_plants::create(&opts.overrides, &registry, opts.lab)? {
-            Some((subsystem, tool)) => {
+            Some((mut subsystem, tool)) => {
                 sim.granular()
                     .set_root_cohesion(tool.handle.root_cohesion_source());
+                subsystem.set_forage(forage.clone());
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
             None => None,
+        };
+        // Animals after the plants (they graze through the forage port).
+        let animals = match animals_created {
+            Some((subsystem, tool)) if plants.is_some() => {
+                sim.add_subsystem(Box::new(subsystem))?;
+                Some(tool)
+            }
+            _ => None,
         };
         let granular = GranularTool::new(
             sim.granular().clone(),
@@ -1124,6 +1180,7 @@ impl Game {
             trench: Trench::from_overrides(&opts.overrides),
             climate: None,
             plants,
+            animals,
             hydro: None,
             atmos: None,
             fluid: None,
@@ -1222,6 +1279,17 @@ impl Game {
             forward,
             self.pick_policy(),
         );
+        // Hunting: an animal within reach and in front of the terrain is harvested instead.
+        if left
+            && let Some(animals) = self.animals.as_mut()
+            && animals.harvest_at_crosshair(
+                eye,
+                forward.as_dvec3(),
+                terrain.as_ref().map(|h| h.distance_m),
+            )
+        {
+            return None;
+        }
         // Moving debris is not in the voxel world: pick it too, the nearest hit wins. Digging it
         // is queued as an event (applied at the next tick boundary); placing against it is
         // refused.
@@ -1775,6 +1843,9 @@ impl App {
             &mut game.body_boxes,
             &mut game.dyn_boxes,
         );
+        if let Some(animals) = game.animals.as_ref() {
+            animals.append_boxes(game.camera.position_m, &mut game.dyn_boxes);
+        }
         game.renderer
             .set_dynamic_boxes(&gfx.gpu.device, &game.dyn_boxes, demo_dt_s as f32);
         if stream_ms + sync_ms > 40.0 {
@@ -1930,7 +2001,10 @@ impl App {
                 &gfx.gpu.device,
                 &gfx.gpu.queue,
                 &game.registry,
-                game.plants.as_ref().map(|p| &p.handle),
+                lab_reload::LiveData {
+                    plants: game.plants.as_ref().map(|p| &p.handle),
+                    animals: game.animals.as_mut(),
+                },
             );
         }
         let adapter = gfx.gpu.adapter_info();
@@ -1945,6 +2019,7 @@ impl App {
                     &mut game.camera,
                     &mut game.settings,
                     game.plants.as_mut(),
+                    game.animals.as_mut(),
                 );
             }
             egui::Window::new("Debug")
@@ -1967,6 +2042,11 @@ impl App {
                         && let Some(plants) = game.plants.as_mut()
                     {
                         plants.ui(ui);
+                    }
+                    if game.lab.is_none()
+                        && let Some(animals) = game.animals.as_mut()
+                    {
+                        animals.ui(ui);
                     }
                     if let Some(hydro) = game.hydro.as_mut() {
                         hydro.ui(ui);

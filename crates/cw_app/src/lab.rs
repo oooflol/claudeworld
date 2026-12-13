@@ -3,6 +3,7 @@
 //! Hot reload of data and shaders lives in [`crate::lab_reload`].
 
 use crate::camera::FlyCamera;
+use crate::sim_animals::AnimalsTool;
 use crate::sim_plants::PlantsTool;
 use cw_core::glam::DVec3;
 use cw_render::RenderSettings;
@@ -151,7 +152,7 @@ impl LabState {
         due
     }
 
-    /// The Lab panel, with the Plants & Soil section when the plants run. The window is drawn by
+    /// The Lab panel, with the Plants & Soil and Animals sections when they run. The window is drawn by
     /// `cw_ui`; this copies the settings in and applies what the user did.
     pub fn ui(
         &mut self,
@@ -159,6 +160,7 @@ impl LabState {
         camera: &mut FlyCamera,
         settings: &mut RenderSettings,
         plants: Option<&mut PlantsTool>,
+        animals: Option<&mut AnimalsTool>,
     ) {
         let mut panel = LabPanelState {
             preset: self.preset,
@@ -174,6 +176,10 @@ impl LabState {
             if let Some(plants) = plants {
                 ui.separator();
                 plants.ui(ui);
+            }
+            if let Some(animals) = animals {
+                ui.separator();
+                animals.ui(ui);
             }
         });
         self.status = panel.status;

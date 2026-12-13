@@ -2,8 +2,9 @@
 //! Errors are returned as text for the Lab panel; the running state is kept on any failure.
 
 use crate::lab::LabState;
+use crate::sim_animals::AnimalsTool;
 use anyhow::{Result, bail};
-use cw_data::{MaterialRegistry, PlantRegistry};
+use cw_data::{AnimalRegistry, MaterialRegistry, PlantRegistry};
 use cw_render::{Renderer, ShaderFiles};
 use cw_sim_plants::PlantsHandle;
 use std::path::{Path, PathBuf};
@@ -31,14 +32,18 @@ fn newest(dir: &Path, extension: &str) -> Option<SystemTime> {
         .max()
 }
 
-/// Newest modification time over the material and shader directories and `plants.ron`.
+/// Modification time of one file (none if unreadable).
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+/// Newest modification time over the material and shader directories, `plants.ron` and
+/// `animals.ron`.
 pub fn watched_stamp() -> Option<SystemTime> {
-    let plants = std::fs::metadata(PlantRegistry::bundled_path())
-        .ok()
-        .and_then(|m| m.modified().ok());
     newest(&cw_data::materials_dir(), "ron")
         .max(newest(&shader_dir(), "wgsl"))
-        .max(plants)
+        .max(modified(&PlantRegistry::bundled_path()))
+        .max(modified(&AnimalRegistry::bundled_path()))
 }
 
 /// Checks that every material of `old` still has its id and name in `new`: the world stores ids.
@@ -60,20 +65,34 @@ pub fn check_ids_stable(old: &MaterialRegistry, new: &MaterialRegistry) -> Resul
     Ok(())
 }
 
-/// Reloads materials, shaders and the plant data. Materials and plants are validated first;
-/// shaders are validated and built inside an error scope. The plants take the new species data
-/// at their next tick (and refuse it if the species changed). Returns a one-line summary.
+/// The living-world parts of the Lab that reload their species data with the rest.
+pub struct LiveData<'a> {
+    /// The plants, if they run.
+    pub plants: Option<&'a PlantsHandle>,
+    /// The animals, if they run.
+    pub animals: Option<&'a mut AnimalsTool>,
+}
+
+/// Reloads materials, shaders, the plant data and the animal data. Materials, plants and animals
+/// are validated first; shaders are validated and built inside an error scope. The plants and
+/// the animals take the new species data at their next tick (and refuse it if the species
+/// changed). Returns a one-line summary.
 pub fn reload(
     renderer: &mut Renderer,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     current: &MaterialRegistry,
-    plants: Option<&PlantsHandle>,
+    live: LiveData<'_>,
 ) -> Result<String> {
+    let LiveData { plants, animals } = live;
     let registry = MaterialRegistry::load_bundled()?;
     check_ids_stable(current, &registry)?;
     let plant_data = plants
         .map(|_| PlantRegistry::load_bundled(&registry))
+        .transpose()?;
+    let animal_data = animals
+        .as_ref()
+        .map(|_| AnimalRegistry::load_bundled())
         .transpose()?;
     let files = ShaderFiles::read_dir(&shader_dir())?;
     // Shaders first: if they fail nothing has changed yet.
@@ -82,8 +101,11 @@ pub fn reload(
     if let (Some(handle), Some(data)) = (plants, plant_data) {
         handle.reload(Arc::new(data));
     }
+    if let (Some(tool), Some(data)) = (animals, animal_data) {
+        tool.reload(Arc::new(data), &registry);
+    }
     Ok(format!(
-        "reloaded {} materials, the plant data and the voxel shaders",
+        "reloaded {} materials, the plant and animal data and the voxel shaders",
         registry.len()
     ))
 }
@@ -96,8 +118,12 @@ pub fn process(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     current: &MaterialRegistry,
-    plants: Option<&PlantsHandle>,
+    mut live: LiveData<'_>,
 ) {
+    if let Some(tool) = live.animals.as_deref_mut() {
+        tool.poll_reload();
+    }
+    let plants = live.plants;
     // The plants apply reloaded data at their next tick; a refusal shows up here.
     if let Some(Err(e)) = plants.and_then(PlantsHandle::take_reload_result) {
         lab.error = Some(format!("plant data not applied: {e}"));
@@ -112,7 +138,7 @@ pub fn process(
     if !std::mem::take(&mut lab.reload_requested) {
         return;
     }
-    match reload(renderer, device, queue, current, plants) {
+    match reload(renderer, device, queue, current, live) {
         Ok(msg) => {
             tracing::info!("{msg}");
             lab.status = msg;
