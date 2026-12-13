@@ -19,7 +19,7 @@ mod strata;
 pub use ores::{OreBody, OreTonnage};
 pub use stability::{Layer, SoilProps, factor_of_safety, stable_stack};
 
-use crate::data::{BiomeData, PatchConditions, WorldgenData};
+use crate::data::{BiomeData, PatchConditions, TreeShape, WorldgenData};
 use crate::error::WorldgenError;
 use crate::noise::{Fractal, simplex, smoothstep, stream};
 use crate::plan::{FLAG_LAKE, FLAG_OCEAN, WorldPlan};
@@ -92,6 +92,7 @@ struct TreeRt {
     max_height_voxels: i32,
     crown_radius_voxels: i32,
     max_slope: f32,
+    form: TreeShape,
 }
 
 /// Stream tags of the hashes that place the trees.
@@ -118,6 +119,8 @@ struct TreeHit {
     foliage: Voxel,
     /// Hash of the tree's shape stream: drives the lobes of its crown.
     shape: u64,
+    /// Silhouette of the crown.
+    form: TreeShape,
 }
 
 /// A cheap deterministic mix of a tree's shape hash with a few small integers (splitmix64
@@ -359,6 +362,7 @@ impl PlanChunkSource {
                                 crown_radius_voxels: (t.crown_radius_m / VOXEL_SIZE_M).ceil()
                                     as i32,
                                 max_slope: t.max_slope,
+                                form: t.shape,
                             })
                         })
                         .transpose()?,
@@ -872,6 +876,7 @@ impl PlanChunkSource {
             trunk: t.trunk,
             foliage: t.foliage,
             shape,
+            form: t.form,
         })
     }
 
@@ -1375,6 +1380,10 @@ fn place_tree(t: &TreeHit, base_j: i32, out: &mut [Voxel]) {
         }
     }
     let d2 = dx * dx + dz * dz;
+    if t.form == TreeShape::Conifer {
+        place_conifer_crown(t, d2, &mut put);
+        return;
+    }
     for o in c - rv..=c + rv {
         let dy = o - c;
         let layer = lobe_hash(t.shape, o.div_euclid(3), 1, 1) as i32;
@@ -1395,6 +1404,35 @@ fn place_tree(t: &TreeHit, base_j: i32, out: &mut [Voxel]) {
         let (ex, ez) = (dx - sx, dz - sz);
         let in_lobe = (4 * (ex * ex + ez * ez)) as f32 <= r2 && r2 >= 4.0;
         if (in_core || in_lobe) && !(on_trunk && o <= c) {
+            put(t.base_j + o, t.foliage);
+        }
+    }
+}
+
+/// Layers per whorl of a conifer crown.
+const WHORL_LAYERS: i32 = 6;
+
+/// The crown of a conifer at squared plan distance `d2` from its trunk: a cone from 30 % of the
+/// tree's height to a one-voxel tip, built of whorls of [`WHORL_LAYERS`] layers. Within a whorl
+/// the disc narrows towards the top, so each whorl is a flared skirt below a step in the
+/// silhouette; each whorl's width varies by up to 40 % with the tree's shape hash. Every layer is
+/// a filled disc around the trunk axis and the axis is solid up to the tip, so the crown is one
+/// connected piece, and it is a pure function of the tree and the column offset (so it matches
+/// across chunk borders).
+fn place_conifer_crown(t: &TreeHit, d2: i32, put: &mut impl FnMut(i32, Voxel)) {
+    let height = i32::from(t.centre) + i32::from(t.rv);
+    let first = (height * 3 / 10).max(1);
+    let span = (height - first).max(1) as f32;
+    for o in first..=height {
+        let up = height - o;
+        let whorl = up / WHORL_LAYERS;
+        let phase = (up % WHORL_LAYERS) as f32 / (WHORL_LAYERS - 1) as f32;
+        // The lowest layer of a whorl is the widest (1.0), the top one 0.55 of that.
+        let skirt = 0.55 + 0.45 * phase;
+        let width = 0.6 + 0.4 * lobe_hash(t.shape, whorl, 3, 3) as f32 / 255.0;
+        let cone = f32::from(t.rh) * up as f32 / span;
+        let r = cone * skirt * width;
+        if d2 as f32 <= r * r {
             put(t.base_j + o, t.foliage);
         }
     }

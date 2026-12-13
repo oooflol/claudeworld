@@ -798,7 +798,7 @@ fn greening_run(
             for x in 2..6 {
                 if let Some(g) = grass {
                     plants.layer_mut().add_column((x, z), rich_soil());
-                    plants.layer_mut().plant((x, z), g, 20_000);
+                    plants.layer_mut().plant((x, z), g, 30_000);
                     if let Some(f) = flower
                         && (x + z) % 5 == 0
                     {
@@ -954,7 +954,11 @@ fn greening(o: &Options, registry: &Arc<MaterialRegistry>, dir: &Path) -> Result
             r.violations
         );
     }
-    let greener = wet.biomass_kg > 1.2 * dry.biomass_kg && wet.plant_voxels > dry.plant_voxels;
+    // Greener means more biomass and plant voxels, and colonised ground: more than 20 % more
+    // vegetated columns than the dry control.
+    let greener = wet.biomass_kg > 1.2 * dry.biomass_kg
+        && wet.plant_voxels > dry.plant_voxels
+        && wet.vegetated_columns as f64 > 1.2 * dry.vegetated_columns as f64;
     let _ = writeln!(
         s,
         "wet / dry: biomass x{:.2}, vegetated columns x{:.2}, plant voxels x{:.2}, cover x{:.2}: {}",

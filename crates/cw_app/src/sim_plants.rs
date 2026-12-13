@@ -231,10 +231,15 @@ impl PlantsTool {
                     s.vegetated_columns, s.soil_columns, s.game_days
                 ));
                 for sp in &s.species {
-                    ui.label(format!(
-                        "  {}: {:.3} kg in {} columns",
-                        sp.display_name, sp.biomass_kg, sp.columns
-                    ));
+                    cw_ui::stat_row(
+                        ui,
+                        &format!("  {}", sp.display_name),
+                        &format!(
+                            "{} in {} columns",
+                            cw_ui::format_quantity(sp.biomass_kg, "kg", 3),
+                            sp.columns
+                        ),
+                    );
                 }
                 ui.label(format!(
                     "soil mean: N {:.2}  P {:.3}  K {:.2} g/m2 available",
@@ -244,16 +249,12 @@ impl PlantsTool {
                     "litter mean: C {:.0}  N {:.1} g/m2   transpired {:.4} m3",
                     s.mean_organic_g_m2[0], s.mean_organic_g_m2[1], s.transpired_m3
                 ));
-                if !s.ledger_checked {
-                    ui.label("ledger: not checked yet");
-                } else if s.ledger_ok {
-                    ui.colored_label(egui::Color32::LIGHT_GREEN, "ledger OK (C N P K, water)");
-                } else {
-                    ui.colored_label(
-                        egui::Color32::LIGHT_RED,
-                        format!("ledger DRIFT: {}", s.violations.join("; ")),
-                    );
-                }
+                cw_ui::ledger_badge(
+                    ui,
+                    "ledger (C N P K, water)",
+                    cw_ui::ledger_status(s.ledger_checked, s.ledger_ok),
+                    &s.violations.join("; "),
+                );
                 let mut changed = false;
                 changed |= ui
                     .checkbox(&mut self.override_temperature, "set air temperature")
