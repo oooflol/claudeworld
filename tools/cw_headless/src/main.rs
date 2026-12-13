@@ -5,6 +5,7 @@
 mod bank;
 mod erosion;
 mod m7a;
+mod m7b;
 mod player;
 mod script;
 mod subsystems;
@@ -47,6 +48,12 @@ cw_headless [options]
                          root-blind forested loam slope, CSV and exact water / sediment / nutrient books
   --m7-out DIR           output directory of the M7a demos (default target/demo/m7a/<demo>)
   --m7-quick             short variants of the M7a demos (smoke tests)
+  --m7b-ecosystem        M7b acceptance demo: grass, herbivores and predators on a meadow over a
+                         fast-forwarded season, CSV and the exact C, N, P, K books of plants + animals
+  --m7b-trophic-cascade  M7b acceptance demo: a balanced meadow against one whose predators are
+                         removed early (overgrazing), side-by-side CSV and exact books
+  --m7b-out DIR          output directory of the M7b demos (default target/demo/m7b/<demo>)
+  --m7b-quick            short variants of the M7b demos (smoke tests)
   --player-script FILE   a player with the character controller on the scene, driven by the input
                          script of cw_game::PlayerScript (see tools/cw_headless/README.md); prints
                          its pose every --print-every ticks and a hash of every pose at the end
@@ -79,6 +86,9 @@ struct Options {
     m7a: Option<m7a::Demo>,
     m7a_out: Option<std::path::PathBuf>,
     m7a_quick: bool,
+    m7b: Option<m7b::Demo>,
+    m7b_out: Option<std::path::PathBuf>,
+    m7b_quick: bool,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
@@ -101,6 +111,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
         m7a: None,
         m7a_out: None,
         m7a_quick: false,
+        m7b: None,
+        m7b_out: None,
+        m7b_quick: false,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -180,6 +193,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--m7-erosion" => o.m7a = Some(m7a::Demo::Erosion),
             "--m7-out" => o.m7a_out = Some(value("--m7-out")?.into()),
             "--m7-quick" => o.m7a_quick = true,
+            "--m7b-ecosystem" => o.m7b = Some(m7b::Demo::Ecosystem),
+            "--m7b-trophic-cascade" => o.m7b = Some(m7b::Demo::TrophicCascade),
+            "--m7b-out" => o.m7b_out = Some(value("--m7b-out")?.into()),
+            "--m7b-quick" => o.m7b_quick = true,
             "--png" => o.png = Some(value("--png")?.into()),
             "--bank-scenario" => o.bank = Some(o.bank.take().unwrap_or_else(bank::Options::full)),
             "--bank-quick" => o.bank = Some(bank::Options::quick()),
@@ -206,6 +223,18 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn run(o: &Options) -> Result<()> {
     let registry = MaterialRegistry::load_bundled().context("cannot load materials")?;
+    if let Some(demo) = o.m7b {
+        let registry = std::sync::Arc::new(registry);
+        return m7b::run(
+            &m7b::Options {
+                demo,
+                out: o.m7b_out.clone(),
+                seed: o.seed,
+                quick: o.m7b_quick,
+            },
+            &registry,
+        );
+    }
     if let Some(demo) = o.m7a {
         let registry = std::sync::Arc::new(registry);
         return m7a::run(
