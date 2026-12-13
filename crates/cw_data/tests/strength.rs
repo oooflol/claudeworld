@@ -32,9 +32,10 @@ fn every_solid_has_plausible_strength() {
     for (_, m) in reg.iter() {
         match (m.phase, m.strength) {
             (Phase::Solid, Some(s)) => {
-                // Intact rock, ore, wood and ice all lie between 0.5 MPa and 400 MPa.
+                // Intact rock, ore, wood and ice all lie between 0.5 MPa and 400 MPa; the metals
+                // of M8 (wrought iron and mild steel, 250-500 MPa) lift the ceiling to 1 GPa.
                 for v in [s.compressive_pa, s.tensile_pa] {
-                    assert!((0.5e6..400.0e6).contains(&v), "{}: {v} Pa", m.name);
+                    assert!((0.5e6..1000.0e6).contains(&v), "{}: {v} Pa", m.name);
                 }
             }
             (Phase::Solid, None) => panic!("{} has no strength", m.name),

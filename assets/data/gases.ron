@@ -1,4 +1,5 @@
-// Gas species of the atmosphere (M5). One list; at most 8 species (the cell state has 8 slots).
+// Gas species of the atmosphere (M5, M8). One list; at most 8 species (the cell state has 8 slots,
+// and with H2 (M8) all 8 are used: a ninth species needs a wider cell state).
 // `formula`: element counts of one molecule (the element ledger of M5 task C counts these).
 // `molar_mass_g_mol`: IUPAC standard atomic weights (2021) summed over the formula.
 // `cp_j_molk`: molar isobaric heat capacity at 298 K, 1 bar, NIST Chemistry WebBook (the model
@@ -91,5 +92,20 @@
             mass_extinction_m2_kg: 8700.0,
             single_scattering_albedo: 0.25,
         )),
+    ),
+    (
+        // Hydrogen (M8): the product of electrolysis and the carrier of the hydrogen of
+        // pyrolysis gas. The eighth and last slot of the cell state (`MAX_GAS_SPECIES`); it is
+        // appended, so the indices of the other species do not change.
+        // cp: NIST WebBook, H2 at 298 K, 28.84 J/(mol K) (cv = cp - R = 20.5, textbook 20.4).
+        // Diffusivity of H2 in air 0.61 cm2/s at 273 K (Marrero and Mason 1972), scaled to 288 K
+        // with T^1.75: 6.7e-5 m2/s.
+        name: "H2",
+        display_name: "Hydrogen",
+        formula: [("H", 2)],
+        molar_mass_g_mol: 2.016,
+        cp_j_molk: 28.84,
+        diffusivity_m2_s: 6.7e-5,
+        kind: Gas,
     ),
 ]

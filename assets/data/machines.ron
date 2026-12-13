@@ -1,0 +1,151 @@
+// Machines (M8 task A): chambers that create conditions (temperature, pressure, a closed
+// atmosphere, power) for the process reactions of `reactions.ron`. Format: `cw_data::machine`.
+// A machine knows no recipe: the reaction engine runs every rule whose conditions the chamber
+// meets. A voxel is 0.1 m, so 1 dm3 (0.001 m3); a chamber must fit in its box.
+//
+// `max_power_in_w`: heat of a firebox or steam (Kiln, Furnace, Boiler, Turbine), electrical power
+// (Electrolyzer), shaft power (Crusher). `max_power_out_w`: steam of a boiler, shaft of a turbine.
+// `efficiency`: share of the input passed on as output; 1 where the losses are already in the
+// `power_w` of the reactions. `thermal_mass_j_k`: heat capacity of the walls (mass x specific
+// heat: fired clay 1800 kg/m3 x 900 J/kgK, steel 7850 kg/m3 x 490 J/kgK; Incropera table A.1/A.3).
+// `heat_loss_w_k`: outer area x an overall coefficient of 4-10 W/(m2 K) for insulated clay and
+// bare steel walls (convection plus radiation at 500-1000 K; engineering estimates, CHECK).
+// The numbers are sizes for a small workshop, in the range of hobby kilns and bloomeries
+// (Rostoker and Bronson 1990, Pre-Industrial Iron), not fits to a particular device.
+[
+    (
+        // A closed clay kiln of 0.4 m: wood goes in, charcoal and lime come out. Walls of
+        // 24 dm3 of fired clay (43 kg): 39 kJ/K. A firebox of 25 kW (a charcoal fire of 0.9 g/s)
+        // of which 60 % reaches the chamber through the wall.
+        name: "kiln",
+        display_name: "Kiln",
+        role: Kiln,
+        chamber_volume_m3: 0.04,
+        max_pressure_pa: 1.5e5,
+        max_temp_k: 1250.0,
+        thermal_mass_j_k: 4.0e4,
+        heat_loss_w_k: 5.0,
+        max_power_in_w: 25000.0,
+        max_power_out_w: 0.0,
+        efficiency: 0.6,
+        size_voxels: (4, 4, 4),
+        color_srgb: (150, 98, 70),
+    ),
+    (
+        // A bloomery of 0.5 x 0.5 x 0.6 m with a blast: the hot charcoal bed reaches 1500 K.
+        // Walls of 90 dm3 of clay (160 kg): 144 kJ/K. A fire of 40 kW (1.4 g/s of charcoal),
+        // 50 % reaching the charge.
+        name: "bloomery_furnace",
+        display_name: "Bloomery furnace",
+        role: Furnace,
+        chamber_volume_m3: 0.06,
+        max_pressure_pa: 1.3e5,
+        max_temp_k: 1700.0,
+        thermal_mass_j_k: 1.45e5,
+        heat_loss_w_k: 12.0,
+        max_power_in_w: 40000.0,
+        max_power_out_w: 0.0,
+        efficiency: 0.5,
+        size_voxels: (5, 5, 6),
+        color_srgb: (120, 84, 66),
+    ),
+    (
+        // A steel boiler of 50 L working at up to 10 bar (saturation at 453 K), 80 kg of steel
+        // (39 kJ/K) plus the water: 120 kJ/K. 60 kW of fire, 80 % of it into the steam.
+        name: "boiler",
+        display_name: "Boiler",
+        role: Boiler,
+        chamber_volume_m3: 0.05,
+        max_pressure_pa: 1.0e6,
+        max_temp_k: 650.0,
+        thermal_mass_j_k: 1.2e5,
+        heat_loss_w_k: 8.0,
+        max_power_in_w: 60000.0,
+        max_power_out_w: 48000.0,
+        efficiency: 0.8,
+        size_voxels: (4, 4, 5),
+        color_srgb: (92, 98, 106),
+    ),
+    (
+        // A small steam turbine: 48 kW of steam in, 25 % into the shaft (12 kW), the efficiency
+        // of a small single-stage turbine 20-40 % (Cengel and Boles, Thermodynamics, ch. 10).
+        name: "steam_turbine",
+        display_name: "Steam turbine",
+        role: Turbine,
+        chamber_volume_m3: 0.01,
+        max_pressure_pa: 1.0e6,
+        max_temp_k: 650.0,
+        thermal_mass_j_k: 1.5e4,
+        heat_loss_w_k: 4.0,
+        max_power_in_w: 48000.0,
+        max_power_out_w: 12000.0,
+        efficiency: 0.25,
+        size_voxels: (3, 3, 3),
+        color_srgb: (70, 110, 130),
+    ),
+    (
+        // A steam electrolyser stack in a pressure vessel (30 bar). Its losses are in the work
+        // of the reaction (4.0 MJ per batch of 10 mol H2: 10 kW at the full rate).
+        name: "electrolyzer",
+        display_name: "Electrolyzer",
+        role: Electrolyzer,
+        chamber_volume_m3: 0.01,
+        max_pressure_pa: 3.0e6,
+        max_temp_k: 900.0,
+        thermal_mass_j_k: 8.0e3,
+        heat_loss_w_k: 2.0,
+        max_power_in_w: 12000.0,
+        max_power_out_w: 0.0,
+        efficiency: 1.0,
+        size_voxels: (3, 2, 3),
+        color_srgb: (86, 150, 120),
+    ),
+    (
+        // A jaw crusher of cast iron (100 kg, 45 kJ/K) driven by 5 kW of shaft power.
+        name: "ore_crusher",
+        display_name: "Ore crusher",
+        role: Crusher,
+        chamber_volume_m3: 0.01,
+        max_pressure_pa: 2.0e5,
+        max_temp_k: 500.0,
+        thermal_mass_j_k: 4.5e4,
+        heat_loss_w_k: 3.0,
+        max_power_in_w: 5000.0,
+        max_power_out_w: 0.0,
+        efficiency: 1.0,
+        size_voxels: (4, 3, 3),
+        color_srgb: (110, 96, 84),
+    ),
+    (
+        // A steel gas cylinder of 20 L rated 50 bar (a 40 kg steel cylinder: 20 kJ/K).
+        name: "pressure_tank",
+        display_name: "Pressure tank",
+        role: Tank,
+        chamber_volume_m3: 0.02,
+        max_pressure_pa: 5.0e6,
+        max_temp_k: 450.0,
+        thermal_mass_j_k: 2.0e4,
+        heat_loss_w_k: 3.0,
+        max_power_in_w: 0.0,
+        max_power_out_w: 0.0,
+        efficiency: 1.0,
+        size_voxels: (3, 3, 3),
+        color_srgb: (160, 60, 54),
+    ),
+    (
+        // One voxel (0.1 m) of 25 mm bore steel pipe, 10 bar (0.5 L, 0.2 kg of steel: 100 J/K).
+        name: "gas_pipe",
+        display_name: "Gas pipe",
+        role: Pipe,
+        chamber_volume_m3: 0.0005,
+        max_pressure_pa: 1.0e6,
+        max_temp_k: 600.0,
+        thermal_mass_j_k: 100.0,
+        heat_loss_w_k: 0.3,
+        max_power_in_w: 0.0,
+        max_power_out_w: 0.0,
+        efficiency: 1.0,
+        size_voxels: (1, 1, 1),
+        color_srgb: (130, 134, 140),
+    ),
+]

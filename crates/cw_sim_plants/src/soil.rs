@@ -305,6 +305,11 @@ mod tests {
             stress_mortality_gain: 5.0,
             maturity_fraction: 0.25,
             root_decay_days: 60.0,
+            pollution: cw_data::PollutionData {
+                washout_days: 30.0,
+                threshold_g_m2: 2.0,
+                tolerance_g_m2: 20.0,
+            },
         }
     }
 

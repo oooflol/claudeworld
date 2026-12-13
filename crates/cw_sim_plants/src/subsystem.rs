@@ -8,6 +8,7 @@ use cw_core::rng::Pcg32;
 use cw_data::PlantRegistry;
 use cw_sim::climate::ClimatePort;
 use cw_sim::forage::{ForagePort, GrazeResult};
+use cw_sim::pollution::PollutionPort;
 use cw_sim::{InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy};
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +21,7 @@ pub struct Plants {
     moisture: Option<Arc<dyn SoilMoisture>>,
     port: Option<ClimatePort>,
     forage: Option<ForagePort>,
+    pollution: Option<PollutionPort>,
     acc: SliceStats,
     periods: u64,
     last_violations: Option<Vec<String>>,
@@ -41,6 +43,7 @@ impl Plants {
                 moisture: None,
                 port: None,
                 forage: None,
+                pollution: None,
                 acc: SliceStats::new(n),
                 periods: 0,
                 last_violations: None,
@@ -74,6 +77,22 @@ impl Plants {
     /// requests and organic deposits in, graze results back.
     pub fn set_forage(&mut self, port: ForagePort) {
         self.forage = Some(port);
+    }
+
+    /// Couples the plants to industry: soot deposits posted through the port are added to the
+    /// pollution burden of their cells at the start of every tick. The burden washes out over
+    /// game days (`soil.pollution` in `plants.ron`) and above its threshold slows the growth
+    /// and raises the mortality of every species alike; it is outside the nutrient ledger.
+    pub fn set_pollution(&mut self, port: PollutionPort) {
+        self.pollution = Some(port);
+    }
+
+    /// Adds the deposits of the industry to the burden of their cells, in sorted cell order.
+    fn serve_pollution(&mut self) {
+        let Some(port) = &self.pollution else { return };
+        for d in port.take_deposits() {
+            self.layer.add_pollution(d.cell, d.soot_ug);
+        }
     }
 
     /// Settles the animals' requests in sorted cell order: deposits first (so manure of this tick
@@ -192,6 +211,7 @@ impl Subsystem for Plants {
             }
             lock(&self.shared).reload_result = Some(result);
         }
+        self.serve_pollution();
         self.serve_forage();
         let b = ctx.world.bounds();
         if self.layer.config().bound_to_world {

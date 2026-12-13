@@ -63,6 +63,9 @@
             // No melting point: CaCO3 calcines to CaO + CO2 near 1100 K at 1 atm.
         ),
         composition: [("CaCO3", 0.95), ("SiO2", 0.03), ("MgCO3", 0.02)],
+        // Ultimate analysis of the composition above (IUPAC 2021 atomic weights; M8 calcination
+        // balances against it): Ca 38.04 %, C 11.69 %, O 48.29 %, Si 1.40 %, Mg 0.58 %.
+        elements: [("Ca", 0.3804), ("C", 0.1169), ("O", 0.4829), ("Si", 0.0140), ("Mg", 0.0058)],
         tags: ["rock", "sedimentary", "stone", "carbonate"],
         detail: (pattern: Banded, contrast: 0.12, roughness: 0.72),
     ),

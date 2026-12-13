@@ -30,8 +30,8 @@ fn kind(r: Result<GasRegistry, GasError>) -> GasValidation {
 #[test]
 fn bundled_gases_load_and_match_air() {
     let gases = GasRegistry::load_bundled().expect("gases");
-    assert_eq!(gases.len(), 7);
-    for name in ["N2", "O2", "Ar", "CO2", "H2O", "CO", "soot"] {
+    assert_eq!(gases.len(), 8);
+    for name in ["N2", "O2", "Ar", "CO2", "H2O", "CO", "soot", "H2"] {
         assert!(gases.id_of(name).is_some(), "{name}");
     }
     let soot = gases.get(gases.id_of("soot").expect("soot")).expect("soot");

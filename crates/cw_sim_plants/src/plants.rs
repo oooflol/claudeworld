@@ -185,6 +185,9 @@ pub struct Column {
     dead_root_mpa: u32,
     /// Depth of the deepest roots the column has had, in steps of [`crate::DEPTH_STEP_M`].
     root_depth_q: u8,
+    /// Industrial pollution (soot) lying on the column, micrograms; washes out over game days.
+    /// It is a stress, not a nutrient: it is outside the C, N, P, K ledger.
+    soot_ug: u64,
 }
 
 impl Column {
@@ -251,6 +254,12 @@ struct Params {
     period: u64,
     k_ext: f64,
     stress_gain: f64,
+    /// Pollution burden of a column below which there is no stress, micrograms.
+    soot_threshold_ug: f64,
+    /// Burden above the threshold at which the stress is complete, micrograms.
+    soot_tolerance_ug: f64,
+    /// Share of the burden left after one update (washout).
+    soot_decay_factor: f64,
     maturity: f64,
     /// Share of the dead-root cohesion left after one update.
     root_decay_factor: f64,
@@ -288,6 +297,9 @@ impl Params {
             rates: SoilRates::new(soil, dt_days),
             k_ext: f64::from(soil.light_extinction),
             stress_gain: f64::from(soil.stress_mortality_gain),
+            soot_threshold_ug: f64::from(soil.pollution.threshold_g_m2) * CELL_AREA_M2 * 1.0e6,
+            soot_tolerance_ug: f64::from(soil.pollution.tolerance_g_m2) * CELL_AREA_M2 * 1.0e6,
+            soot_decay_factor: (-dt_days / f64::from(soil.pollution.washout_days)).exp(),
             maturity: f64::from(soil.maturity_fraction),
             root_decay_factor: (-dt_days / f64::from(soil.root_decay_days)).exp(),
             species,
@@ -529,6 +541,28 @@ impl PlantLayer {
         if let Some(col) = self.slices[i].get_mut(&cell) {
             col.soil.add_organic(organic_ug, &mut self.books.ledger);
         }
+    }
+
+    /// Adds `soot_ug` micrograms of industrial pollution to the burden of `cell`, creating the
+    /// column if needed (a fresh soil, booked as initial stock like any new column). The burden
+    /// stresses the stands of the column (see [`PlantLayer::soot_stress`]) and washes out; it is
+    /// outside the nutrient ledger.
+    pub fn add_pollution(&mut self, cell: Cell, soot_ug: u64) {
+        if soot_ug == 0 {
+            return;
+        }
+        let col = self.ensure_column(cell);
+        col.soot_ug = col.soot_ug.saturating_add(soot_ug);
+    }
+
+    /// Pollution burden of `cell` in micrograms.
+    pub fn pollution_ug(&self, cell: Cell) -> u64 {
+        self.column(cell).map_or(0, |c| c.soot_ug)
+    }
+
+    /// Stress (0 to 1) that the pollution burden of `cell` puts on its plants now.
+    pub fn soot_stress(&self, cell: Cell) -> f64 {
+        soot_stress_of(&self.params, self.pollution_ug(cell))
     }
 
     /// Edible living biomass of `cell` in milligrams: the edible share of every stand.
@@ -805,6 +839,7 @@ impl PlantLayer {
                     h.u64(col.soil.organic_ug[e]);
                 }
                 h.u64(col.water_rem_nl);
+                h.u64(col.soot_ug);
                 h.u64(u64::from(col.live_root_mpa) << 32 | u64::from(col.dead_root_mpa));
                 h.u64(u64::from(col.root_depth_q));
                 for s in &col.stands {
@@ -1008,6 +1043,12 @@ fn grow_stand(
     mg
 }
 
+/// Stress from a pollution burden of `soot_ug`: 0 below the threshold, rising linearly to 1 over
+/// the tolerance.
+fn soot_stress_of(params: &Params, soot_ug: u64) -> f64 {
+    ((soot_ug as f64 - params.soot_threshold_ug) / params.soot_tolerance_ug).clamp(0.0, 1.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_column(
     params: &Params,
@@ -1034,6 +1075,9 @@ fn update_column(
         .leach(params.rates.leach_fractions(saturation), &mut books.ledger);
 
     let dt = params.dt_days;
+    // Pollution: the stress of the burden as it lies now, then the washout.
+    let f_soot = 1.0 - soot_stress_of(params, col.soot_ug);
+    col.soot_ug = (col.soot_ug as f64 * params.soot_decay_factor) as u64;
     let mut lai_taller = 0.0f64;
     let mut lai_same = 0.0f64;
     let mut group_height = f32::INFINITY;
@@ -1086,6 +1130,7 @@ fn update_column(
             * f_moist
             * f_light
             * f_npk
+            * f_soot
             * crowd;
         let stand = &mut col.stands[i];
         let total_ug = u64::from(stand.grow_acc_ug) + (g_mg * 1000.0) as u64;
@@ -1109,7 +1154,7 @@ fn update_column(
 
         // Senescence and stress mortality: drought, frost, drowning and deep shade.
         let stand = &mut col.stands[i];
-        let stress = 1.0 - f_temp.min(f_moist).min(f_light);
+        let stress = 1.0 - f_temp.min(f_moist).min(f_light).min(f_soot);
         let rate = f64::from(data.mortality_rate_per_day) * (1.0 + params.stress_gain * stress);
         let loss_ug =
             u64::from(stand.loss_acc_ug) + (stand.biomass_mg as f64 * dt * rate * 1000.0) as u64;
