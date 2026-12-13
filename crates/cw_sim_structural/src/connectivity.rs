@@ -1,16 +1,14 @@
 //! Connectivity of rigid voxels: which clusters near an edit have lost their way to ground.
 //!
-//! Rigid voxels are connected through faces (6-neighbourhood). A cluster is *anchored* when it
-//! contains a voxel that is ground by position (see `Terrain::anchored_at`) or when it is larger
-//! than the cluster cap; otherwise it is *detached*. The search starts from the rigid voxels
-//! next to an edit, is best-first (lowest voxel first, so it dives towards the ground) and stops
-//! as soon as it proves the cluster anchored, so the cost of an edit in solid terrain is a
-//! short descent, and the cost of a detaching cluster is its own size.
+//! Rigid voxels are connected through faces (6-neighbourhood). Load-bearing solids (wood, rock,
+//! metal) can only find support through other load-bearing solids — canopy-permeable foliage
+//! cannot hold up a severed wooden branch. When a load-bearing cluster detaches, any canopy
+//! attached exclusively to it detaches with it as one body.
 
 use crate::terrain::{NEIGHBOURS, Terrain};
 use cw_core::coords::VoxelPos;
 use cw_core::glam::IVec3;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -43,6 +41,7 @@ pub(crate) fn find_detached(
     // Search id of every voxel that has been reached, and whether that search was anchored.
     let mut visited: FxHashMap<IVec3, u32> = FxHashMap::default();
     let mut anchored_flag: Vec<bool> = Vec::new();
+    let mut detached_load: FxHashSet<IVec3> = FxHashSet::default();
 
     for (i, seed) in seeds.iter().enumerate() {
         if out.visited >= visit_budget {
@@ -54,10 +53,11 @@ pub(crate) fn find_detached(
         if !t.is_rigid(s) || visited.contains_key(&s) {
             continue;
         }
+        let load_only = t.is_load_bearing(s);
         let sid = anchored_flag.len() as u32;
         anchored_flag.push(false);
         // Fast path: the voxel's own column reaches the ground.
-        if t.column_anchored(s) {
+        if (load_only && t.column_load_anchored(s)) || (!load_only && t.column_anchored(s)) {
             visited.insert(s, sid);
             anchored_flag[sid as usize] = true;
             continue;
@@ -85,20 +85,26 @@ pub(crate) fn find_detached(
             }
             for d in NEIGHBOURS {
                 let n = p + d;
-                if !t.is_rigid(n) {
+                if load_only {
+                    if !t.is_load_bearing(n) {
+                        continue;
+                    }
+                } else if !t.is_rigid(n) || detached_load.contains(&n) {
                     continue;
                 }
                 match visited.get(&n) {
                     Some(&o) if o == sid => {}
                     Some(&o) => {
-                        // Touches a cluster examined earlier: same cluster, same verdict
-                        // (an earlier detached cluster is complete and cannot touch this one).
                         if anchored_flag[o as usize] {
                             anchored = true;
                             break 'search;
                         }
                     }
                     None => {
+                        if !load_only && t.is_load_bearing(n) && t.column_load_anchored(n) {
+                            anchored = true;
+                            break 'search;
+                        }
                         visited.insert(n, sid);
                         seq += 1;
                         heap.push(Reverse((n.y, seq, n.x, n.z)));
@@ -109,8 +115,84 @@ pub(crate) fn find_detached(
         out.visited += count;
         anchored_flag[sid as usize] = anchored;
         if !anchored {
+            if load_only {
+                let wood_set: FxHashSet<IVec3> = mine.iter().copied().collect();
+                for &p in &mine {
+                    detached_load.insert(p);
+                }
+                let attached = collect_exclusive_canopy(
+                    t,
+                    &wood_set,
+                    &mut visited,
+                    sid,
+                    max_cluster.saturating_sub(mine.len()),
+                );
+                out.visited += attached.len();
+                mine.extend(attached);
+            }
             mine.sort_unstable_by_key(|p| (p.x, p.y, p.z));
             out.clusters.push(mine.into_iter().map(VoxelPos).collect());
+        }
+    }
+    out
+}
+
+/// Collects canopy-permeable voxels adjacent to `wood` that are not anchored to ground or to any
+/// load-bearing voxel outside `wood`, so a severed branch and its own leaves fall as one body.
+fn collect_exclusive_canopy(
+    t: &Terrain<'_>,
+    wood: &FxHashSet<IVec3>,
+    visited: &mut FxHashMap<IVec3, u32>,
+    sid: u32,
+    budget: usize,
+) -> Vec<IVec3> {
+    let mut out = Vec::new();
+    let mut seen_canopy: FxHashSet<IVec3> = FxHashSet::default();
+    for &w in wood {
+        for d in NEIGHBOURS {
+            let start = w + d;
+            if !t.is_rigid(start)
+                || t.is_load_bearing(start)
+                || visited.contains_key(&start)
+                || !seen_canopy.insert(start)
+            {
+                continue;
+            }
+            let mut stack = vec![start];
+            let mut patch = Vec::new();
+            let mut shared = false;
+            while let Some(p) = stack.pop() {
+                patch.push(p);
+                if out.len() + patch.len() > budget || t.anchored_at(p) {
+                    shared = true;
+                    break;
+                }
+                for nd in NEIGHBOURS {
+                    let q = p + nd;
+                    if !t.is_rigid(q) {
+                        continue;
+                    }
+                    if t.is_load_bearing(q) {
+                        if !wood.contains(&q) {
+                            shared = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if seen_canopy.insert(q) {
+                        stack.push(q);
+                    }
+                }
+                if shared {
+                    break;
+                }
+            }
+            if !shared {
+                for &p in &patch {
+                    visited.insert(p, sid);
+                }
+                out.extend(patch);
+            }
         }
     }
     out

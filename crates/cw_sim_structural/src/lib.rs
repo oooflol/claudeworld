@@ -309,6 +309,8 @@ impl Structural {
             }
             seeds.sort_unstable();
             seeds.dedup();
+            // Load-bearing seeds first so detached branches are known before checking canopy.
+            seeds.sort_by_key(|s| !t.is_load_bearing(s.0));
             let seeds_n = seeds.len();
             let conn_started = Instant::now();
             let det = find_detached(
@@ -352,6 +354,7 @@ impl Structural {
         for c in clusters {
             if self.spawn(ctx, props, &c) {
                 self.stats.disconnected_clusters += 1;
+                self.queue_cut_neighbours(ctx.world, props, &c);
             }
         }
         for o in overhangs {
@@ -360,6 +363,20 @@ impl Structural {
                 self.stats.last_overload_span_m = o.span_m;
                 self.stats.last_overload_thickness_m = o.thickness_m;
                 self.stats.last_overload_limit_m = o.l_max_m;
+                self.queue_cut_neighbours(ctx.world, props, &o.voxels);
+            }
+        }
+    }
+
+    /// Queues any remaining rigid 6-neighbours of a detached cluster so overload cuts or shared
+    /// canopy boundaries never leave isolated floating voxels behind.
+    fn queue_cut_neighbours(&mut self, world: &VoxelWorld, props: &Props, cells: &[VoxelPos]) {
+        for p in cells {
+            for d in NEIGHBOURS {
+                let n = VoxelPos(p.0 + d);
+                if props.class(world.get(n)) == Class::Rigid {
+                    self.pending_seeds.push(n);
+                }
             }
         }
     }

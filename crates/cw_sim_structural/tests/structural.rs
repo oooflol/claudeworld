@@ -518,3 +518,52 @@ fn the_capsule_through_the_view_keeps_the_simulation_deterministic() {
         "the capsule is in the hash"
     );
 }
+
+#[test]
+fn foliage_cannot_hold_up_a_severed_wooden_branch() {
+    let mut s = Scene::new(StructuralConfig::default());
+    // An anchored oak trunk standing on the ground.
+    s.add(
+        p(10, GROUND_TOP, 10),
+        p(12, GROUND_TOP + 20, 12),
+        "oak_wood",
+    );
+    // A horizontal branch attached to the trunk at x = 12..18, plus foliage bridging it to the
+    // trunk above and exclusive foliage on the outer tip.
+    s.add(
+        p(12, GROUND_TOP + 12, 10),
+        p(18, GROUND_TOP + 14, 12),
+        "oak_wood",
+    );
+    s.add(
+        p(11, GROUND_TOP + 14, 10),
+        p(16, GROUND_TOP + 16, 12),
+        "foliage",
+    );
+    s.add(
+        p(18, GROUND_TOP + 12, 10),
+        p(20, GROUND_TOP + 14, 12),
+        "foliage",
+    );
+    s.tick(1);
+    assert_eq!(s.view.stats().disconnected_clusters, 0);
+
+    // Chop through the wood at x = 12..13, leaving the branch touching the trunk ONLY via foliage.
+    s.dig(p(12, GROUND_TOP + 12, 10), p(13, GROUND_TOP + 14, 12));
+    s.tick(1);
+
+    // The severed branch (and its exclusive tip foliage) must detach immediately instead of
+    // hanging from the foliage bridge.
+    assert!(
+        s.view.stats().disconnected_clusters >= 1,
+        "severed branch should not be held up by foliage"
+    );
+    assert!(
+        s.world.get(p(15, GROUND_TOP + 12, 10)).is_air(),
+        "severed wood must have detached"
+    );
+    assert!(
+        s.world.get(p(19, GROUND_TOP + 12, 10)).is_air(),
+        "exclusive tip foliage must detach together with its branch"
+    );
+}

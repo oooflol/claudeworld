@@ -149,7 +149,30 @@ fn wind_pushes_the_foliage_downwind() {
 }
 
 #[test]
-fn wood_is_one_connected_body_from_the_base() {
+fn plant_and_wood_are_six_connected_from_the_base() {
+    const FACES: [[i32; 3]; 6] = [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+    ];
+    let check_six_connected = |set: &BTreeSet<[i32; 3]>, label: &str| {
+        assert!(set.contains(&[0, 0, 0]), "{label}: missing base");
+        let mut seen = BTreeSet::from([[0, 0, 0]]);
+        let mut stack = vec![[0, 0, 0]];
+        while let Some(p) = stack.pop() {
+            for d in FACES {
+                let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+                if set.contains(&q) && seen.insert(q) {
+                    stack.push(q);
+                }
+            }
+        }
+        assert_eq!(seen.len(), set.len(), "{label}: not 6-connected");
+    };
+
     let f = fixture();
     for name in ARCHETYPES {
         let m = f.morph(name);
@@ -166,23 +189,14 @@ fn wood_is_one_connected_body_from_the_base() {
         for t in [0.3, 0.95] {
             let skel = generate_skeleton(&m, 3, t, env);
             let all = voxelize(&m, &skel, mats, 3, t);
-            let set: BTreeSet<[i32; 3]> = all
+            let wood_set: BTreeSet<[i32; 3]> = all
                 .iter()
                 .filter(|(_, v)| *v == wood)
                 .map(|(p, _)| p.to_array())
                 .collect();
-            assert!(set.contains(&[0, 0, 0]), "{name}");
-            let mut seen = BTreeSet::from([[0, 0, 0]]);
-            let mut stack = vec![[0, 0, 0]];
-            while let Some(p) = stack.pop() {
-                for d in 0..27 {
-                    let q = [p[0] + d % 3 - 1, p[1] + d / 3 % 3 - 1, p[2] + d / 9 - 1];
-                    if set.contains(&q) && seen.insert(q) {
-                        stack.push(q);
-                    }
-                }
-            }
-            assert_eq!(seen.len(), set.len(), "{name} t={t}: wood is in pieces");
+            let all_set: BTreeSet<[i32; 3]> = all.iter().map(|(p, _)| p.to_array()).collect();
+            check_six_connected(&wood_set, &format!("{name} t={t} wood"));
+            check_six_connected(&all_set, &format!("{name} t={t} all"));
         }
     }
 }
