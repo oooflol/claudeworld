@@ -301,6 +301,32 @@ impl IndustryTool {
         append_machine_boxes(&snap, &self.skins, &self.palette, self.ambient_k, out);
     }
 
+    /// Appends local emissive point lights for hot operating machines (furnaces, kilns, boilers).
+    pub fn append_lights(&self, out: &mut Vec<cw_render::PointLight>) {
+        let snap = self.handle.snapshot();
+        for m in &snap.machines {
+            if m.ruptured || m.temp_k <= 650.0 {
+                continue;
+            }
+            let Some(skin) = self.skins.get(usize::from(m.def_id.0)) else {
+                continue;
+            };
+            let glow = ((m.temp_k - 650.0) / 700.0).clamp(0.0, 1.5) as f32;
+            let pos = [
+                m.pos_voxel.0.x as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.x),
+                m.pos_voxel.0.y as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.y) * 1.4,
+                m.pos_voxel.0.z as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.z),
+            ];
+            out.push(cw_render::PointLight {
+                position_m: pos,
+                radius_m: 5.5 + 3.5 * glow.min(1.0),
+                color: [1.0, 0.42 + 0.18 * glow.min(1.0), 0.10],
+                intensity: 1.4 + 2.8 * glow,
+                flicker: 0.35,
+            });
+        }
+    }
+
     /// The "Industry" section.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let snap = self.handle.snapshot();

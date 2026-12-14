@@ -7,7 +7,9 @@ use crate::far::FarTerrainData;
 use crate::shaders;
 use crate::smoke::{DEFAULT_SWEEP_PHASES, SmokeGrid, SmokeMode, SmokePass, ViewBasis};
 use crate::timing::{GpuTimer, GpuTimings};
-use crate::uniforms::FrameUniform;
+use crate::uniforms::{
+    FrameUniform, LightBlockUniform, MAX_POINT_LIGHTS, PointLight, PointLightGpu,
+};
 use crate::uploader::{SyncStats, WindowConfig, WorldUploader};
 use crate::water::{WaterGrid, WaterPass, WaterState};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
@@ -281,6 +283,9 @@ pub struct Renderer {
     placeholder_buffer: wgpu::Buffer,
     /// The micro-voxel template table (`crate::micro`), bound at 9 of the scene group.
     micro_buffer: wgpu::Buffer,
+    /// Local emissive point lights (`LightBlockUniform`), bound at 5 of the lighting group.
+    lights_buffer: wgpu::Buffer,
+    point_lights: Vec<PointLight>,
     layouts: Layouts,
     primary_pipeline: wgpu::ComputePipeline,
     far_pipeline: wgpu::ComputePipeline,
@@ -579,6 +584,17 @@ impl Renderer {
             0,
             bytemuck::cast_slice(&crate::micro::template_table()),
         );
+        let lights_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("point lights"),
+            size: std::mem::size_of::<LightBlockUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &lights_buffer,
+            0,
+            bytemuck::bytes_of(&LightBlockUniform::default()),
+        );
         let scene_bind = Self::make_scene_bind(
             device,
             &scene_bgl,
@@ -623,6 +639,16 @@ impl Renderer {
                     sampled_texture_entry(2, compute, wgpu::TextureSampleType::Uint),
                     storage_texture_entry(3, TARGET_FORMAT_COLOR),
                     sampled_texture_entry(4, compute, nonfilterable),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: compute,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             }),
             taa: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -744,6 +770,7 @@ impl Renderer {
             device,
             &layouts,
             &smoke,
+            &lights_buffer,
             &sampler,
             internal_size,
             internal_size,
@@ -762,6 +789,8 @@ impl Renderer {
             scene_bind,
             placeholder_buffer,
             micro_buffer,
+            lights_buffer,
+            point_lights: Vec::new(),
             layouts,
             primary_pipeline,
             far_pipeline,
@@ -788,6 +817,7 @@ impl Renderer {
         device: &wgpu::Device,
         layouts: &Layouts,
         smoke: &SmokePass,
+        lights_buffer: &wgpu::Buffer,
         sampler: &wgpu::Sampler,
         (width, height): (u32, u32),
         (out_width, out_height): (u32, u32),
@@ -925,6 +955,10 @@ impl Renderer {
                 entry(2, &steps),
                 entry(3, &color),
                 entry(4, &shadow),
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: lights_buffer.as_entire_binding(),
+                },
             ],
         });
         let color_smoke = view(&color_smoke_tex);
@@ -1033,6 +1067,7 @@ impl Renderer {
             device,
             &self.layouts,
             &self.smoke,
+            &self.lights_buffer,
             &self.sampler,
             internal,
             output,
@@ -1040,6 +1075,14 @@ impl Renderer {
         self.history_valid = false;
         self.history_index = 0;
         self.dynamic.rebind(device, &self.targets.depth_copy_view);
+    }
+
+    /// Sets the local emissive point lights active for subsequent frames (up to
+    /// [`MAX_POINT_LIGHTS`]; an empty slice disables local light shading at zero GPU cost).
+    pub fn set_point_lights(&mut self, lights: &[PointLight]) {
+        self.point_lights.clear();
+        self.point_lights
+            .extend_from_slice(&lights[..lights.len().min(MAX_POINT_LIGHTS)]);
     }
 
     /// Sets the dynamic boxes drawn this frame (replaces the previous set; an empty slice turns
@@ -1402,6 +1445,27 @@ impl Renderer {
     ) {
         let uniform = self.frame_uniform(camera, settings);
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+        let mut lb = LightBlockUniform::default();
+        let n = self.point_lights.len().min(MAX_POINT_LIGHTS);
+        lb.count[0] = n as u32;
+        for (i, l) in self.point_lights[..n].iter().enumerate() {
+            let v = self.voxels_in_window(DVec3::from_array(l.position_m));
+            lb.lights[i] = PointLightGpu {
+                pos_radius: [
+                    v.x as f32,
+                    v.y as f32,
+                    v.z as f32,
+                    l.radius_m / VOXEL_SIZE_M,
+                ],
+                color_intensity: [
+                    l.color[0] * l.intensity,
+                    l.color[1] * l.intensity,
+                    l.color[2] * l.intensity,
+                    l.flicker.clamp(0.0, 1.0),
+                ],
+            };
+        }
+        queue.write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&lb));
         self.water.update(
             queue,
             self.water_grid.as_ref(),

@@ -22,5 +22,6 @@ pub use renderer::{CameraView, GBufferReadback, RenderSettings, Renderer, ViewMo
 pub use shader_files::{ShaderFiles, ShaderReloadError};
 pub use smoke::{OverlayKind, SMOKE_SLOTS, SmokeGrid, SmokeOverlay, SmokeSpecies};
 pub use timing::GpuTimings;
+pub use uniforms::{MAX_POINT_LIGHTS, PointLight};
 pub use uploader::{SyncStats, UploadReport, WindowConfig, WorldUploader};
 pub use water::{WaterGrid, WaterState};

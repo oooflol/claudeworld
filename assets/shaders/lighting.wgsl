@@ -6,7 +6,18 @@
 @group(1) @binding(1) var gb_voxel: texture_2d<i32>;
 @group(1) @binding(2) var gb_steps: texture_2d<u32>;
 @group(1) @binding(3) var out_color: texture_storage_2d<rgba16float, write>;
+struct PointLight {
+    pos_radius: vec4<f32>,
+    color_intensity: vec4<f32>,
+}
+
+struct LightBlock {
+    count: vec4<u32>,
+    lights: array<PointLight, 64>,
+}
+
 @group(1) @binding(4) var shadow_tex: texture_2d<f32>;
+@group(1) @binding(5) var<uniform> point_lights: LightBlock;
 
 const VIEW_LIT: u32 = 0u;
 const VIEW_ALBEDO: u32 = 1u;
@@ -461,15 +472,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let local_bounce = gi_bounce * (sun_horizontal * 0.65 + sky_irr * 0.35);
     let ambient = (mix(ground_bounce, sky_irr, 0.5 + 0.5 * nf.y) * sky_vis + local_bounce) * ao;
     var col = albedo * (sun_col * sun_light + ambient);
-    if (look >= 1u && !is_dyn && frame.sun_dir.w > 0.0
-        && (micro_shape == MICRO_LEAVES || micro_shape == MICRO_GRASS
-            || micro_shape == MICRO_FLOWER || micro_shape == MICRO_NEEDLES
-            || micro_shape == MICRO_FROND)) {
+    let is_foliage = micro_shape == MICRO_LEAVES || micro_shape == MICRO_GRASS
+        || micro_shape == MICRO_FLOWER || micro_shape == MICRO_NEEDLES
+        || micro_shape == MICRO_FROND;
+    if (look >= 1u && !is_dyn && frame.sun_dir.w > 0.0 && is_foliage) {
         // Subsurface scattering / backlit translucency through thin foliage and grass blades.
         let back = pow(max(dot(d, sun), 0.0), 4.0) * 0.55 + 0.14 * max(-ndl, 0.0);
         let sss_tint = albedo * vec3<f32>(1.25, 1.35, 0.65);
         let sss_vis = mix(0.30 * sky_vis, 1.0, vis);
         col += sss_tint * sun_col * (frame.sun_dir.w * back * sss_vis);
+    }
+    if (!is_far && point_lights.count.x > 0u) {
+        let time_s = wp.geom.z;
+        let lcount = min(point_lights.count.x, 64u);
+        for (var li = 0u; li < lcount; li++) {
+            let pl = point_lights.lights[li];
+            let to_l = pl.pos_radius.xyz - p;
+            let dist_v = length(to_l);
+            if (dist_v < pl.pos_radius.w) {
+                let ldir = to_l / max(dist_v, 1.0e-3);
+                let dist_m = dist_v * VOXEL_M;
+                let falloff = clamp(1.0 - dist_v / pl.pos_radius.w, 0.0, 1.0);
+                let att = (falloff * falloff) / (1.0 + 0.35 * dist_m * dist_m);
+                let flk = 1.0 + pl.color_intensity.w * 0.14
+                    * sin(time_s * 11.0 + f32(li) * 3.7)
+                    * sin(time_s * 19.3 + f32(li) * 1.9);
+                let nd = dot(nf, ldir);
+                let diff = select(max(nd, 0.0), max((nd + 0.35) / 1.35, 0.0), is_foliage);
+                col += albedo * pl.color_intensity.rgb * (att * diff * flk);
+            }
+        }
     }
     if (look >= 1u && !is_dyn) {
         // GGX specular + Fresnel rim; roughness from the material data.

@@ -172,7 +172,11 @@ fn needles(seed: u32) -> Cells {
                 (-1, 1),
                 (-1, -1),
             ] {
-                let nh = mh(seed ^ ((x as u32) << 16) ^ ((oy + 2) as u32 * 31) ^ ((oz + 2) as u32 * 97) ^ k);
+                let nh = mh(seed
+                    ^ ((x as u32) << 16)
+                    ^ ((oy + 2) as u32 * 31)
+                    ^ ((oz + 2) as u32 * 97)
+                    ^ k);
                 if (nh & 7) < 5 {
                     set(&mut c, x, y + oy, z0 + oz, 1);
                     if (nh & 15) < 5 {
@@ -265,8 +269,8 @@ mod tests {
             (40, 320),
             (20, 180),
         ]
-            .into_iter()
-            .enumerate()
+        .into_iter()
+        .enumerate()
         {
             for v in 0..VARIANTS {
                 let n = (0..CELLS)

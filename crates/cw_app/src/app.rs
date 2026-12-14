@@ -1902,6 +1902,32 @@ impl App {
         }
         game.renderer
             .set_dynamic_boxes(&gfx.gpu.device, &game.dyn_boxes, demo_dt_s as f32);
+        let mut point_lights: Vec<cw_render::PointLight> = Vec::new();
+        if let Some(industry) = game.industry.as_ref() {
+            industry.append_lights(&mut point_lights);
+        }
+        if let Some(atmos) = game.atmos.as_ref() {
+            for (pos, count) in atmos.handle.fire_lights() {
+                let scale = (count as f32).sqrt().clamp(1.0, 6.0);
+                point_lights.push(cw_render::PointLight {
+                    position_m: [pos[0], pos[1] + 0.35, pos[2]],
+                    radius_m: 4.5 + 1.2 * scale,
+                    color: [1.0, 0.45, 0.10],
+                    intensity: 1.6 + 0.8 * scale,
+                    flicker: 0.9,
+                });
+            }
+        }
+        if point_lights.len() > cw_render::MAX_POINT_LIGHTS {
+            let cam = game.camera.position_m;
+            point_lights.sort_by(|a, b| {
+                let da = (DVec3::from_array(a.position_m) - cam).length_squared();
+                let db = (DVec3::from_array(b.position_m) - cam).length_squared();
+                da.total_cmp(&db)
+            });
+            point_lights.truncate(cw_render::MAX_POINT_LIGHTS);
+        }
+        game.renderer.set_point_lights(&point_lights);
         if stream_ms + sync_ms > 40.0 {
             tracing::warn!(stream_ms, sync_ms, sync = ?game.last_sync, "slow frame");
         }
