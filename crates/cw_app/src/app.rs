@@ -965,6 +965,7 @@ impl Game {
                     subsystem.set_climate(p.clone());
                 }
                 subsystem.set_forage(forage.clone());
+                sim_plants::populate_world(&mut subsystem, Arc::clone(&setup.plan), spawn_ground);
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
@@ -982,12 +983,11 @@ impl Game {
                 if let Some(h) = hydro.as_ref() {
                     subsystem.set_soil_moisture(h.handle.moisture_source());
                 }
-                let plan = &setup.plan;
                 sim_animals::populate_world(
                     &mut subsystem,
                     tool.registry(),
+                    &setup.plan,
                     spawn_ground,
-                    |x, z| f64::from(plan.height_m(x as f32, z as f32)),
                 );
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)

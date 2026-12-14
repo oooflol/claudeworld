@@ -2,10 +2,11 @@
 //! of the lab, and the "Plants & Soil" panel.
 
 use anyhow::{Context, Result};
+use cw_core::glam::DVec3;
 use cw_data::{MaterialRegistry, PlantRegistry};
 use cw_sim_plants::{Cell, Controls, Habitat, Plants, PlantsConfig, PlantsHandle};
-use cw_worldgen::LabTerrain;
 use cw_worldgen::lab::terrain::Zone;
+use cw_worldgen::{LabTerrain, WorldPlan};
 use std::sync::Arc;
 
 /// `--set` key: 1 turns the plants off (default 0, on).
@@ -133,6 +134,96 @@ impl Habitat for LabHabitat {
         );
         self.0.zone(x, z, 0.0) == Zone::Meadow
     }
+}
+
+/// Whether a world-plan point `(x, z)` is dry, gentle, snow-free vegetated ground.
+pub(crate) fn is_vegetated_ground(plan: &WorldPlan, x: f32, z: f32, max_slope: f32) -> bool {
+    let (w, d) = plan.config().size_m;
+    if x < 8.0 || z < 8.0 || x >= w - 8.0 || z >= d - 8.0 {
+        return false;
+    }
+    let h = plan.height_m(x, z);
+    let wl = plan.water_level_m(x, z);
+    if !wl.is_nan() && wl > h {
+        return false;
+    }
+    if plan.slope(x, z) > max_slope {
+        return false;
+    }
+    let id = usize::from(plan.biome_id(x, z));
+    let Some(name) = plan.biome_names().get(id) else {
+        return false;
+    };
+    !matches!(
+        name.as_str(),
+        "ocean" | "beach" | "ice_cap" | "bare_rock" | "desert"
+    )
+}
+
+/// Seeds only establish on dry, gentle, vegetated ground of the world plan.
+struct WorldHabitat(Arc<WorldPlan>);
+
+impl Habitat for WorldHabitat {
+    fn is_habitable(&self, cell: Cell) -> bool {
+        let (x, z) = (
+            (cell.0 as f32 + 0.5) * CELL_M,
+            (cell.1 as f32 + 0.5) * CELL_M,
+        );
+        is_vegetated_ground(&self.0, x, z, 0.65)
+    }
+}
+
+/// Radius around spawn seeded with live herbaceous forage for the real world's animals, m.
+const WORLD_FORAGE_RADIUS_M: f32 = 100.0;
+/// Stride in hydro cells when seeding world forage (every 2nd cell = 0.8 m grid, fast startup).
+const WORLD_FORAGE_STRIDE: i32 = 2;
+/// Initial dry biomass per seeded world forage column, mg (~0.06 kg/m^2).
+const WORLD_FORAGE_BIOMASS_MG: u64 = 10_000;
+
+/// Attaches the world-plan habitat and seeds live herbaceous forage (`plant_without_voxels`, so
+/// worldgen's micro-voxel ground cover is untouched) around `spawn_m` for real-world wildlife.
+pub fn populate_world(plants: &mut Plants, plan: Arc<WorldPlan>, spawn_m: DVec3) -> usize {
+    let herb_id = {
+        let reg = plants.layer().registry();
+        reg.iter()
+            .find(|(_, s)| s.edible_fraction > 0.0 && s.trunk_material.is_none())
+            .map(|(id, _)| id)
+    };
+    let habitat = WorldHabitat(Arc::clone(&plan));
+    let mut planted = 0usize;
+    if let Some(id) = herb_id {
+        let r = (WORLD_FORAGE_RADIUS_M / CELL_M).ceil() as i32;
+        let (cx, cz) = (
+            (spawn_m.x as f32 / CELL_M).floor() as i32,
+            (spawn_m.z as f32 / CELL_M).floor() as i32,
+        );
+        let r2 = WORLD_FORAGE_RADIUS_M * WORLD_FORAGE_RADIUS_M;
+        let mut dz = -r;
+        while dz <= r {
+            let mut dx = -r;
+            while dx <= r {
+                let (x, z) = (cx + dx, cz + dz);
+                let (mx, mz) = (
+                    (x as f32 + 0.5) * CELL_M - spawn_m.x as f32,
+                    (z as f32 + 0.5) * CELL_M - spawn_m.z as f32,
+                );
+                if mx * mx + mz * mz <= r2
+                    && habitat.is_habitable((x, z))
+                    && plants
+                        .layer_mut()
+                        .plant_without_voxels((x, z), id, WORLD_FORAGE_BIOMASS_MG)
+                        > 0
+                {
+                    planted += 1;
+                }
+                dx += WORLD_FORAGE_STRIDE;
+            }
+            dz += WORLD_FORAGE_STRIDE;
+        }
+    }
+    plants.set_habitat(Some(Arc::new(habitat)));
+    tracing::info!(planted, "world forage columns seeded near spawn");
+    planted
 }
 
 /// The plants as the app uses them.

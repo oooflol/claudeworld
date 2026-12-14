@@ -206,7 +206,7 @@
             root_depth_m: 0.6,
             root_cohesion_max_pa: 3000.0, // [Po05] grass 2 to 5 kPa
             seed_radius_cells: 3, // seed and tillers, about a metre
-            seed_rate_per_day: 0.05,
+            seed_rate_per_day: 0.25, // fast-tillering meadow grass colonises moist bare soil
             seed_biomass_kg: 0.002,
             c_frac: 0.45,
             n_frac: 0.02, // herbs 1.5 to 3 % N [Ma95]
