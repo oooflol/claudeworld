@@ -408,13 +408,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// polish: the boreal biome grows tiered conifer crowns (surface sample only).
 /// Re-recorded for M8 task A: the new `charcoal`, `iron_ingot`, `quicklime` and `slag` materials
 /// shift the ids of the materials after them (ids follow sorted names); the terrain itself is
-/// unchanged.
+/// unchanged. Re-recorded for cw_flora Stage 2: the forest biomes grow procedural `cw_flora` trees
+/// instead of the hardcoded ellipsoid and conifer crowns. Only the surface sample changed; the
+/// underground sample (no trees) keeps its value.
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x51b4_908d_ae66_0fe9, 0x7938_5d66_14a0_7731];
+    let expected: [u64; 2] = [0x51b4_908d_ae66_0fe9, 0x46bc_b0de_1857_af82];
     assert_eq!(got, expected);
 }
 
@@ -546,8 +548,8 @@ fn berry_bushes_stand_on_the_ground_of_forest_biomes() {
     assert!(berry_voxels > 50, "{berry_voxels} berry voxels");
 }
 
-/// Trees (M7a task C): the forest biomes carry them, a trunk stands on solid ground (never on
-/// water, never floating), crowns hang over chunk borders without a seam (the voxel on both sides
+/// Trees (M7a task C, procedural `cw_flora` trees since Stage 2): the forest biomes carry them,
+/// every tree stands on solid ground (never on water, never floating), crowns hang over chunk borders without a seam (the voxel on both sides
 /// of a border belongs to the same crown) and generation is a pure function, whatever the number
 /// of threads.
 #[test]
@@ -584,6 +586,7 @@ fn trees_stand_on_the_ground_of_forest_biomes_and_cross_chunk_borders() {
         })
     };
     let (mut trunks, mut crown_across_border, mut samples) = (0usize, 0usize, 0usize);
+    let mut seen_wood: std::collections::HashSet<(i32, i32, i32)> = Default::default();
     let mut forest_chunks: Vec<ChunkPos> = Vec::new();
     for cz in (20..460).step_by(11) {
         for cx in (20..460).step_by(11) {
@@ -606,17 +609,36 @@ fn trees_stand_on_the_ground_of_forest_biomes_and_cross_chunk_borders() {
                             let vy = y * 32 + ly;
                             let v = voxel(&mut cache, vx, vy, vz);
                             if v.material() == wood {
-                                let below = voxel(&mut cache, vx, vy - 1, vz);
-                                if below.material() != wood {
-                                    // The foot of a trunk: solid ground, not water or a crown.
-                                    trunks += 1;
-                                    assert!(
-                                        !below.is_air()
-                                            && below.material() != water
-                                            && below.material() != leaves,
-                                        "trunk foot at ({vx}, {vy}, {vz}) floats"
-                                    );
+                                if !seen_wood.insert((vx, vy, vz)) {
+                                    continue;
                                 }
+                                // A tree is one 6-connected piece of wood; some voxel of it
+                                // rests on solid ground (not water, not a crown).
+                                let (mut stack, mut grounded) = (vec![(vx, vy, vz)], false);
+                                while let Some((x, y, z)) = stack.pop() {
+                                    let below = voxel(&mut cache, x, y - 1, z);
+                                    grounded |= !below.is_air()
+                                        && below.material() != water
+                                        && below.material() != leaves
+                                        && below.material() != wood;
+                                    for (dx, dy, dz) in [
+                                        (1, 0, 0),
+                                        (-1, 0, 0),
+                                        (0, 1, 0),
+                                        (0, -1, 0),
+                                        (0, 0, 1),
+                                        (0, 0, -1),
+                                    ] {
+                                        let q = (x + dx, y + dy, z + dz);
+                                        if voxel(&mut cache, q.0, q.1, q.2).material() == wood
+                                            && seen_wood.insert(q)
+                                        {
+                                            stack.push(q);
+                                        }
+                                    }
+                                }
+                                trunks += 1;
+                                assert!(grounded, "tree wood at ({vx}, {vy}, {vz}) floats");
                             } else if v.material() == leaves && (lx == 31 || lz == 31) {
                                 let next = if lx == 31 {
                                     voxel(&mut cache, vx + 1, vy, vz)

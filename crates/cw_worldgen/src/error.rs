@@ -46,6 +46,9 @@ pub enum WorldgenError {
         /// The missing material name.
         name: String,
     },
+    /// The plant data (`plants.ron`) could not be loaded.
+    #[error("cannot load plants: {0}")]
+    Plants(#[from] cw_data::PlantsError),
     /// A cached plan file is corrupt, truncated or from another format version.
     #[error("bad plan file {}: {reason}", path.display())]
     BadPlanFile {

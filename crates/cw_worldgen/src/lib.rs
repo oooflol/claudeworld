@@ -19,7 +19,7 @@ pub use chunk::{
     Layer, OreBody, OreTonnage, PlanChunkSource, SoilProps, factor_of_safety, stable_stack,
 };
 pub use config::WorldConfig;
-pub use data::{TreeShape, WorldgenData, worldgen_dir};
+pub use data::{WorldgenData, worldgen_dir};
 pub use error::WorldgenError;
 pub use grid::Grid;
 pub use lab::{LAB_HEIGHT_M, LAB_SIZE_M, generate_lab, terrain::LabTerrain};

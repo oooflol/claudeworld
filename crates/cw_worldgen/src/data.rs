@@ -605,44 +605,27 @@ pub struct BushData {
     pub max_slope: f32,
 }
 
-/// Trees on the ground of a forest biome (M7a task C). The ground is cut into square cells of
-/// `cell_voxels` voxels; a fraction `cover` of the cells holds one tree, at a hashed position in
-/// the cell. A tree is a trunk of `trunk_material` with an ellipsoidal crown of
-/// `foliage_material`; its height is a hash between `min_height_m` and `max_height_m`, the crown
-/// radius grows with the height up to `crown_radius_m`. Every choice is a hash of the seed and
-/// the cell, so every chunk agrees on it (trees and crowns cross chunk borders seamlessly).
+/// Trees on the ground of a forest biome. The ground is cut into square cells of `cell_voxels`
+/// voxels; a fraction `cover` of the cells holds one tree, at a hashed position in the cell. The
+/// species is drawn from the weighted `species` list (names from `plants.ron`, which holds the
+/// morphology) and the tree's growth stage uniformly from `min_growth_t..=max_growth_t`. Every
+/// choice is a hash of the seed and the cell, so every chunk agrees on it (trees and crowns
+/// cross chunk borders seamlessly).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TreeData {
-    /// Material of the trunk (by name).
-    pub trunk_material: String,
-    /// Material of the crown (by name).
-    pub foliage_material: String,
+    /// Species by name with their relative weights (each weight above zero).
+    pub species: Vec<(String, f32)>,
     /// Fraction of the cells that hold a tree.
     pub cover: f32,
     /// Side of a cell in voxels.
-    pub cell_voxels: u16,
-    /// Height of the smallest tree in metres.
-    pub min_height_m: f32,
-    /// Height of the tallest tree in metres.
-    pub max_height_m: f32,
-    /// Crown radius of the tallest tree in metres.
-    pub crown_radius_m: f32,
+    pub cell_voxels: i32,
+    /// Smallest growth stage (0..=1 of the mature plant) of a tree.
+    pub min_growth_t: f32,
+    /// Largest growth stage of a tree.
+    pub max_growth_t: f32,
     /// Steepest plan slope (rise/run) a tree stands on.
     pub max_slope: f32,
-    /// Silhouette of the crown (broadleaf if absent).
-    #[serde(default)]
-    pub shape: TreeShape,
-}
-
-/// Silhouette of a tree's crown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-pub enum TreeShape {
-    /// A rounded, lobed ellipsoid (oaks and other broadleaf trees).
-    #[default]
-    Broadleaf,
-    /// A pointed cone of layered whorls that narrows to the tip (pines and spruces).
-    Conifer,
 }
 
 /// One biome.
@@ -685,26 +668,23 @@ impl BiomesData {
         }
         for b in &self.biomes {
             if let Some(t) = &b.trees {
-                check_material(F, registry, &t.trunk_material)?;
-                check_material(F, registry, &t.foliage_material)?;
                 let ok = t.cover.is_finite()
                     && t.cover > 0.0
                     && t.cover <= 1.0
                     && t.cell_voxels >= 4
-                    && t.min_height_m.is_finite()
-                    && t.min_height_m >= 1.0
-                    && t.max_height_m >= t.min_height_m
-                    && t.max_height_m <= 30.0
-                    && t.crown_radius_m.is_finite()
-                    && t.crown_radius_m >= 0.2
-                    && t.crown_radius_m <= 6.0
+                    && !t.species.is_empty()
+                    && t.species.iter().all(|(_, w)| w.is_finite() && *w > 0.0)
+                    && t.min_growth_t.is_finite()
+                    && t.min_growth_t >= 0.1
+                    && t.max_growth_t >= t.min_growth_t
+                    && t.max_growth_t <= 1.0
                     && t.max_slope.is_finite()
                     && t.max_slope > 0.0;
                 if !ok {
                     return Err(invalid(
                         F,
                         format!(
-                            "{}: tree cover, cell, heights, crown or slope out of range",
+                            "{}: tree species, cover, cell, growth range or slope out of range",
                             b.name
                         ),
                     ));
