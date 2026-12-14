@@ -158,8 +158,8 @@
             k_frac: 0.002,
             transpiration_l_per_kg_growth: 300.0, // [Lar95] conifers are the most economical trees
             edible_fraction: 0.0, // needles are poor forage, not modelled
-            foliage_material: "foliage",
-            trunk_material: Some("oak_wood"), // CHECK: no softwood material yet
+            foliage_material: "conifer_needles",
+            trunk_material: Some("conifer_wood"),
             fruit_material: None,
             // Architecture (single leader, tiered whorls tapering to a spire).
             morphology: Some((
@@ -383,8 +383,8 @@
             k_frac: 0.004,
             transpiration_l_per_kg_growth: 400.0, // [Lar95] fast broadleaf, above oak
             edible_fraction: 0.0,
-            foliage_material: "foliage",
-            trunk_material: Some("oak_wood"), // CHECK: no birch wood material yet
+            foliage_material: "light_foliage",
+            trunk_material: Some("birch_wood"),
             fruit_material: None,
             // Architecture (slender upright trunk, fine ascending branches with drooping tips, airy crown).
             morphology: Some((
@@ -439,8 +439,8 @@
             k_frac: 0.005,
             transpiration_l_per_kg_growth: 600.0, // [Lar95] willows transpire heavily
             edible_fraction: 0.0,
-            foliage_material: "foliage",
-            trunk_material: Some("oak_wood"), // CHECK: no willow wood material yet
+            foliage_material: "light_foliage",
+            trunk_material: Some("willow_wood"),
             fruit_material: None,
             // Architecture (broad gnarled crown, terminal shoots weep into hanging curtains).
             morphology: Some((
@@ -495,7 +495,7 @@
             k_frac: 0.015,
             transpiration_l_per_kg_growth: 400.0,
             edible_fraction: 0.0, // bracken is toxic to grazers
-            foliage_material: "foliage",
+            foliage_material: "fern_frond",
             trunk_material: None,
             fruit_material: None,
             // Architecture (arching fronds from a basal rosette, pinnae along each frond).

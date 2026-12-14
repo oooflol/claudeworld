@@ -410,13 +410,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// shift the ids of the materials after them (ids follow sorted names); the terrain itself is
 /// unchanged. Re-recorded for cw_flora Stage 2: the forest biomes grow procedural `cw_flora` trees
 /// instead of the hardcoded ellipsoid and conifer crowns. Only the surface sample changed; the
-/// underground sample (no trees) keeps its value.
+/// underground sample (no trees) keeps its value. Re-recorded for flora materials (`flora.ron`):
+/// the six new botanical materials shift sorted material ids and give conifers, birches and
+/// willows their own wood and foliage materials.
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x51b4_908d_ae66_0fe9, 0x46bc_b0de_1857_af82];
+    let expected: [u64; 2] = [0x9cc9_2c71_daa4_eb4b, 0x8c84_8dff_2a1d_e32d];
     assert_eq!(got, expected);
 }
 
@@ -556,8 +558,16 @@ fn berry_bushes_stand_on_the_ground_of_forest_biomes() {
 fn trees_stand_on_the_ground_of_forest_biomes_and_cross_chunk_borders() {
     use std::collections::HashMap;
     let f = fixture();
-    let wood = f.registry.id_of("oak_wood").expect("oak_wood");
-    let leaves = f.registry.id_of("foliage").expect("foliage");
+    let is_wood = |id| {
+        f.registry
+            .get(id)
+            .is_some_and(|m| m.tags.iter().any(|t| t == "wood"))
+    };
+    let is_leaves = |id| {
+        f.registry
+            .get(id)
+            .is_some_and(|m| m.tags.iter().any(|t| t == "foliage"))
+    };
     let water = f.source.water_material();
     let names = f.plan.biome_names();
     let forest: Vec<u8> = (0..names.len())
@@ -608,7 +618,7 @@ fn trees_stand_on_the_ground_of_forest_biomes_and_cross_chunk_borders() {
                         for ly in 0..32 {
                             let vy = y * 32 + ly;
                             let v = voxel(&mut cache, vx, vy, vz);
-                            if v.material() == wood {
+                            if is_wood(v.material()) {
                                 if !seen_wood.insert((vx, vy, vz)) {
                                     continue;
                                 }
@@ -619,8 +629,8 @@ fn trees_stand_on_the_ground_of_forest_biomes_and_cross_chunk_borders() {
                                     let below = voxel(&mut cache, x, y - 1, z);
                                     grounded |= !below.is_air()
                                         && below.material() != water
-                                        && below.material() != leaves
-                                        && below.material() != wood;
+                                        && !is_leaves(below.material())
+                                        && !is_wood(below.material());
                                     for (dx, dy, dz) in [
                                         (1, 0, 0),
                                         (-1, 0, 0),
@@ -630,7 +640,7 @@ fn trees_stand_on_the_ground_of_forest_biomes_and_cross_chunk_borders() {
                                         (0, 0, -1),
                                     ] {
                                         let q = (x + dx, y + dy, z + dz);
-                                        if voxel(&mut cache, q.0, q.1, q.2).material() == wood
+                                        if is_wood(voxel(&mut cache, q.0, q.1, q.2).material())
                                             && seen_wood.insert(q)
                                         {
                                             stack.push(q);
@@ -639,13 +649,13 @@ fn trees_stand_on_the_ground_of_forest_biomes_and_cross_chunk_borders() {
                                 }
                                 trunks += 1;
                                 assert!(grounded, "tree wood at ({vx}, {vy}, {vz}) floats");
-                            } else if v.material() == leaves && (lx == 31 || lz == 31) {
+                            } else if is_leaves(v.material()) && (lx == 31 || lz == 31) {
                                 let next = if lx == 31 {
                                     voxel(&mut cache, vx + 1, vy, vz)
                                 } else {
                                     voxel(&mut cache, vx, vy, vz + 1)
                                 };
-                                crown_across_border += usize::from(next.material() == leaves);
+                                crown_across_border += usize::from(is_leaves(next.material()));
                             }
                         }
                     }

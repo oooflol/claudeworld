@@ -480,12 +480,17 @@ fn cliff_columns_are_seamless_across_chunk_borders() {
                 let want = (h * 10.0 - 0.5).floor() as i32;
                 // The ground, not the berry bush or the tree that may stand on it (M6 task D,
                 // M7a task C).
-                let plants = ["berries", "oak_wood", "foliage"]
-                    .map(|n| f.registry.id_of(n).expect("plant material"));
+                let is_plant = |id| {
+                    f.registry.get(id).is_some_and(|m| {
+                        m.tags
+                            .iter()
+                            .any(|t| matches!(t.as_str(), "wood" | "foliage" | "berries"))
+                    })
+                };
                 let mut y = hi.0.y - 1;
                 while y > lo.0.y
                     && (world.get(VoxelPos::new(vx, y, vz)).is_air()
-                        || plants.contains(&world.get(VoxelPos::new(vx, y, vz)).material()))
+                        || is_plant(world.get(VoxelPos::new(vx, y, vz)).material()))
                 {
                     y -= 1;
                 }
