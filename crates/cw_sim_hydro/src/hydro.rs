@@ -95,9 +95,6 @@ const BED_RETRY_LIMIT: u32 = 40;
 pub const VOXEL_BU: i64 = 6250;
 /// Largest violation list kept.
 const MAX_VIOLATIONS: usize = 16;
-/// How far (in cells, rings of 4-neighbours) water lifted out of a cell by an edit that raised
-/// its ground looks for cells below its old surface. Beyond this the water stays in its cell.
-const DISPLACE_RADIUS_CELLS: usize = 32;
 
 /// Statistics for the debug UI.
 #[derive(Clone, Debug, Default)]
@@ -814,6 +811,17 @@ pub struct Hydro {
     prof: Prof,
     bed: Option<BedState>,
     moisture: Arc<MoistureField>,
+    /// Per-16x16-tile surface-water presence from the last finished GPU tick (indexed relative to
+    /// `wet_tiles_origin`). Lets `displace` and `exchange_with_voxels` skip synchronous GPU
+    /// readbacks for cells in provably dry tiles.
+    wet_tiles: Vec<bool>,
+    wet_tiles_origin: Option<(i32, i32)>,
+    wet_tiles_per_side: u32,
+    /// `(slot -> depth_hu)` piggybacked on the last finished GPU tick for `exchange_with_voxels`.
+    watched_depths: FxHashMap<u32, i32>,
+    /// Cells polled by `fluid3d` on the previous tick whose readback was piggybacked on `step`
+    /// and must be published in this tick's `states` even if `fluid3d` rotated them out of `watch`.
+    pending_watch_cells: Vec<(i32, i32)>,
 }
 
 impl Hydro {
@@ -886,6 +894,11 @@ impl Hydro {
             prof: Prof::default(),
             bed: None,
             moisture: Arc::new(MoistureField::default()),
+            wet_tiles: Vec::new(),
+            wet_tiles_origin: None,
+            wet_tiles_per_side: 0,
+            watched_depths: FxHashMap::default(),
+            pending_watch_cells: Vec::new(),
         };
         let handle = HydroHandle {
             shared,
@@ -1258,10 +1271,17 @@ impl Hydro {
             }
         };
         self.collect_sediment(&out, &record);
+        self.wet_tiles = out.tile_has_surface.clone();
+        self.wet_tiles_origin = record.origin;
+        self.wet_tiles_per_side = out.tiles_per_side;
+        self.watched_depths.clear();
+        for &(slot, d) in &out.watched_depths {
+            self.watched_depths.insert(slot, d);
+        }
         // Cells that left the window in that tick.
         let mut exited_surface = 0u64;
         let mut exited_soil = 0u64;
-        if record.gathered > 0 {
+        if !record.exits.is_empty() {
             match self.gpu.read_gathered(record.gathered) {
                 Ok(gathered) => {
                     // The water waits in the store (cells are walls for the grid) until
@@ -1290,6 +1310,8 @@ impl Hydro {
                 }
                 Err(e) => tracing::error!("hydro gather failed: {e}"),
             }
+        }
+        if record.init_records > 0 {
             self.collect_sediment_exits(record.init_records);
         }
         // Ledger identity of the applied tick.
@@ -2049,12 +2071,12 @@ impl Hydro {
         dirty: &BTreeSet<(i32, i32)>,
         updates: &mut BTreeMap<u32, CellUpdate>,
         record: &mut TickRecord,
-    ) {
+    ) -> Vec<((i32, i32), u32, i32, i32)> {
         let Some(tables) = self.tables.clone() else {
-            return;
+            return Vec::new();
         };
         if dirty.is_empty() {
-            return;
+            return Vec::new();
         }
         let rescan_started = Instant::now();
         let keys: Vec<(i32, i32)> = dirty.iter().copied().collect();
@@ -2165,9 +2187,6 @@ impl Hydro {
             self.note_versions(world, cc);
             versions_ms += t.elapsed().as_secs_f64() * 1.0e3;
         }
-        let t = Instant::now();
-        self.displace(&raised, updates);
-        let displace_ms = t.elapsed().as_secs_f64() * 1.0e3;
         // Columns that became ready leave the watch list, columns that were unloaded join it.
         let mut changed = false;
         for profile in &profiles {
@@ -2185,131 +2204,29 @@ impl Hydro {
         }
         tracing::debug!(
             columns = keys.len(),
+            raised = raised.len(),
             scan_ms,
             water_ms,
             versions_ms,
-            displace_ms,
             total_ms = rescan_started.elapsed().as_secs_f64() * 1.0e3,
             "hydro rescan"
         );
+        raised
     }
 
-    /// Keeps the water surface of cells whose ground an edit raised: the water that no longer
-    /// fits under the old surface (`min(rise, depth)`) moves to the nearest cells whose ground
-    /// is below that surface, split evenly over the nearest ring of them (in cell order, the
-    /// remainder one HU each to the first). A block placed under water thus displaces its
-    /// volume, and water on ground lifted above its surface (a block on a wet film, a crown
-    /// closing over a pond) leaves the cell instead of riding on the new top. The moves are
-    /// `add_depth_hu` pairs that sum to zero, so the ledger is untouched. Water that finds no
-    /// such cell within [`DISPLACE_RADIUS_CELLS`] stays where it is. The soil store under the
-    /// raised ground is not moved: `rescan` holds its capacity (see `sealed`).
-    fn displace(
-        &mut self,
-        raised: &[((i32, i32), u32, i32, i32)],
-        updates: &mut BTreeMap<u32, CellUpdate>,
-    ) {
-        let mut moved_hu: i64 = 0;
-        for batch in raised.chunks(crate::gpu::MAX_READ_CELLS) {
-            let slots: Vec<u32> = batch.iter().map(|r| r.1).collect();
-            let read = match self.gpu.read_cells(&slots) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::error!("hydro displacement readback failed: {e}");
-                    return;
-                }
-            };
-            for (&(cell, slot, old_ground_um, rise_um), &(_, depth_hu)) in batch.iter().zip(&read) {
-                let depth = i64::from(depth_hu.max(0));
-                let excess = i64::from(rise_um).min(depth);
-                if excess <= 0 {
-                    continue;
-                }
-                let surface_um = i64::from(old_ground_um) + depth;
-                let targets = self.displacement_targets(cell, surface_um, updates);
-                if targets.is_empty() {
-                    continue;
-                }
-                let k = targets.len() as i64;
-                let (share, mut rest) = (excess / k, excess % k);
-                for t in targets {
-                    let amount = share + i64::from(rest > 0);
-                    rest -= i64::from(rest > 0);
-                    if amount > 0 {
-                        let e = updates.entry(t).or_insert_with(|| CellUpdate {
-                            slot: t,
-                            ..CellUpdate::default()
-                        });
-                        e.add_depth_hu += amount as i32;
-                    }
-                }
-                let e = updates.entry(slot).or_insert_with(|| CellUpdate {
-                    slot,
-                    ..CellUpdate::default()
-                });
-                e.add_depth_hu -= excess as i32;
-                moved_hu += excess;
-            }
-        }
-        if moved_hu > 0 {
-            tracing::debug!(cells = raised.len(), moved_hu, "hydro displacement");
-        }
-    }
-
-    /// The slots of the nearest ring (4-neighbour steps from `from`, at most
-    /// [`DISPLACE_RADIUS_CELLS`]) of live window cells whose ground is below `surface_um`, in
-    /// cell order. Cells initialised or blocked by this tick's records do not take water.
-    fn displacement_targets(
-        &self,
-        from: (i32, i32),
-        surface_um: i64,
-        updates: &BTreeMap<u32, CellUpdate>,
-    ) -> Vec<u32> {
-        let Some((ox, oz)) = self.origin else {
-            return Vec::new();
+    /// `false` only when the last finished tick's per-tile GPU partial sums proved that the
+    /// 16 x 16 tile holding `cell` has zero surface water (`surface_hu == 0`).
+    fn tile_may_be_wet(&self, cell: (i32, i32)) -> bool {
+        let Some((ox, oz)) = self.wet_tiles_origin else {
+            return true;
         };
-        let n = self.n;
-        let live = |c: (i32, i32)| {
-            (ox..ox + n).contains(&c.0)
-                && (oz..oz + n).contains(&c.1)
-                && self
-                    .columns
-                    .get(&(
-                        c.0.div_euclid(CELLS_PER_CHUNK),
-                        c.1.div_euclid(CELLS_PER_CHUNK),
-                    ))
-                    .is_some_and(|s| s.ready)
-        };
-        let mut seen: BTreeSet<(i32, i32)> = BTreeSet::from([from]);
-        let mut ring: BTreeSet<(i32, i32)> = BTreeSet::from([from]);
-        for _ in 0..DISPLACE_RADIUS_CELLS {
-            let mut next: BTreeSet<(i32, i32)> = BTreeSet::new();
-            for &(cx, cz) in &ring {
-                for c in [(cx - 1, cz), (cx + 1, cz), (cx, cz - 1), (cx, cz + 1)] {
-                    if live(c) && seen.insert(c) {
-                        next.insert(c);
-                    }
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            let targets: Vec<u32> = next
-                .iter()
-                .map(|&(cx, cz)| self.slot(cx, cz))
-                .filter(|&s| {
-                    i64::from(self.ground_um[s as usize]) < surface_um
-                        && updates.get(&s).is_none_or(|u| {
-                            u.mode & CellUpdate::INIT == 0
-                                && u.flags & CellUpdate::FLAG_BLOCKED == 0
-                        })
-                })
-                .collect();
-            if !targets.is_empty() {
-                return targets;
-            }
-            ring = next;
+        let (lx, lz) = (cell.0 - ox, cell.1 - oz);
+        if lx < 0 || lz < 0 || lx >= self.n || lz >= self.n {
+            return true;
         }
-        Vec::new()
+        let g = self.wet_tiles_per_side as usize;
+        let t = (lz as usize / 16) * g + (lx as usize / 16);
+        self.wet_tiles.get(t).copied().unwrap_or(true)
     }
 
     /// Looks for rivers crossing the border of the current window.
@@ -2631,6 +2548,7 @@ impl Subsystem for Hydro {
             }
         }
 
+        let mut raised = Vec::new();
         if self.origin.is_some() {
             // Edited chunks and chunks that came or went.
             let mut dirty: BTreeSet<(i32, i32)> = BTreeSet::new();
@@ -2723,7 +2641,7 @@ impl Subsystem for Hydro {
                 }
             }
             self.prof.mark(2);
-            self.rescan(ctx.world, &dirty, &mut updates, &mut record);
+            raised = self.rescan(ctx.world, &dirty, &mut updates, &mut record);
             self.prof.mark(3);
             self.process_demotions(ctx.world, false);
             self.process_bed_edits(ctx.world, false, t);
@@ -2804,6 +2722,31 @@ impl Subsystem for Hydro {
                 .count();
             self.gpu.set_origin(self.origin_slot());
             self.gpu.apply_updates(&list);
+        }
+        if !raised.is_empty()
+            && let Some((ox, oz)) = self.origin
+        {
+            let records: Vec<crate::gpu::DisplaceRecord> = raised
+                .into_iter()
+                .filter(|&(cell, ..)| {
+                    self.tile_may_be_wet(cell)
+                        && (ox..ox + self.n).contains(&cell.0)
+                        && (oz..oz + self.n).contains(&cell.1)
+                })
+                .map(
+                    |(cell, slot, old_ground_um, rise_um)| crate::gpu::DisplaceRecord {
+                        slot,
+                        lx: (cell.0 - ox) as u32,
+                        lz: (cell.1 - oz) as u32,
+                        old_ground_um,
+                        rise_um,
+                    },
+                )
+                .collect();
+            if !records.is_empty() {
+                self.gpu.set_origin(self.origin_slot());
+                self.gpu.apply_displacements(&records);
+            }
         }
 
         self.prof.mark(5);
@@ -2999,8 +2942,10 @@ impl Hydro {
                 _ => Some(slot),
             }
         };
-        // Cells to read: the watched ones and those with requests, in a fixed order.
+        // Cells to read: the watched ones, any piggybacked polls from the previous tick, and those
+        // with requests, in a fixed order.
         let mut cells: Vec<(i32, i32)> = watch;
+        cells.append(&mut self.pending_watch_cells);
         cells.extend(requests.iter().map(|r| r.cell));
         cells.sort_unstable();
         cells.dedup();
@@ -3009,25 +2954,57 @@ impl Hydro {
             .filter_map(|c| eligible(self, c).map(|s| (c, s)))
             .take(crate::gpu::MAX_READ_CELLS)
             .collect();
-        let slots: Vec<u32> = cells.iter().map(|&(_, s)| s).collect();
-        let read = match self.gpu.read_cells(&slots) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("hydro cell readback failed: {e}");
-                for r in requests {
-                    results.push(ExchangeResult {
-                        cell: r.cell,
-                        requested_hu: r.delta_hu,
-                        applied_hu: 0,
-                    });
+        let requested_cells: BTreeSet<(i32, i32)> = requests.iter().map(|r| r.cell).collect();
+        let mut dry_cells: Vec<((i32, i32), u32)> = Vec::new();
+        let mut cached_cells: Vec<((i32, i32), u32, i32)> = Vec::new();
+        let mut missing_cells: Vec<((i32, i32), u32)> = Vec::new();
+        let mut next_watch: Vec<u32> = Vec::new();
+        for &item in &cells {
+            if self.tile_may_be_wet(item.0) {
+                next_watch.push(item.1);
+                if let Some(&d) = self.watched_depths.get(&item.1) {
+                    cached_cells.push((item.0, item.1, d));
+                } else if requested_cells.contains(&item.0) {
+                    missing_cells.push(item);
+                } else {
+                    self.pending_watch_cells.push(item.0);
                 }
-                port.publish(tick, window, Vec::new(), results);
-                return;
+            } else {
+                dry_cells.push(item);
+            }
+        }
+        self.gpu.set_watch_slots(next_watch);
+        let slots: Vec<u32> = missing_cells.iter().map(|&(_, s)| s).collect();
+        let read = if slots.is_empty() {
+            Vec::new()
+        } else {
+            match self.gpu.read_cells(&slots) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!("hydro cell readback failed: {e}");
+                    for r in requests {
+                        results.push(ExchangeResult {
+                            cell: r.cell,
+                            requested_hu: r.delta_hu,
+                            applied_hu: 0,
+                        });
+                    }
+                    port.publish(tick, window, Vec::new(), results);
+                    return;
+                }
             }
         };
         // Depth the cell will have once this tick's records are applied.
         let mut depth: BTreeMap<(i32, i32), (u32, i64)> = BTreeMap::new();
-        for (&(cell, slot), &(_, d)) in cells.iter().zip(&read) {
+        for &(cell, slot) in &dry_cells {
+            let pending = updates.get(&slot).map_or(0, |u| i64::from(u.add_depth_hu));
+            depth.insert(cell, (slot, pending));
+        }
+        for &(cell, slot, d) in &cached_cells {
+            let pending = updates.get(&slot).map_or(0, |u| i64::from(u.add_depth_hu));
+            depth.insert(cell, (slot, i64::from(d) + pending));
+        }
+        for (&(cell, slot), &(_, d)) in missing_cells.iter().zip(&read) {
             let pending = updates.get(&slot).map_or(0, |u| i64::from(u.add_depth_hu));
             depth.insert(cell, (slot, i64::from(d) + pending));
         }
