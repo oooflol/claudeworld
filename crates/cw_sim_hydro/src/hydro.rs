@@ -2071,6 +2071,7 @@ impl Hydro {
         let scan_ms = rescan_started.elapsed().as_secs_f64() * 1.0e3;
         // Cells of live columns whose ground rose: (cell, slot, old ground um, rise um).
         let mut raised: Vec<((i32, i32), u32, i32, i32)> = Vec::new();
+        let (mut water_ms, mut versions_ms) = (0.0f64, 0.0f64);
         for (profile, &loaded) in profiles.iter().zip(&loaded) {
             let cc = (profile.ccx, profile.ccz);
             let Some(state) = self.columns.get(&cc) else {
@@ -2151,16 +2152,22 @@ impl Hydro {
                 self.soil_cap_hu[slot as usize] = u.soil_cap_hu;
                 updates.insert(slot, u);
             }
+            let t = Instant::now();
             self.remove_water(world, profile);
+            water_ms += t.elapsed().as_secs_f64() * 1.0e3;
             if let Some(state) = self.columns.get_mut(&cc) {
                 state.ready = profile.ready;
                 state.ever_ready |= profile.ready;
                 state.lowest_ground_chunk = profile.lowest_ground_chunk;
                 state.loaded_chunks = loaded;
             }
+            let t = Instant::now();
             self.note_versions(world, cc);
+            versions_ms += t.elapsed().as_secs_f64() * 1.0e3;
         }
+        let t = Instant::now();
         self.displace(&raised, updates);
+        let displace_ms = t.elapsed().as_secs_f64() * 1.0e3;
         // Columns that became ready leave the watch list, columns that were unloaded join it.
         let mut changed = false;
         for profile in &profiles {
@@ -2179,6 +2186,9 @@ impl Hydro {
         tracing::debug!(
             columns = keys.len(),
             scan_ms,
+            water_ms,
+            versions_ms,
+            displace_ms,
             total_ms = rescan_started.elapsed().as_secs_f64() * 1.0e3,
             "hydro rescan"
         );
