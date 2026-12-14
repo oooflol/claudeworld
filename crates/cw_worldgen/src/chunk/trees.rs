@@ -1,0 +1,393 @@
+//! Procedural forest trees: places `cw_flora` plants on a global grid and stamps them into chunks.
+//!
+//! The ground is cut into cells per biome; a hash of the cell decides whether it holds a tree,
+//! where it stands, which species it is and how far it has grown. The grown tree is a pure
+//! function of `(biome, cell)`, so it is cached in a small bounded cache: a hit or a miss never
+//! changes the voxels, and every chunk that a crown overlaps stamps the identical tree.
+
+use super::{CS, PlanChunkSource};
+use crate::data::TreeData;
+use crate::error::WorldgenError;
+use crate::noise::smoothstep;
+use cw_core::consts::VOXEL_SIZE_M;
+use cw_core::coords::ChunkPos;
+use cw_core::glam::IVec3;
+use cw_core::ids::MaterialId;
+use cw_data::{MaterialRegistry, PlantMorphology, PlantRegistry};
+use cw_flora::{EnvFactors, PlantMaterials, generate_skeleton, voxelize};
+use cw_voxel::Voxel;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, PoisonError};
+
+/// Stream tags of the hashes that place the trees.
+const TREE_CELL_TAG: u64 = 0x7472_6565_0001;
+const TREE_SHAPE_TAG: u64 = 0x7472_6565_0002;
+const TREE_SEED_TAG: u64 = 0x7472_6565_0003;
+
+/// Trees kept in the cache before the oldest is dropped.
+const CACHE_CAPACITY: usize = 512;
+/// Horizontal reach of a tree as a share of its mature height (a wide crown of an oak or willow
+/// plus the lean of its leader).
+const REACH_PER_HEIGHT: f32 = 0.65;
+/// Margin above the mature height in metres (leader lean, foliage above the tip).
+const HEIGHT_MARGIN_M: f32 = 1.5;
+/// Voxels a trunk root is extended downwards into air.
+const ROOT_DEPTH: i32 = 2;
+
+/// One species of a biome's tree list, resolved.
+struct SpeciesRt {
+    morph: PlantMorphology,
+    mats: PlantMaterials,
+    /// Cumulative weight share, the last entry is 1.
+    cumulative: f32,
+}
+
+/// Trees of a biome, resolved (see [`crate::data::TreeData`]).
+pub(super) struct TreeRt {
+    species: Vec<SpeciesRt>,
+    cover: f32,
+    cell_voxels: i32,
+    min_growth_t: f32,
+    max_growth_t: f32,
+    max_slope: f32,
+    /// How far (voxels) the crown of any species of this biome reaches from its trunk.
+    reach_voxels: i32,
+    /// Height of the tallest mature tree of this biome in metres.
+    max_height_m: f32,
+}
+
+impl TreeRt {
+    /// Resolves the species of `t` against the plant data: each must exist, have a morphology and
+    /// resolvable materials.
+    pub(super) fn new(
+        t: &TreeData,
+        biome: &str,
+        plants: &PlantRegistry,
+        mats: &MaterialRegistry,
+    ) -> Result<Self, WorldgenError> {
+        let bad = |message: String| WorldgenError::InvalidData {
+            file: "biomes.ron",
+            message: format!("{biome}: {message}"),
+        };
+        let total: f32 = t.species.iter().map(|(_, w)| w).sum();
+        let mut acc = 0.0;
+        let mut species = Vec::with_capacity(t.species.len());
+        for (name, weight) in &t.species {
+            let sp = plants
+                .id_of(name)
+                .and_then(|id| plants.get(id))
+                .ok_or_else(|| bad(format!("tree species `{name}` is not in plants.ron")))?;
+            let morph = sp
+                .morphology
+                .clone()
+                .ok_or_else(|| bad(format!("tree species `{name}` has no morphology")))?;
+            let resolved = PlantMaterials::resolve(sp, mats)
+                .ok_or_else(|| bad(format!("tree species `{name}` has unknown materials")))?;
+            acc += weight / total;
+            species.push(SpeciesRt {
+                morph,
+                mats: resolved,
+                cumulative: acc,
+            });
+        }
+        let max_height_m = species
+            .iter()
+            .fold(0.0f32, |m, s| m.max(s.morph.max_height_m));
+        Ok(Self {
+            species,
+            cover: t.cover,
+            cell_voxels: t.cell_voxels,
+            min_growth_t: t.min_growth_t,
+            max_growth_t: t.max_growth_t,
+            max_slope: t.max_slope,
+            reach_voxels: (max_height_m * REACH_PER_HEIGHT / VOXEL_SIZE_M).ceil() as i32,
+            max_height_m,
+        })
+    }
+}
+
+/// Height in metres of the tallest tree any biome can grow, with the margin for the leader.
+pub(super) fn max_tree_m<'a>(trees: impl Iterator<Item = &'a TreeRt>) -> f32 {
+    trees.fold(0.0f32, |m, t| m.max(t.max_height_m + HEIGHT_MARGIN_M))
+}
+
+/// A grown tree: its voxels relative to the anchor plus its absolute bounds.
+pub(super) struct CachedTree {
+    /// Voxel just above the ground at the trunk.
+    pub anchor: IVec3,
+    /// Lowest voxel the tree can occupy (absolute, roots included).
+    pub min_vox: IVec3,
+    /// Highest voxel the tree can occupy (absolute).
+    pub max_vox: IVec3,
+    /// Material of the wood (the first voxel of the list); `None` for an empty tree.
+    pub wood_mat: Option<MaterialId>,
+    /// Materials of the tree's foliage and fruit, which its wood may replace.
+    pub soft_mats: Vec<MaterialId>,
+    /// Voxels relative to `anchor`, wood first.
+    pub voxels: Vec<(IVec3, Voxel)>,
+}
+
+/// Bounded cache of grown trees by `(biome, cell x, cell z)`. Only actual trees are stored so
+/// empty/wrong-biome cells never evict grown trees. Entries are dropped oldest first.
+#[derive(Default)]
+pub(super) struct TreeCache {
+    map: HashMap<(u32, i32, i32), Arc<CachedTree>>,
+    order: VecDeque<(u32, i32, i32)>,
+}
+
+impl TreeCache {
+    fn insert(&mut self, key: (u32, i32, i32), tree: Arc<CachedTree>) {
+        if self.map.insert(key, tree).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > CACHE_CAPACITY {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
+}
+
+/// Maps a hash to `[0, 1)`.
+fn unit(h: u64) -> f64 {
+    (h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+impl PlanChunkSource {
+    /// Hash that decides whether cell `(gx, gz)` of the grid of biome `biome_ix` holds a tree.
+    fn tree_cell_unit(&self, biome_ix: usize, gx: i32, gz: i32) -> f64 {
+        let seed = self.plan.config().seed;
+        unit(cw_core::rng::derive_seed(
+            seed,
+            &[TREE_CELL_TAG, biome_ix as u64, gx as u64, gz as u64],
+        ))
+    }
+
+    /// Fraction of the 8 cells around `(gx, gz)` that hold a tree (a cheap hash check: whether
+    /// the tree can stand there is not looked at).
+    fn tree_crowding(&self, biome_ix: usize, t: &TreeRt, gx: i32, gz: i32) -> f32 {
+        let mut n = 0;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if (dx, dz) != (0, 0)
+                    && self.tree_cell_unit(biome_ix, gx + dx, gz + dz) < f64::from(t.cover)
+                {
+                    n += 1;
+                }
+            }
+        }
+        n as f32 / 8.0
+    }
+
+    /// Grows the tree of cell `(gx, gz)` of biome `biome_ix`, if the cell holds one and it can
+    /// stand where the hash puts it: on dry ground of that biome, not on a cliff, bare rock,
+    /// steep ground or snow.
+    fn grow_tree(&self, biome_ix: usize, t: &TreeRt, gx: i32, gz: i32) -> Option<CachedTree> {
+        if self.tree_cell_unit(biome_ix, gx, gz) >= f64::from(t.cover) {
+            return None;
+        }
+        let seed = self.plan.config().seed;
+        let parts = |tag| [tag, biome_ix as u64, gx as u64, gz as u64];
+        let shape = cw_core::rng::derive_seed(seed, &parts(TREE_SHAPE_TAG));
+        let s = t.cell_voxels;
+        let ax = gx * s + (shape & 0xFFFF) as i32 % s;
+        let az = gz * s + ((shape >> 16) & 0xFFFF) as i32 % s;
+        let (xm, zm) = (
+            (ax as f32 + 0.5) * VOXEL_SIZE_M,
+            (az as f32 + 0.5) * VOXEL_SIZE_M,
+        );
+        let size = self.plan.config().size_m;
+        if xm < 0.0 || zm < 0.0 || xm >= size.0 || zm >= size.1 {
+            return None;
+        }
+        let sf = self.surface(xm, zm);
+        if !std::ptr::eq(sf.biome, &self.biomes[biome_ix]) || sf.slope > t.max_slope {
+            return None;
+        }
+        let top_j = (sf.h_m * 10.0 - 0.5).floor() as i32;
+        let water_j = if sf.wl.is_nan() {
+            i32::MIN
+        } else {
+            (sf.wl * 10.0 - 0.5).floor() as i32
+        };
+        let cliff_clear = 1.0 - smoothstep(0.02, 0.25, sf.ter.mask);
+        // Soil thins out on steep ground until the rock shows: no tree roots in bare rock.
+        let soil = (1.0 - sf.slope / sf.max_soil_slope).clamp(0.0, 1.0) * cliff_clear;
+        let snowy = sf
+            .biome
+            .snow_below_temp_k
+            .is_some_and(|limit| self.plan.temperature_k(xm, zm) < limit);
+        if water_j > top_j || cliff_clear < 1.0 || soil < 0.3 || snowy {
+            return None;
+        }
+
+        let pick = ((shape >> 32) & 0xFFFF) as f32 / 65_536.0;
+        let species = t
+            .species
+            .iter()
+            .find(|s| pick < s.cumulative)
+            .or(t.species.last())?;
+        let u = ((shape >> 48) & 0xFFFF) as f32 / 65_536.0;
+        let growth_t = t.min_growth_t + u * (t.max_growth_t - t.min_growth_t);
+
+        let h = |dx: f32, dz: f32| self.surface(xm + dx, zm + dz).h_m;
+        let elev_m = sf.h_m - self.plan.config().sea_level_m;
+        let env = EnvFactors {
+            crowding: self.tree_crowding(biome_ix, t, gx, gz),
+            wind_m_s: [(1.5 + 0.015 * elev_m.max(0.0)).min(8.0), 0.4],
+            slope: [h(0.5, 0.0) - h(-0.5, 0.0), h(0.0, 0.5) - h(0.0, -0.5)],
+            vigor: 0.7 + 0.3 * soil.clamp(0.0, 1.0),
+        };
+        let skeleton_seed = cw_core::rng::derive_seed(seed, &parts(TREE_SEED_TAG));
+        Some(build_tree(
+            species,
+            skeleton_seed,
+            growth_t,
+            env,
+            IVec3::new(ax, top_j + 1, az),
+        ))
+    }
+
+    /// The tree of cell `(gx, gz)` from the cache, grown on a miss. Cheap hash + anchor-distance
+    /// checks run before touching the cache or growing, and only actual trees are cached.
+    fn cached_tree(
+        &self,
+        biome_ix: usize,
+        t: &TreeRt,
+        gx: i32,
+        gz: i32,
+        x0: i32,
+        z0: i32,
+    ) -> Option<Arc<CachedTree>> {
+        if self.tree_cell_unit(biome_ix, gx, gz) >= f64::from(t.cover) {
+            return None;
+        }
+        let seed = self.plan.config().seed;
+        let shape = cw_core::rng::derive_seed(
+            seed,
+            &[TREE_SHAPE_TAG, biome_ix as u64, gx as u64, gz as u64],
+        );
+        let s = t.cell_voxels;
+        let ax = gx * s + (shape & 0xFFFF) as i32 % s;
+        let az = gz * s + ((shape >> 16) & 0xFFFF) as i32 % s;
+        let pick = ((shape >> 32) & 0xFFFF) as f32 / 65_536.0;
+        let species = t
+            .species
+            .iter()
+            .find(|sp| pick < sp.cumulative)
+            .or(t.species.last())?;
+        let u = ((shape >> 48) & 0xFFFF) as f32 / 65_536.0;
+        let growth_t = t.min_growth_t + u * (t.max_growth_t - t.min_growth_t);
+        let max_r = (species.morph.max_height_m * growth_t.powf(0.85) * REACH_PER_HEIGHT
+            / VOXEL_SIZE_M)
+            .ceil() as i32
+            + 12;
+        let cs = CS as i32;
+        if ax + max_r < x0 || ax - max_r >= x0 + cs || az + max_r < z0 || az - max_r >= z0 + cs {
+            return None;
+        }
+        let key = (biome_ix as u32, gx, gz);
+        let lock = || {
+            self.tree_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some(hit) = lock().map.get(&key) {
+            return Some(hit.clone());
+        }
+        let tree = self.grow_tree(biome_ix, t, gx, gz).map(Arc::new)?;
+        lock().insert(key, tree.clone());
+        Some(tree)
+    }
+
+    /// The trees that overlap chunk column `(cx, cz)`, in the order they are stamped: by biome,
+    /// then cell row, then cell column. Cells are searched out to the crown reach of the biome,
+    /// so a crown over a chunk border is seen by every chunk it overlaps.
+    pub(super) fn trees_near(&self, cx: i32, cz: i32) -> Vec<Arc<CachedTree>> {
+        let cs = CS as i32;
+        let (x0, z0) = (cx * cs, cz * cs);
+        let mut out = Vec::new();
+        for (bi, b) in self.biomes.iter().enumerate() {
+            let Some(t) = &b.trees else { continue };
+            let (s, reach) = (t.cell_voxels, t.reach_voxels);
+            for gz in (z0 - reach).div_euclid(s)..=(z0 + cs - 1 + reach).div_euclid(s) {
+                for gx in (x0 - reach).div_euclid(s)..=(x0 + cs - 1 + reach).div_euclid(s) {
+                    if let Some(tree) = self.cached_tree(bi, t, gx, gz, x0, z0)
+                        && tree.min_vox.x < x0 + cs
+                        && tree.max_vox.x >= x0
+                        && tree.min_vox.z < z0 + cs
+                        && tree.max_vox.z >= z0
+                    {
+                        out.push(tree);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Grows one tree with its base at `anchor` and rasterizes it.
+fn build_tree(
+    s: &SpeciesRt,
+    seed: u64,
+    growth_t: f32,
+    env: EnvFactors,
+    anchor: IVec3,
+) -> CachedTree {
+    let skeleton = generate_skeleton(&s.morph, seed, growth_t, env);
+    let voxels = voxelize(&s.morph, &skeleton, s.mats, seed, growth_t);
+    let (mut lo, mut hi) = (IVec3::ZERO, IVec3::ZERO);
+    for &(p, _) in &voxels {
+        (lo, hi) = (lo.min(p), hi.max(p));
+    }
+    let wood_mat = voxels.first().map(|&(_, v)| v.material());
+    let mut soft_mats: Vec<MaterialId> = Vec::new();
+    for &(_, v) in &voxels {
+        if Some(v.material()) != wood_mat && !soft_mats.contains(&v.material()) {
+            soft_mats.push(v.material());
+        }
+    }
+    CachedTree {
+        anchor,
+        min_vox: anchor + lo - IVec3::new(0, ROOT_DEPTH, 0),
+        max_vox: anchor + hi,
+        wood_mat,
+        soft_mats,
+        voxels,
+    }
+}
+
+/// Stamps `trees` (in order) into the chunk buffer `buf`, laid out `[z][x][y]`. Wood replaces air
+/// and the tree's own foliage and fruit; foliage and fruit only fill air, so terrain is never
+/// overwritten. The lowest wood voxels also grow [`ROOT_DEPTH`] voxels down into air so a trunk
+/// on a slope never floats.
+pub(super) fn stamp_trees(trees: &[Arc<CachedTree>], pos: ChunkPos, buf: &mut [Voxel]) {
+    let cs = CS as i32;
+    let origin = pos.0 * cs;
+    for tree in trees {
+        if tree.max_vox.y < origin.y || tree.min_vox.y >= origin.y + cs {
+            continue;
+        }
+        let put = |buf: &mut [Voxel], p: IVec3, v: Voxel, is_wood: bool| {
+            let l = tree.anchor + p - origin;
+            if l.cmplt(IVec3::ZERO).any() || l.cmpge(IVec3::splat(cs)).any() {
+                return;
+            }
+            let at = (l.z * cs + l.x) as usize * CS + l.y as usize;
+            let there = buf[at];
+            if there.is_air() || is_wood && tree.soft_mats.contains(&there.material()) {
+                buf[at] = v;
+            }
+        };
+        for &(p, v) in &tree.voxels {
+            let is_wood = Some(v.material()) == tree.wood_mat;
+            put(buf, p, v, is_wood);
+            if is_wood && p.y == 0 {
+                for down in 1..=ROOT_DEPTH {
+                    put(buf, p - IVec3::new(0, down, 0), v, false);
+                }
+            }
+        }
+    }
+}
