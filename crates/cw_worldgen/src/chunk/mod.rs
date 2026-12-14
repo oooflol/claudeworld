@@ -79,6 +79,8 @@ struct BiomeRt {
     patchable: bool,
     /// The berry bushes of this biome.
     bushes: Option<BushRt>,
+    /// The herbaceous ground cover of this biome.
+    ground_cover: Option<GroundCoverRt>,
     /// The trees of this biome.
     trees: Option<trees::TreeRt>,
 }
@@ -93,9 +95,20 @@ struct BushRt {
     max_slope: f32,
 }
 
-/// Stream tags of the hashes that place the bushes.
+/// Herbaceous ground cover of a biome, resolved (see [`crate::data::GroundCoverData`]).
+struct GroundCoverRt {
+    primary: Voxel,
+    cover: f32,
+    tall: f32,
+    accent: Option<Voxel>,
+    accent_cover: f32,
+    max_slope: f32,
+}
+
+/// Stream tags of the hashes that place the bushes and ground cover.
 const BUSH_CELL_TAG: u64 = 0x6275_7368_0001;
 const BUSH_COLUMN_TAG: u64 = 0x6275_7368_0002;
+const COVER_COLUMN_TAG: u64 = 0x636F_7665_0001;
 
 /// A soil patch with its layers resolved to voxels.
 struct PatchRt {
@@ -165,6 +178,8 @@ pub struct PlanChunkSource {
     biomes: Vec<BiomeRt>,
     patches: Vec<PatchRt>,
     patch_noise: FastNoiseLite,
+    cover_clumps: FastNoiseLite,
+    cover_accent: FastNoiseLite,
     /// Water table per plan cell (metres, `f32::MIN` = none).
     groundwater_m: Vec<f32>,
     beds: BedsRt,
@@ -288,6 +303,24 @@ impl PlanChunkSource {
                             })
                         })
                         .transpose()?,
+                    ground_cover: b
+                        .ground_cover
+                        .as_ref()
+                        .map(|gc| {
+                            Ok::<_, WorldgenError>(GroundCoverRt {
+                                primary: voxel_of(registry, "biomes.ron", &gc.primary_material)?,
+                                cover: gc.cover,
+                                tall: gc.tall,
+                                accent: gc
+                                    .accent_material
+                                    .as_deref()
+                                    .map(|m| voxel_of(registry, "biomes.ron", m))
+                                    .transpose()?,
+                                accent_cover: gc.accent_cover,
+                                max_slope: gc.max_slope,
+                            })
+                        })
+                        .transpose()?,
                     trees: b
                         .trees
                         .as_ref()
@@ -364,6 +397,8 @@ impl PlanChunkSource {
                 Fractal::Fbm,
                 2,
             ),
+            cover_clumps: simplex(seed, stream::COVER_CLUMPS, 0.32, Fractal::None, 1),
+            cover_accent: simplex(seed, stream::COVER_ACCENT, 0.42, Fractal::None, 1),
             groundwater_m,
             beds,
             alluvium,
@@ -711,6 +746,18 @@ impl PlanChunkSource {
             bush_height = self.bush_height_at(b, vx, vz);
             bush = b.voxel;
         }
+        // Herbaceous ground cover (grass, wildflowers, ferns) in organic noise patches where no
+        // berry bush stands.
+        if bush_height == 0
+            && !wet
+            && n > 0
+            && cliff_clear >= 1.0
+            && layers[0].1 != self.snow
+            && let Some(gc) = sf.biome.ground_cover.as_ref()
+            && slope <= gc.max_slope
+        {
+            (bush_height, bush) = self.ground_cover_at(gc, vx, vz, xm, zm);
+        }
         let cell = self.plan.config().plan_cell_m;
         let (w, _) = self.plan.cells();
         let ci = ((xm / cell) as usize).min(w - 1);
@@ -754,6 +801,40 @@ impl PlanChunkSource {
         } else {
             1
         }
+    }
+
+    /// Ground-cover height and voxel standing in column `(vx, vz)` at world position `(xm, zm)`.
+    fn ground_cover_at(
+        &self,
+        gc: &GroundCoverRt,
+        vx: i32,
+        vz: i32,
+        xm: f32,
+        zm: f32,
+    ) -> (u8, Voxel) {
+        let seed = self.plan.config().seed;
+        let unit = |h: u64| (h >> 11) as f64 / (1u64 << 53) as f64;
+        if let Some(accent) = gc.accent
+            && gc.accent_cover > 0.0
+            && self.cover_accent.get_noise_2d(xm, zm) > 0.38
+        {
+            let h = cw_core::rng::derive_seed(seed, &[COVER_COLUMN_TAG, vx as u64, vz as u64]);
+            if unit(h) < f64::from(gc.accent_cover) {
+                return (1, accent);
+            }
+        }
+        if self.cover_clumps.get_noise_2d(xm, zm) > -0.35 {
+            let h = cw_core::rng::derive_seed(seed, &[COVER_COLUMN_TAG, vx as u64, vz as u64]);
+            if unit(h) < f64::from(gc.cover) {
+                let height = if unit(h.rotate_left(32)) < f64::from(gc.tall) {
+                    2
+                } else {
+                    1
+                };
+                return (height, gc.primary);
+            }
+        }
+        (0, Voxel::AIR)
     }
 }
 

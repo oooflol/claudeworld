@@ -287,6 +287,17 @@ fn structural_detachments(world: &mut VoxelWorld, loaded: &[ChunkPos]) -> (u64, 
     (st.disconnected_clusters, st.overload_clusters)
 }
 
+fn is_plant(f: &Fixture, id: cw_core::ids::MaterialId) -> bool {
+    f.registry.get(id).is_some_and(|m| {
+        m.tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "wood" | "foliage" | "berries" | "grass" | "flower"
+            )
+        })
+    })
+}
+
 /// The soil layers of the top of a column as `(material name, thickness m)`, plus whether the
 /// column is under water. Reads the chunk generator output directly.
 fn column_layers(x: i32, z: i32, cy_hint: i32) -> (Vec<(String, f32)>, bool) {
@@ -307,9 +318,9 @@ fn column_layers(x: i32, z: i32, cy_hint: i32) -> (Vec<(String, f32)>, bool) {
                 c.get(cw_core::glam::UVec3::new(lx as u32, ly as u32, lz as u32))
             })
     };
-    // Highest non-air voxel in the window.
+    // Highest non-air, non-plant voxel in the window.
     let mut j = (cy_hint + 5) * 32 - 1;
-    while j > (cy_hint - 4) * 32 && at(j).is_air() {
+    while j > (cy_hint - 4) * 32 && (at(j).is_air() || is_plant(f, at(j).material())) {
         j -= 1;
     }
     let water = f.source.water_material();
@@ -478,19 +489,11 @@ fn cliff_columns_are_seamless_across_chunk_borders() {
                     .source
                     .surface_height_m((vx as f32 + 0.5) * 0.1, (vz as f32 + 0.5) * 0.1);
                 let want = (h * 10.0 - 0.5).floor() as i32;
-                // The ground, not the berry bush or the tree that may stand on it (M6 task D,
-                // M7a task C).
-                let is_plant = |id| {
-                    f.registry.get(id).is_some_and(|m| {
-                        m.tags
-                            .iter()
-                            .any(|t| matches!(t.as_str(), "wood" | "foliage" | "berries"))
-                    })
-                };
+                // The ground, not the berry bush, ground cover or tree that may stand on it.
                 let mut y = hi.0.y - 1;
                 while y > lo.0.y
                     && (world.get(VoxelPos::new(vx, y, vz)).is_air()
-                        || is_plant(world.get(VoxelPos::new(vx, y, vz)).material()))
+                        || is_plant(f, world.get(VoxelPos::new(vx, y, vz)).material()))
                 {
                     y -= 1;
                 }

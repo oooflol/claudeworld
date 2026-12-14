@@ -628,6 +628,27 @@ pub struct TreeData {
     pub max_slope: f32,
 }
 
+/// Low herbaceous ground cover (grass, wildflowers, ferns) carpeted on the ground of a biome in
+/// organic noise patches. Placed on dry, snow-free soil where no berry bush stands.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroundCoverData {
+    /// Primary ground-cover material (by name), e.g. `"grass"` or `"fern_frond"`.
+    pub primary_material: String,
+    /// Probability that a column inside a primary clump patch is filled (`0..=1`).
+    pub cover: f32,
+    /// Probability that a filled primary column is two voxels tall instead of one (`0..=1`).
+    pub tall: f32,
+    /// Optional accent material (e.g. `"wildflower"` or `"fern_frond"`) in smaller patches.
+    #[serde(default)]
+    pub accent_material: Option<String>,
+    /// Probability that a column inside an accent patch is filled (`0..=1`).
+    #[serde(default)]
+    pub accent_cover: f32,
+    /// Steepest plan slope (rise/run) ground cover grows on.
+    pub max_slope: f32,
+}
+
 /// One biome.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -652,6 +673,9 @@ pub struct BiomeData {
     /// Berry bushes on this biome's ground, if any.
     #[serde(default)]
     pub berry_bushes: Option<BushData>,
+    /// Herbaceous ground cover (grass, wildflowers, ferns) on this biome's ground, if any.
+    #[serde(default)]
+    pub ground_cover: Option<GroundCoverData>,
     /// Trees on this biome's ground, if any.
     #[serde(default)]
     pub trees: Option<TreeData>,
@@ -709,6 +733,28 @@ impl BiomesData {
                             "{}: bush cell_voxels and max_slope must be positive",
                             b.name
                         ),
+                    ));
+                }
+            }
+            if let Some(gc) = &b.ground_cover {
+                check_material(F, registry, &gc.primary_material)?;
+                if let Some(m) = &gc.accent_material {
+                    check_material(F, registry, m)?;
+                }
+                let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
+                if !(unit(gc.cover) && unit(gc.tall) && unit(gc.accent_cover)) {
+                    return Err(invalid(
+                        F,
+                        format!(
+                            "{}: ground_cover cover, tall and accent_cover must be within [0, 1]",
+                            b.name
+                        ),
+                    ));
+                }
+                if !(gc.max_slope.is_finite() && gc.max_slope > 0.0) {
+                    return Err(invalid(
+                        F,
+                        format!("{}: ground_cover max_slope must be positive", b.name),
                     ));
                 }
             }

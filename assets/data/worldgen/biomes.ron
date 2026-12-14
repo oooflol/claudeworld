@@ -82,6 +82,7 @@
             conditions: (elevation_m: (250.0, 5000.0)),
             surface: [("gravel", 0.25), ("loam", 0.3)],
             max_soil_slope: 0.7,
+            ground_cover: Some((primary_material: "grass", cover: 0.28, tall: 0.05, accent_material: "wildflower", accent_cover: 0.35, max_slope: 0.55)),
             trees: Some((species: [("krummholz_pine", 0.65), ("larch", 0.35)], cover: 0.10, cell_voxels: 80, min_growth_t: 0.35, max_growth_t: 0.80, max_slope: 0.65)),
             snow_below_temp_k: 274.0,
             snow_depth_m: 0.8,
@@ -92,6 +93,7 @@
             conditions: (slope: (0.0, 0.03), wetness: (9.0, 100.0), elevation_m: (0.0, 80.0)),
             surface: [("peat", 0.7), ("silt", 1.0)],
             max_soil_slope: 0.1,
+            ground_cover: Some((primary_material: "grass", cover: 0.78, tall: 0.45, accent_material: "fern_frond", accent_cover: 0.35, max_slope: 0.5)),
             trees: Some((species: [("alder", 0.50), ("willow", 0.50)], cover: 0.18, cell_voxels: 80, min_growth_t: 0.35, max_growth_t: 0.85, max_slope: 0.5)),
         ),
         (
@@ -100,6 +102,7 @@
             conditions: (temperature_k: (0.0, 277.0)),
             surface: [("peat", 0.2), ("loam", 0.6)],
             max_soil_slope: 0.8,
+            ground_cover: Some((primary_material: "grass", cover: 0.22, tall: 0.0, accent_material: "wildflower", accent_cover: 0.18, max_slope: 0.5)),
             snow_below_temp_k: 272.0,
             snow_depth_m: 0.5,
         ),
@@ -116,6 +119,7 @@
             conditions: (precipitation_mm: (330.0, 650.0)),
             surface: [("loam", 0.4), ("sand", 0.6)],
             max_soil_slope: 0.8,
+            ground_cover: Some((primary_material: "grass", cover: 0.32, tall: 0.12, accent_material: "wildflower", accent_cover: 0.20, max_slope: 0.55)),
             trees: Some((species: [("juniper", 0.70), ("scots_pine", 0.30)], cover: 0.05, cell_voxels: 90, min_growth_t: 0.35, max_growth_t: 0.85, max_slope: 0.6)),
         ),
         (
@@ -132,6 +136,7 @@
             // yields, recalled from memory, CHECK). Bushes are 0.3 m wide clumps of up to nine
             // columns (cells of three voxels), a cell holds one with probability 0.4 %.
             berry_bushes: Some((material: "berries", cover: 0.004, cell_voxels: 3, fill: 0.7, tall: 0.4, max_slope: 0.5)),
+            ground_cover: Some((primary_material: "grass", cover: 0.30, tall: 0.10, accent_material: "fern_frond", accent_cover: 0.30, max_slope: 0.6)),
             // Conifer stands with some birch: procedural trees of `cw_flora` from the species of
             // `plants.ron` (no softwood material yet, so the trunk is oak wood). One tree per
             // 36 m2 cell with probability 0.45: 125 trees per hectare, a sparse boreal stand
@@ -144,6 +149,7 @@
             conditions: (precipitation_mm: (650.0, 1000.0)),
             surface: [("topsoil", 0.4), ("loam", 1.0)],
             max_soil_slope: 0.85,
+            ground_cover: Some((primary_material: "grass", cover: 0.72, tall: 0.22, accent_material: "wildflower", accent_cover: 0.50, max_slope: 0.55)),
             trees: Some((species: [("oak", 0.55), ("birch", 0.30), ("aspen", 0.15)], cover: 0.03, cell_voxels: 100, min_growth_t: 0.45, max_growth_t: 0.95, max_slope: 0.5)),
         ),
         (
@@ -155,6 +161,7 @@
             // The under-storey of a temperate forest (brambles, blueberry and the like): as in
             // the boreal forest, at half the cover, shaded by trees that M7 will grow.
             berry_bushes: Some((material: "berries", cover: 0.002, cell_voxels: 3, fill: 0.7, tall: 0.4, max_slope: 0.5)),
+            ground_cover: Some((primary_material: "grass", cover: 0.48, tall: 0.15, accent_material: "fern_frond", accent_cover: 0.45, max_slope: 0.6)),
             // Mixed broadleaf stand of `cw_flora` trees: one per 49 m2 cell with probability 0.5:
             // 100 trees per hectare, in the range of managed temperate broadleaf forest
             // (100-500 stems/ha, CHECK).
@@ -166,6 +173,7 @@
             conditions: (),
             surface: [("topsoil", 0.25), ("clay", 2.5)],
             max_soil_slope: 0.85,
+            ground_cover: Some((primary_material: "fern_frond", cover: 0.55, tall: 0.25, accent_material: "grass", accent_cover: 0.40, max_slope: 0.65)),
             // A closed stand of tall trees with wide crowns: 120 per hectare.
             trees: Some((species: [("beech", 0.40), ("oak", 0.30), ("willow", 0.18), ("alder", 0.12)], cover: 0.60, cell_voxels: 70, min_growth_t: 0.45, max_growth_t: 1.0, max_slope: 0.6)),
         ),
