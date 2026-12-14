@@ -462,7 +462,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ambient = (mix(ground_bounce, sky_irr, 0.5 + 0.5 * nf.y) * sky_vis + local_bounce) * ao;
     var col = albedo * (sun_col * sun_light + ambient);
     if (look >= 1u && !is_dyn && frame.sun_dir.w > 0.0
-        && (micro_shape == MICRO_LEAVES || micro_shape == MICRO_GRASS || micro_shape == MICRO_FLOWER)) {
+        && (micro_shape == MICRO_LEAVES || micro_shape == MICRO_GRASS
+            || micro_shape == MICRO_FLOWER || micro_shape == MICRO_NEEDLES
+            || micro_shape == MICRO_FROND)) {
         // Subsurface scattering / backlit translucency through thin foliage and grass blades.
         let back = pow(max(dot(d, sun), 0.0), 4.0) * 0.55 + 0.14 * max(-ndl, 0.0);
         let sss_tint = albedo * vec3<f32>(1.25, 1.35, 0.65);

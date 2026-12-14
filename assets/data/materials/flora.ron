@@ -85,7 +85,7 @@
             composition: [("cellulose", 0.36), ("hemicellulose", 0.18), ("lignin", 0.28), ("extractives", 0.12), ("H2O", 0.02), ("mineral", 0.04)],
             elements: [("C", 0.51), ("H", 0.061), ("O", 0.38), ("N", 0.011)],
             tags: ["foliage", "combustible", "organic"],
-            detail: (pattern: Speckle, contrast: 0.14, roughness: 0.75, micro_shape: Leaves),
+            detail: (pattern: Speckle, contrast: 0.14, roughness: 0.75, micro_shape: Needles),
         ),
         (
             // Light / riparian deciduous broadleaf (birch, willow, poplar): thinner mesophyll and
@@ -127,6 +127,6 @@
             composition: [("cellulose", 0.40), ("hemicellulose", 0.20), ("lignin", 0.22), ("extractives", 0.09), ("H2O", 0.03), ("mineral", 0.06)],
             elements: [("C", 0.465), ("H", 0.058), ("O", 0.401), ("N", 0.016)],
             tags: ["foliage", "combustible", "organic"],
-            detail: (pattern: Streak, contrast: 0.15, roughness: 0.78, micro_shape: Leaves),
+            detail: (pattern: Streak, contrast: 0.15, roughness: 0.78, micro_shape: Frond),
         ),
 ]

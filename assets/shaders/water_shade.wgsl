@@ -11,7 +11,7 @@
 // silt of natural rivers, Kirk 1994).
 const W_ABSORB: vec3<f32> = vec3<f32>(0.48, 0.22, 0.18);
 // Reflectance of the water body (light scattered back out of the volume) per colour channel.
-const W_BODY: vec3<f32> = vec3<f32>(0.015, 0.042, 0.048);
+const W_BODY: vec3<f32> = vec3<f32>(0.012, 0.048, 0.056);
 // Reflectance of water at normal incidence ((n - 1)^2 / (n + 1)^2 for n = 1.33).
 const W_F0: f32 = 0.02;
 const W_FOAM_ALBEDO: vec3<f32> = vec3<f32>(0.85, 0.87, 0.90);
@@ -93,10 +93,15 @@ fn water_turbidity(speed: f32) -> f32 {
 // visibility of the surface, `turb`: turbidity 0..1.
 fn water_compose(d: vec3<f32>, n: vec3<f32>, path_m: f32, bottom_lit: vec3<f32>, vis: f32, foam: f32, turb: f32) -> vec3<f32> {
     let sun = frame.sun_dir.xyz;
+    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
+    let sun_c = mix(SUN_COLOR, vec3<f32>(1.0, 0.62, 0.30), sunset * 0.70);
     let trans = exp(-(W_ABSORB + W_SILT_ABSORB * turb) * min(path_m, W_MAX_PATH_M));
     let sky_irr = SKY_IRRADIANCE_UP * frame.params.w * night_scale();
-    let down_light = SUN_COLOR * (max(sun.y, 0.0) * frame.sun_dir.w * vis) + sky_irr;
-    var col = bottom_lit * trans + mix(W_BODY, W_SILT_BODY, turb) * down_light * (vec3<f32>(1.0) - trans);
+    let down_light = sun_c * (max(sun.y, 0.0) * frame.sun_dir.w * vis) + sky_irr;
+    // Subtle sunlit caustics shimmer on shallow clear beds (modulated by the surface ripple normal).
+    let shallow = (1.0 - smoothstep(0.3, 2.5, path_m)) * (1.0 - turb) * vis;
+    let caustic = 1.0 + shallow * clamp((length(n.xz) * 14.0 - 0.15) * 0.45, 0.0, 0.35);
+    var col = bottom_lit * caustic * trans + mix(W_BODY, W_SILT_BODY, turb) * down_light * (vec3<f32>(1.0) - trans);
     let cosv = clamp(dot(-d, n), 0.0, 1.0);
     let fres = W_F0 + (1.0 - W_F0) * pow(1.0 - cosv, 5.0);
     var r = reflect(d, n);
@@ -104,10 +109,10 @@ fn water_compose(d: vec3<f32>, n: vec3<f32>, path_m: f32, bottom_lit: vec3<f32>,
     r = normalize(r);
     let sd = max(dot(r, sun), 0.0);
     let refl = sky_base(r)
-        + SUN_COLOR * vis * (pow(sd, 800.0) * 8.0 + pow(sd, 80.0) * 0.5 + pow(sd, 12.0) * 0.12);
+        + sun_c * vis * (pow(sd, 800.0) * 8.0 + pow(sd, 80.0) * 0.5 + pow(sd, 12.0) * 0.12);
     col = mix(col, refl, fres);
     if (foam > 0.0) {
-        let foam_lit = W_FOAM_ALBEDO * (SUN_COLOR * (max(dot(n, sun), 0.0) * frame.sun_dir.w * vis) + sky_irr);
+        let foam_lit = W_FOAM_ALBEDO * (sun_c * (max(dot(n, sun), 0.0) * frame.sun_dir.w * vis) + sky_irr);
         col = mix(col, foam_lit, foam * 0.9);
     }
     return col;
