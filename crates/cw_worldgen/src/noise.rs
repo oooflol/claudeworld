@@ -68,6 +68,10 @@ pub mod stream {
     pub const CLIFF_NOTCH: u64 = 25;
     /// Patchiness of the cliff terraces.
     pub const CLIFF_PATCH: u64 = 26;
+    /// Clump patches of herbaceous ground cover.
+    pub const COVER_CLUMPS: u64 = 27;
+    /// Accent patches (wildflowers, ferns) within herbaceous ground cover.
+    pub const COVER_ACCENT: u64 = 28;
 }
 
 /// Builds an OpenSimplex2 noise source.

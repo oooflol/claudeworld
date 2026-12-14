@@ -414,13 +414,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// the six new botanical materials shift sorted material ids and give conifers, birches and
 /// willows their own wood and foliage materials. Re-recorded for the Stage 3 18-species biome
 /// flora catalog: every vegetated biome gets a literature-grounded species mix (surface sample
-/// only; the underground sample keeps its value).
+/// only; the underground sample keeps its value). Re-recorded for biome `ground_cover`: vegetated
+/// biomes carpet dry snow-free soil with noise-patched grass, wildflowers and ferns (surface
+/// sample only; the underground sample keeps its value).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x9cc9_2c71_daa4_eb4b, 0x06e4_db93_afa3_5fa5];
+    let expected: [u64; 2] = [0x9cc9_2c71_daa4_eb4b, 0xac7f_4c13_dfef_ab6d];
     assert_eq!(got, expected);
 }
 
