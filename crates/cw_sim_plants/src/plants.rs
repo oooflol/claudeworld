@@ -90,6 +90,9 @@ pub struct Environment<'a> {
     pub moisture: Moisture<'a>,
 }
 
+/// Most species that establish by natural seeding in one column.
+pub const MAX_STANDS_PER_CELL: usize = 6;
+
 /// The biomass of one species in one column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stand {
@@ -114,11 +117,11 @@ pub struct Stand {
     /// The voxels of this stand that stand in the world.
     pub(crate) placed: Vec<Placed>,
     /// Plan voxels that were chopped, burned or blocked: never placed again.
-    pub(crate) lost: Vec<u16>,
+    pub(crate) lost: Vec<u32>,
     /// Plan voxels that burned (a subset of `lost`).
-    pub(crate) burned: u16,
+    pub(crate) burned: u32,
     /// Picked fruit: plan index and the biomass at which it grows back.
-    pub(crate) pending_fruit: Vec<(u16, u64)>,
+    pub(crate) pending_fruit: Vec<(u32, u64)>,
     /// The plant is drawn by something else (a hand-built scene): no voxels are placed for it.
     pub(crate) no_voxels: bool,
 }
@@ -127,7 +130,7 @@ pub struct Stand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {
     /// Index into the species plan.
-    pub(crate) idx: u16,
+    pub(crate) idx: u32,
     /// Voxel coordinates.
     pub pos: [i32; 3],
     /// Biomass this voxel accounts for, in milligrams.
@@ -928,6 +931,14 @@ impl PlantLayer {
 
     fn apply_seed(&mut self, seed: &SeedIntent) {
         if !self.allowed(seed.to) {
+            return;
+        }
+        // A column that is full does not take a new species (nothing is taken from the parent).
+        let sto = self.slice_of(seed.to);
+        if let Some(c) = self.slices[sto].get(&seed.to)
+            && c.stands.len() >= MAX_STANDS_PER_CELL
+            && !c.stands.iter().any(|s| s.species == seed.species)
+        {
             return;
         }
         // Take the seed out of the parent first: if the parent cannot pay, nothing happens.

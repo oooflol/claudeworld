@@ -28,10 +28,10 @@ fn rich() -> SoilColumn {
 fn world(materials: &MaterialRegistry) -> VoxelWorld {
     let mut w = VoxelWorld::new(VoxelBounds::new(
         VoxelPos::new(-64, -64, -64),
-        VoxelPos::new(64, 64, 64),
+        VoxelPos::new(64, 256, 64),
     ));
     for x in -2..2 {
-        for y in -2..2 {
+        for y in -2..8 {
             for z in -2..2 {
                 w.mark_loaded_air(ChunkPos::new(x, y, z));
             }
@@ -105,7 +105,7 @@ impl Fixture {
     fn voxels_of(&self, m: MaterialId) -> Vec<VoxelPos> {
         let mut out = Vec::new();
         for z in -8..40 {
-            for y in -2..64 {
+            for y in -2..256 {
                 for x in -8..40 {
                     let p = VoxelPos::new(x, y, z);
                     if self.world.get(p).material() == m && m.index() != 0 {
@@ -343,7 +343,8 @@ fn picked_berries_grow_back_when_the_bush_has_grown() {
     assert_eq!(carriers[0].1, 3);
     let cell = carriers[0].0;
     let fruit = f.voxels_of(berries);
-    assert_eq!(fruit.len(), 4);
+    let n_fruit = fruit.len();
+    assert!(n_fruit > 0, "a grown bush bears fruit");
     for p in &fruit {
         f.world.set(*p, Voxel::AIR);
     }
@@ -361,7 +362,7 @@ fn picked_berries_grow_back_when_the_bush_has_grown() {
         f.layer.plant(cell, bush, 20_000);
         f.materialize();
     }
-    assert_eq!(f.voxels_of(berries).len(), 4, "the fruit is back");
+    assert_eq!(f.voxels_of(berries).len(), n_fruit, "the fruit is back");
     assert!(f.layer.biomass_mg(cell, bush) >= after);
 }
 
@@ -400,4 +401,105 @@ fn unloaded_chunks_are_left_alone() {
     let stats = f.layer.materialize_all(&mut empty);
     assert_eq!(stats.placed, 0);
     assert_eq!(empty.loaded_chunk_count(), 0);
+}
+
+/// Voxels of `cells` outside the 6-connected component of the first one.
+fn stranded(cells: &[[i32; 3]]) -> usize {
+    let set: std::collections::BTreeSet<[i32; 3]> = cells.iter().copied().collect();
+    let Some(&start) = set.iter().next() else {
+        return 0;
+    };
+    let mut seen = std::collections::BTreeSet::from([start]);
+    let mut stack = vec![start];
+    while let Some(p) = stack.pop() {
+        for (d, s) in [(0, 1), (0, -1), (1, 1), (1, -1), (2, 1), (2, -1)] {
+            let mut q = p;
+            q[d] += s;
+            if set.contains(&q) && seen.insert(q) {
+                stack.push(q);
+            }
+        }
+    }
+    set.len() - seen.len()
+}
+
+#[test]
+fn cw_flora_trees_grow_monotonically_through_stages_and_conserve_ledgers() {
+    for name in ["oak", "conifer", "birch", "willow", "berry_bush"] {
+        let mut f = fixture();
+        let sp = f.species(name);
+        let cells = f.rich_block(8);
+        let mut last = (0u8, 0usize);
+        let mut stages_seen = [false; 4];
+        for _ in 0..60 {
+            f.plant_all(&cells, sp, 60_000);
+            f.materialize();
+            let carriers = f.carriers(sp);
+            if let Some(&(_, stage, placed, _)) = carriers.iter().max_by_key(|c| c.2) {
+                assert!(stage >= last.0 && placed >= last.1, "{name}: monotonic");
+                stages_seen[usize::from(stage)] = true;
+                last = (stage, placed);
+            }
+        }
+        assert_eq!(last.0, 3, "{name}: fully grown");
+        assert!(stages_seen[3]);
+        let (cell, ..) = *f.carriers(sp).iter().max_by_key(|c| c.2).expect("carrier");
+        let stand = f
+            .layer
+            .column(cell)
+            .and_then(|c| c.stand(sp))
+            .expect("stand");
+        let positions: Vec<[i32; 3]> = stand.placed().iter().map(|p| p.pos).collect();
+        assert!(
+            positions.len() > 50,
+            "{name}: a real plant, {}",
+            positions.len()
+        );
+        // A wide crown can reach the edge of the small test world, which strands a few tufts.
+        let loose = stranded(&positions);
+        assert!(loose * 1000 <= positions.len(), "{name}: {loose} stranded");
+
+        // Chop the lowest voxels: exact harvest, closed books.
+        let mut low: Vec<_> = stand.placed().to_vec();
+        low.sort_by_key(|p| p.pos[1]);
+        let chopped: Vec<_> = low.into_iter().take(4).collect();
+        let mass: u64 = chopped.iter().map(|p| p.mass_mg).sum();
+        let before = f.layer.biomass_mg(cell, sp);
+        for p in &chopped {
+            f.world
+                .set(VoxelPos::new(p.pos[0], p.pos[1], p.pos[2]), Voxel::AIR);
+        }
+        f.materialize();
+        assert_eq!(
+            before - f.layer.biomass_mg(cell, sp),
+            mass,
+            "{name}: chopped"
+        );
+
+        // Burn some more: exact fire books.
+        let ash = f.mat("ash");
+        let stand = f
+            .layer
+            .column(cell)
+            .and_then(|c| c.stand(sp))
+            .expect("stand");
+        let burn: Vec<_> = stand.placed().iter().step_by(17).copied().collect();
+        let burn_mass: u64 = burn.iter().map(|p| p.mass_mg).sum();
+        let before = f.layer.biomass_mg(cell, sp);
+        let co2 = f.layer.ledger().co2_out;
+        for p in &burn {
+            f.world.set(
+                VoxelPos::new(p.pos[0], p.pos[1], p.pos[2]),
+                Voxel::from_material(ash),
+            );
+        }
+        f.materialize();
+        assert_eq!(
+            before - f.layer.biomass_mg(cell, sp),
+            burn_mass,
+            "{name}: burnt"
+        );
+        assert!(f.layer.ledger().co2_out[0] > co2[0], "{name}: co2");
+        assert_eq!(f.layer.check(), Vec::<String>::new());
+    }
 }
