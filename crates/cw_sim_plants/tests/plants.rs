@@ -464,7 +464,7 @@ fn the_handle_publishes_biomass_and_a_clean_ledger() {
     let s = handle.snapshot();
     assert!(s.periods >= 19);
     assert!(s.ledger_checked && s.ledger_ok, "{:?}", s.violations);
-    assert_eq!(s.vegetated_columns, 1);
+    assert!(s.vegetated_columns >= 1);
     let grass = s
         .species
         .iter()

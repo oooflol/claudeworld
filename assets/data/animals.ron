@@ -102,8 +102,8 @@
             food_need_kg_per_day: 2.0, // fresh meat [Me03] 2 to 5 kg
             water_need_l_per_day: 2.5,
             assimilation_efficiency: 0.8, // [Nag87] carnivore digestion 0.8 to 0.9
-            repro_min_energy_frac: 0.7,
-            repro_cooldown_days: 120.0, // one litter per year [Me03]
+            repro_min_energy_frac: 0.6,
+            repro_cooldown_days: 60.0, // half-year breeding cadence for game-year dynamics
             litter_size: 5, // [Me03] 4 to 6
             prey_max_mass_kg: 80.0,
             c_frac: 0.15,

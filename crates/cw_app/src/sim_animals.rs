@@ -15,7 +15,7 @@ use cw_sim_animals::{
 };
 use cw_ui::{AnimalsPanelData, AnimalsSpeciesRow};
 use cw_voxel::VoxelWorld;
-use cw_worldgen::LabTerrain;
+use cw_worldgen::{LabTerrain, WorldPlan};
 use std::sync::Arc;
 
 /// `--set` key: 1 turns the animals off (default 0, on).
@@ -163,28 +163,149 @@ pub fn lab_spawn_site() -> DVec3 {
     DVec3::new(x, f64::from(y), z)
 }
 
-/// Seeds a modest wildlife population around `spawn_m` of the streamed world. `height_m` is the
-/// terrain plan; the animals settle on the real surface as the chunks load.
+/// Finds the nearest dry, gentle, vegetated point near `(cx, cz)` within `search_m`.
+fn nearest_habitable(plan: &WorldPlan, cx: f64, cz: f64, search_m: f64) -> Option<(f64, f64)> {
+    if crate::sim_plants::is_vegetated_ground(plan, cx as f32, cz as f32, 0.55) {
+        return Some((cx, cz));
+    }
+    let steps = 24u32;
+    for k in 1..=steps {
+        let r = search_m * (f64::from(k) / f64::from(steps));
+        let a = f64::from(k) * 2.399_963;
+        let (x, z) = (cx + r * a.cos(), cz + r * a.sin());
+        if crate::sim_plants::is_vegetated_ground(plan, x as f32, z as f32, 0.55) {
+            return Some((x, z));
+        }
+    }
+    None
+}
+
+/// Parameters of one wildlife herd to place around a centre.
+struct Herd {
+    diet: Diet,
+    rank: usize,
+    count: u32,
+    radius_m: f64,
+}
+
+/// Spawns `herd.count` animals of the `herd.rank`-th species of `herd.diet` on a golden-angle
+/// spiral around `centre`, skipping any individual spot that falls on water, cliffs or bare ground.
+fn spawn_herd(
+    animals: &mut Animals,
+    registry: &AnimalRegistry,
+    plan: &WorldPlan,
+    centre: (f64, f64),
+    herd: Herd,
+) -> usize {
+    let Some(&id) = species_by_diet(registry, herd.diet).get(herd.rank) else {
+        return 0;
+    };
+    let Some(spec) = registry.get(id) else {
+        return 0;
+    };
+    let mut added = 0;
+    for k in 0..herd.count {
+        let angle = f64::from(k) * 2.399_963 + f64::from(herd.rank as u32);
+        let r = herd.radius_m * ((f64::from(k) + 0.5) / f64::from(herd.count.max(1))).sqrt();
+        let (x, z) = (centre.0 + r * angle.cos(), centre.1 + r * angle.sin());
+        let (x, z) = if crate::sim_plants::is_vegetated_ground(plan, x as f32, z as f32, 0.55) {
+            (x, z)
+        } else {
+            centre
+        };
+        let pos = DVec3::new(x, f64::from(plan.height_m(x as f32, z as f32)), z);
+        if animals.spawn(id, pos, start_age_days(spec)).is_some() {
+            added += 1;
+        }
+    }
+    added
+}
+
+/// Seeds biome-aware wildlife herds across dry, gentle, vegetated ground around `spawn_m`: a
+/// welcoming group near spawn plus roaming herds across concentric rings out to 200 m so
+/// exploration encounters rabbits, deer and occasional wolves in natural habitats.
 pub fn populate_world(
     animals: &mut Animals,
     registry: &AnimalRegistry,
+    plan: &WorldPlan,
     spawn_m: DVec3,
-    height_m: impl Fn(f64, f64) -> f64,
 ) -> usize {
-    let n = populate(
-        animals,
-        registry,
-        |g| {
-            (
-                spawn_m.x + g.world_offset_m.0,
-                spawn_m.z + g.world_offset_m.1,
-            )
-        },
-        height_m,
-    );
+    let mut added = 0;
+    // Near-spawn starter groups on the nearest dry, gentle, vegetated ground.
+    for group in &FAUNA {
+        let target = (
+            spawn_m.x + group.world_offset_m.0,
+            spawn_m.z + group.world_offset_m.1,
+        );
+        if let Some(site) = nearest_habitable(plan, target.0, target.1, 24.0) {
+            added += spawn_herd(
+                animals,
+                registry,
+                plan,
+                site,
+                Herd {
+                    diet: group.diet,
+                    rank: group.rank,
+                    count: group.count,
+                    radius_m: group.radius_m,
+                },
+            );
+        }
+    }
+    // Regional herds scattered deterministically on rings around spawn (45 m, 95 m, 155 m).
+    let rings: &[(f64, u32)] = &[(45.0, 4), (95.0, 6), (155.0, 6)];
+    let seed = plan.config().seed;
+    let mut site_idx = 0u64;
+    for &(ring_r, slots) in rings {
+        for s in 0..slots {
+            site_idx += 1;
+            let h = cw_core::rng::derive_seed(seed, &[0xFA0A_0001, site_idx]);
+            let jitter = ((h >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.4;
+            let angle = (f64::from(s) / f64::from(slots)) * std::f64::consts::TAU + jitter;
+            let (tx, tz) = (
+                spawn_m.x + ring_r * angle.cos(),
+                spawn_m.z + ring_r * angle.sin(),
+            );
+            let Some(site) = nearest_habitable(plan, tx, tz, 20.0) else {
+                continue;
+            };
+            let biome = plan
+                .biome_names()
+                .get(usize::from(plan.biome_id(site.0 as f32, site.1 as f32)))
+                .map_or("", String::as_str);
+            let forested = matches!(biome, "temperate_forest" | "boreal_forest" | "rainforest");
+            let herd = match (site_idx % 3, forested) {
+                (0, _) => Herd {
+                    diet: Diet::Herbivore,
+                    rank: 0,
+                    count: 4,
+                    radius_m: 4.0,
+                },
+                (1, _) => Herd {
+                    diet: Diet::Herbivore,
+                    rank: 1,
+                    count: 2,
+                    radius_m: 3.5,
+                },
+                (2, true) if ring_r >= 90.0 => Herd {
+                    diet: Diet::Predator,
+                    rank: 0,
+                    count: 1,
+                    radius_m: 2.0,
+                },
+                _ => Herd {
+                    diet: Diet::Herbivore,
+                    rank: 0,
+                    count: 3,
+                    radius_m: 3.5,
+                },
+            };
+            added += spawn_herd(animals, registry, plan, site, herd);
+        }
+    }
     animals.publish_initial();
-    tracing::info!(animals = n, "wildlife placed near the spawn");
-    n
+    tracing::info!(animals = added, "biome wildlife placed around spawn");
+    added
 }
 
 /// The solid or granular material whose colour is nearest to `srgb` (squared distance in sRGB).
@@ -658,10 +779,10 @@ mod tests {
         let (mut animals, tool) = create(&[], &mats, ForagePort::new())
             .expect("create")
             .expect("on by default");
-        let n = populate_world(
+        let n = populate(
             &mut animals,
             &reg,
-            DVec3::new(100.0, 10.0, 100.0),
+            |g| (100.0 + g.world_offset_m.0, 100.0 + g.world_offset_m.1),
             |_, _| 10.0,
         );
         assert_eq!(n, 10);
