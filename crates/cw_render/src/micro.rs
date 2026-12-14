@@ -189,26 +189,31 @@ fn needles(seed: u32) -> Cells {
     c
 }
 
-/// 2-3 arching pinnate fern fronds with a central rachis (code 2) and paired side leaflets (code 1).
+/// Tileable multi-voxel pinnate fern foliage spanning the full 8 x 8 x 8 box (0..8 on all axes)
+/// so adjacent 10 cm `fern_frond` voxels weave into continuous feathery fronds without gaps.
 fn frond(seed: u32) -> Cells {
     let mut c = [0u8; CELLS];
-    for k in 0..2 + (seed & 1) {
+    // Three crossing pinnate ribs spanning the full height (y = 0..8) and width (0..8).
+    for k in 0..3u32 {
         let h = feature(seed, k);
-        let (dx, dz) = lean(h >> 4);
-        let (px, pz) = (-dz, dx);
-        let (bx, bz) = (3 + ((h >> 8) % 2) as i32, 3 + ((h >> 12) % 2) as i32);
-        // Arch up one cell per step, then flatten and droop outward; every step moves at most one
-        // cell on each axis, so the rachis is connected from the base to the tip.
-        const ARCH_Y: [i32; 8] = [0, 1, 2, 3, 4, 5, 5, 4];
-        for (s, &y) in ARCH_Y.iter().enumerate() {
-            let cx = bx + dx * (s as i32 / 2);
-            let cz = bz + dz * (s as i32 / 2);
-            set(&mut c, cx, y, cz, 2);
-            if s >= 1 {
-                let span = if s <= 4 { 2 } else { 1 };
-                for w in 1..=span {
-                    set(&mut c, cx + px * w, y, cz + pz * w, 1);
-                    set(&mut c, cx - px * w, y, cz - pz * w, 1);
+        let swap_xz = (h & 1) == 1;
+        let flip = (h >> 1) & 1 == 1;
+        let z_off = 2 + ((h >> 4) % 4) as i32;
+        for step in 0..8i32 {
+            let a = if flip { 7 - step } else { step };
+            let y = step;
+            let z = (z_off + (step / 3) - 1).clamp(0, 7);
+            let (rx, rz) = if swap_xz { (z, a) } else { (a, z) };
+            set(&mut c, rx, y, rz, 2);
+            // Paired pinnate leaflets jutting out perpendicular to the rib.
+            let span = if step % 2 == 0 { 2 } else { 3 };
+            for w in 1..=span {
+                let (lx1, lz1) = if swap_xz { (z + w, a) } else { (a, z + w) };
+                let (lx2, lz2) = if swap_xz { (z - w, a) } else { (a, z - w) };
+                set(&mut c, lx1, y, lz1, 1);
+                set(&mut c, lx2, y, lz2, 1);
+                if w == 1 && (step + k as i32) % 2 == 0 {
+                    set(&mut c, rx, (y + 1).min(7), rz, 1);
                 }
             }
         }
@@ -261,7 +266,7 @@ mod tests {
             (8, 60),
             (150, 400),
             (40, 320),
-            (20, 180),
+            (60, 260),
         ]
         .into_iter()
         .enumerate()
