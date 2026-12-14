@@ -225,6 +225,12 @@ pub struct TickOutput {
     pub tile_sources: Vec<[u32; 3]>,
     /// Tiles per side of the window.
     pub tiles_per_side: u32,
+    /// One flag per 16 x 16 tile of local cells (row-major, `tiles_per_side` per row): `true`
+    /// when the tile's surface water sum (`surface_hu`) is non-zero at the end of the tick.
+    pub tile_has_surface: Vec<bool>,
+    /// `(slot, depth_hu)` for the cells requested via [`HydroGpu::set_watch_slots`], read back
+    /// in the same submission as `step` with no extra GPU wait.
+    pub watched_depths: Vec<(u32, i32)>,
 }
 
 /// Whole voxels of bed change that a cell reached in a tick (see `hydro_sediment.wgsl`).
@@ -374,9 +380,26 @@ struct Buffers {
     field: wgpu::Buffer,
 }
 
+/// One raised cell whose surface water is displaced on the GPU (5 `u32` words in `updates`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DisplaceRecord {
+    /// Grid slot of the raised cell.
+    pub slot: u32,
+    /// Window-local x coordinate of the raised cell.
+    pub lx: u32,
+    /// Window-local z coordinate of the raised cell.
+    pub lz: u32,
+    /// Ground elevation in um before the raise.
+    pub old_ground_um: i32,
+    /// Rise in um (`new_ground_um - old_ground_um > 0`).
+    pub rise_um: i32,
+}
+
 struct Pipelines {
     gather: wgpu::ComputePipeline,
     scatter: wgpu::ComputePipeline,
+    displace: wgpu::ComputePipeline,
     sources: wgpu::ComputePipeline,
     seep_prop: wgpu::ComputePipeline,
     seep_apply: wgpu::ComputePipeline,
@@ -390,6 +413,7 @@ struct Pipelines {
 struct Binds {
     gather: wgpu::BindGroup,
     scatter: wgpu::BindGroup,
+    displace: wgpu::BindGroup,
     sources: wgpu::BindGroup,
     seep_prop: wgpu::BindGroup,
     seep_apply: wgpu::BindGroup,
@@ -454,6 +478,7 @@ pub struct PendingTick {
     has_timer: bool,
     sed: Option<Arc<AtomicU8>>,
     moisture: Option<Arc<AtomicU8>>,
+    watch: Option<(Arc<AtomicU8>, Vec<u32>)>,
 }
 
 /// The hydro grid on the GPU.
@@ -472,8 +497,10 @@ pub struct HydroGpu {
     timer: Option<Timer>,
     readback: wgpu::Buffer,
     gather_staging: wgpu::Buffer,
-    /// Staging for [`HydroGpu::read_cells`].
+    /// Staging for [`HydroGpu::read_cells`] and piggybacked watch-slot readbacks.
     cell_staging: wgpu::Buffer,
+    /// Slots whose depths `step` copies into `cell_staging` at the end of each tick.
+    watch_slots: Vec<u32>,
     minimap_staging: wgpu::Buffer,
     minimap_state: Arc<AtomicU8>,
     minimap_dim: u32,
@@ -612,6 +639,7 @@ impl HydroGpu {
         let pipes = Pipelines {
             gather: pipeline(&device, &module, "gather"),
             scatter: pipeline(&device, &module, "scatter"),
+            displace: pipeline(&device, &module, "displace"),
             sources: pipeline(&device, &module, "sources"),
             seep_prop: pipeline(&device, &module, "seep_prop"),
             seep_apply: pipeline(&device, &module, "seep_apply"),
@@ -644,6 +672,17 @@ impl HydroGpu {
                     (2, &buf.flux),
                     (3, &buf.soilw),
                     (4, &buf.soilp),
+                    (8, &buf.updates),
+                    (13, &buf.tile_state),
+                    (14, &buf.cflags),
+                ],
+            ),
+            displace: bind(
+                &device,
+                &pipes.displace,
+                &[
+                    (0, &params_upd),
+                    (1, &buf.gd),
                     (8, &buf.updates),
                     (13, &buf.tile_state),
                     (14, &buf.cflags),
@@ -828,6 +867,7 @@ impl HydroGpu {
             readback,
             gather_staging,
             cell_staging,
+            watch_slots: Vec::new(),
             minimap_staging,
             minimap_state: Arc::new(AtomicU8::new(MM_IDLE)),
             minimap_dim,
@@ -1023,6 +1063,45 @@ impl HydroGpu {
         }
     }
 
+    /// Displaces water off raised cells on the GPU (no CPU readback). Call after
+    /// [`HydroGpu::apply_updates`] and [`HydroGpu::set_origin`], before [`HydroGpu::step`].
+    pub fn apply_displacements(&mut self, records: &[DisplaceRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        // `buf.updates` holds `update_capacity` CellUpdates (12 words each) >= 2x DisplaceRecords.
+        let cap = self.update_capacity.max(1);
+        for batch in records.chunks(cap) {
+            let p = GpuParams {
+                n: self.n,
+                origin_x: self.origin.0,
+                origin_z: self.origin.1,
+                tiles: self.groups,
+                n_updates: batch.len() as u32,
+                ..GpuParams::default()
+            };
+            self.queue
+                .write_buffer(&self.params_upd, 0, bytemuck::bytes_of(&p));
+            self.queue
+                .write_buffer(&self.buf.updates, 0, bytemuck::cast_slice(batch));
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("hydro displace"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("hydro displace"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipes.displace);
+                pass.set_bind_group(0, &self.binds.displace, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            self.last_submission = Some(self.queue.submit([enc.finish()]));
+        }
+    }
+
     /// Reads the depth (HU) and soil water (HU) that the records of the last
     /// [`HydroGpu::apply_updates`] overwrote, in record order. Blocks until the copy is done.
     pub fn read_gathered(&mut self, count: usize) -> Result<Vec<(i32, u32)>, HydroError> {
@@ -1049,6 +1128,13 @@ impl HydroGpu {
         };
         self.gather_staging.unmap();
         Ok(out)
+    }
+
+    /// Sets the grid slots whose `depth_hu` [`HydroGpu::step`] copies into `cell_staging` at the
+    /// end of the tick so the next tick's [`HydroGpu::finish`] returns them without an extra wait.
+    pub fn set_watch_slots(&mut self, mut slots: Vec<u32>) {
+        slots.truncate(MAX_READ_CELLS);
+        self.watch_slots = slots;
     }
 
     /// Reads `(ground um, water depth HU)` of the cells in grid `slots` (at most
@@ -1325,7 +1411,36 @@ impl HydroGpu {
             }
             sed_state = Some(Arc::new(AtomicU8::new(MM_MAPPING)));
         }
+        let watch_slots = if self.watch_slots.is_empty() {
+            None
+        } else {
+            for (k, &slot) in self.watch_slots.iter().enumerate() {
+                enc.copy_buffer_to_buffer(
+                    &self.buf.gd,
+                    u64::from(slot) * 8,
+                    &self.cell_staging,
+                    k as u64 * 8,
+                    8,
+                );
+            }
+            Some((
+                Arc::new(AtomicU8::new(MM_MAPPING)),
+                self.watch_slots.clone(),
+            ))
+        };
         self.last_submission = Some(self.queue.submit([enc.finish()]));
+        if let Some((state, slots)) = &watch_slots {
+            let st = state.clone();
+            let bytes = (slots.len() * 8) as u64;
+            self.cell_staging
+                .slice(0..bytes)
+                .map_async(wgpu::MapMode::Read, move |r| {
+                    st.store(
+                        if r.is_ok() { MM_READY } else { MM_IDLE },
+                        Ordering::Release,
+                    );
+                });
+        }
         if let (Some(sed), Some(state)) = (&self.sed, &sed_state) {
             let st = state.clone();
             sed.staging
@@ -1375,6 +1490,7 @@ impl HydroGpu {
             has_timer: timer.is_some(),
             sed: sed_state,
             moisture,
+            watch: watch_slots,
         }
     }
 
@@ -1473,10 +1589,28 @@ impl HydroGpu {
                     Vec::new()
                 },
                 tiles_per_side: self.groups,
+                tile_has_surface: (0..wgs)
+                    .map(|w| (words[stats + w * LANES] | words[stats + w * LANES + 1]) != 0)
+                    .collect(),
+                watched_depths: Vec::new(),
             }
         };
         self.readback.unmap();
         let mut out = out;
+        if let Some((state, slots)) = pending.watch {
+            self.wait_for(&state)?;
+            let bytes = (slots.len() * 8) as u64;
+            {
+                let data = self.cell_staging.slice(0..bytes).get_mapped_range();
+                let words: &[u32] = bytemuck::cast_slice(&data);
+                out.watched_depths = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &slot)| (slot, words[2 * k + 1] as i32))
+                    .collect();
+            }
+            self.cell_staging.unmap();
+        }
         if let (Some(state), Some(sed)) = (&pending.sed, &self.sed) {
             self.wait_for(state)?;
             let tiles2 = (self.groups * self.groups) as usize;

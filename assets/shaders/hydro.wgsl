@@ -191,6 +191,68 @@ fn scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicOr(&tile_state[(lz / TILE) * P.tiles + lx / TILE], 4u);
 }
 
+const DISPLACE_WORDS: u32 = 5u;
+const DISPLACE_RADIUS: i32 = 32;
+
+// Displaces water off cells whose ground was raised by an edit or settling grain, into the
+// nearest Manhattan ring of live cells whose ground is below the old water surface. Runs
+// sequentially on one GPU thread after `scatter` so zero CPU readback is needed and the
+// transfers sum to exactly zero HU.
+@compute @workgroup_size(1)
+fn displace() {
+    let n = i32(P.n);
+    for (var k = 0u; k < P.n_updates; k = k + 1u) {
+        let b = k * DISPLACE_WORDS;
+        let slot = updates[b];
+        let lx = i32(updates[b + 1u]);
+        let lz = i32(updates[b + 2u]);
+        let old_ground_um = bitcast<i32>(updates[b + 3u]);
+        let rise_um = bitcast<i32>(updates[b + 4u]);
+        let depth = max(gd[slot].y, 0);
+        let excess = min(rise_um, depth);
+        if (excess <= 0) { continue; }
+        var targets: array<u32, 128>;
+        var t_lx: array<u32, 128>;
+        var t_lz: array<u32, 128>;
+        for (var r = 1; r <= DISPLACE_RADIUS; r = r + 1) {
+            var count = 0u;
+            for (var dx = -r; dx <= r; dx = dx + 1) {
+                let adx = abs(dx);
+                let dz_abs = r - adx;
+                let n_dz = select(2, 1, dz_abs == 0);
+                for (var s = 0; s < n_dz; s = s + 1) {
+                    let dz = select(dz_abs, -dz_abs, s == 0);
+                    let nx = lx + dx;
+                    let nz = lz + dz;
+                    if (nx < 0 || nz < 0 || nx >= n || nz >= n) { continue; }
+                    let ns = slot_i(nx, nz);
+                    if ((cflags[ns] & FLAG_BLOCKED) != 0u) { continue; }
+                    if (gd[ns].x - old_ground_um < depth) {
+                        targets[count] = ns;
+                        t_lx[count] = u32(nx);
+                        t_lz[count] = u32(nz);
+                        count = count + 1u;
+                    }
+                }
+            }
+            if (count > 0u) {
+                let share = excess / i32(count);
+                let rest = excess % i32(count);
+                for (var j = 0u; j < count; j = j + 1u) {
+                    let amount = share + select(0, 1, i32(j) < rest);
+                    if (amount > 0) {
+                        gd[targets[j]].y = gd[targets[j]].y + amount;
+                        atomicOr(&tile_state[(t_lz[j] / TILE) * P.tiles + t_lx[j] / TILE], 4u);
+                    }
+                }
+                gd[slot].y = gd[slot].y - excess;
+                atomicOr(&tile_state[(u32(lz) / TILE) * P.tiles + u32(lx) / TILE], 4u);
+                break;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Workgroup reduction of LANES lanes over the 64 threads of a tile (each thread handles a 2 x 2
 // block of its 16 x 16 tile): sum, or max for lanes in max_mask
