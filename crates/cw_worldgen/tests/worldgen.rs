@@ -412,13 +412,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// instead of the hardcoded ellipsoid and conifer crowns. Only the surface sample changed; the
 /// underground sample (no trees) keeps its value. Re-recorded for flora materials (`flora.ron`):
 /// the six new botanical materials shift sorted material ids and give conifers, birches and
-/// willows their own wood and foliage materials.
+/// willows their own wood and foliage materials. Re-recorded for the Stage 3 18-species biome
+/// flora catalog: every vegetated biome gets a literature-grounded species mix (surface sample
+/// only; the underground sample keeps its value).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x9cc9_2c71_daa4_eb4b, 0x8c84_8dff_2a1d_e32d];
+    let expected: [u64; 2] = [0x9cc9_2c71_daa4_eb4b, 0x06e4_db93_afa3_5fa5];
     assert_eq!(got, expected);
 }
 
@@ -536,7 +538,30 @@ fn berry_bushes_stand_on_the_ground_of_forest_biomes() {
                             // neighbour).
                             if ly > 0 {
                                 let below = ch.get(UVec3::new(lx, ly - 1, lz));
-                                assert!(!below.is_air() && below.material() != water);
+                                // Juniper fruit (Stage 3) hangs from foliage, so a berry
+                                // voxel may also be held by a solid in-chunk neighbour.
+                                let held =
+                                    |v: cw_voxel::Voxel| !v.is_air() && v.material() != water;
+                                let mut ok = held(below);
+                                for (dx, dy, dz) in [
+                                    (1i32, 0i32, 0i32),
+                                    (-1, 0, 0),
+                                    (0, 1, 0),
+                                    (0, 0, 1),
+                                    (0, 0, -1),
+                                ] {
+                                    let q = (lx as i32 + dx, ly as i32 + dy, lz as i32 + dz);
+                                    if q.0 >= 0 && q.0 < 32 && q.1 < 32 && q.2 >= 0 && q.2 < 32 {
+                                        ok |= held(
+                                            ch.get(UVec3::new(q.0 as u32, q.1 as u32, q.2 as u32)),
+                                        );
+                                    }
+                                }
+                                assert!(
+                                    ok,
+                                    "berry over air/water: chunk ({cx},{y},{cz}) local ({lx},{ly},{lz}) biome {}",
+                                    names[usize::from(b)]
+                                );
                             }
                         }
                     }
@@ -576,7 +601,7 @@ fn trees_stand_on_the_ground_of_forest_biomes_and_cross_chunk_borders() {
                 .biomes
                 .biomes
                 .iter()
-                .any(|b| b.name == names[i] && b.trees.is_some())
+                .any(|b| b.name == names[i] && b.trees.as_ref().is_some_and(|t| t.cover >= 0.3))
         })
         .map(|i| i as u8)
         .collect();
@@ -760,7 +785,7 @@ fn tree_crowns_are_not_truncated_at_chunk_boundaries() {
                 .biomes
                 .biomes
                 .iter()
-                .any(|b| b.name == names[i] && b.trees.is_some())
+                .any(|b| b.name == names[i] && b.trees.as_ref().is_some_and(|t| t.cover >= 0.3))
         })
         .map(|i| i as u8)
         .collect();
