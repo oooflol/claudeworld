@@ -67,10 +67,16 @@ fn bundled_assets_load_and_validate() {
         "snow",
         "silt",
         "peat",
+        "birch_wood",
+        "willow_wood",
+        "conifer_wood",
+        "conifer_needles",
+        "light_foliage",
+        "fern_frond",
     ] {
         assert!(reg.id_of(name).is_some(), "missing bundled material {name}");
     }
-    assert_eq!(reg.len(), 28);
+    assert_eq!(reg.len(), 34);
 }
 
 #[test]

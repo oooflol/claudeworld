@@ -1,0 +1,132 @@
+#![enable(implicit_some)]
+// Functional botanical materials: timber classes (USDA Wood Handbook, FPL-GTR-190) and leaf
+// optical/ecophysiological classes (PROSPECT / Phyllis2 / Jenkins et al. 1998).
+// Shared across plant species in `assets/data/plants.ron`.
+[
+        (
+            // Pale hardwood (silver birch, aspen, poplar): white betulin-rich papery bark and
+            // medium-dense diffuse-porous timber.
+            name: "birch_wood",
+            display_name: "Birch wood",
+            phase: Solid,
+            density_kg_m3: 620.0, // air-dry silver birch 610-650 kg/m^3 (Wood Handbook, FPL-GTR-190)
+            color_srgb: (216, 210, 196),
+            hardness_mohs: 1.8,
+            hydraulic: (hydraulic_conductivity_m_s: 1.0e-12, porosity: 0.58),
+            // Strength along grain, air-dry birch: crushing ~40 MPa, tension ~75 MPa (Wood Handbook).
+            strength: (compressive_pa: 40.0e6, tensile_pa: 75.0e6),
+            thermal: (
+                specific_heat_j_kgk: 1700.0,
+                conductivity_w_mk: 0.15,
+            ),
+            composition: [("cellulose", 0.44), ("hemicellulose", 0.27), ("lignin", 0.22), ("extractives", 0.05), ("H2O", 0.02)],
+            elements: [("C", 0.492), ("H", 0.061), ("O", 0.439), ("N", 0.002)],
+            tags: ["wood", "combustible", "organic"],
+            detail: (pattern: Streak, contrast: 0.22, roughness: 0.72),
+        ),
+        (
+            // Soft riparian hardwood (willow, alder, linden): light, low-strength timber with
+            // fissured gray-brown bark.
+            name: "willow_wood",
+            display_name: "Willow wood",
+            phase: Solid,
+            density_kg_m3: 420.0, // air-dry willow 390-450 kg/m^3 (Wood Handbook, FPL-GTR-190)
+            color_srgb: (112, 102, 86),
+            hardness_mohs: 1.4,
+            hydraulic: (hydraulic_conductivity_m_s: 1.0e-12, porosity: 0.72),
+            // Strength along grain, air-dry willow: crushing ~28 MPa, tension ~45 MPa (Wood Handbook).
+            strength: (compressive_pa: 28.0e6, tensile_pa: 45.0e6),
+            thermal: (
+                specific_heat_j_kgk: 1700.0,
+                conductivity_w_mk: 0.12,
+            ),
+            composition: [("cellulose", 0.43), ("hemicellulose", 0.28), ("lignin", 0.23), ("extractives", 0.04), ("H2O", 0.02)],
+            elements: [("C", 0.488), ("H", 0.061), ("O", 0.441), ("N", 0.003)],
+            tags: ["wood", "combustible", "organic"],
+            detail: (pattern: Streak, contrast: 0.16, roughness: 0.85),
+        ),
+        (
+            // Resinous softwood (Norway spruce, Scots pine, fir): medium-light conifer timber
+            // with scaly reddish-brown bark and higher resin extractives.
+            name: "conifer_wood",
+            display_name: "Conifer wood",
+            phase: Solid,
+            density_kg_m3: 480.0, // air-dry spruce/pine 430-520 kg/m^3 (Wood Handbook, FPL-GTR-190)
+            color_srgb: (118, 76, 52),
+            hardness_mohs: 1.6,
+            hydraulic: (hydraulic_conductivity_m_s: 1.0e-12, porosity: 0.68),
+            // Strength along grain, air-dry spruce/pine: crushing ~35 MPa, tension ~60 MPa (Wood Handbook).
+            strength: (compressive_pa: 35.0e6, tensile_pa: 60.0e6),
+            thermal: (
+                specific_heat_j_kgk: 1700.0,
+                conductivity_w_mk: 0.13,
+            ),
+            composition: [("cellulose", 0.42), ("hemicellulose", 0.22), ("lignin", 0.28), ("extractives", 0.06), ("H2O", 0.02)],
+            elements: [("C", 0.505), ("H", 0.062), ("O", 0.427), ("N", 0.001)],
+            tags: ["wood", "combustible", "organic"],
+            detail: (pattern: Speckle, contrast: 0.18, roughness: 0.85),
+        ),
+        (
+            // Evergreen conifer needle canopy: thick waxy cuticle, dense chlorophyll (darker cool
+            // blue-green reflectance) and higher resin extractives than deciduous leaves.
+            name: "conifer_needles",
+            canopy_permeable: true,
+            display_name: "Conifer needles",
+            phase: Solid,
+            density_kg_m3: 110.0, // packed needle crown fuel 80-150 kg/m^3 (Keane 2015)
+            color_srgb: (46, 78, 52),
+            hardness_mohs: 1.0,
+            hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.8),
+            strength: (compressive_pa: 1.0e6, tensile_pa: 5.0e5),
+            thermal: (
+                specific_heat_j_kgk: 1500.0,
+                conductivity_w_mk: 0.06,
+            ),
+            composition: [("cellulose", 0.36), ("hemicellulose", 0.18), ("lignin", 0.28), ("extractives", 0.12), ("H2O", 0.02), ("mineral", 0.04)],
+            elements: [("C", 0.51), ("H", 0.061), ("O", 0.38), ("N", 0.011)],
+            tags: ["foliage", "combustible", "organic"],
+            detail: (pattern: Speckle, contrast: 0.14, roughness: 0.75, micro_shape: Leaves),
+        ),
+        (
+            // Light / riparian deciduous broadleaf (birch, willow, poplar): thinner mesophyll and
+            // pale leaf undersides give brighter yellow-green / silvery-green reflectance.
+            name: "light_foliage",
+            canopy_permeable: true,
+            display_name: "Light foliage",
+            phase: Solid,
+            density_kg_m3: 90.0, // airy deciduous crown fuel (Keane 2015)
+            color_srgb: (128, 152, 64),
+            hardness_mohs: 1.0,
+            hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.82),
+            strength: (compressive_pa: 1.0e6, tensile_pa: 5.0e5),
+            thermal: (
+                specific_heat_j_kgk: 1500.0,
+                conductivity_w_mk: 0.06,
+            ),
+            composition: [("cellulose", 0.41), ("hemicellulose", 0.21), ("lignin", 0.23), ("extractives", 0.08), ("H2O", 0.02), ("mineral", 0.05)],
+            elements: [("C", 0.475), ("H", 0.059), ("O", 0.402), ("N", 0.014)],
+            tags: ["foliage", "combustible", "organic"],
+            detail: (pattern: Streak, contrast: 0.14, roughness: 0.72, micro_shape: Leaves),
+        ),
+        (
+            // Shade-adapted understory fronds (ferns): high chlorophyll-b ratio for low-light
+            // capture produces a deep forest green canopy.
+            name: "fern_frond",
+            canopy_permeable: true,
+            display_name: "Fern frond",
+            phase: Solid,
+            density_kg_m3: 95.0,
+            color_srgb: (56, 104, 46),
+            hardness_mohs: 1.0,
+            hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.82),
+            strength: (compressive_pa: 1.0e6, tensile_pa: 5.0e5),
+            thermal: (
+                specific_heat_j_kgk: 1550.0,
+                conductivity_w_mk: 0.06,
+            ),
+            composition: [("cellulose", 0.40), ("hemicellulose", 0.20), ("lignin", 0.22), ("extractives", 0.09), ("H2O", 0.03), ("mineral", 0.06)],
+            elements: [("C", 0.465), ("H", 0.058), ("O", 0.401), ("N", 0.016)],
+            tags: ["foliage", "combustible", "organic"],
+            detail: (pattern: Streak, contrast: 0.15, roughness: 0.78, micro_shape: Leaves),
+        ),
+]
