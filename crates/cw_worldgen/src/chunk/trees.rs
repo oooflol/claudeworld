@@ -106,6 +106,21 @@ impl TreeRt {
             max_height_m,
         })
     }
+
+    /// Samples a canopy foliage material for a distant-terrain cell when this biome has forest
+    /// cover on a dry, snow-free slope of `slope`, using `u` in `[0, 1)`.
+    pub(super) fn far_canopy_material(&self, slope: f32, u: f32) -> Option<MaterialId> {
+        if slope > self.max_slope || u >= self.cover {
+            return None;
+        }
+        let w = u / self.cover;
+        let sp = self
+            .species
+            .iter()
+            .find(|s| w <= s.cumulative)
+            .or_else(|| self.species.last())?;
+        Some(sp.mats.foliage.material())
+    }
 }
 
 /// Height in metres of the tallest tree any biome can grow, with the margin for the leader.

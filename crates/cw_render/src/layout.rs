@@ -338,6 +338,9 @@ fn surface_material(voxels: &BrickArray, table: &OpaqueTable) -> Option<Material
 }
 
 /// Fills the mid-LOD words of a slot (see [`pack_brick`]). `palette` is the slot's palette order.
+/// Each 2×2×2 sub-cell votes by the topmost opaque voxel in each of its four `(x, z)` columns so
+/// thin surface cover (grass, snow, wildflowers) stays visible instead of being outvoted by the
+/// soil underneath.
 fn pack_mid_lod(
     voxels: &BrickArray,
     table: &OpaqueTable,
@@ -350,13 +353,27 @@ fn pack_mid_lod(
             for cx in 0..4usize {
                 let mut solid = 0u32;
                 let mut votes = [0u8; SLOT_PALETTE_ENTRIES];
-                for k in 0..8usize {
-                    let (x, y, z) = (cx * 2 + (k & 1), cy * 2 + ((k >> 1) & 1), cz * 2 + (k >> 2));
-                    let v = voxels[x + 8 * y + 64 * z];
-                    if table.is_opaque(v.material()) {
-                        solid += 1;
-                        let key = palette_key(v, table);
-                        if !dense && let Some(p) = palette.iter().position(|(id, _)| *id == key) {
+                for dz in 0..2usize {
+                    for dx in 0..2usize {
+                        let (x, z) = (cx * 2 + dx, cz * 2 + dz);
+                        let top = voxels[x + 8 * (cy * 2 + 1) + 64 * z];
+                        let bot = voxels[x + 8 * (cy * 2) + 64 * z];
+                        let top_ok = table.is_opaque(top.material());
+                        let bot_ok = table.is_opaque(bot.material());
+                        solid += u32::from(top_ok) + u32::from(bot_ok);
+                        let chosen = if top_ok {
+                            Some(top)
+                        } else if bot_ok {
+                            Some(bot)
+                        } else {
+                            None
+                        };
+                        if let Some(v) = chosen
+                            && !dense
+                            && let Some(p) = palette
+                                .iter()
+                                .position(|(id, _)| *id == palette_key(v, table))
+                        {
                             votes[p] += 1;
                         }
                     }

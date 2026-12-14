@@ -406,6 +406,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (micro_shape == MICRO_GRASS) {
             ao_f *= mix(0.6, 1.0, micro_rel_y);
         }
+    } else if (micro_shape == MICRO_GRASS || micro_shape == MICRO_FLOWER || micro_shape == MICRO_FROND) {
+        // Beyond micro-voxel range, herbaceous cover renders as a solid block; apply the mean
+        // blade/gap ambient darkening so it doesn't pop brighter at the mid-LOD transition.
+        ao_f *= 0.80;
     }
     var sky_vis = 1.0;
     var gi_bounce = vec3<f32>(0.0);
@@ -437,6 +441,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (is_far && mat != frame.far_a.w) {
         albedo = far_albedo(p * VOXEL_M + frame.far_origin.xyz);
+    } else if (is_lod && !is_dyn && frame.far_a.x > 0u && nf.y > 0.5 && m.albedo_flags.w < 0.5
+        && micro_shape != MICRO_LEAVES && micro_shape != MICRO_NEEDLES) {
+        // Softly blend coarse 0.8 m terrain bricks toward the smooth B-spline far albedo so
+        // patchy grass/soil doesn't checkerboard before the far-terrain handoff.
+        let blend = 0.50 * smoothstep(64.0, 120.0, depth_m);
+        if (blend > 0.001) {
+            albedo = mix(albedo, far_albedo(p * VOXEL_M + frame.far_origin.xyz), blend);
+        }
     }
     if (view == VIEW_ALBEDO) {
         textureStore(out_color, px, vec4<f32>(albedo,depth_m));
