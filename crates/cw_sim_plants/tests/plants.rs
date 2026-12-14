@@ -6,11 +6,12 @@
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::ids::MaterialId;
 use cw_core::rng::Pcg32;
-use cw_data::{MaterialRegistry, PlantRegistry, SpeciesId};
+use cw_data::{MaterialRegistry, PlantRegistry, PlantsFile, SpeciesId};
 use cw_sim::{Sim, SoilMoisture};
 use cw_sim_plants::soil::{C, K, N, P};
 use cw_sim_plants::{
-    Cell, Environment, Moisture, PlantLayer, Plants, PlantsConfig, SoilColumn, tolerance_response,
+    Cell, Environment, MAX_STANDS_PER_CELL, Moisture, PlantLayer, Plants, PlantsConfig, SoilColumn,
+    tolerance_response,
 };
 use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
 use std::sync::Arc;
@@ -785,4 +786,66 @@ fn bench_roots() {
         reads.as_secs_f64() * 1e9 / 100_000.0,
         sigs.as_secs_f64() * 1e3,
     );
+}
+
+/// The bundled species cloned under new names up to 65 species.
+fn sixty_five() -> Arc<PlantRegistry> {
+    let mats = materials();
+    let base = PlantRegistry::load_bundled(&mats).expect("plants");
+    let mut species = Vec::new();
+    for i in 0..65 {
+        let mut s = base.species()[i % base.len()].clone();
+        s.name = format!(
+            "{}_{}{}",
+            s.name,
+            char::from(b'a' + (i / 26) as u8),
+            char::from(b'a' + (i % 26) as u8)
+        );
+        species.push(s);
+    }
+    let file = PlantsFile {
+        soil: base.soil().clone(),
+        species,
+    };
+    Arc::new(PlantRegistry::from_file_data(file, &mats).expect("65 species"))
+}
+
+#[test]
+fn sixty_five_species_scale_with_bounded_stands_per_cell_and_exact_conservation() {
+    let reg = sixty_five();
+    assert_eq!(reg.len(), 65);
+    let mut layer = PlantLayer::new(Arc::clone(&reg), config(1.0));
+    let side = 10;
+    for z in 0..side {
+        for x in 0..side {
+            assert!(layer.add_column((x, z), rich()));
+        }
+    }
+    // Every column gets the six species the cap allows, a few more than that go in by seeding.
+    for z in 0..side {
+        for x in 0..side {
+            for k in 0..MAX_STANDS_PER_CELL as i32 {
+                let sp = SpeciesId(((x * 7 + z * 13 + k * 11) % 65) as u16);
+                layer.plant((x, z), sp, 200_000);
+            }
+        }
+    }
+    let e = env(292.0, 0.6);
+    let started = std::time::Instant::now();
+    for day in 0..40u64 {
+        layer.update_all(day, &e, 0x65 + day);
+        for (cell, col) in layer.columns() {
+            assert!(
+                col.stands.len() <= MAX_STANDS_PER_CELL,
+                "cell {cell:?} holds {} stands",
+                col.stands.len()
+            );
+        }
+        let v = layer.check();
+        assert!(v.is_empty(), "day {day}: {v:?}");
+    }
+    let per_update = started.elapsed() / 40;
+    eprintln!("65 species, 100 columns: {per_update:?} per day-update");
+    assert!(per_update.as_millis() < 500, "{per_update:?}");
+    assert!(layer.totals().living.iter().any(|&l| l > 0));
 }

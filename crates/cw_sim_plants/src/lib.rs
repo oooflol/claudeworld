@@ -33,8 +33,9 @@ mod subsystem;
 pub use config::{DAY_LENGTH_FACTOR, GAME_DAY_S, PlantsConfig};
 pub use handle::{Controls, PlantsHandle, PlantsSnapshot, SpeciesStat};
 pub use plants::{
-    CELL_VOXELS, Cell, Column, Environment, Habitat, MaterializeStats, Moisture, NL_PER_HU, Placed,
-    PlantLayer, ROOT_COHESION_CEILING_PA, SliceStats, Stand, WaterLedger, tolerance_response,
+    CELL_VOXELS, Cell, Column, Environment, Habitat, MAX_STANDS_PER_CELL, MaterializeStats,
+    Moisture, NL_PER_HU, Placed, PlantLayer, ROOT_COHESION_CEILING_PA, SliceStats, Stand,
+    WaterLedger, tolerance_response,
 };
 pub use roots::{COHESION_STEP_PA, DEPTH_STEP_M, RootSnapshot, RootStore};
 pub use soil::{NutrientLedger, SoilColumn, SoilRates, SoilStock, Totals};

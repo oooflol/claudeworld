@@ -34,6 +34,7 @@ use cw_core::glam::IVec3;
 use cw_core::ids::MaterialId;
 use cw_core::rng::{Pcg32, derive_seed};
 use cw_data::{MaterialRegistry, Phase, PlantRegistry, PlantSpecies, SpeciesId};
+use cw_flora::{EnvFactors, PlantMaterials, generate_skeleton, voxelize};
 use cw_voxel::{ChunkSlot, Voxel, VoxelWorld};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -52,6 +53,10 @@ const STAGES: usize = 3;
 /// Shapes of the tree stages: trunk height as a share of the full height, and the horizontal
 /// and vertical radii of the crown in voxels (the last stage scales with the height).
 const TREE_TRUNK_SHARE: [f32; STAGES] = [0.25, 0.6, 1.0];
+/// `cw_flora` growth parameter of the three stages of a tree.
+const TREE_GROWTH_T: [f32; STAGES] = [0.20, 0.42, 0.65];
+/// `cw_flora` growth parameter of the three stages of a shrub.
+const SHRUB_GROWTH_T: [f32; STAGES] = [0.35, 0.65, 0.95];
 /// Longest trunk of a tree in voxels (4 m: the voxel plan is a stylised version of the plant).
 const TREE_MAX_HEIGHT_VOXELS: i32 = 40;
 /// Shortest full trunk.
@@ -209,7 +214,7 @@ impl MatTables {
         let mut plant = vec![false; materials.len()];
         for (id, s) in registry.iter() {
             let bmax = params.species[id.index()].bmax_mg;
-            let plan = build_plan(s, &materials, bmax)?;
+            let plan = build_plan(id, s, &materials, bmax)?;
             for v in &plan.voxels {
                 if let Some(slot) = plant.get_mut(v.material.index()) {
                     *slot = true;
@@ -240,6 +245,7 @@ impl MatTables {
 }
 
 fn build_plan(
+    species_id: SpeciesId,
     s: &PlantSpecies,
     materials: &MaterialRegistry,
     bmax_mg: f64,
@@ -272,56 +278,84 @@ fn build_plan(
             });
         }
     };
-    match kind {
-        Kind::Cover => {
-            for (slot, stage) in [(0, 1), (1, 2), (2, 2), (3, 3)] {
-                push([slot, 0, 0], Role::Foliage, foliage, stage);
+    let flora = match (&s.morphology, kind) {
+        (Some(morph), Kind::Shrub | Kind::Tree) => {
+            PlantMaterials::resolve(s, materials).map(|m| (morph, m))
+        }
+        _ => None,
+    };
+    if let Some((morph, mats)) = flora {
+        let ts = if kind == Kind::Tree {
+            TREE_GROWTH_T
+        } else {
+            SHRUB_GROWTH_T
+        };
+        let seed = derive_seed(0xF102_A001, &[u64::from(species_id.0)]);
+        for (st, &t) in ts.iter().enumerate() {
+            let skel = generate_skeleton(morph, seed, t, EnvFactors::default());
+            for (off, v) in voxelize(morph, &skel, mats, seed, t) {
+                let role = if Some(v.material()) == trunk {
+                    Role::Trunk
+                } else if Some(v.material()) == fruit {
+                    Role::Fruit
+                } else {
+                    Role::Foliage
+                };
+                push([off.x, off.y, off.z], role, v.material(), st as u8 + 1);
             }
         }
-        Kind::Shrub => {
-            let stem = trunk.unwrap_or(foliage);
-            let stem_role = if trunk.is_some() {
-                Role::Trunk
-            } else {
-                Role::Foliage
-            };
-            push([0, 0, 0], stem_role, stem, 1);
-            push([0, 1, 0], Role::Foliage, foliage, 1);
-            for off in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
-                push(off, Role::Foliage, foliage, 2);
-            }
-            for off in [[1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1], [0, 2, 0]] {
-                push(off, Role::Foliage, foliage, 3);
-            }
-            if let Some(f) = fruit {
-                push([1, 0, 1], Role::Fruit, f, 2);
-                for off in [[-1, 0, -1], [1, 0, -1], [-1, 0, 1]] {
-                    push(off, Role::Fruit, f, 3);
+    } else {
+        match kind {
+            Kind::Cover => {
+                for (slot, stage) in [(0, 1), (1, 2), (2, 2), (3, 3)] {
+                    push([slot, 0, 0], Role::Foliage, foliage, stage);
                 }
             }
-        }
-        Kind::Tree => {
-            let trunk = trunk.unwrap_or(foliage);
-            let full = ((s.canopy_height_m * 3.0) as i32)
-                .clamp(TREE_MIN_HEIGHT_VOXELS, TREE_MAX_HEIGHT_VOXELS);
-            let rh = [1, 2, (full / 10).max(3)];
-            let rv = [1, 2, (full / 14).max(2)];
-            for st in 0..STAGES {
-                let stage = st as u8 + 1;
-                let t = ((full as f32 * TREE_TRUNK_SHARE[st]) as i32).max(4);
-                for dy in 0..t {
-                    push([0, dy, 0], Role::Trunk, trunk, stage);
+            Kind::Shrub => {
+                let stem = trunk.unwrap_or(foliage);
+                let stem_role = if trunk.is_some() {
+                    Role::Trunk
+                } else {
+                    Role::Foliage
+                };
+                push([0, 0, 0], stem_role, stem, 1);
+                push([0, 1, 0], Role::Foliage, foliage, 1);
+                for off in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
+                    push(off, Role::Foliage, foliage, 2);
                 }
-                let centre = t - 1;
-                let (h, v) = (rh[st], rv[st]);
-                for dy in -v..=v {
-                    for dz in -h..=h {
-                        for dx in -h..=h {
-                            // Inside the ellipsoid, integer arithmetic.
-                            if (dx * dx + dz * dz) * v * v + dy * dy * h * h <= h * h * v * v
-                                && !(dx == 0 && dz == 0 && centre + dy < t)
-                            {
-                                push([dx, centre + dy, dz], Role::Foliage, foliage, stage);
+                for off in [[1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1], [0, 2, 0]] {
+                    push(off, Role::Foliage, foliage, 3);
+                }
+                if let Some(f) = fruit {
+                    push([1, 0, 1], Role::Fruit, f, 2);
+                    for off in [[-1, 0, -1], [1, 0, -1], [-1, 0, 1]] {
+                        push(off, Role::Fruit, f, 3);
+                    }
+                }
+            }
+            Kind::Tree => {
+                let trunk = trunk.unwrap_or(foliage);
+                let full = ((s.canopy_height_m * 3.0) as i32)
+                    .clamp(TREE_MIN_HEIGHT_VOXELS, TREE_MAX_HEIGHT_VOXELS);
+                let rh = [1, 2, (full / 10).max(3)];
+                let rv = [1, 2, (full / 14).max(2)];
+                for st in 0..STAGES {
+                    let stage = st as u8 + 1;
+                    let t = ((full as f32 * TREE_TRUNK_SHARE[st]) as i32).max(4);
+                    for dy in 0..t {
+                        push([0, dy, 0], Role::Trunk, trunk, stage);
+                    }
+                    let centre = t - 1;
+                    let (h, v) = (rh[st], rv[st]);
+                    for dy in -v..=v {
+                        for dz in -h..=h {
+                            for dx in -h..=h {
+                                // Inside the ellipsoid, integer arithmetic.
+                                if (dx * dx + dz * dz) * v * v + dy * dy * h * h <= h * h * v * v
+                                    && !(dx == 0 && dz == 0 && centre + dy < t)
+                                {
+                                    push([dx, centre + dy, dz], Role::Foliage, foliage, stage);
+                                }
                             }
                         }
                     }
@@ -456,7 +490,7 @@ fn lost_cost(plan: &SpeciesPlan, stand: &Stand, stage: usize) -> u64 {
     stand
         .lost
         .iter()
-        .map(|&i| &plan.voxels[usize::from(i)])
+        .map(|&i| &plan.voxels[i as usize])
         .filter(|v| usize::from(v.min_stage) <= stage)
         .map(|v| v.mass_mg)
         .sum()
@@ -503,11 +537,11 @@ fn step_stand(
     // 1. What happened to the voxels since the last visit.
     let Column { soil, stands, .. } = col;
     let stand = &mut stands[i];
-    let mut picked: Vec<(u16, u64)> = Vec::new();
+    let mut picked: Vec<(u32, u64)> = Vec::new();
     let old = std::mem::take(&mut stand.placed);
     let mut kept = Vec::with_capacity(old.len());
     for p in old {
-        let pv = &plan.voxels[usize::from(p.idx)];
+        let pv = &plan.voxels[p.idx as usize];
         let now = world.get(VoxelPos(IVec3::from(p.pos))).material();
         if now == pv.material {
             kept.push(p);
@@ -542,10 +576,7 @@ fn step_stand(
 
     // 2. Burnt out: the rest of the tissue becomes litter.
     let stage_voxels = plan.count[usize::from(stand.stage).min(STAGES)];
-    if stand.stage > 0
-        && stand.burned > 0
-        && u32::from(stand.burned) * 4 > stage_voxels * BURNT_OUT_QUARTERS
-    {
+    if stand.stage > 0 && stand.burned > 0 && stand.burned * 4 > stage_voxels * BURNT_OUT_QUARTERS {
         for e in 0..ELEMENTS {
             soil.organic_ug[e] += stand.living_ug[e];
             stand.living_ug[e] = 0;
@@ -582,7 +613,7 @@ fn step_stand(
     if stage < usize::from(stand.stage) {
         let old = std::mem::take(&mut stand.placed);
         for p in old {
-            let pv = &plan.voxels[usize::from(p.idx)];
+            let pv = &plan.voxels[p.idx as usize];
             if usize::from(pv.min_stage) > stage {
                 if world.set(VoxelPos(IVec3::from(p.pos)), Voxel::AIR) {
                     stats.removed += 1;
@@ -595,7 +626,7 @@ fn step_stand(
         }
         stand
             .pending_fruit
-            .retain(|&(i, _)| usize::from(plan.voxels[usize::from(i)].min_stage) <= stage);
+            .retain(|&(i, _)| usize::from(plan.voxels[i as usize].min_stage) <= stage);
     }
     stand.stage = stage as u8;
     if stage == 0 {
@@ -606,7 +637,7 @@ fn step_stand(
     let lost_in_stage = stand
         .lost
         .iter()
-        .filter(|&&i| usize::from(plan.voxels[usize::from(i)].min_stage) <= stage)
+        .filter(|&&i| usize::from(plan.voxels[i as usize].min_stage) <= stage)
         .count();
     let missing =
         stand.placed.len() + lost_in_stage + stand.pending_fruit.len() < plan.count[stage] as usize;
@@ -619,16 +650,21 @@ fn step_stand(
     }
     let columns = plan.columns(cell, species);
     let mut placed_mass: u64 = stand.placed.iter().map(|p| p.mass_mg).sum();
+    // Plan voxels that are placed or lost (a plan can have tens of thousands of voxels).
+    let mut done = vec![false; plan.voxels.len()];
+    for p in &stand.placed {
+        done[p.idx as usize] = true;
+    }
+    for &l in &stand.lost {
+        done[l as usize] = true;
+    }
     for idx in 0..plan.voxels.len() {
         let pv = &plan.voxels[idx];
-        let idx16 = idx as u16;
-        if usize::from(pv.min_stage) > stage
-            || stand.placed.iter().any(|p| p.idx == idx16)
-            || stand.lost.contains(&idx16)
-        {
+        let idx32 = idx as u32;
+        if usize::from(pv.min_stage) > stage || done[idx] {
             continue;
         }
-        let pending = stand.pending_fruit.iter().position(|&(i, _)| i == idx16);
+        let pending = stand.pending_fruit.iter().position(|&(i, _)| i == idx32);
         if let Some(k) = pending
             && stand.biomass_mg < stand.pending_fruit[k].1
         {
@@ -644,7 +680,7 @@ fn step_stand(
                     Ground::At(g) => (x, g + 1, z),
                     Ground::Unloaded => continue,
                     Ground::None => {
-                        stand.lost.push(idx16);
+                        stand.lost.push(idx32);
                         continue;
                     }
                 }
@@ -671,7 +707,7 @@ fn step_stand(
         match try_place(world, VoxelPos(IVec3::new(x, y, z)), pv.material) {
             Place::Done => {
                 stand.placed.push(Placed {
-                    idx: idx16,
+                    idx: idx32,
                     pos: [x, y, z],
                     mass_mg: pv.mass_mg,
                 });
@@ -683,7 +719,7 @@ fn step_stand(
             }
             Place::Retry => {}
             Place::Blocked => {
-                stand.lost.push(idx16);
+                stand.lost.push(idx32);
                 if let Some(k) = pending {
                     stand.pending_fruit.remove(k);
                 }
