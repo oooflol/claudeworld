@@ -16,8 +16,8 @@ use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, PlantMorphology, PlantRegistry};
 use cw_flora::{EnvFactors, PlantMaterials, generate_skeleton, voxelize};
 use cw_voxel::Voxel;
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, PoisonError};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, OnceLock, PoisonError};
 
 /// Stream tags of the hashes that place the trees.
 const TREE_CELL_TAG: u64 = 0x7472_6565_0001;
@@ -26,6 +26,8 @@ const TREE_SEED_TAG: u64 = 0x7472_6565_0003;
 
 /// Trees kept in the cache before the oldest is dropped.
 const CACHE_CAPACITY: usize = 512;
+/// Tree-less cells remembered before the list is reset.
+const EMPTY_CAPACITY: usize = 1 << 16;
 /// Horizontal reach of a tree as a share of its mature height (a wide crown of an oak or willow
 /// plus the lean of its leader).
 const REACH_PER_HEIGHT: f32 = 0.65;
@@ -127,24 +129,48 @@ pub(super) struct CachedTree {
     pub voxels: Vec<(IVec3, Voxel)>,
 }
 
-/// Bounded cache of grown trees by `(biome, cell x, cell z)`. Only actual trees are stored so
-/// empty/wrong-biome cells never evict grown trees. Entries are dropped oldest first.
+/// A cache slot: filled once by whichever thread gets to it first, so concurrent chunks that
+/// need the same tree grow it once.
+type TreeSlot = Arc<OnceLock<Option<Arc<CachedTree>>>>;
+
+/// Bounded cache of grown trees by `(biome, cell x, cell z)`. Slots are dropped oldest first;
+/// cells that turned out to hold no tree are remembered separately so they neither evict grown
+/// trees nor get re-evaluated.
 #[derive(Default)]
 pub(super) struct TreeCache {
-    map: HashMap<(u32, i32, i32), Arc<CachedTree>>,
+    map: HashMap<(u32, i32, i32), TreeSlot>,
     order: VecDeque<(u32, i32, i32)>,
+    empty: HashSet<(u32, i32, i32)>,
 }
 
 impl TreeCache {
-    fn insert(&mut self, key: (u32, i32, i32), tree: Arc<CachedTree>) {
-        if self.map.insert(key, tree).is_none() {
-            self.order.push_back(key);
-            while self.order.len() > CACHE_CAPACITY {
-                if let Some(old) = self.order.pop_front() {
-                    self.map.remove(&old);
-                }
-            }
+    /// The slot of `key`, or `None` if the cell is known to hold no tree.
+    fn slot(&mut self, key: (u32, i32, i32)) -> Option<TreeSlot> {
+        if self.empty.contains(&key) {
+            return None;
         }
+        if let Some(slot) = self.map.get(&key) {
+            return Some(slot.clone());
+        }
+        let slot = TreeSlot::default();
+        self.map.insert(key, slot.clone());
+        self.order.push_back(key);
+        while self.map.len() > CACHE_CAPACITY {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+        Some(slot)
+    }
+
+    /// Records that cell `key` holds no tree.
+    fn mark_empty(&mut self, key: (u32, i32, i32)) {
+        self.map.remove(&key);
+        if self.empty.len() >= EMPTY_CAPACITY {
+            self.empty.clear();
+        }
+        self.empty.insert(key);
     }
 }
 
@@ -292,12 +318,14 @@ impl PlanChunkSource {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
         };
-        if let Some(hit) = lock().map.get(&key) {
-            return Some(hit.clone());
+        let slot = lock().slot(key)?;
+        let tree = slot
+            .get_or_init(|| self.grow_tree(biome_ix, t, gx, gz).map(Arc::new))
+            .clone();
+        if tree.is_none() {
+            lock().mark_empty(key);
         }
-        let tree = self.grow_tree(biome_ix, t, gx, gz).map(Arc::new)?;
-        lock().insert(key, tree.clone());
-        Some(tree)
+        tree
     }
 
     /// The trees that overlap chunk column `(cx, cz)`, in the order they are stamped: by biome,

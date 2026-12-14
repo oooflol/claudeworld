@@ -18,8 +18,17 @@ use std::time::{Duration, Instant};
 
 /// Chunk edge in metres.
 const CHUNK_M: f32 = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
-/// Distance factor applied to chunks behind the camera when ordering loads.
+/// Distance factor of chunks directly behind the camera when ordering loads.
 const BEHIND_PENALTY: f32 = 1.7;
+/// Distance factor of chunks dead ahead (the view cone loads first); sideways chunks weigh 1,
+/// the factor varies linearly with the cosine of the angle to the view direction.
+const AHEAD_BONUS: f32 = 0.6;
+/// Extra squared distance (in chunks) per chunk a chunk lies above the lowest surface chunk of
+/// its column, so terrain loads before the tree crowns standing on it.
+const ABOVE_GROUND_D2: f32 = 1.0;
+/// Most chunks above the surface tier that add [`ABOVE_GROUND_D2`] (the ranking is then
+/// decided by the load order inside the column).
+const ABOVE_GROUND_MAX: i32 = 6;
 /// Most heap entries examined by one dispatch call.
 const MAX_POPS_PER_DISPATCH: usize = 2048;
 /// The queue is re-prioritised once the camera has moved this many chunks (or turned by
@@ -570,12 +579,28 @@ impl Streamer {
         out
     }
 
+    /// Load order key of `pos` (smaller loads first): squared distance in chunks, scaled by how
+    /// far the chunk is from the view direction. Chunks above the terrain of their column are
+    /// ranked as if they stood at ground level plus a bias, so the terrain always loads before
+    /// the crowns that stand on it, whatever the camera height.
     fn priority(&self, pos: ChunkPos) -> u32 {
-        let centre = (pos.0.as_vec3() + Vec3::splat(0.5)) * CHUNK_M;
+        let above = self
+            .columns
+            .entry(pos.0.x, pos.0.z)
+            .map_or(0, |r| (pos.0.y - i32::from(r.surface_lo)).max(0));
+        let y = pos.0.y - above;
+        let centre =
+            (Vec3::new(pos.0.x as f32, y as f32, pos.0.z as f32) + Vec3::splat(0.5)) * CHUNK_M;
         let to = centre - self.camera_m.as_vec3();
-        let behind = to.dot(self.forward) < 0.0;
         let d2 = (to / CHUNK_M).length_squared();
-        (d2 * if behind { BEHIND_PENALTY } else { 1.0 } * 16.0) as u32
+        let cos = to.normalize_or_zero().dot(self.forward);
+        let view = if cos >= 0.0 {
+            1.0 - (1.0 - AHEAD_BONUS) * cos
+        } else {
+            1.0 - (BEHIND_PENALTY - 1.0) * cos
+        };
+        let bias = above.min(ABOVE_GROUND_MAX) as f32 * ABOVE_GROUND_D2;
+        ((d2 * view + bias) * 16.0) as u32
     }
 
     /// Whether the source certainly generates nothing for `pos` (above the highest surface and
@@ -772,8 +797,13 @@ impl Streamer {
                     }
                 }
             }
-            // Top first: the surface chunks reach the main thread before the deep ones.
-            ys.sort_unstable_by(|a, b| b.cmp(a));
+            // Surface tier bottom-up (terrain before the crowns that stand on it), then the deep
+            // chunks downwards: the visible chunks reach the main thread before the deep ones.
+            let surface_lo = self
+                .columns
+                .entry(pos.0.x, pos.0.z)
+                .map_or(0, |r| i32::from(r.surface_lo));
+            ys.sort_unstable_by_key(|&y| (y < surface_lo, if y < surface_lo { -y } else { y }));
             let (source, save, tx) = (self.source.clone(), self.save.clone(), self.tx.clone());
             self.pool
                 .spawn(move || load_column(&*source, &save, &tx, pos.0.x, pos.0.z, &ys));
@@ -1066,3 +1096,6 @@ impl Streamer {
         self.started.elapsed().as_secs_f64()
     }
 }
+
+#[cfg(test)]
+mod priority_tests;

@@ -197,21 +197,15 @@ fn frond(seed: u32) -> Cells {
         let (dx, dz) = lean(h >> 4);
         let (px, pz) = (-dz, dx);
         let (bx, bz) = (3 + ((h >> 8) % 2) as i32, 3 + ((h >> 12) % 2) as i32);
-        for s in 0..6 {
-            // Arch up then flatten outward.
-            let y = match s {
-                0 => 0,
-                1 => 2,
-                2 => 4,
-                3 => 5,
-                4 => 5,
-                _ => 4,
-            };
-            let cx = bx + dx * (s / 2);
-            let cz = bz + dz * (s / 2);
+        // Arch up one cell per step, then flatten and droop outward; every step moves at most one
+        // cell on each axis, so the rachis is connected from the base to the tip.
+        const ARCH_Y: [i32; 8] = [0, 1, 2, 3, 4, 5, 5, 4];
+        for (s, &y) in ARCH_Y.iter().enumerate() {
+            let cx = bx + dx * (s as i32 / 2);
+            let cz = bz + dz * (s as i32 / 2);
             set(&mut c, cx, y, cz, 2);
             if s >= 1 {
-                let span = if s <= 3 { 2 } else { 1 };
+                let span = if s <= 4 { 2 } else { 1 };
                 for w in 1..=span {
                     set(&mut c, cx + px * w, y, cz + pz * w, 1);
                     set(&mut c, cx - px * w, y, cz - pz * w, 1);
@@ -297,6 +291,34 @@ mod tests {
                 .filter(|&i| cell(&t, 3 * VARIANTS + v, i) == 1)
                 .count();
             assert!(berries >= 8, "berry cluster {berries}");
+        }
+    }
+
+    #[test]
+    fn fronds_start_at_the_ground_and_have_no_floating_layers() {
+        let t = template_table();
+        for v in 0..VARIANTS {
+            let tpl = 5 * VARIANTS + v;
+            let filled: Vec<usize> = (0..CELLS).filter(|&i| cell(&t, tpl, i) != 0).collect();
+            let at = |i: usize| ((i % 8) as i32, ((i / 8) % 8) as i32, (i / 64) as i32);
+            let mut seen: Vec<usize> = filled.iter().copied().filter(|&i| at(i).1 == 0).collect();
+            assert!(!seen.is_empty(), "variant {v}: nothing at y = 0");
+            let mut k = 0;
+            while k < seen.len() {
+                let (x, y, z) = at(seen[k]);
+                k += 1;
+                for &i in &filled {
+                    let (a, b, c) = at(i);
+                    if (a - x).abs() <= 1
+                        && (b - y).abs() <= 1
+                        && (c - z).abs() <= 1
+                        && !seen.contains(&i)
+                    {
+                        seen.push(i);
+                    }
+                }
+            }
+            assert_eq!(seen.len(), filled.len(), "variant {v}: disconnected cells");
         }
     }
 }
