@@ -12,8 +12,8 @@
 pub const MICRO_GRID: i32 = 8;
 /// Templates per shape.
 pub const VARIANTS: usize = 8;
-/// Shapes with templates (grass, leaves, flower, berries).
-pub const SHAPES: usize = 4;
+/// Shapes with templates (grass, leaves, flower, berries, needles, frond).
+pub const SHAPES: usize = 6;
 /// `u32` words of one template (512 cells of 2 bits).
 pub const TEMPLATE_WORDS: usize = 32;
 /// `u32` words of the whole table.
@@ -150,10 +150,85 @@ fn berries(seed: u32) -> Cells {
     c
 }
 
+/// Bristling evergreen needle tufts radiating from 2-3 horizontal/slanted woody twigs.
+fn needles(seed: u32) -> Cells {
+    let mut c = [0u8; CELLS];
+    for k in 0..2 + (seed & 1) {
+        let h = feature(seed, k);
+        let y0 = 2 + ((h >> 4) % 4) as i32;
+        let z0 = 2 + ((h >> 8) % 4) as i32;
+        let dy = if (h >> 12) & 1 == 0 { 0 } else { 1 };
+        for x in 0..8 {
+            let y = (y0 + (x * dy) / 4).clamp(1, 6);
+            set(&mut c, x, y, z0, 2);
+            // Radiating needle spikes around the twig.
+            for (oy, oz) in [
+                (1, 0),
+                (-1, 0),
+                (0, 1),
+                (0, -1),
+                (1, 1),
+                (1, -1),
+                (-1, 1),
+                (-1, -1),
+            ] {
+                let nh = mh(seed
+                    ^ ((x as u32) << 16)
+                    ^ ((oy + 2) as u32 * 31)
+                    ^ ((oz + 2) as u32 * 97)
+                    ^ k);
+                if (nh & 7) < 5 {
+                    set(&mut c, x, y + oy, z0 + oz, 1);
+                    if (nh & 15) < 5 {
+                        set(&mut c, x, y + oy * 2, z0 + oz * 2, 1);
+                    }
+                }
+            }
+        }
+    }
+    c
+}
+
+/// 2-3 arching pinnate fern fronds with a central rachis (code 2) and paired side leaflets (code 1).
+fn frond(seed: u32) -> Cells {
+    let mut c = [0u8; CELLS];
+    for k in 0..2 + (seed & 1) {
+        let h = feature(seed, k);
+        let (dx, dz) = lean(h >> 4);
+        let (px, pz) = (-dz, dx);
+        let (bx, bz) = (3 + ((h >> 8) % 2) as i32, 3 + ((h >> 12) % 2) as i32);
+        for s in 0..6 {
+            // Arch up then flatten outward.
+            let y = match s {
+                0 => 0,
+                1 => 2,
+                2 => 4,
+                3 => 5,
+                4 => 5,
+                _ => 4,
+            };
+            let cx = bx + dx * (s / 2);
+            let cz = bz + dz * (s / 2);
+            set(&mut c, cx, y, cz, 2);
+            if s >= 1 {
+                let span = if s <= 3 { 2 } else { 1 };
+                for w in 1..=span {
+                    set(&mut c, cx + px * w, y, cz + pz * w, 1);
+                    set(&mut c, cx - px * w, y, cz - pz * w, 1);
+                }
+            }
+        }
+    }
+    c
+}
+
 /// The whole template table, `TABLE_WORDS` words, ready to upload.
 pub fn template_table() -> Vec<u32> {
     let mut table = Vec::with_capacity(TABLE_WORDS);
-    for (s, shape) in [grass, leaves, flower, berries].iter().enumerate() {
+    for (s, shape) in [grass, leaves, flower, berries, needles, frond]
+        .iter()
+        .enumerate()
+    {
         for v in 0..VARIANTS {
             let cells = shape(mh((s * VARIANTS + v) as u32 + 0x51ED));
             for word in cells.chunks(16) {
@@ -186,9 +261,16 @@ mod tests {
     #[test]
     fn shapes_have_plausible_fill_and_variants_differ() {
         let t = template_table();
-        for (s, (lo, hi)) in [(5, 60), (200, 400), (8, 60), (150, 400)]
-            .into_iter()
-            .enumerate()
+        for (s, (lo, hi)) in [
+            (5, 60),
+            (200, 400),
+            (8, 60),
+            (150, 400),
+            (40, 320),
+            (20, 180),
+        ]
+        .into_iter()
+        .enumerate()
         {
             for v in 0..VARIANTS {
                 let n = (0..CELLS)

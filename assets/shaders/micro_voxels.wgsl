@@ -13,6 +13,8 @@ const MICRO_GRASS: u32 = 1u;
 const MICRO_LEAVES: u32 = 2u;
 const MICRO_FLOWER: u32 = 3u;
 const MICRO_BERRIES: u32 = 4u;
+const MICRO_NEEDLES: u32 = 5u;
+const MICRO_FROND: u32 = 6u;
 
 fn mh(x: u32) -> u32 {
     var h = x;
@@ -68,6 +70,16 @@ fn micro_albedo(shape: u32, code: u32, base: vec3<f32>, v: vec3<i32>, c: vec3<i3
             return vec3<f32>(0.022, 0.11, 0.028) * jit;
         }
         return base * (0.8 + 0.4 * jit);
+    }
+    if (shape == MICRO_NEEDLES) {
+        if (code == 2u) {
+            // Woody brown twig core inside conifer needle tufts.
+            return vec3<f32>(0.16, 0.09, 0.05) * jit;
+        }
+        return base * jit;
+    }
+    if (shape == MICRO_FROND) {
+        return base * jit * select(1.05, 0.65, code == 2u);
     }
     return base * jit * select(1.0, 1.3, code == 2u);
 }

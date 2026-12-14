@@ -6,7 +6,18 @@
 @group(1) @binding(1) var gb_voxel: texture_2d<i32>;
 @group(1) @binding(2) var gb_steps: texture_2d<u32>;
 @group(1) @binding(3) var out_color: texture_storage_2d<rgba16float, write>;
+struct PointLight {
+    pos_radius: vec4<f32>,
+    color_intensity: vec4<f32>,
+}
+
+struct LightBlock {
+    count: vec4<u32>,
+    lights: array<PointLight, 64>,
+}
+
 @group(1) @binding(4) var shadow_tex: texture_2d<f32>;
+@group(1) @binding(5) var<uniform> point_lights: LightBlock;
 
 const VIEW_LIT: u32 = 0u;
 const VIEW_ALBEDO: u32 = 1u;
@@ -188,6 +199,68 @@ fn face_ao(v: vec3<i32>, n: vec3<i32>, p: vec3<f32>) -> f32 {
     return mix(mix(c00, c10, uv.x), mix(c01, c11, uv.x), uv.y) / 3.0;
 }
 
+// Brick-level occupancy (0..1) and dominant surface albedo at window-relative brick `b`.
+// Liquid bricks do not occlude skylight.
+fn brick_occ_albedo(b: vec3<i32>) -> vec4<f32> {
+    let ge = grid_entry(b);
+    if (ge == 0u) {
+        return vec4<f32>(0.0);
+    }
+    if ((ge & SOLID_FLAG) != 0u) {
+        let mat = ge & MATERIAL_MASK;
+        let m = materials[mat];
+        if (m.albedo_flags.w > 0.5) {
+            return vec4<f32>(0.0);
+        }
+        return vec4<f32>(m.albedo_flags.rgb, 1.0);
+    }
+    let desc = pool[(ge - 1u) * SLOT_WORDS + DESC_OFFSET];
+    if ((desc & DESC_LIQUID_FLAG) != 0u) {
+        return vec4<f32>(0.0);
+    }
+    let occ = f32(desc & DESC_SOLID_MASK) * (1.0 / 512.0);
+    let mat = (desc >> DESC_SURFACE_SHIFT) & MATERIAL_MASK;
+    return vec4<f32>(materials[mat].albedo_flags.rgb, occ);
+}
+
+// Coarse brick-level sky visibility (w: 0..1) and local bounce colour (xyz) from 5 brick probes
+// (3 overhead steps up to ~7 m for caves/overhangs/canopies + 2 tilted hemisphere probes for
+// side occlusion and coloured bounce). Deterministic and noise-free; neighbouring pixels share
+// bricks in L2.
+fn coarse_sky_gi(p_vox: vec3<f32>, nf: vec3<f32>) -> vec4<f32> {
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(nf.y) > 0.9);
+    let t1 = normalize(cross(up, nf));
+    let d0 = normalize(vec3<f32>(0.0, 1.0, 0.0) + nf * 0.25);
+    let d1 = normalize(nf * 0.65 + vec3<f32>(0.0, 0.35, 0.0) + t1 * 0.65);
+    let d2 = normalize(nf * 0.65 + vec3<f32>(0.0, 0.35, 0.0) - t1 * 0.65);
+
+    let origin_b = (p_vox + nf * 4.8) * 0.125;
+    var bounce = vec3<f32>(0.0);
+
+    // Overhead cone (weight 0.5): 3 exponential steps catch caves, overhangs, and high canopies.
+    var tr0 = 1.0;
+    let s0 = brick_occ_albedo(vec3<i32>(floor(origin_b + d0 * 1.2)));
+    let h0 = min(s0.w * 0.90, 1.0);
+    bounce += s0.rgb * (h0 * 0.22);
+    tr0 *= (1.0 - h0);
+    let s1 = brick_occ_albedo(vec3<i32>(floor(origin_b + d0 * 3.2)));
+    let h1 = min(s1.w * 0.75, 1.0);
+    bounce += s1.rgb * (tr0 * h1 * 0.16);
+    tr0 *= (1.0 - h1);
+    let s2 = brick_occ_albedo(vec3<i32>(floor(origin_b + d0 * 8.5)));
+    tr0 *= (1.0 - min(s2.w * 0.60, 0.90));
+
+    // Two opposing tilted hemisphere probes (weight 0.25 each): side occlusion & bounce.
+    let a1 = brick_occ_albedo(vec3<i32>(floor(origin_b + d1 * 2.0)));
+    let a2 = brick_occ_albedo(vec3<i32>(floor(origin_b + d2 * 2.0)));
+    let tr1 = 1.0 - min(a1.w * 0.80, 1.0);
+    let tr2 = 1.0 - min(a2.w * 0.80, 1.0);
+    bounce += (a1.rgb * a1.w + a2.rgb * a2.w) * 0.14;
+
+    let sky_v = tr0 * 0.50 + (tr1 + tr2) * 0.25;
+    return vec4<f32>(bounce * 0.5, sky_v);
+}
+
 fn heat(t: f32) -> vec3<f32> {
     // Blue -> cyan -> green -> yellow -> red.
     let x = clamp(t, 0.0, 1.0);
@@ -334,8 +407,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             ao_f *= mix(0.6, 1.0, micro_rel_y);
         }
     }
+    var sky_vis = 1.0;
+    var gi_bounce = vec3<f32>(0.0);
+    if (look >= 1u && !is_far && depth_m < 95.0) {
+        let gi = coarse_sky_gi(p, nf);
+        let fade = 1.0 - smoothstep(65.0, 95.0, depth_m);
+        sky_vis = mix(1.0, mix(0.10, 1.0, gi.w), fade);
+        gi_bounce = gi.rgb * fade;
+    }
     if (view == VIEW_AO) {
-        textureStore(out_color, px, vec4<f32>(vec3<f32>(ao_f),depth_m));
+        textureStore(out_color, px, vec4<f32>(vec3<f32>(ao_f * sky_vis),depth_m));
         return;
     }
 
@@ -380,15 +461,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sky_irr = SKY_IRRADIANCE_UP * frame.params.w * night_scale();
     var sun_col = SUN_COLOR;
     var gnd_alb = GROUND_ALBEDO;
+    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
     if (look >= 1u) {
-        sky_irr = LOOK_SKY_IRR * frame.params.w * night_scale();
-        sun_col = LOOK_SUN_COLOR;
+        sky_irr = mix(LOOK_SKY_IRR, vec3<f32>(0.50, 0.42, 0.52), sunset * 0.55) * frame.params.w * night_scale();
+        sun_col = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.60, 0.30), sunset * 0.72);
         gnd_alb = LOOK_GROUND_ALBEDO;
     }
     let sun_horizontal = sun_col * (sun.y * frame.sun_dir.w);
     let ground_bounce = gnd_alb * (sun_horizontal + sky_irr);
-    let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * nf.y) * ao;
+    let local_bounce = gi_bounce * (sun_horizontal * 0.65 + sky_irr * 0.35);
+    let ambient = (mix(ground_bounce, sky_irr, 0.5 + 0.5 * nf.y) * sky_vis + local_bounce) * ao;
     var col = albedo * (sun_col * sun_light + ambient);
+    let is_foliage = micro_shape == MICRO_LEAVES || micro_shape == MICRO_GRASS
+        || micro_shape == MICRO_FLOWER || micro_shape == MICRO_NEEDLES
+        || micro_shape == MICRO_FROND;
+    if (look >= 1u && !is_dyn && frame.sun_dir.w > 0.0 && is_foliage) {
+        // Subsurface scattering / backlit translucency through thin foliage and grass blades.
+        let back = pow(max(dot(d, sun), 0.0), 4.0) * 0.55 + 0.14 * max(-ndl, 0.0);
+        let sss_tint = albedo * vec3<f32>(1.25, 1.35, 0.65);
+        let sss_vis = mix(0.30 * sky_vis, 1.0, vis);
+        col += sss_tint * sun_col * (frame.sun_dir.w * back * sss_vis);
+    }
+    if (!is_far && point_lights.count.x > 0u) {
+        let time_s = wp.geom.z;
+        let lcount = min(point_lights.count.x, 64u);
+        for (var li = 0u; li < lcount; li++) {
+            let pl = point_lights.lights[li];
+            let to_l = pl.pos_radius.xyz - p;
+            let dist_v = length(to_l);
+            if (dist_v < pl.pos_radius.w) {
+                let ldir = to_l / max(dist_v, 1.0e-3);
+                let dist_m = dist_v * VOXEL_M;
+                let falloff = clamp(1.0 - dist_v / pl.pos_radius.w, 0.0, 1.0);
+                let att = (falloff * falloff) / (1.0 + 0.35 * dist_m * dist_m);
+                let flk = 1.0 + pl.color_intensity.w * 0.14
+                    * sin(time_s * 11.0 + f32(li) * 3.7)
+                    * sin(time_s * 19.3 + f32(li) * 1.9);
+                let nd = dot(nf, ldir);
+                let diff = select(max(nd, 0.0), max((nd + 0.35) / 1.35, 0.0), is_foliage);
+                col += albedo * pl.color_intensity.rgb * (att * diff * flk);
+            }
+        }
+    }
     if (look >= 1u && !is_dyn) {
         // GGX specular + Fresnel rim; roughness from the material data.
         let rough = m.detail.z;
@@ -491,8 +605,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var fog = 1.0 - exp(-fog_t * frame.params.y);
     var fog_col = sky_base(d);
     if (look >= 1u) {
-        fog = 1.0 - exp(-fog_t * frame.params.y * 1.35);
-        fog_col = fog_col * vec3<f32>(0.90, 0.98, 1.12);
+        // Aerial perspective: gentle height-attenuated optical depth (valleys hold slightly more
+        // mist than high ridges) plus sun-aligned Mie forward scattering.
+        let cam_y_m = (frame.camera_pos.y + f32(frame.origin_brick.y * 8)) * VOXEL_M;
+        let hit_y_m = cam_y_m + d.y * fog_t * VOXEL_M;
+        let avg_y_m = 0.5 * (cam_y_m + hit_y_m);
+        let height_density = mix(0.65, 1.35, exp(-max(avg_y_m, 0.0) * 0.0045));
+        fog = 1.0 - exp(-fog_t * frame.params.y * 1.25 * height_density);
+        let sd = max(dot(d, sun), 0.0);
+        let mie_fog = pow(sd, 6.0) * (0.20 + 0.45 * sunset) * night_scale();
+        fog_col = fog_col * vec3<f32>(0.93, 0.98, 1.08) + sun_col * (mie_fog * 0.65);
     }
     col = mix(col, fog_col, fog);
     textureStore(out_color, px, vec4<f32>(aces(col * exposure),out_depth));

@@ -184,6 +184,10 @@ pub enum MicroShape {
     Flower,
     /// A perforated leafy bush studded with 1 to 2 cm berries.
     Berries,
+    /// Bristling evergreen conifer needle tufts around woody twigs.
+    Needles,
+    /// Arching pinnate fern fronds with paired side leaflets.
+    Frond,
 }
 
 impl MicroShape {
@@ -195,6 +199,8 @@ impl MicroShape {
             Self::Leaves => 2,
             Self::Flower => 3,
             Self::Berries => 4,
+            Self::Needles => 5,
+            Self::Frond => 6,
         }
     }
 }

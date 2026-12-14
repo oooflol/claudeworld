@@ -369,6 +369,8 @@ struct Shared {
     ignitions: Vec<([i32; 3], i32)>,
     fire: FireSummary,
     fire_wanted_summary: bool,
+    /// Clustered active fire positions `(world_m, burning_voxel_count)` for local point lights.
+    fire_lights: Vec<([f64; 3], u32)>,
     checkpoint_requested: bool,
     checkpoint: Option<Vec<u8>>,
     flush_requested: bool,
@@ -408,6 +410,11 @@ impl AtmosHandle {
     /// the last tick).
     pub fn grid_view(&self) -> Option<GridView> {
         lock(&self.shared).view.clone()
+    }
+
+    /// Clustered active fire positions `(world_m, burning_voxel_count)` for local point lights.
+    pub fn fire_lights(&self) -> Vec<([f64; 3], u32)> {
+        lock(&self.shared).fire_lights.clone()
     }
 
     /// Statistics.
@@ -742,6 +749,7 @@ impl Atmos {
             ignitions: Vec::new(),
             fire: FireSummary::default(),
             fire_wanted_summary: false,
+            fire_lights: Vec::new(),
             checkpoint_requested: false,
             checkpoint: None,
             flush_requested: false,
@@ -1690,6 +1698,37 @@ impl Atmos {
                     burning: fire.progress().collect(),
                 };
             }
+            s.fire_lights.clear();
+            if fire.burning_voxels() > 0 {
+                // Cluster burning voxels into 1.6 m (16-voxel) cubes and keep the 32 brightest.
+                let mut clusters: std::collections::BTreeMap<[i32; 3], ([f64; 3], u32)> =
+                    std::collections::BTreeMap::new();
+                for p in fire.burning_positions() {
+                    let key = [
+                        p[0].div_euclid(16),
+                        p[1].div_euclid(16),
+                        p[2].div_euclid(16),
+                    ];
+                    let e = clusters.entry(key).or_insert(([0.0; 3], 0));
+                    let v_m = f64::from(cw_core::consts::VOXEL_SIZE_M);
+                    e.0[0] += (f64::from(p[0]) + 0.5) * v_m;
+                    e.0[1] += (f64::from(p[1]) + 0.5) * v_m;
+                    e.0[2] += (f64::from(p[2]) + 0.5) * v_m;
+                    e.1 += 1;
+                }
+                let mut list: Vec<([f64; 3], u32)> = clusters
+                    .into_values()
+                    .map(|(sum, n)| {
+                        let inv = 1.0 / f64::from(n);
+                        ([sum[0] * inv, sum[1] * inv, sum[2] * inv], n)
+                    })
+                    .collect();
+                list.sort_by(|a, b| b.1.cmp(&a.1));
+                list.truncate(32);
+                s.fire_lights = list;
+            }
+        } else {
+            s.fire_lights.clear();
         }
         s.stats.deposited_mol =
             self.ledger.deposited.iter().sum::<u64>() as f64 * crate::units::MOLE_UNIT_MOL;

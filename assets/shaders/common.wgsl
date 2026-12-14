@@ -1175,8 +1175,18 @@ fn night_scale() -> f32 {
 
 fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
-    var col = mix(SKY_HORIZON, SKY_ZENITH, pow(up, 0.5));
-    col = mix(col, SKY_HORIZON * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
+    let sun = frame.sun_dir.xyz;
+    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.08, 0.04, sun.y);
+    let sd = max(dot(dir, sun), 0.0);
+    let horizon_band = pow(1.0 - up, 3.0);
+
+    var zenith = mix(SKY_ZENITH, vec3<f32>(0.14, 0.22, 0.44), sunset * 0.65);
+    var horizon = mix(SKY_HORIZON, vec3<f32>(0.88, 0.56, 0.38), sunset * 0.60);
+    var col = mix(horizon, zenith, pow(up, 0.5));
+    // Warm Mie forward-scatter glow near the sun, strongest near the horizon at golden hour.
+    let mie = pow(sd, 5.0) * (0.14 + 0.55 * sunset) * (0.35 + 0.65 * horizon_band);
+    col += vec3<f32>(1.15, 0.68, 0.34) * mie;
+    col = mix(col, horizon * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
     return col * (SKY_DISPLAY_SCALE * night_scale());
 }
 
