@@ -8,6 +8,28 @@ use std::collections::BTreeSet;
 
 const ARCHETYPES: [&str; 6] = ["oak", "conifer", "birch", "willow", "berry_bush", "fern"];
 
+/// Every bundled species that has a morphology (the 8 originals and the Stage 3 catalog).
+const ALL_MORPHOLOGIES: [&str; 18] = [
+    "oak",
+    "conifer",
+    "meadow_grass",
+    "wildflower",
+    "berry_bush",
+    "birch",
+    "willow",
+    "fern",
+    "scots_pine",
+    "larch",
+    "krummholz_pine",
+    "beech",
+    "aspen",
+    "alder",
+    "hazel",
+    "juniper",
+    "heather",
+    "reed",
+];
+
 struct Fixture {
     plants: PlantRegistry,
     mats: MaterialRegistry,
@@ -58,7 +80,7 @@ fn width_over_height(vox: &[(IVec3, Voxel)]) -> f32 {
 #[test]
 fn same_inputs_give_the_same_voxels() {
     let f = fixture();
-    for name in ARCHETYPES {
+    for name in ALL_MORPHOLOGIES {
         let env = EnvFactors {
             crowding: 0.3,
             wind_m_s: [2.0, 1.0],
@@ -75,7 +97,7 @@ fn same_inputs_give_the_same_voxels() {
 #[test]
 fn pipe_model_radii_never_grow_towards_the_tips() {
     let f = fixture();
-    for name in ARCHETYPES {
+    for name in ALL_MORPHOLOGIES {
         let (skel, _) = f.build(name, 0.95, EnvFactors::default());
         for (i, s) in skel.segments.iter().enumerate() {
             assert!(s.r0_m >= s.r1_m && s.r1_m > 0.0, "{name} segment {i}");
@@ -104,7 +126,7 @@ fn pipe_model_radii_never_grow_towards_the_tips() {
 #[test]
 fn older_plants_have_more_voxels() {
     let f = fixture();
-    for name in ARCHETYPES {
+    for name in ALL_MORPHOLOGIES {
         let count = |t| f.build(name, t, EnvFactors::default()).1.len();
         let (a, b, c) = (count(0.25), count(0.5), count(0.95));
         assert!(a < b && b < c, "{name}: {a} {b} {c}");
@@ -174,7 +196,7 @@ fn plant_and_wood_are_six_connected_from_the_base() {
     };
 
     let f = fixture();
-    for name in ARCHETYPES {
+    for name in ALL_MORPHOLOGIES {
         let m = f.morph(name);
         let wood = Voxel::from_material(f.mats.id_of("oak_wood").expect("oak_wood"));
         let mats = PlantMaterials {
