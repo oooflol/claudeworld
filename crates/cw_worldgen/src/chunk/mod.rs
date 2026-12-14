@@ -105,10 +105,11 @@ struct GroundCoverRt {
     max_slope: f32,
 }
 
-/// Stream tags of the hashes that place the bushes and ground cover.
+/// Stream tags of the hashes that place the bushes, ground cover and far canopy.
 const BUSH_CELL_TAG: u64 = 0x6275_7368_0001;
 const BUSH_COLUMN_TAG: u64 = 0x6275_7368_0002;
 const COVER_COLUMN_TAG: u64 = 0x636F_7665_0001;
+const FAR_CANOPY_TAG: u64 = 0x6661_7263_0001;
 
 /// A soil patch with its layers resolved to voxels.
 struct PatchRt {
@@ -463,12 +464,14 @@ impl PlanChunkSource {
     }
 
     /// The material of the ground surface at the centre of every plan cell (x-fastest, same
-    /// layout as the plan maps), for drawing distant terrain: the top soil, snow or bed layer
-    /// the chunk generator would put there, or the rock of the local province where the soil
-    /// is stripped. Water is not included (see [`PlanChunkSource::water_material`]).
+    /// layout as the plan maps), for drawing distant terrain: canopy foliage or ground cover on
+    /// dry, snow-free vegetated slopes, otherwise the top soil, snow or bed layer, or the rock of
+    /// the local province where the soil is stripped. Water is not included (see
+    /// [`PlanChunkSource::water_material`]).
     pub fn surface_material_grid(&self) -> Vec<u16> {
         let (w, h) = self.plan.cells();
         let cell = self.plan.config().plan_cell_m;
+        let seed = self.plan.config().seed;
         (0..w * h)
             .into_par_iter()
             .map_init(Vec::new, |bounds, c| {
@@ -483,9 +486,24 @@ impl PlanChunkSource {
                     vx.rem_euclid(CHUNK_SIZE) as usize,
                     vz.rem_euclid(CHUNK_SIZE) as usize,
                 );
+                let n = usize::from(col.layer_count);
+                let dry_vegetated =
+                    col.water_j <= col.top_j && n > 0 && col.layers[0].1 != self.snow;
+                if dry_vegetated {
+                    let sf = self.surface(xm, zm);
+                    if let Some(trees) = sf.biome.trees.as_ref() {
+                        let hash = cw_core::rng::derive_seed(seed, &[FAR_CANOPY_TAG, c as u64]);
+                        let u = ((hash >> 11) as f64 / (1u64 << 53) as f64) as f32;
+                        if let Some(foliage) = trees.far_canopy_material(sf.slope, u) {
+                            return foliage.0;
+                        }
+                    }
+                    if col.bush_height > 0 {
+                        return col.bush.material().0;
+                    }
+                }
                 // Just below the surface.
                 let depth = 0.05;
-                let n = usize::from(col.layer_count);
                 let voxel = match col.layers[..n].iter().find(|l| depth < l.0) {
                     Some(l) => l.1,
                     None => {
