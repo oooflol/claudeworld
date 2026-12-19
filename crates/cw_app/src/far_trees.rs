@@ -15,14 +15,14 @@ use std::time::{Duration, Instant};
 
 /// Radius around the camera in which proxies are drawn, metres.
 pub const FAR_TREE_RADIUS_M: f32 = 520.0;
-/// Most proxy trees kept, nearest first (bounds the box count at about 20 000).
-pub const MAX_PROXY_TREES: usize = 5_000;
+/// Most proxy trees kept, nearest first (bounds the box count at about 24 000).
+pub const MAX_PROXY_TREES: usize = 4_000;
 /// Horizontal camera movement that triggers a rebuild, metres.
 const REBUILD_MOVE_M: f64 = 16.0;
 /// Shortest time between rebuilds caused by streaming alone.
 const STREAM_REBUILD_INTERVAL: Duration = Duration::from_millis(250);
 /// Width of a proxy trunk, never thinner than this half extent so it stays visible at range.
-const MIN_TRUNK_HALF_M: f32 = 0.28;
+const MIN_TRUNK_HALF_M: f32 = 0.22;
 /// How deep a trunk is buried below the ground contact point so slopes never show it floating.
 const TRUNK_BURY_M: f32 = 0.4;
 /// Share of the crown height the trunk reaches into the crown.
@@ -140,8 +140,8 @@ fn unit(seed: u32, k: u32) -> f32 {
     (h >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// Appends the boxes of one tree: a trunk and a three-box crown (stacked tiers when conical,
-/// a main body with offset lobes otherwise).
+/// Appends the boxes of one tree: a trunk and a four- or five-box crown (four tapered tiers when
+/// conical, otherwise a cap, a core and three lobes).
 fn proxy_boxes(p: &TreeProxy, out: &mut Vec<DynamicBox>) {
     let [x, y, z] = p.anchor_m;
     let id = |k: u32| p.seed.wrapping_mul(8).wrapping_add(k);
@@ -176,8 +176,13 @@ fn proxy_boxes(p: &TreeProxy, out: &mut Vec<DynamicBox>) {
         0,
     );
     if p.conical {
-        // Lower wide tier, middle tier and a narrow peak, each twisted against the last.
-        const TIERS: [(f32, f32, f32); 3] = [(0.0, 0.5, 1.0), (0.35, 0.8, 0.68), (0.65, 1.0, 0.36)];
+        // Four tapering tiers, each twisted against the last.
+        const TIERS: [(f32, f32, f32); 4] = [
+            (0.0, 0.38, 1.0),
+            (0.3, 0.66, 0.74),
+            (0.56, 0.86, 0.48),
+            (0.78, 1.0, 0.2),
+        ];
         for (i, (lo, hi, scale)) in TIERS.into_iter().enumerate() {
             let half_h = 0.5 * (hi - lo) * crown_h;
             let r = p.crown_radius_m * scale;
@@ -190,27 +195,37 @@ fn proxy_boxes(p: &TreeProxy, out: &mut Vec<DynamicBox>) {
             );
         }
     } else {
+        // Rounded crown: a narrower cap on top, a core below it and three staggered lobes
+        // around the core.
         let r = p.crown_radius_m;
-        let mid = crown_base + 0.5 * crown_h;
         put(
-            Vec3::new(0.0, mid, 0.0),
-            Vec3::new(0.8 * r, 0.42 * crown_h, 0.8 * r),
-            yaw(0.0),
+            Vec3::new(0.0, crown_base + 0.86 * crown_h, 0.0),
+            Vec3::new(0.55 * r, 0.14 * crown_h, 0.55 * r),
+            yaw(0.7),
             p.foliage_material,
             1,
         );
-        for i in 0..2u32 {
-            let k = 1 + i;
-            let az = unit(p.seed, 10 + k) * std::f32::consts::TAU;
-            let dist = (0.35 + 0.2 * unit(p.seed, 20 + k)) * r;
-            let rise = (unit(p.seed, 30 + k) - 0.35) * 0.3 * crown_h;
-            let size = (0.45 + 0.15 * unit(p.seed, 40 + k)) * r;
+        put(
+            Vec3::new(0.0, crown_base + 0.45 * crown_h, 0.0),
+            Vec3::new(0.7 * r, 0.3 * crown_h, 0.7 * r),
+            yaw(0.0),
+            p.foliage_material,
+            2,
+        );
+        let az0 = unit(p.seed, 10) * std::f32::consts::TAU;
+        for i in 0..3u32 {
+            let k = 3 + i;
+            let az = az0 + i as f32 * (std::f32::consts::TAU / 3.0) + (unit(p.seed, 11 + k) - 0.5);
+            let dist = (0.4 + 0.2 * unit(p.seed, 20 + k)) * r;
+            let mid = crown_base + (0.3 + 0.35 * unit(p.seed, 30 + k)) * crown_h;
+            let size = (0.4 + 0.15 * unit(p.seed, 40 + k)) * r;
+            let half_h = (0.2 + 0.08 * unit(p.seed, 60 + k)) * crown_h;
             put(
-                Vec3::new(dist * az.cos(), mid + rise, dist * az.sin()),
-                Vec3::new(size, 0.3 * crown_h, size),
+                Vec3::new(dist * az.cos(), mid, dist * az.sin()),
+                Vec3::new(size, half_h, size),
                 yaw(unit(p.seed, 50 + k) * 1.5),
                 p.foliage_material,
-                1 + k,
+                k,
             );
         }
     }
@@ -246,7 +261,7 @@ mod tests {
         for conical in [true, false] {
             let p = proxy(conical, 77);
             let b = boxes(&p);
-            assert_eq!(b.len(), 4);
+            assert_eq!(b.len(), if conical { 5 } else { 6 });
             for x in &b {
                 assert!(x.half_extents_m.min_element() > 0.0, "{x:?}");
                 assert!(x.center_m.is_finite() && x.rotation.is_normalized());
@@ -281,7 +296,7 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), ids.len());
-        assert_eq!(a[2].rotation, b[2].rotation);
+        assert_eq!(a[3].rotation, b[3].rotation);
         assert_ne!(boxes(&proxy(false, 6))[0].id, ids[0]);
     }
 
@@ -290,6 +305,7 @@ mod tests {
         let b = boxes(&proxy(true, 3));
         assert!(b[1].half_extents_m.x > b[2].half_extents_m.x);
         assert!(b[2].half_extents_m.x > b[3].half_extents_m.x);
-        assert!(b[1].center_m.y < b[2].center_m.y && b[2].center_m.y < b[3].center_m.y);
+        assert!(b[3].half_extents_m.x > b[4].half_extents_m.x);
+        assert!(b[1].center_m.y < b[2].center_m.y && b[3].center_m.y < b[4].center_m.y);
     }
 }

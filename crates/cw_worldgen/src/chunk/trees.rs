@@ -42,6 +42,48 @@ struct SpeciesRt {
     mats: PlantMaterials,
     /// Cumulative weight share, the last entry is 1.
     cumulative: f32,
+    /// Crown proportions of the real tree, measured once from a reference skeleton.
+    shape: CrownShape,
+}
+
+/// Crown proportions of a species, as shares of the tree height.
+#[derive(Clone, Copy, Debug)]
+struct CrownShape {
+    /// Widest horizontal reach of the foliage from the trunk axis.
+    radius_per_height: f32,
+    /// Height where the foliage starts.
+    foliage_start_per_height: f32,
+}
+
+/// Seed and growth of the reference tree the crown proportions are measured on.
+const CALIBRATION_SEED: u64 = 0x5EED;
+const CALIBRATION_GROWTH_T: f32 = 0.85;
+
+impl CrownShape {
+    /// Grows a reference tree of `morph` and measures its crown against its height.
+    fn measure(morph: &PlantMorphology) -> Self {
+        let sk = generate_skeleton(
+            morph,
+            CALIBRATION_SEED,
+            CALIBRATION_GROWTH_T,
+            EnvFactors::default(),
+        );
+        let height = sk.height_m.max(0.1);
+        let mut reach = 0.0f32;
+        let mut start = sk.height_m;
+        for seg in &sk.segments {
+            if seg.end_m.y >= sk.crown_base_m {
+                reach = reach.max(seg.end_m.x.hypot(seg.end_m.z));
+            }
+            if seg.is_terminal {
+                start = start.min(seg.end_m.y);
+            }
+        }
+        Self {
+            radius_per_height: (reach + morph.foliage_cluster_radius_m) / height,
+            foliage_start_per_height: (start.max(sk.crown_base_m) / height).clamp(0.0, 0.95),
+        }
+    }
 }
 
 /// Trees of a biome, resolved (see [`crate::data::TreeData`]).
@@ -86,8 +128,10 @@ impl TreeRt {
             let resolved = PlantMaterials::resolve(sp, mats)
                 .ok_or_else(|| bad(format!("tree species `{name}` has unknown materials")))?;
             acc += weight / total;
+            let shape = CrownShape::measure(&morph);
             species.push(SpeciesRt {
                 morph,
+                shape,
                 mats: resolved,
                 cumulative: acc,
             });
@@ -263,16 +307,12 @@ const TRUNK_RADIUS_PER_HEIGHT: f32 = 0.016;
 fn proxy_of(sp: &SpeciesRt, site: &TreeSite, anchor: &TreeAnchor, env: EnvFactors) -> TreeProxy {
     let m = &sp.morph;
     let ext = plant_extent(m, site.growth_t, &env);
-    let crown_h = (ext.height_m - ext.crown_base_m).max(0.1);
     let conical = m.apical_dominance >= CONICAL_APICAL;
-    let reach = (0.5 * crown_h * m.branch_angle_deg.to_radians().tan().clamp(0.3, 1.5))
-        .clamp(0.12 * ext.height_m, 0.5 * ext.height_m)
-        + m.foliage_cluster_radius_m;
     TreeProxy {
         anchor_m: [anchor.xm, site.ground_m, anchor.zm],
         height_m: ext.height_m,
-        crown_start_frac: ext.crown_base_m / ext.height_m,
-        crown_radius_m: if conical { 0.7 * reach } else { reach },
+        crown_start_frac: (ext.crown_base_m / ext.height_m).max(sp.shape.foliage_start_per_height),
+        crown_radius_m: sp.shape.radius_per_height * ext.height_m,
         trunk_radius_m: TRUNK_RADIUS_PER_HEIGHT * ext.height_m * (0.5 + 0.5 * m.root_flare),
         conical,
         trunk_material: sp.mats.trunk.unwrap_or(sp.mats.foliage).material(),
