@@ -2104,8 +2104,12 @@ impl App {
                     game.industry.as_mut(),
                 );
             }
+            let max_panel_h = (ctx.content_rect().height() - 48.0).max(240.0);
             egui::Window::new("Debug")
-                .resizable(false)
+                .resizable([false, true])
+                .vscroll(true)
+                .default_height(max_panel_h)
+                .max_height(max_panel_h)
                 .show(&ctx, |ui| {
                     ui.label(format!("FPS: {fps:.0}   frame {frame_ms:.2} ms"));
                     match gpu_timings {

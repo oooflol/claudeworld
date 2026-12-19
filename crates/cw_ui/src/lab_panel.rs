@@ -47,51 +47,60 @@ impl LabPanelState {
         extra: impl FnOnce(&mut Ui),
     ) -> LabPanelOutput {
         let mut out = LabPanelOutput::default();
-        egui::Window::new("Lab").resizable(false).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for n in 1..=4u8 {
-                    if ui
-                        .selectable_label(self.preset == n, format!("{n}"))
-                        .clicked()
-                    {
-                        out.preset_picked = Some(n);
+        let max_panel_h = (ctx.content_rect().height() - 48.0).max(240.0);
+        egui::Window::new("Lab")
+            .resizable([false, true])
+            .vscroll(true)
+            .default_height(max_panel_h)
+            .max_height(max_panel_h)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    for n in 1..=4u8 {
+                        if ui
+                            .selectable_label(self.preset == n, format!("{n}"))
+                            .clicked()
+                        {
+                            out.preset_picked = Some(n);
+                        }
                     }
-                }
-                ui.label("camera presets (keys 1-4)");
-            });
-            ui.horizontal(|ui| {
-                ui.label("time");
-                for (i, s) in speeds.iter().enumerate() {
-                    if ui
-                        .selectable_value(&mut self.speed_index, i, format!("{s}x"))
-                        .changed()
-                    {
-                        out.speed_changed = true;
+                    ui.label("camera presets (keys 1-4)");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("time");
+                    for (i, s) in speeds.iter().enumerate() {
+                        if ui
+                            .selectable_value(&mut self.speed_index, i, format!("{s}x"))
+                            .changed()
+                        {
+                            out.speed_changed = true;
+                        }
                     }
+                });
+                ui.label(format!("time of day {:.1} h", self.time_h));
+                ui.add(
+                    egui::Slider::new(&mut self.sun_azimuth_deg, 0.0..=360.0).text("sun azimuth"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut self.sun_elevation_deg, -30.0..=90.0)
+                        .text("sun elevation"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("look");
+                    for (mode, name) in [(0, "0 Baseline"), (1, "1 Option A"), (2, "2 Option B")] {
+                        ui.selectable_value(&mut self.look_mode, mode, name);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    out.reload_requested |= ui.button("Reload Data & Shaders (R)").clicked();
+                    out.shot_requested |= ui.button("Save Screenshot (F12)").clicked();
+                });
+                if let Some(e) = &self.error {
+                    ui.colored_label(Color32::LIGHT_RED, e);
+                } else if !self.status.is_empty() {
+                    ui.label(&self.status);
                 }
+                extra(ui);
             });
-            ui.label(format!("time of day {:.1} h", self.time_h));
-            ui.add(egui::Slider::new(&mut self.sun_azimuth_deg, 0.0..=360.0).text("sun azimuth"));
-            ui.add(
-                egui::Slider::new(&mut self.sun_elevation_deg, -30.0..=90.0).text("sun elevation"),
-            );
-            ui.horizontal(|ui| {
-                ui.label("look");
-                for (mode, name) in [(0, "0 Baseline"), (1, "1 Option A"), (2, "2 Option B")] {
-                    ui.selectable_value(&mut self.look_mode, mode, name);
-                }
-            });
-            ui.horizontal(|ui| {
-                out.reload_requested |= ui.button("Reload Data & Shaders (R)").clicked();
-                out.shot_requested |= ui.button("Save Screenshot (F12)").clicked();
-            });
-            if let Some(e) = &self.error {
-                ui.colored_label(Color32::LIGHT_RED, e);
-            } else if !self.status.is_empty() {
-                ui.label(&self.status);
-            }
-            extra(ui);
-        });
         out
     }
 }
