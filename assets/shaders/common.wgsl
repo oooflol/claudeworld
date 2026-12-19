@@ -685,6 +685,12 @@ fn far_node(i: i32, j: i32) -> vec4<f32> {
     return far_cells[u32(clamp(j, 0, h - 1) * w + clamp(i, 0, w - 1))];
 }
 
+// (surface, water) of a node: bare ground blended into the canopy top by `wc`.
+fn far_node_cw(i: i32, j: i32, wc: f32) -> vec2<f32> {
+    let n = far_node(i, j);
+    return vec2<f32>(mix(n.x, n.w, wc), n.y);
+}
+
 // Terrain height (x) and water surface (y) at (x, z) metres, bilinear between plan cell centres.
 fn far_hw(x: f32, z: f32) -> vec2<f32> {
     let cs = frame.far_b.x;
@@ -702,9 +708,20 @@ fn far_hw(x: f32, z: f32) -> vec2<f32> {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-// Canopy top (x: bare ground plus canopy height, w channel of the nodes) and water surface (y)
-// at (x, z) metres. The canopy top equals the terrain height where there is no canopy.
-fn far_cw(x: f32, z: f32) -> vec2<f32> {
+// Share of the canopy relief in the far height field at distance `t` metres from the camera:
+// none inside CANOPY_FAR_START_M, where 3D tree proxies stand on the bare ground, fully there
+// from CANOPY_FAR_FULL_M on (the horizon canopy).
+const CANOPY_FAR_START_M: f32 = 480.0;
+const CANOPY_FAR_FULL_M: f32 = 640.0;
+
+fn far_canopy_weight(t: f32) -> f32 {
+    return smoothstep(CANOPY_FAR_START_M, CANOPY_FAR_FULL_M, t);
+}
+
+// Surface height (x) and water surface (y) at (x, z) metres: the bare ground blended into the
+// canopy top (w channel of the nodes) by the canopy weight `wc`. The canopy top equals the
+// terrain height where there is no canopy.
+fn far_cw(x: f32, z: f32, wc: f32) -> vec2<f32> {
     let cs = frame.far_b.x;
     let u = x / cs - 0.5;
     let v = z / cs - 0.5;
@@ -713,15 +730,15 @@ fn far_cw(x: f32, z: f32) -> vec2<f32> {
     let i = i32(fu);
     let j = i32(fv);
     let f = vec2<f32>(u - fu, v - fv);
-    let a = far_node(i, j).wy;
-    let b = far_node(i + 1, j).wy;
-    let c = far_node(i, j + 1).wy;
-    let d = far_node(i + 1, j + 1).wy;
+    let a = far_node_cw(i, j, wc);
+    let b = far_node_cw(i + 1, j, wc);
+    let c = far_node_cw(i, j + 1, wc);
+    let d = far_node_cw(i + 1, j + 1, wc);
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-fn far_top(x: f32, z: f32) -> f32 {
-    let cw = far_cw(x, z);
+fn far_top(x: f32, z: f32, wc: f32) -> f32 {
+    let cw = far_cw(x, z, wc);
     return max(cw.x, cw.y);
 }
 
@@ -779,15 +796,16 @@ fn hf_segment(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32) -> f32 {
 }
 
 // Material of the height field at a hit point; sets r_far_n to the smooth normal (water is flat).
-fn far_surface(p: vec3<f32>) -> u32 {
-    let cw = far_cw(p.x, p.z);
+fn far_surface(p: vec3<f32>, t: f32) -> u32 {
+    let wc = far_canopy_weight(t);
+    let cw = far_cw(p.x, p.z, wc);
     if (cw.y > cw.x) {
         r_far_n = vec3<f32>(0.0, 1.0, 0.0);
         return frame.far_a.w;
     }
     let e = frame.far_b.x;
-    var dx = far_top(p.x + e, p.z) - far_top(p.x - e, p.z);
-    var dz = far_top(p.x, p.z + e) - far_top(p.x, p.z - e);
+    var dx = far_top(p.x + e, p.z, wc) - far_top(p.x - e, p.z, wc);
+    var dz = far_top(p.x, p.z + e, wc) - far_top(p.x, p.z - e, wc);
     // Canopy: roughen the normal with crown-sized bumps, fading in with the canopy thickness.
     let ground = far_hw(p.x, p.z).x;
     let canopy = clamp((cw.x - ground - 0.5) * 0.5, 0.0, 1.0);
@@ -809,7 +827,7 @@ fn trace_placeholder(t_in: f32, t_out: f32) -> bool {
     if (t < 0.0) {
         return false;
     }
-    let mat = far_surface(o_w + r_d * t);
+    let mat = far_surface(o_w + r_d * t, t);
     r_hit.hit = true;
     r_hit.t = t / VOXEL_M;
     r_hit.voxel = vec3<i32>(floor(r_o + r_d * r_hit.t));
@@ -933,12 +951,14 @@ fn hf_cell(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32) -> f32 {
     let cs = frame.far_b.x;
     let pm = o + d * (0.5 * (ta + tb));
     let ij = vec2<i32>(floor(vec2<f32>(pm.x, pm.z) / cs - vec2<f32>(0.5)));
-    // (canopy top, water) at the four nodes of the cell; the canopy top is the terrain height
-    // where there is no canopy.
-    let n00 = far_node(ij.x, ij.y).wy;
-    let n10 = far_node(ij.x + 1, ij.y).wy;
-    let n01 = far_node(ij.x, ij.y + 1).wy;
-    let n11 = far_node(ij.x + 1, ij.y + 1).wy;
+    // (surface, water) at the four nodes of the cell: bare ground near the camera (3D tree
+    // proxies stand on it), blending into the canopy top with distance. far_max bounds the
+    // canopy top, so the blend never rises above the cell bounds of the hierarchical march.
+    let wc = far_canopy_weight(0.5 * (ta + tb));
+    let n00 = far_node_cw(ij.x, ij.y, wc);
+    let n10 = far_node_cw(ij.x + 1, ij.y, wc);
+    let n01 = far_node_cw(ij.x, ij.y + 1, wc);
+    let n11 = far_node_cw(ij.x + 1, ij.y + 1, wc);
     let p0 = o + d * ta;
     let s0 = p0.x / cs - 0.5 - f32(ij.x);
     let w0 = p0.z / cs - 0.5 - f32(ij.y);

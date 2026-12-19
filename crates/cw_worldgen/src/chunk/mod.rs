@@ -19,6 +19,7 @@ mod trees;
 
 pub use ores::{OreBody, OreTonnage};
 pub use stability::{Layer, SoilProps, factor_of_safety, stable_stack};
+pub use trees::TreeProxy;
 
 use crate::data::{BiomeData, PatchConditions, WorldgenData};
 use crate::error::WorldgenError;

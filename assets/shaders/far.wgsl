@@ -35,7 +35,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (t < 0.0) {
         return;
     }
-    let mat = far_surface(o_w + d * t);
+    let mat = far_surface(o_w + d * t, t);
     textureStore(gb_depth, px, vec4<f32>(t, 0.0, 0.0, 0.0));
     textureStore(gb_voxel, px, vec4<i32>(
         bitcast<i32>(r_far_n.x), bitcast<i32>(r_far_n.y), bitcast<i32>(r_far_n.z),

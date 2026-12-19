@@ -16,7 +16,8 @@ pub mod plan;
 pub mod test_scene;
 
 pub use chunk::{
-    Layer, OreBody, OreTonnage, PlanChunkSource, SoilProps, factor_of_safety, stable_stack,
+    Layer, OreBody, OreTonnage, PlanChunkSource, SoilProps, TreeProxy, factor_of_safety,
+    stable_stack,
 };
 pub use config::WorldConfig;
 pub use data::{WorldgenData, worldgen_dir};

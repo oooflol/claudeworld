@@ -78,3 +78,21 @@ impl Params {
         }
     }
 }
+
+/// Height and crown base of a plant, as [`generate_skeleton`](crate::generate_skeleton) grows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlantExtent {
+    /// Total height in metres.
+    pub height_m: f32,
+    /// Height of the lowest live branches in metres.
+    pub crown_base_m: f32,
+}
+
+/// The height and crown base of a plant of `morph` at `growth_t` in `env`, without growing it.
+pub fn plant_extent(m: &PlantMorphology, growth_t: f32, env: &EnvFactors) -> PlantExtent {
+    let p = Params::new(m, growth_t, env);
+    PlantExtent {
+        height_m: p.height_m,
+        crown_base_m: p.crown_base_m,
+    }
+}
