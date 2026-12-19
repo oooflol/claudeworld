@@ -19,6 +19,7 @@ cw_gpu = { path = "crates/cw_gpu" }
 cw_persist = { path = "crates/cw_persist" }
 cw_physics = { path = "crates/cw_physics" }
 cw_render = { path = "crates/cw_render" }
+cw_render_smooth = { path = "crates/cw_render_smooth" }
 cw_sim = { path = "crates/cw_sim" }
 cw_sim_animals = { path = "crates/cw_sim_animals" }
 cw_sim_atmos = { path = "crates/cw_sim_atmos" }

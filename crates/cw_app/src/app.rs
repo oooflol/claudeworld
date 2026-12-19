@@ -10,6 +10,7 @@ use crate::editing::{self, Brush};
 use crate::gpu_bench::{GPU_WARMUP_FRAMES, GpuBench, report_line};
 use crate::lab::{self, LabState};
 use crate::lab_reload;
+use crate::render_backend::{BackendInfo, RenderBackend, RendererKind};
 use crate::sim_animals::{self, AnimalsTool};
 use crate::sim_atmos::{self, AtmosTool};
 use crate::sim_climate::{self, ClimateTool};
@@ -31,6 +32,7 @@ use cw_core::glam::DVec3;
 use cw_data::MaterialRegistry;
 use cw_gpu::{Frame, GpuConfig, GpuContext};
 use cw_render::{DynamicBox, RenderSettings, Renderer, SyncStats, ViewMode, WindowConfig};
+use cw_render_smooth::MesherKind;
 use cw_sim::{SimEvent, VoxelBox};
 use cw_stream::{StreamConfig, Streamer};
 use cw_voxel::{UnloadedPolicy, VoxelBounds, VoxelWorld};
@@ -144,6 +146,10 @@ pub struct Options {
     /// Drive the player from a script (`cw_game::PlayerScript`, ticks counted from the first tick
     /// the body is not waiting for the world) instead of the keys.
     pub player_script: Option<PathBuf>,
+    /// Renderer backend (`--renderer`).
+    pub renderer: RendererKind,
+    /// Mesher of the smooth renderer (`--mesher`).
+    pub mesher: MesherKind,
 }
 
 /// Everything that exists only while a window is open.
@@ -162,7 +168,7 @@ struct Gfx {
 struct Game {
     /// Shared with the simulation, which owns the world: reach the world with `sim.lease()`.
     registry: Arc<MaterialRegistry>,
-    renderer: Renderer,
+    renderer: RenderBackend,
     camera: FlyCamera,
     /// The player body and its mode; the camera follows its eye in survival mode.
     player: SharedPlayer,
@@ -779,10 +785,10 @@ impl Game {
         let internal =
             Renderer::internal_size((gpu.config.width, gpu.config.height), settings.render_scale);
         let upload_start = Instant::now();
-        let mut renderer = Renderer::new_windowed(
-            &gpu.device,
-            &gpu.queue,
-            gpu.config.format,
+        let mut renderer = RenderBackend::new_windowed(
+            opts.renderer,
+            opts.mesher,
+            gpu,
             &mut world,
             &registry,
             internal,
@@ -790,8 +796,7 @@ impl Game {
                 cw_core::glam::UVec3::new(window_xz, window_y, window_xz),
                 &stream_cfg,
             ),
-        )
-        .context("cannot create the renderer")?;
+        )?;
         renderer
             .set_far_terrain(&gpu.device, &gpu.queue, &world::far_terrain(&setup))
             .context("cannot upload the far terrain")?;
@@ -1089,15 +1094,14 @@ impl Game {
         let internal =
             Renderer::internal_size((gpu.config.width, gpu.config.height), settings.render_scale);
         let upload_start = Instant::now();
-        let renderer = Renderer::new(
-            &gpu.device,
-            &gpu.queue,
-            gpu.config.format,
+        let renderer = RenderBackend::new_scene(
+            opts.renderer,
+            opts.mesher,
+            gpu,
             &mut world,
             &registry,
             internal,
-        )
-        .context("cannot create the renderer")?;
+        )?;
         let upload_s = upload_start.elapsed().as_secs_f64();
 
         let bounds = world.bounds();
@@ -1775,7 +1779,7 @@ impl App {
             } else {
                 game.renderer.sync_world(&gfx.gpu.queue, lease.world())
             };
-            sync_ms = game.renderer.uploader().last_sync_time().as_secs_f64() * 1000.0;
+            sync_ms = game.renderer.last_sync_ms();
         }
         self.phases.sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
         // Dynamic boxes: the scripted demo (the simulation subsystems append theirs here too).
@@ -1966,7 +1970,7 @@ impl App {
         {
             let busy = !session.streamer.is_idle()
                 || lease.world().pending_dirty_chunks() > 0
-                || game.renderer.uploader().backlog_len() > 0;
+                || game.renderer.backlog_len() > 0;
             session.idle_frames = if busy { 0 } else { session.idle_frames + 1 };
             session.loaded_frames = if session.streamer.is_idle() {
                 session.loaded_frames + 1
@@ -2107,7 +2111,7 @@ impl App {
             lab_reload::process(
                 lab,
                 !(self.opts.screenshot.is_some() || self.opts.bench_gpu_headless),
-                &mut game.renderer,
+                game.renderer.voxel_mut(),
                 &gfx.gpu.device,
                 &gfx.gpu.queue,
                 &game.registry,
@@ -2120,6 +2124,8 @@ impl App {
         }
         let adapter = gfx.gpu.adapter_info();
         let input = gfx.egui_state.take_egui_input(&gfx.window);
+        let is_smooth = matches!(game.renderer, RenderBackend::Smooth(_));
+        let mut mesher_choice: Option<MesherKind> = None;
         let output = gfx.egui_ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             draw_crosshair(&ctx);
@@ -2150,6 +2156,10 @@ impl App {
                         );
                     }
                     match gpu_timings {
+                        Some(t) if is_smooth => ui.label(format!(
+                            "GPU: {:.2} ms (3 shadow cascades + main pass, MSAA 4x)",
+                            t.total_ms
+                        )),
                         Some(t) => ui.label(format!(
                             "GPU: {:.2} ms (rays {:.2}, shadow {:.2}, light {:.2}, smoke {:.2}, taa {:.2})",
                             t.total_ms, t.primary_ms, t.shadow_ms, t.lighting_ms, t.smoke_ms, t.taa_ms
@@ -2298,15 +2308,42 @@ impl App {
                             ui.label(line);
                         }
                     }
-                    let up = game.renderer.uploader();
-                    ui.label(format!(
-                        "GPU: {:.0} MiB, brick slots {} / {}, blocks {} / {}",
-                        mib(game.renderer.gpu_bytes()),
-                        up.used_slots(),
-                        up.pool_capacity(),
-                        up.used_blocks(),
-                        up.block_capacity()
-                    ));
+                    match game.renderer.info() {
+                        BackendInfo::Voxel(up) => {
+                            ui.label(format!(
+                                "GPU: {:.0} MiB, brick slots {} / {}, blocks {} / {}",
+                                mib(game.renderer.gpu_bytes()),
+                                up.used_slots(),
+                                up.pool_capacity(),
+                                up.used_blocks(),
+                                up.block_capacity()
+                            ));
+                        }
+                        BackendInfo::Smooth(st) => {
+                            ui.label(format!("GPU: {:.0} MiB", mib(game.renderer.gpu_bytes())));
+                            let mut kind = st.mesher;
+                            ui.horizontal(|ui| {
+                                for k in [MesherKind::SurfaceNets, MesherKind::DualContouring] {
+                                    ui.selectable_value(&mut kind, k, k.label());
+                                }
+                            });
+                            if kind != st.mesher {
+                                mesher_choice = Some(kind);
+                            }
+                            ui.label(format!(
+                                "Smooth meshes: {} chunks, {:.2} M triangles, {} queued",
+                                st.meshed_chunks,
+                                st.triangles as f64 / 1.0e6,
+                                st.pending_chunks
+                            ));
+                            ui.label(format!(
+                                "Meshing: {:.2} ms/chunk (last {:.2}), {:.0} MiB of meshes",
+                                st.avg_ms_per_chunk,
+                                st.last_ms_per_chunk,
+                                mib(st.mesh_gpu_bytes)
+                            ));
+                        }
+                    }
                     ui.label(format!(
                         "Last sync: {} bricks, {} slots, {} grid",
                         game.last_sync.bricks_examined,
@@ -2315,6 +2352,9 @@ impl App {
                     ));
                 });
         });
+        if let (Some(kind), Some(smooth)) = (mesher_choice, game.renderer.smooth_mut()) {
+            smooth.set_mesher(kind);
+        }
         gfx.egui_state
             .handle_platform_output(&gfx.window, output.platform_output);
         let paint_jobs = gfx
@@ -2513,6 +2553,19 @@ impl App {
                     "gpu timings before screenshot (mean)"
                 );
             }
+            if let BackendInfo::Smooth(st) = game.renderer.info() {
+                tracing::info!(
+                    mesher = st.mesher.label(),
+                    meshed_chunks = st.meshed_chunks,
+                    triangles = st.triangles,
+                    pending_chunks = st.pending_chunks,
+                    mesh_jobs = st.mesh_jobs,
+                    avg_ms_per_chunk = st.avg_ms_per_chunk,
+                    last_ms_per_chunk = st.last_ms_per_chunk,
+                    mesh_mib = st.mesh_gpu_bytes as f64 / (1024.0 * 1024.0),
+                    "smooth mesher stats at screenshot"
+                );
+            }
             let (w, h, rgba) = game.renderer.read_lit_image_srgb8(device, queue);
             crate::png::write_rgba8(&path, w, h, &rgba)
                 .with_context(|| format!("cannot write {}", path.display()))?;
@@ -2672,10 +2725,8 @@ impl App {
                                     .as_ref()
                                     .map_or(0, |g| g.last_sync.bricks_examined),
                                 sync_ms = self.phases.sync_ms,
-                                pending_upload = self
-                                    .game
-                                    .as_ref()
-                                    .map_or(0, |g| g.renderer.uploader().backlog_len()),
+                                pending_upload =
+                                    self.game.as_ref().map_or(0, |g| g.renderer.backlog_len()),
                                 "flight streaming state"
                             );
                         }
@@ -2750,6 +2801,17 @@ impl App {
             game.upload_s,
             game.renderer.gpu_bytes() as f64 / (1024.0 * 1024.0)
         );
+        if let BackendInfo::Smooth(st) = game.renderer.info() {
+            println!(
+                "smooth ({}): {} chunk meshes, {} triangles, {:.3} ms/chunk avg ({} jobs), mesh GPU {:.0} MiB",
+                st.mesher.label(),
+                st.meshed_chunks,
+                st.triangles,
+                st.avg_ms_per_chunk,
+                st.mesh_jobs,
+                st.mesh_gpu_bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
         if let Some(session) = game.session.as_ref() {
             let st = session.streamer.stats();
             let secs = run
@@ -2778,16 +2840,25 @@ impl App {
                     .collect::<Vec<_>>()
                     .join("  |  ")
             );
+            let pool = match game.renderer.info() {
+                BackendInfo::Voxel(up) => (
+                    up.used_slots(),
+                    up.pool_capacity(),
+                    up.used_blocks(),
+                    up.block_capacity(),
+                ),
+                BackendInfo::Smooth(_) => (0, 0, 0, 0),
+            };
             println!(
                 "loaded: {} mixed, {} uniform, {} air chunks, voxel RAM {:.0} MiB; GPU pool {} / {}                  slots, {} / {} blocks",
                 st.loaded_mixed,
                 st.loaded_uniform,
                 st.loaded_air,
                 st.memory_bytes as f64 / (1024.0 * 1024.0),
-                game.renderer.uploader().used_slots(),
-                game.renderer.uploader().pool_capacity(),
-                game.renderer.uploader().used_blocks(),
-                game.renderer.uploader().block_capacity()
+                pool.0,
+                pool.1,
+                pool.2,
+                pool.3
             );
             println!(
                 "memory: peak RSS {:.0} MiB, GPU {:.0} MiB",

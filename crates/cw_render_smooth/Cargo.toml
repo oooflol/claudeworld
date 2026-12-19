@@ -1,0 +1,27 @@
+[package]
+name = "cw_render_smooth"
+description = "Smooth triangle-mesh terrain renderer (Surface Nets and Dual Contouring) for voxel worlds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+cw_render.workspace = true
+cw_voxel.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+pollster.workspace = true
+
+[dev-dependencies]
+cw_gpu.workspace = true
+naga.workspace = true
+
+[lints]
+workspace = true

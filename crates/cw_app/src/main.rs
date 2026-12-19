@@ -14,6 +14,7 @@ mod m6_demo;
 mod needs_world;
 mod png;
 mod power;
+mod render_backend;
 mod root_water;
 mod sim_animals;
 mod sim_atmos;
@@ -34,6 +35,8 @@ mod world;
 use anyhow::{Context, Result, anyhow, bail};
 use app::{Options, StartCamera};
 use cw_render::ViewMode;
+use cw_render_smooth::MesherKind;
+use render_backend::RendererKind;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -63,6 +66,10 @@ claudeworld [options]
                              40 m above the terrain, then 60 frames hovering; prints timings, exit 0
   --camera x,y,z,yaw,pitch   start camera (metres, degrees; yaw 0 looks along +z)
   --view MODE                lit | albedo | normals | ao | steps
+  --renderer voxel|smooth    voxel (default): the GPU ray marcher; smooth: triangle meshes of the terrain
+                             with shadow cascades (no water, smoke, dynamic boxes or lights yet)
+  --mesher KIND              smooth renderer vertex placement: surface_nets (default) | dual_contouring
+                             (switchable live in the Debug panel)
   --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5)
   --sun az,el                sun azimuth and elevation in degrees
   --set key=value            render setting override (lod, lod_fade, lod_mid, lod_mid_fade, shadow_lod, taa, taa_history,
@@ -178,6 +185,17 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                         .ok_or_else(|| anyhow!("--view: unknown mode `{name}`"))?,
                 );
             }
+            "--renderer" => {
+                let name = value("--renderer")?;
+                opts.renderer = RendererKind::parse(&name)
+                    .ok_or_else(|| anyhow!("--renderer: expected voxel or smooth, got `{name}`"))?;
+            }
+            "--mesher" => {
+                let name = value("--mesher")?;
+                opts.mesher = MesherKind::parse(&name).ok_or_else(|| {
+                    anyhow!("--mesher: expected surface_nets or dual_contouring, got `{name}`")
+                })?;
+            }
             "--render-scale" => {
                 let [scale] = parse_floats::<1>("--render-scale", &value("--render-scale")?)?;
                 opts.render_scale = Some((scale as f32).clamp(0.25, 1.0));
@@ -287,6 +305,18 @@ mod tests {
         assert!(o.lab);
         assert_eq!(o.lab_preset, Some(3));
         assert!(parse(&["--lab-preset", "5"]).is_err());
+    }
+
+    #[test]
+    fn parses_renderer_and_mesher() {
+        let o = parse(&[]).expect("valid");
+        assert_eq!(o.renderer, RendererKind::Voxel);
+        assert_eq!(o.mesher, MesherKind::SurfaceNets);
+        let o = parse(&["--renderer", "smooth", "--mesher", "dual_contouring"]).expect("valid");
+        assert_eq!(o.renderer, RendererKind::Smooth);
+        assert_eq!(o.mesher, MesherKind::DualContouring);
+        assert!(parse(&["--renderer", "nope"]).is_err());
+        assert!(parse(&["--mesher", "nope"]).is_err());
     }
 
     #[test]

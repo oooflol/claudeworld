@@ -23,6 +23,7 @@ cw_gpu.workspace = true
 cw_persist.workspace = true
 cw_physics.workspace = true
 cw_render.workspace = true
+cw_render_smooth.workspace = true
 cw_sim.workspace = true
 cw_sim_animals.workspace = true
 cw_sim_atmos.workspace = true

@@ -1,0 +1,68 @@
+//! Smooth terrain renderer (Stage 1): meshes a [`cw_voxel::VoxelWorld`] with Surface Nets or
+//! Dual Contouring and draws it with three shadow cascades, the "look B" lighting of the ray
+//! marcher and a smooth far terrain, as a sibling of [`cw_render`] for side-by-side comparison.
+
+pub mod far_mesh;
+pub mod mesher;
+pub mod renderer;
+
+pub use mesher::{ChunkMesh, MaterialEntry, MaterialTable, Vertex, mesh_chunk};
+pub use renderer::SmoothRenderer;
+
+/// Which dual mesher places the vertices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MesherKind {
+    /// Mean of the edge crossings of the blurred density field.
+    #[default]
+    SurfaceNets,
+    /// Quadratic-error-function vertex with tight surface normals (sharp ledges).
+    DualContouring,
+}
+
+impl MesherKind {
+    /// Name for the command line and the debug panel.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SurfaceNets => "Surface Nets",
+            Self::DualContouring => "Dual Contouring",
+        }
+    }
+
+    /// Parses `surface_nets` or `dual_contouring`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "surface_nets" => Some(Self::SurfaceNets),
+            "dual_contouring" => Some(Self::DualContouring),
+            _ => None,
+        }
+    }
+}
+
+/// Meshing statistics for the debug panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SmoothStats {
+    /// The active mesher.
+    pub mesher: MesherKind,
+    /// Chunks that currently have a (non-empty) mesh on the GPU.
+    pub meshed_chunks: usize,
+    /// Triangles of all chunk meshes.
+    pub triangles: u64,
+    /// Chunks waiting to be (re-)meshed.
+    pub pending_chunks: usize,
+    /// Chunk meshing jobs since the mesher was selected.
+    pub mesh_jobs: u64,
+    /// Mean single-thread meshing time of the most recent batch, in milliseconds per chunk.
+    pub last_ms_per_chunk: f32,
+    /// Mean single-thread meshing time of all jobs since the mesher was selected.
+    pub avg_ms_per_chunk: f32,
+    /// GPU bytes of the chunk meshes.
+    pub mesh_gpu_bytes: u64,
+}
+
+/// Errors of the smooth renderer.
+#[derive(Debug, thiserror::Error)]
+pub enum SmoothError {
+    /// The far terrain maps are unusable.
+    #[error("invalid far terrain: {0}")]
+    InvalidFarTerrain(String),
+}

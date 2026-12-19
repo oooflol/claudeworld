@@ -612,6 +612,7 @@ dependencies = [
  "cw_persist",
  "cw_physics",
  "cw_render",
+ "cw_render_smooth",
  "cw_sim",
  "cw_sim_animals",
  "cw_sim_atmos",
@@ -766,6 +767,24 @@ dependencies = [
  "pollster",
  "rayon",
  "rustc-hash 2.1.3",
+ "thiserror 2.0.21",
+ "tracing",
+ "wgpu",
+]
+
+[[package]]
+name = "cw_render_smooth"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "cw_core",
+ "cw_data",
+ "cw_gpu",
+ "cw_render",
+ "cw_voxel",
+ "naga",
+ "pollster",
+ "rayon",
  "thiserror 2.0.21",
  "tracing",
  "wgpu",
