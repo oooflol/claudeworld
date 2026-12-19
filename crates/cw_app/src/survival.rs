@@ -107,6 +107,11 @@ impl PlayerTool {
         let tools = ToolsData::load_bundled(registry).context("cannot load tools.ron")?;
         let recipes =
             RecipesData::load_bundled(registry, &tools).context("cannot load recipes.ron")?;
+        let machine_defs =
+            cw_data::MachineRegistry::load_bundled().context("cannot load machines.ron")?;
+        recipes
+            .validate_machines(&machine_defs)
+            .map_err(anyhow::Error::msg)?;
         let script = opts
             .player_script
             .as_deref()
@@ -649,7 +654,11 @@ impl PlayerTool {
 
     /// The inventory and the dig, drawn over the world in survival mode: the inventory list at
     /// the bottom left, the progress of the dig under the crosshair.
-    pub fn hud(&mut self, ctx: &egui::Context) {
+    pub fn hud(
+        &mut self,
+        ctx: &egui::Context,
+        industry: Option<&mut crate::sim_industry::IndustryTool>,
+    ) {
         if self.is_fly() {
             return;
         }
@@ -725,9 +734,18 @@ impl PlayerTool {
                     ));
                 });
             });
-        self.crafting_hud(ctx, &mut actions);
+        let mut place_machine = None;
+        self.crafting_hud(ctx, &mut actions, &mut place_machine);
         for a in actions {
             self.player.queue_action(a);
+        }
+        if let Some(idx) = place_machine {
+            self.place_carried_machine(idx, industry.as_deref());
+        }
+        if let Some(ind) = industry
+            && self.player.mode() == Mode::Survival
+        {
+            self.machine_hud(ctx, ind);
         }
         let p = &self.player;
         let (text, fraction) = match p.dig_status() {
@@ -767,7 +785,12 @@ impl PlayerTool {
     /// The crafting panel (right, bottom): the recipes the inventory can make now with their
     /// time and inputs and a button to start them; the job in progress with its progress and a
     /// cancel button. Buttons need the mouse (Tab); X eats and B cancels from the keyboard.
-    fn crafting_hud(&self, ctx: &egui::Context, actions: &mut Vec<PlayerAction>) {
+    fn crafting_hud(
+        &self,
+        ctx: &egui::Context,
+        actions: &mut Vec<PlayerAction>,
+        place_machine: &mut Option<usize>,
+    ) {
         let p = &self.player;
         let inv = p.inventory();
         let factor = self.tools.game_time_factor;
@@ -788,6 +811,23 @@ impl PlayerTool {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.label("Crafting  (Tab frees the mouse, B cancels)");
+                    if !inv.machines().is_empty() {
+                        ui.separator();
+                        ui.label("Carried machines");
+                        for (i, item) in inv.machines().iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{}  {:.1} kg",
+                                    item.machine,
+                                    item.mass_mg() as f64 * 1.0e-6
+                                ));
+                                if ui.button("Place").clicked() {
+                                    *place_machine = Some(i);
+                                }
+                            });
+                        }
+                        ui.separator();
+                    }
                     if let Some(job) = inv.job() {
                         let name = self
                             .recipes
@@ -830,6 +870,74 @@ impl PlayerTool {
                     }
                 });
             });
+    }
+
+    /// Places the carried machine `idx` 1.5 m in front of the player's feet on the floor. The
+    /// item goes back to the inventory if there is no industry or the placement fails.
+    fn place_carried_machine(
+        &mut self,
+        idx: usize,
+        industry: Option<&crate::sim_industry::IndustryTool>,
+    ) {
+        let Some(item) = self.player.inventory_mut().take_machine(idx) else {
+            return;
+        };
+        let placed = industry.is_some_and(|ind| {
+            let feet = self.player.body().position_m;
+            let (s, c) = f64::from(self.input.yaw_rad).sin_cos();
+            let at = feet + DVec3::new(s, 0.0, c) * 1.5;
+            let v = |m: f64| (m / f64::from(cw_core::consts::VOXEL_SIZE_M)).floor() as i32;
+            let pos = VoxelPos::new(v(at.x), v(at.y), v(at.z));
+            match ind.place_survival_machine(&item.machine, pos) {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!("cannot place {}: {e}", item.machine);
+                    false
+                }
+            }
+        });
+        if !placed {
+            self.player.inventory_mut().add_machine(item);
+        }
+    }
+
+    /// The HUD of the machine under the crosshair, and the exact-mass moves it asks for.
+    fn machine_hud(&mut self, ctx: &egui::Context, ind: &mut crate::sim_industry::IndustryTool) {
+        use crate::sim_industry::{MACHINE_REACH_M, MachineHudAction};
+        let aim = cw_game::Aim::from_view(
+            self.player.eye_m(),
+            self.input.yaw_rad,
+            self.input.pitch_rad,
+        );
+        let Some((id, _)) = ind.pick(aim.eye_m, aim.forward.as_dvec3(), MACHINE_REACH_M) else {
+            return;
+        };
+        let loose: Vec<_> = self.player.inventory().materials().collect();
+        let mut actions = Vec::new();
+        ind.machine_hud(ctx, id, &loose, &mut actions);
+        let inv = self.player.inventory_mut();
+        for a in actions {
+            match a {
+                MachineHudAction::Load { id, material, mg } => {
+                    if inv.take(material, mg).is_ok() {
+                        ind.handle.load_solid(id, material, mg);
+                    }
+                }
+                MachineHudAction::Extract { id, material, mg } => {
+                    let held = ind
+                        .handle
+                        .snapshot()
+                        .machine(id)
+                        .and_then(|m| m.solids_mg.iter().find(|s| s.0 == material).map(|s| s.1))
+                        .unwrap_or(0);
+                    let mg = mg.min(held);
+                    if mg > 0 {
+                        ind.handle.extract_solid(id, material, mg);
+                        let _ = inv.add(material, mg);
+                    }
+                }
+            }
+        }
     }
 
     /// The bars of health, oxygen, core temperature, water and energy (tasks C and D), the air
@@ -1115,8 +1223,12 @@ impl SharedPlayer {
     }
 
     /// See [`PlayerTool::hud`].
-    pub fn hud(&self, ctx: &egui::Context) {
-        self.tool().hud(ctx);
+    pub fn hud(
+        &self,
+        ctx: &egui::Context,
+        industry: Option<&mut crate::sim_industry::IndustryTool>,
+    ) {
+        self.tool().hud(ctx, industry);
     }
 
     /// See [`PlayerTool::frame`].

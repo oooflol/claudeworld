@@ -130,6 +130,23 @@ impl ToolItem {
     }
 }
 
+/// A placeable machine carried in the inventory: a definition from `machines.ron` (by name) and
+/// the exact masses of the materials it was built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineItem {
+    /// Name of the machine definition (`MachineDef::name`).
+    pub machine: String,
+    /// Material masses that make up the machine's walls, in milligrams.
+    pub parts: Vec<(MaterialId, u64)>,
+}
+
+impl MachineItem {
+    /// Total mass of the machine's parts in milligrams.
+    pub fn mass_mg(&self) -> u64 {
+        self.parts.iter().map(|&(_, mg)| mg).sum()
+    }
+}
+
 /// An input a crafting job holds: a mass of a material taken from the inventory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeldInput {
@@ -148,6 +165,8 @@ pub enum JobOutput {
     Tool(String),
     /// A material: the mass of all the held inputs.
     Material(MaterialId),
+    /// A placeable machine of that definition, keeping the held inputs as its parts.
+    Machine(String),
 }
 
 /// A crafting job in progress. The inputs were taken out of the inventory's loose materials
@@ -186,6 +205,8 @@ pub enum Crafted {
     Tool(String),
     /// A mass of a material was added.
     Material(MaterialId, u64),
+    /// A placeable machine was added to the inventory.
+    Machine(String),
 }
 
 /// The player's inventory.
@@ -193,6 +214,7 @@ pub enum Crafted {
 pub struct Inventory {
     materials: BTreeMap<MaterialId, u64>,
     tools: Vec<ToolItem>,
+    machines: Vec<MachineItem>,
     job: Option<CraftJob>,
 }
 
@@ -215,6 +237,25 @@ impl Inventory {
     /// The tools held.
     pub fn tools(&self) -> &[ToolItem] {
         &self.tools
+    }
+
+    /// The crafted, unplaced machines held.
+    pub fn machines(&self) -> &[MachineItem] {
+        &self.machines
+    }
+
+    /// Adds a crafted machine item.
+    pub fn add_machine(&mut self, item: MachineItem) {
+        self.machines.push(item);
+    }
+
+    /// Removes and returns the machine item at `index` (when placing it into the world).
+    pub fn take_machine(&mut self, index: usize) -> Option<MachineItem> {
+        if index < self.machines.len() {
+            Some(self.machines.remove(index))
+        } else {
+            None
+        }
     }
 
     /// Adds `mass_mg` of a material.
@@ -321,11 +362,19 @@ impl Inventory {
                 let _ = self.add(material, mg);
                 Some(Crafted::Material(material, mg))
             }
+            JobOutput::Machine(name) => {
+                let parts = job.held.iter().map(|h| (h.material, h.mass_mg)).collect();
+                self.machines.push(MachineItem {
+                    machine: name.clone(),
+                    parts,
+                });
+                Some(Crafted::Machine(name))
+            }
         }
     }
 
-    /// Empties the inventory and returns everything it held as masses per material, tool parts
-    /// and the inputs of a crafting job included (a death drops the materials of the tools).
+    /// Empties the inventory and returns everything it held as masses per material, tool parts,
+    /// carried machines and the inputs of a crafting job included.
     pub fn drain_all(&mut self) -> BTreeMap<MaterialId, u64> {
         let mut all = std::mem::take(&mut self.materials);
         if let Some(job) = self.job.take() {
@@ -338,6 +387,12 @@ impl Inventory {
             .flat_map(|t| &t.parts)
         {
             *all.entry(part.material).or_insert(0) += part.mass_mg;
+        }
+        for (material, mass_mg) in std::mem::take(&mut self.machines)
+            .into_iter()
+            .flat_map(|m| m.parts)
+        {
+            *all.entry(material).or_insert(0) += mass_mg;
         }
         all.retain(|_, mg| *mg > 0);
         all
@@ -353,11 +408,12 @@ impl Inventory {
         self.materials.values().sum()
     }
 
-    /// Total mass in milligrams: loose materials, the parts of the tools and the inputs of a
-    /// crafting job.
+    /// Total mass in milligrams: loose materials, the parts of the tools, carried machines and
+    /// the inputs of a crafting job.
     pub fn mass_mg(&self) -> u64 {
         self.loose_mass_mg()
             + self.tools.iter().map(ToolItem::mass_mg).sum::<u64>()
+            + self.machines.iter().map(MachineItem::mass_mg).sum::<u64>()
             + self.job.as_ref().map_or(0, CraftJob::mass_mg)
     }
 
@@ -366,8 +422,8 @@ impl Inventory {
         self.mass_mg() as f64 / MG_PER_KG
     }
 
-    /// Mass of a material in milligrams counting the parts of tools made of it and the inputs of
-    /// a crafting job (the ledger of a material: voxels x voxel mass + this is constant).
+    /// Mass of a material in milligrams counting the parts of tools, carried machines and the
+    /// inputs of a crafting job (the ledger of a material: voxels x voxel mass + this is constant).
     pub fn total_material_mg(&self, id: MaterialId) -> u64 {
         self.material_mg(id)
             + self
@@ -383,6 +439,13 @@ impl Inventory {
                 .flat_map(|t| t.parts.iter())
                 .filter(|p| p.material == id)
                 .map(|p| p.mass_mg)
+                .sum::<u64>()
+            + self
+                .machines
+                .iter()
+                .flat_map(|m| m.parts.iter())
+                .filter(|&&(mat, _)| mat == id)
+                .map(|&(_, mg)| mg)
                 .sum::<u64>()
     }
 
@@ -401,7 +464,9 @@ impl Inventory {
                 output: match &j.output {
                     JobOutput::Tool(t) => (true, t.clone()),
                     JobOutput::Material(m) => (false, name(*m)),
+                    JobOutput::Machine(m) => (false, m.clone()),
                 },
+                is_machine: matches!(j.output, JobOutput::Machine(_)),
                 held: j
                     .held
                     .iter()
@@ -420,6 +485,14 @@ impl Inventory {
                         .iter()
                         .map(|p| (p.role, name(p.material), p.mass_mg))
                         .collect(),
+                })
+                .collect(),
+            machines: self
+                .machines
+                .iter()
+                .map(|m| MachineSave {
+                    machine: m.machine.clone(),
+                    parts: m.parts.iter().map(|&(id, mg)| (name(id), mg)).collect(),
                 })
                 .collect(),
         }
@@ -462,8 +535,21 @@ impl Inventory {
                 parts,
             });
         }
+        for m in &save.machines {
+            let parts = m
+                .parts
+                .iter()
+                .map(|(name, mass_mg)| Ok((id_of(name)?, *mass_mg)))
+                .collect::<Result<Vec<_>, InventoryError>>()?;
+            inv.machines.push(MachineItem {
+                machine: m.machine.clone(),
+                parts,
+            });
+        }
         if let Some(j) = &save.job {
-            let output = if j.output.0 {
+            let output = if j.is_machine {
+                JobOutput::Machine(j.output.1.clone())
+            } else if j.output.0 {
                 if !known_tool(&j.output.1) {
                     return Err(InventoryError::UnknownTool(j.output.1.clone()));
                 }
@@ -500,8 +586,11 @@ impl Inventory {
 pub struct JobSave {
     /// Name of the recipe.
     pub recipe: String,
-    /// `(true, tool name)` or `(false, material name)`.
+    /// `(true, tool name)` or `(false, material or machine name)`.
     pub output: (bool, String),
+    /// Whether `output.1` names a machine instead of a tool or material.
+    #[serde(default)]
+    pub is_machine: bool,
     /// What the job holds: part, material name, mass in milligrams.
     pub held: Vec<(Option<PartRole>, String, u64)>,
     /// Game time of the whole job in microseconds.
@@ -520,6 +609,16 @@ pub struct ToolSave {
     pub parts: Vec<(PartRole, String, u64)>,
 }
 
+/// A crafted, unplaced machine item in the player file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineSave {
+    /// Name of the machine definition.
+    pub machine: String,
+    /// Material name and mass in milligrams of each part.
+    pub parts: Vec<(String, u64)>,
+}
+
 /// The inventory in the player file (version 2). Materials are named, not numbered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -530,6 +629,9 @@ pub struct InventorySave {
     /// The tools.
     #[serde(default)]
     pub tools: Vec<ToolSave>,
+    /// Crafted, unplaced machines.
+    #[serde(default)]
+    pub machines: Vec<MachineSave>,
     /// The crafting job in progress (version 4; older files have none).
     #[serde(default)]
     pub job: Option<JobSave>,

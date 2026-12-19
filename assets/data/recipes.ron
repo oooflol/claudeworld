@@ -58,5 +58,109 @@
             output: Tool("fire_starter"),
             time_s: 600.0,
         ),
+        (
+            name: "iron_pick",
+            display_name: "Iron pick",
+            inputs: [
+                (part: Some(Head), what: Material("iron_ingot"), mass_kg: 1.5),
+                (part: Some(Handle), what: Tag("wood"), mass_kg: 0.7),
+            ],
+            output: Tool("iron_pick"),
+            time_s: 2400.0,
+        ),
+        (
+            name: "iron_axe",
+            display_name: "Iron axe",
+            inputs: [
+                (part: Some(Head), what: Material("iron_ingot"), mass_kg: 1.4),
+                (part: Some(Handle), what: Tag("wood"), mass_kg: 0.5),
+            ],
+            output: Tool("iron_axe"),
+            time_s: 2400.0,
+        ),
+        (
+            name: "iron_shovel",
+            display_name: "Iron shovel",
+            inputs: [
+                (part: Some(Head), what: Material("iron_ingot"), mass_kg: 1.2),
+                (part: Some(Handle), what: Tag("wood"), mass_kg: 0.7),
+            ],
+            output: Tool("iron_shovel"),
+            time_s: 2400.0,
+        ),
+        // ---- Industrial machines (M9 survival-to-industry loop) ----
+        (
+            name: "kiln",
+            display_name: "Kiln",
+            inputs: [
+                (what: Material("clay"), mass_kg: 20.0),
+            ],
+            output: Machine("kiln"),
+            time_s: 1800.0,
+        ),
+        (
+            name: "bloomery_furnace",
+            display_name: "Bloomery furnace",
+            inputs: [
+                (what: Material("clay"), mass_kg: 35.0),
+                (what: Tag("stone"), mass_kg: 20.0),
+            ],
+            output: Machine("bloomery_furnace"),
+            time_s: 2400.0,
+        ),
+        (
+            name: "boiler",
+            display_name: "Boiler",
+            inputs: [
+                (what: Material("iron_ingot"), mass_kg: 30.0),
+            ],
+            output: Machine("boiler"),
+            time_s: 3600.0,
+        ),
+        (
+            name: "steam_turbine",
+            display_name: "Steam turbine",
+            inputs: [
+                (what: Material("iron_ingot"), mass_kg: 20.0),
+            ],
+            output: Machine("steam_turbine"),
+            time_s: 3600.0,
+        ),
+        (
+            name: "electrolyzer",
+            display_name: "Electrolyzer",
+            inputs: [
+                (what: Material("iron_ingot"), mass_kg: 15.0),
+            ],
+            output: Machine("electrolyzer"),
+            time_s: 3600.0,
+        ),
+        (
+            name: "ore_crusher",
+            display_name: "Ore crusher",
+            inputs: [
+                (what: Material("iron_ingot"), mass_kg: 25.0),
+            ],
+            output: Machine("ore_crusher"),
+            time_s: 3600.0,
+        ),
+        (
+            name: "pressure_tank",
+            display_name: "Pressure tank",
+            inputs: [
+                (what: Material("iron_ingot"), mass_kg: 15.0),
+            ],
+            output: Machine("pressure_tank"),
+            time_s: 2400.0,
+        ),
+        (
+            name: "gas_pipe",
+            display_name: "Gas pipe",
+            inputs: [
+                (what: Material("iron_ingot"), mass_kg: 2.0),
+            ],
+            output: Machine("gas_pipe"),
+            time_s: 600.0,
+        ),
     ],
 )

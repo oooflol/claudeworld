@@ -2093,7 +2093,7 @@ impl App {
         let output = gfx.egui_ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             draw_crosshair(&ctx);
-            game.player.hud(&ctx);
+            game.player.hud(&ctx, game.industry.as_mut());
             if let Some(lab) = game.lab.as_mut() {
                 lab.ui(
                     &ctx,

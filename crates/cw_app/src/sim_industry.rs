@@ -7,7 +7,9 @@ use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, Quat, Vec3};
 use cw_core::ids::MaterialId;
-use cw_data::{GasRegistry, MachineRegistry, MaterialRegistry, Phase, ReactionRegistry};
+use cw_data::{
+    GasRegistry, MachineRegistry, MachineRole, MaterialRegistry, Phase, ReactionRegistry,
+};
 use cw_render::DynamicBox;
 use cw_sim_chem::{
     Industry, IndustryConfig, IndustryHandle, IndustrySnapshot, MachineId, MachineSnapshot,
@@ -155,15 +157,38 @@ struct Bench {
     tank: MachineId,
 }
 
+/// How far the player can reach to inspect, load or connect a placed machine, m.
+pub const MACHINE_REACH_M: f64 = 5.0;
+
+/// An inventory-coupled action requested from the survival machine HUD.
+#[derive(Clone, Copy, Debug)]
+pub enum MachineHudAction {
+    /// Move `mg` of `material` from the player's inventory into machine `id`.
+    Load {
+        id: MachineId,
+        material: MaterialId,
+        mg: u64,
+    },
+    /// Move `mg` of `material` out of machine `id` into the player's inventory.
+    Extract {
+        id: MachineId,
+        material: MaterialId,
+        mg: u64,
+    },
+}
+
 /// The industry as the app uses it.
 pub struct IndustryTool {
     /// Commands and statistics.
     pub handle: IndustryHandle,
     materials: Arc<MaterialRegistry>,
+    machines: Arc<MachineRegistry>,
     skins: Vec<Skin>,
     palette: Palette,
     names: Vec<String>,
     bench: Option<Bench>,
+    /// Pending pipe (`true`) or power (`false`) link source selected by the player.
+    link_source: Option<(MachineId, bool)>,
     reload_error: Option<String>,
     ambient_k: f64,
 }
@@ -193,6 +218,7 @@ pub fn create(
     let tool = IndustryTool {
         handle,
         materials: Arc::clone(materials),
+        machines: Arc::clone(&machines),
         skins: skins_for(&machines, materials),
         palette: Palette {
             glow: nearest_material(materials, GLOW_SRGB),
@@ -204,6 +230,7 @@ pub fn create(
         },
         names: machines.iter().map(|d| d.display_name.clone()).collect(),
         bench: None,
+        link_source: None,
         reload_error: None,
         ambient_k,
     };
@@ -284,6 +311,7 @@ impl IndustryTool {
             Ok((machines, skins)) => {
                 self.skins = skins;
                 self.names = machines.iter().map(|d| d.display_name.clone()).collect();
+                self.machines = machines;
                 self.reload_error = None;
                 Ok(())
             }
@@ -292,6 +320,178 @@ impl IndustryTool {
                 Err(e)
             }
         }
+    }
+
+    /// Places a player-crafted machine at `pos` (opening the vent by default on kilns and
+    /// furnaces so smoke and CO2 exhaust naturally).
+    pub fn place_survival_machine(&self, name: &str, pos: VoxelPos) -> Result<MachineId> {
+        let id = self
+            .handle
+            .place_machine(name, pos)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(def) = self.machines.get(name)
+            && matches!(def.role, MachineRole::Kiln | MachineRole::Furnace)
+        {
+            self.handle.set_vent(id, true);
+        }
+        Ok(id)
+    }
+
+    /// Nearest placed machine hit by the ray `(eye_m, forward)` within `max_m`, if any.
+    pub fn pick(&self, eye_m: DVec3, forward: DVec3, max_m: f64) -> Option<(MachineId, f64)> {
+        let snap = self.handle.snapshot();
+        snap.machines
+            .iter()
+            .filter_map(|m| {
+                let skin = self.skins.get(usize::from(m.def_id.0))?;
+                let min = DVec3::new(
+                    m.pos_voxel.0.x as f64,
+                    m.pos_voxel.0.y as f64,
+                    m.pos_voxel.0.z as f64,
+                ) * f64::from(VOXEL_SIZE_M);
+                let max = min + skin.half_m.as_dvec3() * 2.0;
+                ray_aabb(eye_m, forward, min, max, max_m).map(|t| (t, m.id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.0.cmp(&b.1.0)))
+            .map(|(t, id)| (id, t))
+    }
+
+    /// Survival HUD overlay for the machine under the crosshair: status, firebox/vent controls,
+    /// pipe/power linking, and exact-mass solid loading/extraction with the player's inventory.
+    pub fn machine_hud(
+        &mut self,
+        ctx: &egui::Context,
+        target: MachineId,
+        inv_materials: &[(MaterialId, u64)],
+        actions: &mut Vec<MachineHudAction>,
+    ) {
+        let snap = self.handle.snapshot();
+        let Some(m) = snap.machine(target) else {
+            return;
+        };
+        let def = self.machines.get(&m.def_name);
+        let title = def.map_or(m.def_name.as_str(), |d| d.display_name.as_str());
+        egui::Area::new(egui::Id::new("machine_hud"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.strong(format!("{title} #{}", m.id.0));
+                    ui.label(format!(
+                        "{:.0} K  |  {:.1} kPa  |  in {:.0} W  out {:.0} W",
+                        m.temp_k,
+                        m.pressure_pa * 1.0e-3,
+                        m.power_in_w,
+                        m.power_out_w
+                    ));
+                    if m.ruptured {
+                        ui.colored_label(egui::Color32::LIGHT_RED, "RUPTURED");
+                    }
+                    ui.horizontal(|ui| {
+                        if let Some(d) = def
+                            && matches!(
+                                d.role,
+                                MachineRole::Kiln | MachineRole::Furnace | MachineRole::Boiler
+                            )
+                        {
+                            let lit = m.power_in_w > 1.0;
+                            let label = if lit { "Firebox OFF" } else { "Firebox ON" };
+                            if ui.button(label).clicked() {
+                                let w = if lit {
+                                    0.0
+                                } else {
+                                    f64::from(d.max_power_in_w)
+                                };
+                                self.handle.set_firebox_w(m.id, w);
+                            }
+                        }
+                        let vent_label = if m.vent_open {
+                            "Close vent"
+                        } else {
+                            "Open vent"
+                        };
+                        if ui.button(vent_label).clicked() {
+                            self.handle.set_vent(m.id, !m.vent_open);
+                        }
+                    });
+                    // Pipe and power linking between two placed machines.
+                    ui.horizontal(|ui| {
+                        if let Some((src, is_pipe)) = self.link_source {
+                            if src != m.id {
+                                let kind = if is_pipe { "pipe" } else { "power" };
+                                if ui
+                                    .button(format!("Connect {kind} from #{}", src.0))
+                                    .clicked()
+                                {
+                                    if is_pipe {
+                                        self.handle.connect_pipe(src, m.id, BENCH_PIPE_CONDUCTANCE);
+                                    } else {
+                                        self.handle.connect_power(src, m.id);
+                                    }
+                                    self.link_source = None;
+                                }
+                            }
+                            if ui.button("Cancel link").clicked() {
+                                self.link_source = None;
+                            }
+                        } else {
+                            if ui.button("Link pipe").clicked() {
+                                self.link_source = Some((m.id, true));
+                            }
+                            if ui.button("Link power").clicked() {
+                                self.link_source = Some((m.id, false));
+                            }
+                        }
+                    });
+                    if !m.solids_mg.is_empty() {
+                        ui.separator();
+                        ui.label("Chamber solids:");
+                        for &(mat, mg) in &m.solids_mg {
+                            let name = self
+                                .materials
+                                .get(mat)
+                                .map_or("?", |d| d.display_name.as_str());
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{name}: {:.2} kg", mg as f64 * 1.0e-6));
+                                if ui.button("Take all").clicked() {
+                                    actions.push(MachineHudAction::Extract {
+                                        id: m.id,
+                                        material: mat,
+                                        mg,
+                                    });
+                                }
+                            });
+                        }
+                    }
+                    if !inv_materials.is_empty() && !m.ruptured {
+                        ui.separator();
+                        ui.label("Load from inventory:");
+                        for &(mat, mg) in inv_materials.iter().take(6) {
+                            let name = self
+                                .materials
+                                .get(mat)
+                                .map_or("?", |d| d.display_name.as_str());
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{name} ({:.1} kg)", mg as f64 * 1.0e-6));
+                                let step1 = mg.min(1_000_000);
+                                if ui.button("+1 kg").clicked() {
+                                    actions.push(MachineHudAction::Load {
+                                        id: m.id,
+                                        material: mat,
+                                        mg: step1,
+                                    });
+                                }
+                                if mg >= 5_000_000 && ui.button("+5 kg").clicked() {
+                                    actions.push(MachineHudAction::Load {
+                                        id: m.id,
+                                        material: mat,
+                                        mg: 5_000_000,
+                                    });
+                                }
+                            });
+                        }
+                    }
+                });
+            });
     }
 
     /// Appends the boxes of the machines (a body, an indicator light if hot or near the limit,
@@ -504,6 +704,32 @@ fn append_machine_boxes(
     }
 }
 
+/// Slab ray-AABB intersection in `[0, max_m]`, returning the nearest entry distance.
+fn ray_aabb(o: DVec3, d: DVec3, min: DVec3, max: DVec3, max_m: f64) -> Option<f64> {
+    let mut tmin = 0.0f64;
+    let mut tmax = max_m;
+    for axis in 0..3 {
+        let dir = d[axis];
+        if dir.abs() < 1.0e-12 {
+            if o[axis] < min[axis] || o[axis] > max[axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir;
+            let (mut t0, mut t1) = ((min[axis] - o[axis]) * inv, (max[axis] - o[axis]) * inv);
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmax < tmin {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +739,60 @@ mod tests {
         create(&[], &materials)
             .expect("create")
             .expect("on by default")
+    }
+
+    fn kiln_pos() -> VoxelPos {
+        VoxelPos::new(100, 50, 100)
+    }
+
+    /// Runs a few ticks so the queued placements show in the snapshot.
+    fn settle(industry: Industry) {
+        use cw_core::coords::ChunkPos;
+        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let mut sim = cw_sim::Sim::new(3);
+        sim.add_subsystem(Box::new(industry), 1);
+        let mut world = VoxelWorld::new(cw_voxel::VoxelBounds::new(
+            VoxelPos::new(-64, -64, -64),
+            VoxelPos::new(512, 512, 512),
+        ));
+        world.mark_loaded_air(ChunkPos::new(0, 0, 0));
+        for _ in 0..3 {
+            sim.tick(&mut world, &materials);
+        }
+    }
+
+    #[test]
+    fn pick_hits_a_placed_machine_and_misses_off_axis_or_far() {
+        let (industry, tool) = tool();
+        let id = tool
+            .place_survival_machine("kiln", kiln_pos())
+            .expect("place");
+        settle(industry);
+        let c = DVec3::new(100.0, 50.0, 100.0) * f64::from(VOXEL_SIZE_M) + DVec3::splat(0.1);
+        let eye = c - DVec3::new(0.0, 0.0, 3.0);
+        let (hit, t) = tool.pick(eye, DVec3::Z, MACHINE_REACH_M).expect("hit");
+        assert_eq!(hit, id);
+        assert!(t > 0.0 && t < MACHINE_REACH_M);
+        let high = eye + DVec3::new(0.0, 20.0, 0.0);
+        assert!(tool.pick(high, DVec3::Z, MACHINE_REACH_M).is_none());
+        let far = eye - DVec3::new(0.0, 0.0, 10.0);
+        assert!(tool.pick(far, DVec3::Z, MACHINE_REACH_M).is_none());
+    }
+
+    #[test]
+    fn survival_placement_opens_the_vent_of_a_kiln_but_not_a_boiler() {
+        let (industry, tool) = tool();
+        let kiln = tool
+            .place_survival_machine("kiln", kiln_pos())
+            .expect("kiln");
+        let boiler = tool
+            .place_survival_machine("boiler", VoxelPos::new(200, 50, 200))
+            .expect("boiler");
+        assert!(tool.place_survival_machine("nope", kiln_pos()).is_err());
+        settle(industry);
+        let snap = tool.handle.snapshot();
+        assert!(snap.machine(kiln).expect("kiln").vent_open);
+        assert!(!snap.machine(boiler).expect("boiler").vent_open);
     }
 
     #[test]
