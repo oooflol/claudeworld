@@ -107,9 +107,17 @@ impl TreeRt {
         })
     }
 
-    /// Samples a canopy foliage material for a distant-terrain cell when this biome has forest
-    /// cover on a dry, snow-free slope of `slope`, using `u` in `[0, 1)`.
-    pub(super) fn far_canopy_material(&self, slope: f32, u: f32) -> Option<MaterialId> {
+    /// Samples a canopy for a distant-terrain cell when this biome has forest cover on a dry,
+    /// snow-free slope of `slope`: the foliage material and the expected canopy height above
+    /// the ground in metres. `u` in `[0, 1)` picks cover and species, `v` in `[0, 1)` the growth
+    /// stage. Sparse biomes get a smoothly smaller height so a lone tree does not become a wide
+    /// bilinear pyramid.
+    pub(super) fn far_canopy_sample(
+        &self,
+        slope: f32,
+        u: f32,
+        v: f32,
+    ) -> Option<(MaterialId, f32)> {
         if slope > self.max_slope || u >= self.cover {
             return None;
         }
@@ -119,7 +127,12 @@ impl TreeRt {
             .iter()
             .find(|s| w <= s.cumulative)
             .or_else(|| self.species.last())?;
-        Some(sp.mats.foliage.material())
+        let growth_t = self.min_growth_t + v * (self.max_growth_t - self.min_growth_t);
+        let cover_scale = smoothstep(0.10, 0.40, self.cover);
+        Some((
+            sp.mats.foliage.material(),
+            sp.morph.max_height_m * growth_t * cover_scale,
+        ))
     }
 }
 

@@ -110,6 +110,8 @@ const BUSH_CELL_TAG: u64 = 0x6275_7368_0001;
 const BUSH_COLUMN_TAG: u64 = 0x6275_7368_0002;
 const COVER_COLUMN_TAG: u64 = 0x636F_7665_0001;
 const FAR_CANOPY_TAG: u64 = 0x6661_7263_0001;
+/// Stream tag of the hash that picks the growth stage of a distant canopy cell.
+const FAR_GROWTH_TAG: u64 = 0x6661_7263_0002;
 
 /// A soil patch with its layers resolved to voxels.
 struct PatchRt {
@@ -469,10 +471,17 @@ impl PlanChunkSource {
     /// the local province where the soil is stripped. Water is not included (see
     /// [`PlanChunkSource::water_material`]).
     pub fn surface_material_grid(&self) -> Vec<u16> {
+        self.far_surface_grids().0
+    }
+
+    /// [`PlanChunkSource::surface_material_grid`] plus, per cell, the expected canopy height in
+    /// metres above the ground (0 where there is no forest canopy: water, snow, steep slopes,
+    /// bare soil, bushes), from one walk over the plan. Returns `(surface_material, canopy_height_m)`.
+    pub fn far_surface_grids(&self) -> (Vec<u16>, Vec<f32>) {
         let (w, h) = self.plan.cells();
         let cell = self.plan.config().plan_cell_m;
         let seed = self.plan.config().seed;
-        (0..w * h)
+        let cells: Vec<(u16, f32)> = (0..w * h)
             .into_par_iter()
             .map_init(Vec::new, |bounds, c| {
                 let (xm, zm) = (((c % w) as f32 + 0.5) * cell, ((c / w) as f32 + 0.5) * cell);
@@ -494,12 +503,14 @@ impl PlanChunkSource {
                     if let Some(trees) = sf.biome.trees.as_ref() {
                         let hash = cw_core::rng::derive_seed(seed, &[FAR_CANOPY_TAG, c as u64]);
                         let u = ((hash >> 11) as f64 / (1u64 << 53) as f64) as f32;
-                        if let Some(foliage) = trees.far_canopy_material(sf.slope, u) {
-                            return foliage.0;
+                        let gh = cw_core::rng::derive_seed(seed, &[FAR_GROWTH_TAG, c as u64]);
+                        let v = ((gh >> 11) as f64 / (1u64 << 53) as f64) as f32;
+                        if let Some((foliage, canopy_m)) = trees.far_canopy_sample(sf.slope, u, v) {
+                            return (foliage.0, canopy_m);
                         }
                     }
                     if col.bush_height > 0 {
-                        return col.bush.material().0;
+                        return (col.bush.material().0, 0.0);
                     }
                 }
                 // Just below the surface.
@@ -513,9 +524,17 @@ impl PlanChunkSource {
                             .rock_in(province, bounds, col.h_m - depth - col.fold_m)
                     }
                 };
-                voxel.material().0
+                (voxel.material().0, 0.0)
             })
-            .collect()
+            .collect();
+        let (material, mut canopy): (Vec<u16>, Vec<f32>) = cells.into_iter().unzip();
+        // The plan's water wins over the column's dry check: no canopy stands in water.
+        for (c, m) in canopy.iter_mut().enumerate() {
+            if !self.plan.water_grid().at(c % w, c / w).is_nan() {
+                *m = 0.0;
+            }
+        }
+        (material, canopy)
     }
 
     /// The material water columns are filled with.
