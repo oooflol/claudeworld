@@ -1,0 +1,290 @@
+// Smooth terrain: sky background, the chunk meshes and the far mesh, lit like the ray marcher's
+// "look B" (sun + hemisphere ambient + ground bounce + GGX + aerial perspective + ACES), with
+// cascaded shadow maps and a subtle procedural micro-grain.
+
+struct Frame {
+    view_proj: mat4x4<f32>,
+    shadow_vp: array<mat4x4<f32>, 3>,
+    // Per cascade: x = far edge of the slice (m of view depth), y = world size of a shadow texel
+    // (m), z = depth range of the cascade (m).
+    cascade: array<vec4<f32>, 3>,
+    cam_pos: vec4<f32>,
+    // xyz = unit vector to the sun, w = sun intensity (already faded at the horizon).
+    sun: vec4<f32>,
+    // xyz = forward, w = tan(fov_y / 2)
+    cam_fwd: vec4<f32>,
+    // xyz = right, w = aspect
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
+    // exposure, fog density (1/m), ambient multiplier, daylight (1 day .. 0 night)
+    params: vec4<f32>,
+    // view mode, 1 when the target is sRGB (hardware encodes), loaded-mask columns x and z
+    misc: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<storage, read> offsets: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> loaded_mask: array<u32>;
+@group(0) @binding(3) var shadow_map: texture_depth_2d_array;
+@group(0) @binding(4) var shadow_sampler: sampler_comparison;
+
+const SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.93, 0.80);
+const SKY_HORIZON: vec3<f32> = vec3<f32>(0.62, 0.76, 0.93);
+const SKY_ZENITH: vec3<f32> = vec3<f32>(0.10, 0.26, 0.64);
+const SKY_DISPLAY_SCALE: f32 = 0.62;
+const NIGHT_FLOOR: f32 = 0.1;
+const LOOK_SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.93, 0.82);
+const LOOK_SKY_IRR: vec3<f32> = vec3<f32>(0.38, 0.58, 0.92);
+const LOOK_GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.32, 0.23, 0.14);
+const CHUNK_M: f32 = 3.2;
+// Far terrain over a loaded column is pushed down by this much (no z-fighting with the voxels).
+const FAR_DIP_M: f32 = 0.45;
+const SHADOW_TEXELS: f32 = 2048.0;
+
+fn night_scale() -> f32 {
+    return mix(NIGHT_FLOOR, 1.0, frame.params.w);
+}
+
+fn sky_base(dir: vec3<f32>) -> vec3<f32> {
+    let up = clamp(dir.y, 0.0, 1.0);
+    let sun = frame.sun.xyz;
+    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.08, 0.04, sun.y);
+    let sd = max(dot(dir, sun), 0.0);
+    let horizon_band = pow(1.0 - up, 3.0);
+    let zenith = mix(SKY_ZENITH, vec3<f32>(0.14, 0.22, 0.44), sunset * 0.65);
+    let horizon = mix(SKY_HORIZON, vec3<f32>(0.88, 0.56, 0.38), sunset * 0.60);
+    var col = mix(horizon, zenith, pow(up, 0.5));
+    let mie = pow(sd, 5.0) * (0.14 + 0.55 * sunset) * (0.35 + 0.65 * horizon_band);
+    col += vec3<f32>(1.15, 0.68, 0.34) * mie;
+    col = mix(col, horizon * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
+    return col * (SKY_DISPLAY_SCALE * night_scale());
+}
+
+fn sky(dir: vec3<f32>) -> vec3<f32> {
+    let sd = max(dot(dir, frame.sun.xyz), 0.0);
+    var col = sky_base(dir);
+    col += SUN_COLOR * (pow(sd, 300.0) * 0.5 + pow(sd, 12.0) * 0.12);
+    if (sd > 0.99985 && frame.sun.w > 0.0) {
+        col = SUN_COLOR * 40.0;
+    }
+    return col;
+}
+
+fn aces(x: vec3<f32>) -> vec3<f32> {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
+}
+
+fn finish(linear_col: vec3<f32>) -> vec4<f32> {
+    var c = aces(linear_col * frame.params.x);
+    if (frame.misc.y == 0u) {
+        c = srgb_encode(c);
+    }
+    return vec4<f32>(c, 1.0);
+}
+
+// ---- sky pass ----
+
+struct SkyOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+}
+
+@vertex
+fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    let ndc = p * 2.0 - 1.0;
+    return SkyOut(vec4<f32>(ndc, 0.0, 1.0), ndc);
+}
+
+@fragment
+fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    let tan_y = frame.cam_fwd.w;
+    let dir = normalize(frame.cam_fwd.xyz
+        + frame.cam_right.xyz * (in.ndc.x * tan_y * frame.cam_right.w)
+        + frame.cam_up.xyz * (in.ndc.y * tan_y));
+    if (frame.misc.x != 0u) {
+        return finish(vec3<f32>(0.02) / frame.params.x);
+    }
+    return finish(sky(dir));
+}
+
+// ---- noise ----
+
+fn hash3(p: vec3<i32>) -> f32 {
+    var x = bitcast<u32>(p.x) * 0x8da6b343u ^ bitcast<u32>(p.y) * 0xd8163841u ^ bitcast<u32>(p.z) * 0xcb1ab31fu;
+    x = (x ^ (x >> 16u)) * 0x7feb352du;
+    x = (x ^ (x >> 15u)) * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return f32(x) * (1.0 / 4294967295.0);
+}
+
+fn vnoise3(x: vec3<f32>) -> f32 {
+    let i = floor(x);
+    let f = x - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let b = vec3<i32>(i);
+    let c000 = hash3(b);
+    let c100 = hash3(b + vec3<i32>(1, 0, 0));
+    let c010 = hash3(b + vec3<i32>(0, 1, 0));
+    let c110 = hash3(b + vec3<i32>(1, 1, 0));
+    let c001 = hash3(b + vec3<i32>(0, 0, 1));
+    let c101 = hash3(b + vec3<i32>(1, 0, 1));
+    let c011 = hash3(b + vec3<i32>(0, 1, 1));
+    let c111 = hash3(b + vec3<i32>(1, 1, 1));
+    return mix(mix(mix(c000, c100, u.x), mix(c010, c110, u.x), u.y),
+        mix(mix(c001, c101, u.x), mix(c011, c111, u.x), u.y), u.z);
+}
+
+// Smooth low-frequency colour variation (6 m and 18 m wavelengths).
+fn macro_variation(wp: vec3<f32>) -> vec3<f32> {
+    let n1 = vnoise3(wp / 6.0);
+    let n2 = vnoise3(wp / 18.0 + vec3<f32>(17.3, 5.1, 9.7));
+    let m = (n1 * 0.55 + n2 * 0.45 - 0.5) * 2.0;
+    let h = (n2 - 0.5) * 2.0;
+    return (1.0 + 0.08 * clamp(m * 1.6, -1.0, 1.0)) * vec3<f32>(1.0 + 0.035 * h, 1.0, 1.0 - 0.035 * h);
+}
+
+// Micro-grain: two octaves of value noise (about 6 cm and 2.5 cm), centred on zero.
+fn grain(wp: vec3<f32>) -> f32 {
+    return vnoise3(wp * 17.0) * 0.6 + vnoise3(wp * 41.0 + vec3<f32>(3.1, 7.7, 1.3)) * 0.4 - 0.5;
+}
+
+// ---- terrain pass ----
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    @location(3) rough: f32,
+    @location(4) far_flag: f32,
+}
+
+fn column_loaded(abs_xz: vec2<f32>) -> bool {
+    let c = vec2<i32>(floor(abs_xz / CHUNK_M));
+    let dims = vec2<i32>(i32(frame.misc.z), i32(frame.misc.w));
+    if (any(c < vec2<i32>(0)) || any(c >= dims)) {
+        return false;
+    }
+    let bit = u32(c.y * dims.x + c.x);
+    return ((loaded_mask[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
+}
+
+@vertex
+fn vs_main(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    @location(3) rough: f32,
+    @builtin(instance_index) instance: u32,
+) -> VsOut {
+    let o = offsets[instance];
+    var rel = pos + o.xyz;
+    if (o.w > 0.5 && column_loaded(pos.xz)) {
+        rel.y -= FAR_DIP_M;
+    }
+    var out: VsOut;
+    out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
+    out.rel = rel;
+    out.normal = normal;
+    out.color = color;
+    out.rough = rough;
+    out.far_flag = o.w;
+    return out;
+}
+
+// Fraction of sun light reaching `rel` (camera-relative metres) on a surface with normal `n`.
+fn sun_visibility(rel: vec3<f32>, n: vec3<f32>, view_depth: f32, ndl: f32) -> f32 {
+    var ci = 0;
+    if (view_depth > frame.cascade[0].x) { ci = 1; }
+    if (view_depth > frame.cascade[1].x) { ci = 2; }
+    if (view_depth > frame.cascade[2].x) { return 1.0; }
+    let info = frame.cascade[ci];
+    let offset_m = info.y * (1.5 + 2.5 * (1.0 - clamp(ndl, 0.0, 1.0)));
+    let c = frame.shadow_vp[ci] * vec4<f32>(rel + n * offset_m, 1.0);
+    let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+    if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || c.z > 1.0) {
+        return 1.0;
+    }
+    let depth_ref = c.z - 0.5 * info.y / info.z;
+    let t = 0.5 / SHADOW_TEXELS;
+    var lit = 0.0;
+    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-t, -t), ci, depth_ref);
+    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(t, -t), ci, depth_ref);
+    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-t, t), ci, depth_ref);
+    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(t, t), ci, depth_ref);
+    return lit * 0.25;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let dist = length(in.rel);
+    let d = in.rel / max(dist, 1.0e-4);
+    let wp = frame.cam_pos.xyz + in.rel;
+    var n = normalize(in.normal);
+    var albedo = in.color * macro_variation(wp);
+    var rough = in.rough;
+    // Micro-grain modulates albedo, roughness and (close up) the normal a little.
+    let near = 1.0 - smoothstep(12.0, 45.0, dist);
+    if (near > 0.0 && in.far_flag < 0.5) {
+        let g = grain(wp);
+        albedo *= 1.0 + g * 0.30 * near;
+        rough = clamp(rough + g * 0.12 * near, 0.05, 1.0);
+        let e = 0.02;
+        let gx = grain(wp + vec3<f32>(e, 0.0, 0.0)) - g;
+        let gy = grain(wp + vec3<f32>(0.0, e, 0.0)) - g;
+        let gz = grain(wp + vec3<f32>(0.0, 0.0, e)) - g;
+        let grad = vec3<f32>(gx, gy, gz) / e;
+        n = normalize(n - (grad - n * dot(grad, n)) * (0.012 * near));
+    }
+    let view = frame.misc.x;
+    if (view == 2u) {
+        return finish((n * 0.5 + 0.5) / frame.params.x);
+    }
+    if (view == 1u) {
+        return finish(albedo / frame.params.x);
+    }
+
+    let sun = frame.sun.xyz;
+    let sun_i = frame.sun.w;
+    let ndl = dot(n, sun);
+    var vis = 0.0;
+    if (ndl > 0.0) {
+        vis = sun_visibility(in.rel, normalize(in.normal), dot(in.rel, frame.cam_fwd.xyz), ndl);
+    }
+    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
+    let sky_irr = mix(LOOK_SKY_IRR, vec3<f32>(0.50, 0.42, 0.52), sunset * 0.55) * frame.params.z * night_scale();
+    let sun_col = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.60, 0.30), sunset * 0.72);
+    let sun_horizontal = sun_col * (sun.y * sun_i);
+    let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + sky_irr);
+    let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * n.y);
+    var col = albedo * (sun_col * (max(ndl, 0.0) * sun_i * vis) + ambient);
+
+    // GGX specular + Fresnel rim, roughness from the material data.
+    let a2 = pow(rough, 4.0);
+    let vdir = -d;
+    let hv = normalize(sun + vdir);
+    let ndh = max(dot(n, hv), 0.0);
+    let ndv = max(dot(n, vdir), 1.0e-3);
+    let dd = ndh * ndh * (a2 - 1.0) + 1.0;
+    let D = a2 / (3.14159 * dd * dd);
+    let fres_h = 0.04 + 0.96 * pow(1.0 - max(dot(hv, vdir), 0.0), 5.0);
+    let spec = min(D * fres_h * 0.25, 4.0) * max(ndl, 0.0) * sun_i * vis;
+    let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough * 0.5);
+    col += sun_col * spec + sky_irr * rim * max(n.y * 0.5 + 0.5, 0.0);
+
+    // Aerial perspective: height-attenuated optical depth plus sun-aligned Mie forward scatter.
+    let cam_y = frame.cam_pos.y;
+    let avg_y = cam_y + 0.5 * d.y * dist;
+    let height_density = mix(0.65, 1.35, exp(-max(avg_y, 0.0) * 0.0045));
+    let fog = 1.0 - exp(-dist * frame.params.y * 1.25 * height_density);
+    let sd = max(dot(d, sun), 0.0);
+    let mie = pow(sd, 6.0) * (0.20 + 0.45 * sunset) * night_scale();
+    let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_col * (mie * 0.65);
+    col = mix(col, fog_col, fog);
+    return finish(col);
+}

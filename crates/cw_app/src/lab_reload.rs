@@ -88,7 +88,7 @@ pub struct LiveData<'a> {
 /// the animals take the new species data at their next tick (and refuse it if the species
 /// changed). Returns a one-line summary.
 pub fn reload(
-    renderer: &mut Renderer,
+    renderer: Option<&mut Renderer>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     current: &MaterialRegistry,
@@ -113,8 +113,11 @@ pub fn reload(
     }
     let files = ShaderFiles::read_dir(&shader_dir())?;
     // Shaders first: if they fail nothing has changed yet.
-    renderer.reload_shaders(device, &files)?;
-    renderer.reload_materials(queue, &registry)?;
+    // The smooth renderer has no shader or material tables to reload yet.
+    if let Some(renderer) = renderer {
+        renderer.reload_shaders(device, &files)?;
+        renderer.reload_materials(queue, &registry)?;
+    }
     if let (Some(handle), Some(data)) = (plants, plant_data) {
         handle.reload(Arc::new(data));
     }
@@ -131,7 +134,7 @@ pub fn reload(
 pub fn process(
     lab: &mut LabState,
     interactive: bool,
-    renderer: &mut Renderer,
+    renderer: Option<&mut Renderer>,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     current: &MaterialRegistry,

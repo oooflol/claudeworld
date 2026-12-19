@@ -1,0 +1,1511 @@
+//! wgpu side of the smooth renderer: chunk mesh cache, three shadow cascades, MSAA main pass
+//! (sky, terrain chunks, far terrain) and the offscreen read-back.
+
+use crate::far_mesh::build_far_mesh;
+use crate::mesher::{ChunkMesh, MaterialTable, Vertex, mesh_chunk};
+use crate::{MesherKind, SmoothError, SmoothStats};
+use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
+use cw_core::coords::ChunkPos;
+use cw_core::glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
+use cw_data::MaterialRegistry;
+use cw_render::timing::GpuTimer;
+use cw_render::{CameraView, FarTerrainData, GpuTimings, RenderSettings, SyncStats, ViewMode};
+use cw_voxel::{ChunkDelta, ChunkSlot, VoxelWorld};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+const TERRAIN_WGSL: &str = include_str!("../assets/shaders/smooth_terrain.wgsl");
+const SHADOW_WGSL: &str = include_str!("../assets/shaders/smooth_shadow.wgsl");
+
+/// Resolution of one shadow cascade.
+const SHADOW_SIZE: u32 = 2048;
+/// Number of cascades.
+const CASCADES: usize = 3;
+/// Far edge of every cascade's slice of the view frustum, in metres of view depth.
+const SPLITS_M: [f32; CASCADES] = [35.0, 140.0, 450.0];
+/// Near plane of the camera and start of the first cascade.
+const NEAR_M: f32 = 0.1;
+/// How far towards the sun a shadow caster can sit and still be drawn, in metres.
+const CASTER_REACH_M: f32 = 600.0;
+/// MSAA sample count of the main pass.
+const SAMPLES: u32 = 4;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Chunks meshed per rayon batch; the time budget is checked between batches.
+const BATCH: usize = 128;
+/// Chunk offset slots at the start (grown on demand). Slot 0 is the far terrain.
+const INITIAL_SLOTS: usize = 4096;
+/// Largest distance of a vertex outside its chunk box (the Dual Contouring margin), metres.
+const CHUNK_MARGIN_M: f32 = 0.3;
+
+/// One chunk mesh on the GPU.
+struct GpuChunk {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    index_count: u32,
+    vertex_count: u32,
+    slot: u32,
+}
+
+impl GpuChunk {
+    fn bytes(&self) -> u64 {
+        u64::from(self.vertex_count) * size_of::<Vertex>() as u64 + u64::from(self.index_count) * 4
+    }
+}
+
+struct FarGpu {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    index_count: u32,
+    bytes: u64,
+}
+
+/// Frame uniform, mirrors `Frame` in `smooth_terrain.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrameUniform {
+    view_proj: [[f32; 4]; 4],
+    shadow_vp: [[[f32; 4]; 4]; CASCADES],
+    cascade: [[f32; 4]; CASCADES],
+    cam_pos: [f32; 4],
+    sun: [f32; 4],
+    cam_fwd: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    params: [f32; 4],
+    misc: [u32; 4],
+}
+
+/// One shadow cascade: its matrix and what the CPU needs to cull casters.
+#[derive(Clone, Copy)]
+struct Cascade {
+    view_proj: Mat4,
+    lx: Vec3,
+    ly: Vec3,
+    ox: f32,
+    oy: f32,
+    radius_m: f32,
+    texel_m: f32,
+    depth_range_m: f32,
+}
+
+/// What the last prepared frame draws.
+#[derive(Default)]
+struct FrameDraw {
+    main: Vec<ChunkPos>,
+    shadow: [Vec<ChunkPos>; CASCADES],
+}
+
+struct Targets {
+    size: (u32, u32),
+    msaa: wgpu::TextureView,
+    depth: wgpu::TextureView,
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32];
+
+fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &VERTEX_ATTRIBUTES,
+    }
+}
+
+fn storage_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+/// The smooth terrain renderer.
+pub struct SmoothRenderer {
+    device: wgpu::Device,
+    format: wgpu::TextureFormat,
+    table: MaterialTable,
+    mesher: MesherKind,
+    // Chunk cache.
+    chunks: BTreeMap<ChunkPos, GpuChunk>,
+    /// Every chunk position the world has handed us that is loaded (meshed or empty).
+    known: BTreeSet<ChunkPos>,
+    dirty: BTreeSet<ChunkPos>,
+    centre: ChunkPos,
+    free_slots: Vec<u32>,
+    next_slot: u32,
+    offsets: Vec<[f32; 4]>,
+    // Loaded-column mask for the far terrain.
+    mask_cols: (u32, u32),
+    mask_words: Vec<u32>,
+    column_counts: Vec<u16>,
+    mask_dirty: bool,
+    far: Option<FarGpu>,
+    // GPU objects.
+    frame_buffer: wgpu::Buffer,
+    offsets_buffer: wgpu::Buffer,
+    mask_buffer: wgpu::Buffer,
+    cascade_buffers: [wgpu::Buffer; CASCADES],
+    cascade_binds: [wgpu::BindGroup; CASCADES],
+    _shadow_texture: wgpu::Texture,
+    shadow_array_view: wgpu::TextureView,
+    shadow_layer_views: [wgpu::TextureView; CASCADES],
+    shadow_sampler: wgpu::Sampler,
+    frame_bgl: wgpu::BindGroupLayout,
+    frame_bind: wgpu::BindGroup,
+    offsets_bgl: wgpu::BindGroupLayout,
+    offsets_bind: wgpu::BindGroup,
+    shadow_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    terrain_pipeline: wgpu::RenderPipeline,
+    targets: Targets,
+    timer: Option<GpuTimer>,
+    last_view: Option<(CameraView, RenderSettings)>,
+    draw: FrameDraw,
+    // Statistics.
+    triangles: u64,
+    mesh_bytes: u64,
+    jobs: u64,
+    job_ms_sum: f64,
+    last_batch_ms: f32,
+    last_sync: Duration,
+}
+
+impl SmoothRenderer {
+    /// Creates the renderer for a surface of `format` and meshes everything `world` already
+    /// holds (a streamed world starts empty and is meshed by [`SmoothRenderer::sync_world`]).
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        world: &mut VoxelWorld,
+        registry: &MaterialRegistry,
+        output_size: (u32, u32),
+        mesher: MesherKind,
+    ) -> Self {
+        let bounds = world.bounds();
+        let size = bounds.size();
+        let cols = (
+            (size.x.max(1) as u32).div_ceil(CHUNK_SIZE as u32),
+            (size.z.max(1) as u32).div_ceil(CHUNK_SIZE as u32),
+        );
+        let mask_words = vec![0u32; ((cols.0 * cols.1) as usize).div_ceil(32).max(1)];
+
+        let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let frame_buffer = buffer(
+            "smooth frame",
+            size_of::<FrameUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let offsets_buffer = buffer(
+            "smooth chunk offsets",
+            (INITIAL_SLOTS * 16) as u64,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let mask_buffer = buffer(
+            "smooth loaded mask",
+            (mask_words.len() * 4) as u64,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let cascade_buffers: [wgpu::Buffer; CASCADES] =
+            std::array::from_fn(|_| buffer("smooth cascade", 64, wgpu::BufferUsages::UNIFORM));
+
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("smooth shadow cascades"),
+            size: wgpu::Extent3d {
+                width: SHADOW_SIZE,
+                height: SHADOW_SIZE,
+                depth_or_array_layers: CASCADES as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_array_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let shadow_layer_views: [wgpu::TextureView; CASCADES] = std::array::from_fn(|i| {
+            shadow_texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: i as u32,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        });
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("smooth shadow sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("smooth frame bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: both,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                storage_entry(1, wgpu::ShaderStages::VERTEX),
+                storage_entry(2, wgpu::ShaderStages::VERTEX),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let offsets_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("smooth offsets bgl"),
+            entries: &[storage_entry(0, wgpu::ShaderStages::VERTEX)],
+        });
+        let cascade_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("smooth cascade bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let cascade_binds: [wgpu::BindGroup; CASCADES] = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("smooth cascade bind"),
+                layout: &cascade_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: cascade_buffers[i].as_entire_binding(),
+                }],
+            })
+        });
+        let frame_bind = Self::make_frame_bind(
+            device,
+            &frame_bgl,
+            &frame_buffer,
+            &offsets_buffer,
+            &mask_buffer,
+            &shadow_array_view,
+            &shadow_sampler,
+        );
+        let offsets_bind = Self::make_offsets_bind(device, &offsets_bgl, &offsets_buffer);
+
+        let terrain_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("smooth terrain"),
+            source: wgpu::ShaderSource::Wgsl(TERRAIN_WGSL.into()),
+        });
+        let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("smooth shadow"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_WGSL.into()),
+        });
+        let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("smooth main"),
+            bind_group_layouts: &[Some(&frame_bgl)],
+            immediate_size: 0,
+        });
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("smooth shadow"),
+            bind_group_layouts: &[Some(&cascade_bgl), Some(&offsets_bgl)],
+            immediate_size: 0,
+        });
+        let multisample = wgpu::MultisampleState {
+            count: SAMPLES,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        };
+        let color_target = [Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("smooth sky"),
+            layout: Some(&main_layout),
+            vertex: wgpu::VertexState {
+                module: &terrain_module,
+                entry_point: Some("vs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            fragment: Some(wgpu::FragmentState {
+                module: &terrain_module,
+                entry_point: Some("fs_sky"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("smooth terrain"),
+            layout: Some(&main_layout),
+            vertex: wgpu::VertexState {
+                module: &terrain_module,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[vertex_layout()],
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            // Reverse-Z with an infinite far plane.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            fragment: Some(wgpu::FragmentState {
+                module: &terrain_module,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("smooth shadow"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_module,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[vertex_layout()],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let timer = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| GpuTimer::new(device, queue));
+        let targets = Self::create_targets(device, format, output_size);
+        let mut renderer = Self {
+            device: device.clone(),
+            format,
+            table: MaterialTable::from_registry(registry),
+            mesher,
+            chunks: BTreeMap::new(),
+            known: BTreeSet::new(),
+            dirty: BTreeSet::new(),
+            centre: ChunkPos::new(0, 0, 0),
+            free_slots: Vec::new(),
+            next_slot: 1,
+            offsets: vec![[0.0; 4]; INITIAL_SLOTS],
+            mask_cols: cols,
+            mask_words,
+            column_counts: vec![0; (cols.0 * cols.1) as usize],
+            mask_dirty: false,
+            far: None,
+            frame_buffer,
+            offsets_buffer,
+            mask_buffer,
+            cascade_buffers,
+            cascade_binds,
+            _shadow_texture: shadow_texture,
+            shadow_array_view,
+            shadow_layer_views,
+            shadow_sampler,
+            frame_bgl,
+            frame_bind,
+            offsets_bgl,
+            offsets_bind,
+            shadow_pipeline,
+            sky_pipeline,
+            terrain_pipeline,
+            targets,
+            timer,
+            last_view: None,
+            draw: FrameDraw::default(),
+            triangles: 0,
+            mesh_bytes: 0,
+            jobs: 0,
+            job_ms_sum: 0.0,
+            last_batch_ms: 0.0,
+            last_sync: Duration::ZERO,
+        };
+        // Everything the world holds at creation (the lab scene) is meshed on the first sync.
+        for pos in world.chunk_positions_sorted() {
+            if !renderer.is_trivial(world, pos) {
+                renderer.dirty.insert(pos);
+            }
+        }
+        let _ = world.take_dirty_chunks(usize::MAX);
+        tracing::info!(
+            ?mesher,
+            timing = renderer.timer.is_some(),
+            "smooth renderer ready"
+        );
+        renderer
+    }
+
+    fn make_frame_bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        frame: &wgpu::Buffer,
+        offsets: &wgpu::Buffer,
+        mask: &wgpu::Buffer,
+        shadow: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smooth frame bind"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: offsets.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: mask.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(shadow),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    fn make_offsets_bind(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        offsets: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smooth offsets bind"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: offsets.as_entire_binding(),
+            }],
+        })
+    }
+
+    fn create_targets(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) -> Targets {
+        let size = (size.0.max(1), size.1.max(1));
+        let extent = wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        };
+        let make = |label: &str, format| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: SAMPLES,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        Targets {
+            size,
+            msaa: make("smooth msaa color", format),
+            depth: make("smooth msaa depth", DEPTH_FORMAT),
+        }
+    }
+
+    // ---- configuration ----
+
+    /// The active mesher.
+    pub fn mesher(&self) -> MesherKind {
+        self.mesher
+    }
+
+    /// Switches the mesher: drops every chunk mesh and queues all loaded chunks for re-meshing
+    /// (done by the next sync), and restarts the meshing statistics.
+    pub fn set_mesher(&mut self, kind: MesherKind) {
+        if kind == self.mesher {
+            return;
+        }
+        self.mesher = kind;
+        let positions: Vec<ChunkPos> = self.chunks.keys().copied().collect();
+        for pos in positions {
+            self.drop_chunk(pos);
+        }
+        self.dirty = self.known.clone();
+        self.jobs = 0;
+        self.job_ms_sum = 0.0;
+        self.last_batch_ms = 0.0;
+    }
+
+    /// Time the last sync took, in milliseconds.
+    pub fn last_sync_ms(&self) -> f64 {
+        self.last_sync.as_secs_f64() * 1000.0
+    }
+
+    /// Statistics for the debug panel.
+    pub fn stats(&self) -> SmoothStats {
+        SmoothStats {
+            mesher: self.mesher,
+            meshed_chunks: self.chunks.len(),
+            triangles: self.triangles,
+            pending_chunks: self.dirty.len(),
+            mesh_jobs: self.jobs,
+            last_ms_per_chunk: self.last_batch_ms,
+            avg_ms_per_chunk: if self.jobs == 0 {
+                0.0
+            } else {
+                (self.job_ms_sum / self.jobs as f64) as f32
+            },
+            mesh_gpu_bytes: self.mesh_bytes,
+        }
+    }
+
+    /// The renderer draws at the output size; the internal ray-march size is not used.
+    pub fn resize(&mut self, _device: &wgpu::Device, _internal_size: (u32, u32)) {}
+
+    /// Sets the size of the surface (re-creates the MSAA and depth targets when it changed).
+    pub fn set_output_size(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        let size = (size.0.max(1), size.1.max(1));
+        if size != self.targets.size {
+            self.targets = Self::create_targets(device, self.format, size);
+        }
+    }
+
+    /// Output size in pixels.
+    pub fn output_dimensions(&self) -> (u32, u32) {
+        self.targets.size
+    }
+
+    /// Centre of the streaming window: nearer chunks are meshed first.
+    pub fn set_window_centre(&mut self, centre: ChunkPos) {
+        self.centre = centre;
+    }
+
+    /// Builds the far terrain mesh from the plan height field.
+    pub fn set_far_terrain(
+        &mut self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        data: &FarTerrainData,
+    ) -> Result<(), SmoothError> {
+        let (w, h) = data.cells;
+        if w < 2 || h < 2 || data.height_m.len() != w * h || data.surface_material.len() != w * h {
+            return Err(SmoothError::InvalidFarTerrain(
+                "the height field needs at least 2 x 2 cells and matching maps".to_owned(),
+            ));
+        }
+        let mesh = build_far_mesh(data, &self.table);
+        let (vertex, index) = Self::upload_mesh(device, &mesh, "smooth far");
+        self.far = Some(FarGpu {
+            vertex,
+            index,
+            index_count: mesh.indices.len() as u32,
+            bytes: Self::mesh_bytes(&mesh),
+        });
+        Ok(())
+    }
+
+    fn mesh_bytes(mesh: &ChunkMesh) -> u64 {
+        (mesh.vertices.len() * size_of::<Vertex>() + mesh.indices.len() * 4) as u64
+    }
+
+    fn upload_mesh(
+        device: &wgpu::Device,
+        mesh: &ChunkMesh,
+        label: &str,
+    ) -> (wgpu::Buffer, wgpu::Buffer) {
+        let make = |bytes: &[u8], usage| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.len() as u64,
+                usage,
+                mapped_at_creation: true,
+            });
+            buffer
+                .slice(..)
+                .get_mapped_range_mut()
+                .copy_from_slice(bytes);
+            buffer.unmap();
+            buffer
+        };
+        (
+            make(
+                bytemuck::cast_slice(&mesh.vertices),
+                wgpu::BufferUsages::VERTEX,
+            ),
+            make(
+                bytemuck::cast_slice(&mesh.indices),
+                wgpu::BufferUsages::INDEX,
+            ),
+        )
+    }
+
+    // ---- meshing ----
+
+    /// Collects what the world changed and meshes it all (nearest first).
+    pub fn sync_world(&mut self, queue: &wgpu::Queue, world: &mut VoxelWorld) -> SyncStats {
+        self.sync(queue, world, None)
+    }
+
+    /// Like [`SmoothRenderer::sync_world`] but stops after about `budget`; the rest stays queued.
+    pub fn sync_world_budgeted(
+        &mut self,
+        queue: &wgpu::Queue,
+        world: &mut VoxelWorld,
+        budget: Duration,
+    ) -> SyncStats {
+        self.sync(queue, world, Some(budget))
+    }
+
+    fn sync(
+        &mut self,
+        queue: &wgpu::Queue,
+        world: &mut VoxelWorld,
+        budget: Option<Duration>,
+    ) -> SyncStats {
+        let started = Instant::now();
+        for delta in world.take_dirty_chunks(usize::MAX) {
+            self.mark_dirty(world, &delta);
+        }
+        let mut stats = SyncStats::default();
+        let mut order: Vec<ChunkPos> = self.dirty.iter().copied().collect();
+        let c = self.centre.0;
+        order.sort_by_key(|p| {
+            let (dx, dz) = (i64::from(p.0.x - c.x), i64::from(p.0.z - c.z));
+            (dx * dx + dz * dz, *p)
+        });
+        let world: &VoxelWorld = world;
+        for batch in order.chunks(BATCH) {
+            let (table, kind) = (&self.table, self.mesher);
+            let results: Vec<(ChunkPos, Option<(ChunkMesh, f32)>)> = batch
+                .par_iter()
+                .map(|&pos| {
+                    if world.slot(pos).is_none() {
+                        return (pos, None);
+                    }
+                    let t = Instant::now();
+                    let mesh = mesh_chunk(world, table, pos, kind);
+                    (pos, Some((mesh, t.elapsed().as_secs_f32() * 1000.0)))
+                })
+                .collect();
+            let mut batch_ms = 0.0;
+            let mut meshed = 0u32;
+            for (pos, result) in results {
+                self.dirty.remove(&pos);
+                stats.chunks_examined += 1;
+                match result {
+                    None => {
+                        self.known.remove(&pos);
+                        self.drop_chunk(pos);
+                    }
+                    Some((mesh, ms)) => {
+                        self.known.insert(pos);
+                        self.jobs += 1;
+                        self.job_ms_sum += f64::from(ms);
+                        batch_ms += ms;
+                        meshed += 1;
+                        self.store_chunk(queue, pos, &mesh);
+                    }
+                }
+            }
+            if meshed > 0 {
+                self.last_batch_ms = batch_ms / meshed as f32;
+            }
+            if budget.is_some_and(|b| started.elapsed() >= b) {
+                break;
+            }
+        }
+        self.flush_mask(queue);
+        self.last_sync = started.elapsed();
+        stats
+    }
+
+    /// Solidity of a chunk stored as one value (`None` for mixed chunks).
+    fn uniform_solid(&self, slot: &ChunkSlot) -> Option<bool> {
+        match slot {
+            ChunkSlot::Uniform(v) => Some(self.table.entry(v.material().index()).solid),
+            ChunkSlot::Mixed(_) => None,
+        }
+    }
+
+    /// Whether `pos` and `other` are both single-value chunks of the same solidity (no surface
+    /// can lie between them).
+    fn same_uniform(&self, world: &VoxelWorld, pos: ChunkPos, other: ChunkPos) -> bool {
+        match (world.slot(pos), world.slot(other)) {
+            (Some(a), Some(b)) => {
+                self.uniform_solid(a).is_some() && self.uniform_solid(a) == self.uniform_solid(b)
+            }
+            _ => false,
+        }
+    }
+
+    /// A single-value chunk none of whose neighbours differs: it has no surface to mesh.
+    fn is_trivial(&self, world: &VoxelWorld, pos: ChunkPos) -> bool {
+        let Some(slot) = world.slot(pos) else {
+            return false;
+        };
+        let Some(solid) = self.uniform_solid(slot) else {
+            return false;
+        };
+        (-1..=1).all(|dz| {
+            (-1..=1).all(|dy| {
+                (-1..=1).all(|dx| {
+                    let n = ChunkPos(pos.0 + IVec3::new(dx, dy, dz));
+                    world
+                        .slot(n)
+                        .is_none_or(|ns| self.uniform_solid(ns) == Some(solid))
+                })
+            })
+        })
+    }
+
+    /// Queues the chunk of a delta and the neighbours whose halo it changes. Chunks that cannot
+    /// hold a surface (deep rock, open sky) are not queued.
+    fn mark_dirty(&mut self, world: &VoxelWorld, delta: &ChunkDelta) {
+        if self.is_trivial(world, delta.pos) {
+            self.dirty.remove(&delta.pos);
+            self.known.remove(&delta.pos);
+            self.drop_chunk(delta.pos);
+        } else {
+            self.dirty.insert(delta.pos);
+        }
+        let mut dirs = [[false; 3]; 3];
+        for axis in &mut dirs {
+            axis[1] = true;
+        }
+        if delta.structural {
+            dirs = [[true; 3]; 3];
+        } else {
+            for i in 0..64u32 {
+                if delta.bricks >> i & 1 == 0 {
+                    continue;
+                }
+                let local = [i % 4, (i / 4) % 4, i / 16];
+                for (axis, &l) in local.iter().enumerate() {
+                    dirs[axis][0] |= l == 0;
+                    dirs[axis][2] |= l == 3;
+                }
+            }
+        }
+        for dz in 0..3 {
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    if !(dirs[0][dx] && dirs[1][dy] && dirs[2][dz]) || (dx, dy, dz) == (1, 1, 1) {
+                        continue;
+                    }
+                    let p = ChunkPos(
+                        delta.pos.0 + IVec3::new(dx as i32 - 1, dy as i32 - 1, dz as i32 - 1),
+                    );
+                    if world.slot(p).is_some() && !self.same_uniform(world, delta.pos, p) {
+                        self.dirty.insert(p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn column_index(&self, pos: ChunkPos) -> Option<usize> {
+        let (x, z) = (pos.0.x, pos.0.z);
+        (x >= 0 && z >= 0 && (x as u32) < self.mask_cols.0 && (z as u32) < self.mask_cols.1)
+            .then(|| z as usize * self.mask_cols.0 as usize + x as usize)
+    }
+
+    fn bump_column(&mut self, pos: ChunkPos, add: bool) {
+        let Some(c) = self.column_index(pos) else {
+            return;
+        };
+        let count = &mut self.column_counts[c];
+        *count = if add {
+            count.saturating_add(1)
+        } else {
+            count.saturating_sub(1)
+        };
+        let (word, bit) = (c / 32, c % 32);
+        let was = self.mask_words[word];
+        if *count > 0 {
+            self.mask_words[word] |= 1 << bit;
+        } else {
+            self.mask_words[word] &= !(1 << bit);
+        }
+        self.mask_dirty |= was != self.mask_words[word];
+    }
+
+    fn flush_mask(&mut self, queue: &wgpu::Queue) {
+        if std::mem::take(&mut self.mask_dirty) {
+            queue.write_buffer(&self.mask_buffer, 0, bytemuck::cast_slice(&self.mask_words));
+        }
+    }
+
+    /// Frees a chunk's buffers and slot.
+    fn drop_chunk(&mut self, pos: ChunkPos) {
+        if let Some(old) = self.chunks.remove(&pos) {
+            self.triangles -= u64::from(old.index_count / 3);
+            self.mesh_bytes -= old.bytes();
+            self.free_slots.push(old.slot);
+            self.bump_column(pos, false);
+        }
+    }
+
+    fn store_chunk(&mut self, _queue: &wgpu::Queue, pos: ChunkPos, mesh: &ChunkMesh) {
+        self.drop_chunk(pos);
+        if mesh.is_empty() {
+            return;
+        }
+        let slot = self.free_slots.pop().unwrap_or_else(|| {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            s
+        });
+        self.ensure_slot_capacity(slot as usize);
+        let (vertex, index) = Self::upload_mesh(&self.device, mesh, "smooth chunk");
+        let chunk = GpuChunk {
+            vertex,
+            index,
+            index_count: mesh.indices.len() as u32,
+            vertex_count: mesh.vertices.len() as u32,
+            slot,
+        };
+        self.triangles += u64::from(chunk.index_count / 3);
+        self.mesh_bytes += chunk.bytes();
+        self.chunks.insert(pos, chunk);
+        self.bump_column(pos, true);
+    }
+
+    fn ensure_slot_capacity(&mut self, slot: usize) {
+        if slot < self.offsets.len() {
+            return;
+        }
+        let capacity = (slot + 1).next_power_of_two();
+        self.offsets.resize(capacity, [0.0; 4]);
+        self.offsets_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smooth chunk offsets"),
+            size: (capacity * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.frame_bind = Self::make_frame_bind(
+            &self.device,
+            &self.frame_bgl,
+            &self.frame_buffer,
+            &self.offsets_buffer,
+            &self.mask_buffer,
+            &self.shadow_array_view,
+            &self.shadow_sampler,
+        );
+        self.offsets_bind =
+            Self::make_offsets_bind(&self.device, &self.offsets_bgl, &self.offsets_buffer);
+    }
+
+    // ---- frame ----
+
+    /// Total GPU memory held in bytes (meshes, shadow maps, targets).
+    pub fn gpu_bytes(&self) -> u64 {
+        let pixels = u64::from(self.targets.size.0) * u64::from(self.targets.size.1);
+        let shadow = u64::from(SHADOW_SIZE) * u64::from(SHADOW_SIZE) * 4 * CASCADES as u64;
+        self.mesh_bytes
+            + self.far.as_ref().map_or(0, |f| f.bytes)
+            + shadow
+            + pixels * u64::from(SAMPLES) * 8
+    }
+
+    /// Latest completed GPU timings (`total_ms` is the whole frame; the other fields are the
+    /// three shadow cascades and the remainder, the main pass).
+    pub fn gpu_timings(&self) -> Option<GpuTimings> {
+        self.timer.as_ref().and_then(GpuTimer::latest)
+    }
+
+    /// Drains GPU timings completed since the last call.
+    pub fn drain_gpu_timings(&mut self) -> Vec<GpuTimings> {
+        self.timer
+            .as_mut()
+            .map(GpuTimer::drain_fresh)
+            .unwrap_or_default()
+    }
+
+    /// Waits for the GPU and drains all outstanding timings.
+    pub fn flush_gpu_timings(&mut self, device: &wgpu::Device) -> Vec<GpuTimings> {
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if let Some(timer) = self.timer.as_mut() {
+            timer.after_submit(device);
+        }
+        self.drain_gpu_timings()
+    }
+
+    /// Call after the frame's command buffer was submitted.
+    pub fn end_frame(&mut self, device: &wgpu::Device) {
+        if let Some(timer) = self.timer.as_mut() {
+            timer.after_submit(device);
+        }
+    }
+
+    fn build_cascades(
+        cam: DVec3,
+        forward: Vec3,
+        tan_y: f32,
+        aspect: f32,
+        sun: Vec3,
+    ) -> [Cascade; CASCADES] {
+        let lz = sun.as_dvec3().normalize_or(DVec3::Y);
+        let mut lx = DVec3::Y.cross(lz);
+        if lx.length_squared() < 1.0e-8 {
+            lx = DVec3::X.cross(lz);
+        }
+        let lx = lx.normalize();
+        let ly = lz.cross(lx);
+        let q = f64::from(tan_y * tan_y * (1.0 + aspect * aspect));
+        let mut starts = [NEAR_M, SPLITS_M[0], SPLITS_M[1]];
+        std::array::from_fn(|i| {
+            let (n, f) = (f64::from(starts[i]), f64::from(SPLITS_M[i]));
+            starts[i] = n as f32;
+            // Bounding sphere of the slice: stable under camera rotation, so no shimmering.
+            let z = ((q + 1.0) * (f + n) * 0.5).min(f);
+            let radius = ((q * f * f + (f - z) * (f - z)).sqrt() * 16.0).ceil() / 16.0;
+            let texel = 2.0 * radius / f64::from(SHADOW_SIZE);
+            let centre = cam + forward.as_dvec3() * z;
+            let (cx, cy, cz) = (lx.dot(centre), ly.dot(centre), lz.dot(centre));
+            // Snap the centre to whole texels in light space.
+            let (sx, sy) = ((cx / texel).round() * texel, (cy / texel).round() * texel);
+            let (ox, oy, oz) = (lx.dot(cam) - sx, ly.dot(cam) - sy, lz.dot(cam) - cz);
+            let zmax = radius + f64::from(CASTER_REACH_M);
+            let zr = zmax + radius;
+            let m = Mat4::from_cols(
+                Vec4::new(
+                    (lx.x / radius) as f32,
+                    (ly.x / radius) as f32,
+                    (-lz.x / zr) as f32,
+                    0.0,
+                ),
+                Vec4::new(
+                    (lx.y / radius) as f32,
+                    (ly.y / radius) as f32,
+                    (-lz.y / zr) as f32,
+                    0.0,
+                ),
+                Vec4::new(
+                    (lx.z / radius) as f32,
+                    (ly.z / radius) as f32,
+                    (-lz.z / zr) as f32,
+                    0.0,
+                ),
+                Vec4::new(
+                    (ox / radius) as f32,
+                    (oy / radius) as f32,
+                    ((zmax - oz) / zr) as f32,
+                    1.0,
+                ),
+            );
+            Cascade {
+                view_proj: m,
+                lx: lx.as_vec3(),
+                ly: ly.as_vec3(),
+                ox: ox as f32,
+                oy: oy as f32,
+                radius_m: radius as f32,
+                texel_m: texel as f32,
+                depth_range_m: zr as f32,
+            }
+        })
+    }
+
+    /// Writes the frame uniforms and chooses what every pass draws.
+    fn prepare(&mut self, queue: &wgpu::Queue, camera: &CameraView, settings: &RenderSettings) {
+        let (w, h) = self.targets.size;
+        let aspect = w as f32 / h as f32;
+        let forward = camera.forward.normalize_or(Vec3::NEG_Z);
+        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let up = right.cross(forward);
+        let tan_y = (settings.fov_y_deg.to_radians() * 0.5).tan();
+        let sun = settings.sun_direction();
+        // Right-handed view looking down -z, then a reverse-Z projection with an infinite far plane.
+        let view = Mat4::from_cols(
+            Vec4::new(right.x, up.x, -forward.x, 0.0),
+            Vec4::new(right.y, up.y, -forward.y, 0.0),
+            Vec4::new(right.z, up.z, -forward.z, 0.0),
+            Vec4::W,
+        );
+        let focal = 1.0 / tan_y;
+        let proj = Mat4::from_cols(
+            Vec4::new(focal / aspect, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, focal, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, -1.0),
+            Vec4::new(0.0, 0.0, NEAR_M, 0.0),
+        );
+        let view_proj = proj * view;
+        let cascades = Self::build_cascades(camera.position_m, forward, tan_y, aspect, sun);
+
+        let cam = camera.position_m;
+        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+        // Camera-relative chunk offsets (the f64 subtraction keeps far-away worlds jitter free).
+        self.offsets[0] = [(-cam.x) as f32, (-cam.y) as f32, (-cam.z) as f32, 1.0];
+        let mut rel_min: Vec<(ChunkPos, Vec3)> = Vec::with_capacity(self.chunks.len());
+        for (pos, chunk) in &self.chunks {
+            let o = (pos.0.as_dvec3() * chunk_m - cam).as_vec3();
+            self.offsets[chunk.slot as usize] = [o.x, o.y, o.z, 0.0];
+            rel_min.push((*pos, o));
+        }
+        queue.write_buffer(&self.offsets_buffer, 0, bytemuck::cast_slice(&self.offsets));
+
+        // Frustum planes (left, right, bottom, top, near) of the camera-relative view_proj.
+        let rows = [
+            view_proj.row(0),
+            view_proj.row(1),
+            view_proj.row(2),
+            view_proj.row(3),
+        ];
+        let planes = [
+            rows[3] + rows[0],
+            rows[3] - rows[0],
+            rows[3] + rows[1],
+            rows[3] - rows[1],
+            rows[3] - rows[2],
+        ];
+        let size = Vec3::splat(chunk_m as f32 + 2.0 * CHUNK_MARGIN_M);
+        let mut draw = FrameDraw::default();
+        for &(pos, o) in &rel_min {
+            let min = o - Vec3::splat(CHUNK_MARGIN_M);
+            let centre = min + size * 0.5;
+            let inside = planes.iter().all(|p| {
+                let n = Vec3::new(p.x, p.y, p.z);
+                let far_corner = centre + size * 0.5 * n.signum();
+                n.dot(far_corner) + p.w >= 0.0
+            });
+            if inside {
+                draw.main.push(pos);
+            }
+            let reach = size.length() * 0.5;
+            for (c, list) in cascades.iter().zip(draw.shadow.iter_mut()) {
+                let (x, y) = (c.lx.dot(centre) + c.ox, c.ly.dot(centre) + c.oy);
+                if x.abs() <= c.radius_m + reach && y.abs() <= c.radius_m + reach {
+                    list.push(pos);
+                }
+            }
+        }
+        self.draw = draw;
+
+        let mut shadow_vp = [[[0.0f32; 4]; 4]; CASCADES];
+        let mut cascade_info = [[0.0f32; 4]; CASCADES];
+        for (i, c) in cascades.iter().enumerate() {
+            shadow_vp[i] = c.view_proj.to_cols_array_2d();
+            cascade_info[i] = [SPLITS_M[i], c.texel_m, c.depth_range_m, 0.0];
+            queue.write_buffer(
+                &self.cascade_buffers[i],
+                0,
+                bytemuck::cast_slice(&c.view_proj.to_cols_array()),
+            );
+        }
+        let view_mode = match settings.view_mode {
+            ViewMode::Lit => 0,
+            ViewMode::Albedo => 1,
+            ViewMode::Normals => 2,
+            ViewMode::AoOnly => 3,
+            ViewMode::Steps => 4,
+        };
+        let uniform = FrameUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            shadow_vp,
+            cascade: cascade_info,
+            cam_pos: [cam.x as f32, cam.y as f32, cam.z as f32, 0.0],
+            sun: [
+                sun.x,
+                sun.y,
+                sun.z,
+                settings.sun_intensity * smoothstep(-0.02, 0.05, sun.y),
+            ],
+            cam_fwd: [forward.x, forward.y, forward.z, tan_y],
+            cam_right: [right.x, right.y, right.z, aspect],
+            cam_up: [up.x, up.y, up.z, 0.0],
+            params: [
+                settings.exposure,
+                settings.fog_density_per_m,
+                settings.ambient,
+                smoothstep(-0.15, 0.12, sun.y),
+            ],
+            misc: [
+                view_mode,
+                u32::from(self.format.is_srgb()),
+                self.mask_cols.0,
+                self.mask_cols.1,
+            ],
+        };
+        queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
+        self.last_view = Some((*camera, *settings));
+    }
+
+    /// Records the shadow cascades and the main pass into `encoder`, resolving into `target`
+    /// (cleared and fully overwritten). `target` must have the format given at creation and the
+    /// size given to [`SmoothRenderer::set_output_size`].
+    pub fn render(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        camera: &CameraView,
+        settings: &RenderSettings,
+    ) {
+        self.prepare(queue, camera, settings);
+        self.encode(encoder, target, true);
+        if let Some(timer) = self.timer.as_mut() {
+            timer.record(encoder, false);
+        }
+    }
+
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, timed: bool) {
+        let stamps = |begin: u32, end: u32| {
+            self.timer
+                .as_ref()
+                .filter(|_| timed)
+                .map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.query_set,
+                    beginning_of_pass_write_index: Some(begin),
+                    end_of_pass_write_index: Some(end),
+                })
+        };
+        for (i, view) in self.shadow_layer_views.iter().enumerate() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("smooth shadow cascade"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: stamps(2 * i as u32, 2 * i as u32 + 1),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_bind_group(0, &self.cascade_binds[i], &[]);
+            pass.set_bind_group(1, &self.offsets_bind, &[]);
+            // The far terrain only casts from the last cascade (it lies 1 m under the voxels).
+            if i == CASCADES - 1
+                && let Some(far) = &self.far
+            {
+                pass.set_vertex_buffer(0, far.vertex.slice(..));
+                pass.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..far.index_count, 0, 0..1);
+            }
+            for pos in &self.draw.shadow[i] {
+                if let Some(c) = self.chunks.get(pos) {
+                    pass.set_vertex_buffer(0, c.vertex.slice(..));
+                    pass.set_index_buffer(c.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..c.index_count, 0, c.slot..c.slot + 1);
+                }
+            }
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("smooth main"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets.msaa,
+                depth_slice: None,
+                resolve_target: Some(target),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Discard,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: stamps(6, 7),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_bind_group(0, &self.frame_bind, &[]);
+        pass.set_pipeline(&self.sky_pipeline);
+        pass.draw(0..3, 0..1);
+        pass.set_pipeline(&self.terrain_pipeline);
+        if let Some(far) = &self.far {
+            pass.set_vertex_buffer(0, far.vertex.slice(..));
+            pass.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..far.index_count, 0, 0..1);
+        }
+        for pos in &self.draw.main {
+            if let Some(c) = self.chunks.get(pos) {
+                pass.set_vertex_buffer(0, c.vertex.slice(..));
+                pass.set_index_buffer(c.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..c.index_count, 0, c.slot..c.slot + 1);
+            }
+        }
+    }
+
+    /// Re-renders the last frame offscreen and returns it as tightly packed RGBA8 with sRGB
+    /// encoding, exactly what the surface shows. Blocking; for screenshots and tests. Returns
+    /// `(width, height, pixels)`.
+    pub fn read_lit_image_srgb8(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> (u32, u32, Vec<u8>) {
+        let (w, h) = self.targets.size;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("smooth readback"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("smooth readback"),
+        });
+        if self.last_view.is_some() {
+            self.encode(&mut encoder, &view, false);
+        }
+        let padded = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smooth readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let data = buffer.slice(..).get_mapped_range();
+        let bgra = matches!(
+            self.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for row in data.chunks(padded as usize) {
+            for px in row[..(w * 4) as usize].chunks_exact(4) {
+                let (r, b) = if bgra { (px[2], px[0]) } else { (px[0], px[2]) };
+                rgba.extend_from_slice(&[r, px[1], b, 255]);
+            }
+        }
+        (w, h, rgba)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cw_core::coords::VoxelPos;
+    use cw_core::ids::MaterialId;
+    use cw_voxel::{Voxel, VoxelBounds};
+
+    #[test]
+    fn shaders_validate() {
+        for (name, src) in [("terrain", TERRAIN_WGSL), ("shadow", SHADOW_WGSL)] {
+            let module =
+                naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {e}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+    }
+
+    /// Renders a rock slab with a block on it and checks the picture (skipped without a GPU).
+    #[test]
+    fn renders_a_world_offscreen() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let rock = registry
+            .iter()
+            .find(|(_, m)| {
+                matches!(m.phase, cw_data::Phase::Solid)
+                    && m.detail.micro_shape == cw_data::MicroShape::None
+            })
+            .map(|(id, _)| id)
+            .expect("a solid material");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(160, 96, 160),
+        ));
+        for z in 0..5 {
+            for y in 0..3 {
+                for x in 0..5 {
+                    world.mark_loaded_air(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+        let v = Voxel::from_material(rock);
+        world.fill_box(VoxelPos::new(0, 0, 0), VoxelPos::new(160, 40, 160), v);
+        world.fill_box(VoxelPos::new(70, 40, 70), VoxelPos::new(90, 60, 90), v);
+        let _ = MaterialId(0);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let size = (320, 200);
+        let mut renderer = SmoothRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            format,
+            &mut world,
+            &registry,
+            size,
+            MesherKind::DualContouring,
+        );
+        renderer.set_output_size(&gpu.device, size);
+        renderer.sync_world(&gpu.queue, &mut world);
+        let stats = renderer.stats();
+        assert!(stats.meshed_chunks > 0 && stats.triangles > 0, "{stats:?}");
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test target"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let camera = CameraView {
+            position_m: DVec3::new(8.0, 9.0, 2.0),
+            forward: Vec3::new(0.0, -0.3, 1.0).normalize(),
+        };
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        renderer.render(
+            &gpu.queue,
+            &mut encoder,
+            &view,
+            &camera,
+            &RenderSettings::default(),
+        );
+        gpu.queue.submit(Some(encoder.finish()));
+        renderer.end_frame(&gpu.device);
+        let (w, h, rgba) = renderer.read_lit_image_srgb8(&gpu.device, &gpu.queue);
+        assert_eq!((w, h), size);
+        let px = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [
+                i32::from(rgba[i]),
+                i32::from(rgba[i + 1]),
+                i32::from(rgba[i + 2]),
+            ]
+        };
+        let (sky, ground) = (px(w / 2, 4), px(w / 2, h - 4));
+        assert!(sky[2] - sky[0] > 25, "the sky is blue: {sky:?}");
+        assert!(ground[2] - ground[0] < 15, "rock is not blue: {ground:?}");
+        assert!(
+            ground.iter().sum::<i32>() > 30,
+            "the ground is lit: {ground:?}"
+        );
+    }
+}
