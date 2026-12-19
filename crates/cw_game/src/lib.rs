@@ -35,7 +35,7 @@ pub use interaction::{
 };
 pub use inventory::{
     CraftJob, Crafted, HeldInput, Inventory, InventoryError, InventorySave, JobOutput, JobSave,
-    MG_PER_KG, PartRole, ToolItem, ToolPart, ToolSave,
+    MG_PER_KG, MachineItem, MachineSave, PartRole, ToolItem, ToolPart, ToolSave,
 };
 pub use life::{
     CONTACT_BURN_INTERVAL_TICKS, CONTACT_BURN_MARGIN_M, EatError, Life, LifeInput, LifeOutput,

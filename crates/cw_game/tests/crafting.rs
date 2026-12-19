@@ -393,3 +393,35 @@ fn the_fire_starter_lights_the_voxel_at_the_crosshair() {
     player.interact(&idle, &mut world, ienv, DT_S);
     assert!(player.take_events().is_empty());
 }
+
+#[test]
+fn a_machine_recipe_conserves_mass_saves_and_drains() {
+    let d = data();
+    let clay = id(&d, "clay");
+    let mut inv = Inventory::new();
+    inv.add(clay, 25_000_000).expect("add");
+    let total = inv.mass_mg();
+    start(&d, &mut inv, "kiln").expect("the kiln needs 20 kg of clay");
+    assert_eq!(inv.total_material_mg(clay), 25_000_000);
+    for _ in 0..100 {
+        advance_craft(&mut inv, f64::from(DT_S));
+    }
+    // The job in progress survives a save and a load.
+    let save = inv.to_save(&d.reg);
+    let back = Inventory::from_save(&save, &d.reg, |n| d.tools.tool(n).is_some()).expect("load");
+    assert_eq!(back, inv);
+    let (_, made) = finish(&mut inv);
+    assert_eq!(made, Crafted::Machine("kiln".to_string()));
+    assert_eq!(inv.machines().len(), 1);
+    assert_eq!(inv.machines()[0].machine, "kiln");
+    assert_eq!(inv.mass_mg(), total, "no milligram made or lost");
+    assert_eq!(inv.total_material_mg(clay), 25_000_000);
+    // The finished machine round-trips too.
+    let save = inv.to_save(&d.reg);
+    let back = Inventory::from_save(&save, &d.reg, |n| d.tools.tool(n).is_some()).expect("load");
+    assert_eq!(back, inv);
+    // A death drops the walls of the machine with the rest.
+    let all = inv.drain_all();
+    assert_eq!(all.get(&clay), Some(&25_000_000));
+    assert!(inv.machines().is_empty() && inv.mass_mg() == 0);
+}

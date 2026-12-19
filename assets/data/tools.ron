@@ -95,5 +95,39 @@
             reach_m: 2.4,
             footprint_voxels: (2, 2, 1),
         ),
+        (
+            // An iron-headed pickaxe smelted in a bloomery furnace: cuts faster than stone.
+            name: "iron_pick",
+            display_name: "Iron pick",
+            head: Material("iron_ingot"),
+            head_mass_kg: 1.5,
+            handle: Tag("wood"),
+            handle_mass_kg: 0.7,
+            dig_rate_kg_s: 0.3,
+            reach_m: 2.5,
+        ),
+        (
+            // An iron-headed felling axe: faster woodcutting than a stone axe.
+            name: "iron_axe",
+            display_name: "Iron axe",
+            head: Material("iron_ingot"),
+            head_mass_kg: 1.4,
+            handle: Tag("wood"),
+            handle_mass_kg: 0.5,
+            dig_rate_kg_s: 0.3,
+            reach_m: 2.4,
+        ),
+        (
+            // An iron-bladed shovel: fast earthmoving over a 2x2 footprint.
+            name: "iron_shovel",
+            display_name: "Iron shovel",
+            head: Material("iron_ingot"),
+            head_mass_kg: 1.2,
+            handle: Tag("wood"),
+            handle_mass_kg: 0.7,
+            dig_rate_kg_s: 0.9,
+            reach_m: 2.5,
+            footprint_voxels: (2, 2, 1),
+        ),
     ],
 )

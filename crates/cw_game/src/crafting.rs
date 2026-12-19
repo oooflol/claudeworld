@@ -163,6 +163,7 @@ pub fn start(
                 .id_of(m)
                 .ok_or_else(|| CraftError::BadOutput(m.clone()))?,
         ),
+        RecipeOutput::Machine(m) => JobOutput::Machine(m.clone()),
     };
     let total_us = us(f64::from(
         recipes.game_time_s(recipe, tools.game_time_factor),

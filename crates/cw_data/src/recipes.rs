@@ -32,6 +32,9 @@ pub enum RecipeOutput {
     /// A mass of the material of that name, equal to the mass of all the inputs (matter is
     /// neither made nor lost). The inputs have no `part`.
     Material(String),
+    /// A placeable machine of the definition of that name in `machines.ron`. The inputs become
+    /// its held wall materials until placed. The inputs have no `part`.
+    Machine(String),
 }
 
 /// What the recipe times mean.
@@ -188,6 +191,18 @@ impl RecipeDef {
                     return Err("a material recipe has no tool parts".into());
                 }
             }
+            RecipeOutput::Machine(name) => {
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(format!("output machine `{name}` must be snake_case"));
+                }
+                if self.inputs.iter().any(|i| i.part.is_some()) {
+                    return Err("a machine recipe has no tool parts".into());
+                }
+            }
         }
         Ok(())
     }
@@ -209,6 +224,21 @@ impl RecipesData {
                 return Err(format!("recipe `{}` is defined twice", r.name));
             }
             seen.push(&r.name);
+        }
+        Ok(())
+    }
+
+    /// Checks every `RecipeOutput::Machine` against `machines`.
+    pub fn validate_machines(&self, machines: &crate::MachineRegistry) -> Result<(), String> {
+        for r in &self.recipes {
+            if let RecipeOutput::Machine(name) = &r.output
+                && machines.get(name).is_none()
+            {
+                return Err(format!(
+                    "recipe `{}`: output machine `{name}` is not in machines.ron",
+                    r.name
+                ));
+            }
         }
         Ok(())
     }

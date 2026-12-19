@@ -132,3 +132,12 @@ fn unknown_fields_and_duplicates_are_rejected() {
         Err(MachineError::Invalid { .. })
     ));
 }
+
+#[test]
+fn bundled_recipes_only_make_known_machines() {
+    let materials = cw_data::MaterialRegistry::load_bundled().expect("materials");
+    let tools = cw_data::ToolsData::load_bundled(&materials).expect("tools");
+    let recipes = cw_data::RecipesData::load_bundled(&materials, &tools).expect("recipes");
+    let machines = MachineRegistry::load_bundled().expect("machines");
+    recipes.validate_machines(&machines).expect("valid");
+}
