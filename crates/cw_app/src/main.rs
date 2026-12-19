@@ -5,6 +5,7 @@ mod bench;
 mod camera;
 mod dyn_demo;
 mod editing;
+mod far_trees;
 mod gpu_bench;
 mod lab;
 mod lab_reload;

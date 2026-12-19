@@ -11,6 +11,6 @@ mod skeleton;
 mod tests;
 mod voxel;
 
-pub use env::EnvFactors;
+pub use env::{EnvFactors, PlantExtent, plant_extent};
 pub use skeleton::{BranchSegment, PlantSkeleton, generate_skeleton};
 pub use voxel::{PlantMaterials, stamp_into_world, voxelize};

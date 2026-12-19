@@ -193,6 +193,8 @@ struct Game {
     /// Seconds of demo time (advances with the frame time).
     dyn_demo_time_s: f64,
     dyn_boxes: Vec<DynamicBox>,
+    /// Proxies of the trees beyond the loaded chunks (persistent worlds only).
+    far_trees: crate::far_trees::FarTrees,
     /// `--set collapse_demo=N`: the scripted cliff collapse.
     collapse_demo: Option<CollapseDemo>,
     /// `--set trench_at=N`: the scripted trench of the diversion demo.
@@ -352,6 +354,9 @@ fn apply_stream_setting(cfg: &mut StreamConfig, key: &str, value: f32) -> bool {
     }
     true
 }
+
+/// `--set far_trees=0|1` switches the distant tree proxies off or on (default on).
+const FAR_TREES_KEY: &str = "far_trees";
 
 /// `--set` key that turns on the dynamic box demo (value = box count, 1 = default count).
 const DYN_DEMO_KEY: &str = "dyn_demo";
@@ -679,6 +684,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
     }
     for (key, value) in &opts.overrides {
         if key == DYN_DEMO_KEY
+            || key == FAR_TREES_KEY
             || key == COLLAPSE_DEMO_KEY
             || key == COLLAPSE_DIG_KEY
             || key == sim_granular::DEMO_KEY
@@ -1046,6 +1052,16 @@ impl Game {
             dyn_demo_count: dyn_demo_count(opts),
             dyn_demo_time_s: 0.0,
             dyn_boxes: Vec::new(),
+            far_trees: {
+                let mut f = crate::far_trees::FarTrees::new();
+                f.enabled = opts
+                    .overrides
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == FAR_TREES_KEY)
+                    .is_none_or(|(_, v)| *v >= 0.5);
+                f
+            },
             lab: None,
             session: Some(Session {
                 streamer,
@@ -1242,6 +1258,7 @@ impl Game {
             dyn_demo_count: dyn_demo_count(opts),
             dyn_demo_time_s: 0.0,
             dyn_boxes: Vec::new(),
+            far_trees: crate::far_trees::FarTrees::new(),
             session: None,
             lab,
         })
@@ -1894,6 +1911,19 @@ impl App {
             &mut game.body_boxes,
             &mut game.dyn_boxes,
         );
+        if game.lab.is_none()
+            && let Some(session) = game.session.as_ref()
+        {
+            if let Some(lease) = lease.as_mut() {
+                game.far_trees.update(
+                    game.camera.position_m,
+                    &session.setup.source,
+                    &session.setup.plan,
+                    lease.world(),
+                );
+            }
+            game.far_trees.append_boxes(&mut game.dyn_boxes);
+        }
         if let Some(animals) = game.animals.as_ref() {
             animals.append_boxes(game.camera.position_m, &mut game.dyn_boxes);
         }
@@ -2112,6 +2142,13 @@ impl App {
                 .max_height(max_panel_h)
                 .show(&ctx, |ui| {
                     ui.label(format!("FPS: {fps:.0}   frame {frame_ms:.2} ms"));
+                    if game.lab.is_none() && game.session.is_some() {
+                        let (trees, boxes) = game.far_trees.counts();
+                        ui.checkbox(
+                            &mut game.far_trees.enabled,
+                            format!("Distant tree proxies ({trees} trees, {boxes} boxes)"),
+                        );
+                    }
                     match gpu_timings {
                         Some(t) => ui.label(format!(
                             "GPU: {:.2} ms (rays {:.2}, shadow {:.2}, light {:.2}, smoke {:.2}, taa {:.2})",

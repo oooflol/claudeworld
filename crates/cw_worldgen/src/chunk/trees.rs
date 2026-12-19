@@ -14,7 +14,7 @@ use cw_core::coords::ChunkPos;
 use cw_core::glam::IVec3;
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, PlantMorphology, PlantRegistry};
-use cw_flora::{EnvFactors, PlantMaterials, generate_skeleton, voxelize};
+use cw_flora::{EnvFactors, PlantMaterials, generate_skeleton, plant_extent, voxelize};
 use cw_voxel::Voxel;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, PoisonError};
@@ -42,6 +42,48 @@ struct SpeciesRt {
     mats: PlantMaterials,
     /// Cumulative weight share, the last entry is 1.
     cumulative: f32,
+    /// Crown proportions of the real tree, measured once from a reference skeleton.
+    shape: CrownShape,
+}
+
+/// Crown proportions of a species, as shares of the tree height.
+#[derive(Clone, Copy, Debug)]
+struct CrownShape {
+    /// Widest horizontal reach of the foliage from the trunk axis.
+    radius_per_height: f32,
+    /// Height where the foliage starts.
+    foliage_start_per_height: f32,
+}
+
+/// Seed and growth of the reference tree the crown proportions are measured on.
+const CALIBRATION_SEED: u64 = 0x5EED;
+const CALIBRATION_GROWTH_T: f32 = 0.85;
+
+impl CrownShape {
+    /// Grows a reference tree of `morph` and measures its crown against its height.
+    fn measure(morph: &PlantMorphology) -> Self {
+        let sk = generate_skeleton(
+            morph,
+            CALIBRATION_SEED,
+            CALIBRATION_GROWTH_T,
+            EnvFactors::default(),
+        );
+        let height = sk.height_m.max(0.1);
+        let mut reach = 0.0f32;
+        let mut start = sk.height_m;
+        for seg in &sk.segments {
+            if seg.end_m.y >= sk.crown_base_m {
+                reach = reach.max(seg.end_m.x.hypot(seg.end_m.z));
+            }
+            if seg.is_terminal {
+                start = start.min(seg.end_m.y);
+            }
+        }
+        Self {
+            radius_per_height: (reach + morph.foliage_cluster_radius_m) / height,
+            foliage_start_per_height: (start.max(sk.crown_base_m) / height).clamp(0.0, 0.95),
+        }
+    }
 }
 
 /// Trees of a biome, resolved (see [`crate::data::TreeData`]).
@@ -86,8 +128,10 @@ impl TreeRt {
             let resolved = PlantMaterials::resolve(sp, mats)
                 .ok_or_else(|| bad(format!("tree species `{name}` has unknown materials")))?;
             acc += weight / total;
+            let shape = CrownShape::measure(&morph);
             species.push(SpeciesRt {
                 morph,
+                shape,
                 mats: resolved,
                 cumulative: acc,
             });
@@ -207,6 +251,76 @@ impl TreeCache {
     }
 }
 
+/// Where a tree of a grid cell stands (see `tree_anchor`).
+struct TreeAnchor {
+    /// Anchor voxel column.
+    ax: i32,
+    az: i32,
+    /// Anchor in world metres (voxel centre).
+    xm: f32,
+    zm: f32,
+    /// Shape hash: anchor offset, species pick and growth.
+    shape: u64,
+}
+
+/// The ground, species and growth of a tree that can stand at its anchor.
+struct TreeSite<'t> {
+    ground_m: f32,
+    top_j: i32,
+    soil: f32,
+    elev_m: f32,
+    species: &'t SpeciesRt,
+    growth_t: f32,
+}
+
+/// A distant tree reduced to what a box proxy needs. Stands exactly where the voxel tree of the
+/// same cell grows (see [`PlanChunkSource::tree_proxies_in_radius`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeProxy {
+    /// Ground contact point in world metres `(x, ground height, z)`.
+    pub anchor_m: [f32; 3],
+    /// Total height in metres, as `cw_flora` grows it.
+    pub height_m: f32,
+    /// Fraction of the height where the live crown starts.
+    pub crown_start_frac: f32,
+    /// Horizontal crown radius in metres.
+    pub crown_radius_m: f32,
+    /// Trunk radius at the base in metres.
+    pub trunk_radius_m: f32,
+    /// Whether the crown is conical (a single dominant leader), else rounded.
+    pub conical: bool,
+    /// Material of the trunk (the foliage's if the species has no woody stem).
+    pub trunk_material: MaterialId,
+    /// Material of the foliage.
+    pub foliage_material: MaterialId,
+    /// Deterministic per-tree seed (yaw, lobe offsets, box ids).
+    pub seed: u32,
+}
+
+/// Apical dominance from which a crown counts as conical.
+const CONICAL_APICAL: f32 = 0.6;
+/// Trunk base radius as a share of the height (before the root flare).
+const TRUNK_RADIUS_PER_HEIGHT: f32 = 0.016;
+
+/// Reduces a tree to a proxy from its species data, with the height and crown base `cw_flora`
+/// grows for this environment.
+fn proxy_of(sp: &SpeciesRt, site: &TreeSite, anchor: &TreeAnchor, env: EnvFactors) -> TreeProxy {
+    let m = &sp.morph;
+    let ext = plant_extent(m, site.growth_t, &env);
+    let conical = m.apical_dominance >= CONICAL_APICAL;
+    TreeProxy {
+        anchor_m: [anchor.xm, site.ground_m, anchor.zm],
+        height_m: ext.height_m,
+        crown_start_frac: (ext.crown_base_m / ext.height_m).max(sp.shape.foliage_start_per_height),
+        crown_radius_m: sp.shape.radius_per_height * ext.height_m,
+        trunk_radius_m: TRUNK_RADIUS_PER_HEIGHT * ext.height_m * (0.5 + 0.5 * m.root_flare),
+        conical,
+        trunk_material: sp.mats.trunk.unwrap_or(sp.mats.foliage).material(),
+        foliage_material: sp.mats.foliage.material(),
+        seed: (anchor.shape >> 16) as u32 ^ (anchor.shape as u32).rotate_left(7),
+    }
+}
+
 /// Maps a hash to `[0, 1)`.
 fn unit(h: u64) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
@@ -238,16 +352,17 @@ impl PlanChunkSource {
         n as f32 / 8.0
     }
 
-    /// Grows the tree of cell `(gx, gz)` of biome `biome_ix`, if the cell holds one and it can
-    /// stand where the hash puts it: on dry ground of that biome, not on a cliff, bare rock,
-    /// steep ground or snow.
-    fn grow_tree(&self, biome_ix: usize, t: &TreeRt, gx: i32, gz: i32) -> Option<CachedTree> {
+    /// Where the tree of cell `(gx, gz)` stands, if the cell holds one at all and the anchor lies
+    /// inside the world: the cheap hash checks, with no terrain lookup.
+    fn tree_anchor(&self, biome_ix: usize, t: &TreeRt, gx: i32, gz: i32) -> Option<TreeAnchor> {
         if self.tree_cell_unit(biome_ix, gx, gz) >= f64::from(t.cover) {
             return None;
         }
         let seed = self.plan.config().seed;
-        let parts = |tag| [tag, biome_ix as u64, gx as u64, gz as u64];
-        let shape = cw_core::rng::derive_seed(seed, &parts(TREE_SHAPE_TAG));
+        let shape = cw_core::rng::derive_seed(
+            seed,
+            &[TREE_SHAPE_TAG, biome_ix as u64, gx as u64, gz as u64],
+        );
         let s = t.cell_voxels;
         let ax = gx * s + (shape & 0xFFFF) as i32 % s;
         let az = gz * s + ((shape >> 16) & 0xFFFF) as i32 % s;
@@ -259,6 +374,24 @@ impl PlanChunkSource {
         if xm < 0.0 || zm < 0.0 || xm >= size.0 || zm >= size.1 {
             return None;
         }
+        Some(TreeAnchor {
+            ax,
+            az,
+            xm,
+            zm,
+            shape,
+        })
+    }
+
+    /// Whether the tree at `anchor` can stand there (on dry ground of its biome, not on a cliff,
+    /// bare rock, steep ground or snow) and, if so, its ground, species and growth.
+    fn tree_site<'t>(
+        &self,
+        biome_ix: usize,
+        t: &'t TreeRt,
+        anchor: &TreeAnchor,
+    ) -> Option<TreeSite<'t>> {
+        let (xm, zm) = (anchor.xm, anchor.zm);
         let sf = self.surface(xm, zm);
         if !std::ptr::eq(sf.biome, &self.biomes[biome_ix]) || sf.slope > t.max_slope {
             return None;
@@ -280,31 +413,115 @@ impl PlanChunkSource {
             return None;
         }
 
-        let pick = ((shape >> 32) & 0xFFFF) as f32 / 65_536.0;
+        let pick = ((anchor.shape >> 32) & 0xFFFF) as f32 / 65_536.0;
         let species = t
             .species
             .iter()
             .find(|s| pick < s.cumulative)
             .or(t.species.last())?;
-        let u = ((shape >> 48) & 0xFFFF) as f32 / 65_536.0;
+        let u = ((anchor.shape >> 48) & 0xFFFF) as f32 / 65_536.0;
         let growth_t = t.min_growth_t + u * (t.max_growth_t - t.min_growth_t);
-
-        let h = |dx: f32, dz: f32| self.surface(xm + dx, zm + dz).h_m;
-        let elev_m = sf.h_m - self.plan.config().sea_level_m;
-        let env = EnvFactors {
-            crowding: self.tree_crowding(biome_ix, t, gx, gz),
-            wind_m_s: [(1.5 + 0.015 * elev_m.max(0.0)).min(8.0), 0.4],
-            slope: [h(0.5, 0.0) - h(-0.5, 0.0), h(0.0, 0.5) - h(0.0, -0.5)],
-            vigor: 0.7 + 0.3 * soil.clamp(0.0, 1.0),
-        };
-        let skeleton_seed = cw_core::rng::derive_seed(seed, &parts(TREE_SEED_TAG));
-        Some(build_tree(
+        Some(TreeSite {
+            ground_m: sf.h_m,
+            top_j,
+            soil,
+            elev_m: sf.h_m - self.plan.config().sea_level_m,
             species,
-            skeleton_seed,
             growth_t,
+        })
+    }
+
+    /// The environment a tree of cell `(gx, gz)` grows in.
+    fn tree_env(
+        &self,
+        biome_ix: usize,
+        t: &TreeRt,
+        (gx, gz): (i32, i32),
+        anchor: &TreeAnchor,
+        site: &TreeSite,
+        with_slope: bool,
+    ) -> EnvFactors {
+        let slope = if with_slope {
+            let h = |dx: f32, dz: f32| self.surface(anchor.xm + dx, anchor.zm + dz).h_m;
+            [h(0.5, 0.0) - h(-0.5, 0.0), h(0.0, 0.5) - h(0.0, -0.5)]
+        } else {
+            [0.0; 2]
+        };
+        EnvFactors {
+            crowding: self.tree_crowding(biome_ix, t, gx, gz),
+            wind_m_s: [(1.5 + 0.015 * site.elev_m.max(0.0)).min(8.0), 0.4],
+            slope,
+            vigor: 0.7 + 0.3 * site.soil.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Grows the tree of cell `(gx, gz)` of biome `biome_ix`, if the cell holds one and it can
+    /// stand where the hash puts it: on dry ground of that biome, not on a cliff, bare rock,
+    /// steep ground or snow.
+    fn grow_tree(&self, biome_ix: usize, t: &TreeRt, gx: i32, gz: i32) -> Option<CachedTree> {
+        let anchor = self.tree_anchor(biome_ix, t, gx, gz)?;
+        let site = self.tree_site(biome_ix, t, &anchor)?;
+        let env = self.tree_env(biome_ix, t, (gx, gz), &anchor, &site, true);
+        let seed = self.plan.config().seed;
+        let skeleton_seed = cw_core::rng::derive_seed(
+            seed,
+            &[TREE_SEED_TAG, biome_ix as u64, gx as u64, gz as u64],
+        );
+        Some(build_tree(
+            site.species,
+            skeleton_seed,
+            site.growth_t,
             env,
-            IVec3::new(ax, top_j + 1, az),
+            IVec3::new(anchor.ax, site.top_j + 1, anchor.az),
         ))
+    }
+
+    /// Every tree within `max_radius_m` (horizontally) of `center_m = (x, z)` as a cheap
+    /// [`TreeProxy`], without growing it: the same hash, anchor and site checks as
+    /// [`Self::grow_tree`], so each proxy stands exactly where the voxel tree stands once its
+    /// chunk loads. Trees whose anchor chunk column `(cx, cz)` satisfies `skip_loaded` are left
+    /// out. Ordered by biome, then cell row, then cell column (deterministic).
+    pub fn tree_proxies_in_radius(
+        &self,
+        center_m: (f32, f32),
+        max_radius_m: f32,
+        skip_loaded: impl Fn(i32, i32) -> bool,
+    ) -> Vec<TreeProxy> {
+        let cs = CS as i32;
+        let mut out = Vec::new();
+        for (bi, b) in self.biomes.iter().enumerate() {
+            let Some(t) = &b.trees else { continue };
+            let s = t.cell_voxels;
+            let cell_m = s as f32 * VOXEL_SIZE_M;
+            let lo = |c: f32| ((c - max_radius_m) / cell_m).floor() as i32;
+            let hi = |c: f32| ((c + max_radius_m) / cell_m).floor() as i32;
+            // A cell can hold an anchor anywhere inside it: reject cells wholly outside the circle.
+            let reach = max_radius_m + cell_m * std::f32::consts::SQRT_2;
+            for gz in lo(center_m.1)..=hi(center_m.1) {
+                for gx in lo(center_m.0)..=hi(center_m.0) {
+                    let mid = ((gx as f32 + 0.5) * cell_m, (gz as f32 + 0.5) * cell_m);
+                    let (dx, dz) = (mid.0 - center_m.0, mid.1 - center_m.1);
+                    if dx * dx + dz * dz > reach * reach {
+                        continue;
+                    }
+                    let Some(anchor) = self.tree_anchor(bi, t, gx, gz) else {
+                        continue;
+                    };
+                    let (dx, dz) = (anchor.xm - center_m.0, anchor.zm - center_m.1);
+                    if dx * dx + dz * dz > max_radius_m * max_radius_m
+                        || skip_loaded(anchor.ax.div_euclid(cs), anchor.az.div_euclid(cs))
+                    {
+                        continue;
+                    }
+                    let Some(site) = self.tree_site(bi, t, &anchor) else {
+                        continue;
+                    };
+                    let env = self.tree_env(bi, t, (gx, gz), &anchor, &site, false);
+                    out.push(proxy_of(site.species, &site, &anchor, env));
+                }
+            }
+        }
+        out
     }
 
     /// The tree of cell `(gx, gz)` from the cache, grown on a miss. Cheap hash + anchor-distance

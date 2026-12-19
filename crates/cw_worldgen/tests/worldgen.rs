@@ -856,3 +856,66 @@ fn tree_crowns_are_not_truncated_at_chunk_boundaries() {
         "{at_border} crown tops at the chunk border against {others:.1} per layer"
     );
 }
+
+/// Tree proxies stand exactly where the voxel trees grow: the base of each proxy's trunk is a wood
+/// voxel of the generated chunk, the query is deterministic, respects `skip_loaded` and the radius.
+#[test]
+fn tree_proxies_match_the_voxel_trees() {
+    let f = fixture();
+    let center = (700.0_f32, 700.0_f32);
+    let radius = 150.0;
+    let all = f
+        .source
+        .tree_proxies_in_radius(center, radius, |_, _| false);
+    assert!(all.len() > 50, "{} proxies", all.len());
+    assert_eq!(
+        all,
+        f.source
+            .tree_proxies_in_radius(center, radius, |_, _| false),
+        "deterministic"
+    );
+    for p in &all {
+        let (dx, dz) = (p.anchor_m[0] - center.0, p.anchor_m[2] - center.1);
+        assert!(dx * dx + dz * dz <= radius * radius);
+        assert!(p.height_m > 0.0 && (0.0..1.0).contains(&p.crown_start_frac));
+        assert!(p.crown_radius_m > 0.0 && p.trunk_radius_m > 0.0);
+    }
+    // No proxy where the column is loaded; the rest is untouched.
+    let skipped = f
+        .source
+        .tree_proxies_in_radius(center, radius, |cx, _| cx % 2 == 0);
+    let kept: Vec<_> = all
+        .iter()
+        .filter(|p| ((p.anchor_m[0] / 0.1) as i32).div_euclid(32) % 2 != 0)
+        .cloned()
+        .collect();
+    assert_eq!(skipped, kept);
+    // The trunk base of a sample of proxies is wood in the real chunk.
+    let is_wood = |v: Voxel| {
+        f.registry
+            .get(v.material())
+            .is_some_and(|m| m.tags.iter().any(|t| t == "wood"))
+    };
+    let mut checked = 0;
+    for p in all.iter().step_by(7) {
+        let vx = (p.anchor_m[0] / 0.1).floor() as i32;
+        let vz = (p.anchor_m[2] / 0.1).floor() as i32;
+        let vy = (p.anchor_m[1] * 10.0 - 0.5).floor() as i32 + 1;
+        // The trunk starts within a voxel or two of the anchor (the voxel tree's own offset).
+        let wood = (0..4).any(|d| {
+            let y = vy + d;
+            let pos = ChunkPos::new(vx.div_euclid(32), y.div_euclid(32), vz.div_euclid(32));
+            f.source.generate_chunk(pos).is_some_and(|c| {
+                let v = c.get(UVec3::new(
+                    vx.rem_euclid(32) as u32,
+                    y.rem_euclid(32) as u32,
+                    vz.rem_euclid(32) as u32,
+                ));
+                is_wood(v) && v.material() == p.trunk_material
+            })
+        });
+        assert!(wood, "no trunk above the proxy base {:?}", p.anchor_m);
+        checked += 1;
+    }
+    assert!(checked > 5);
+}
