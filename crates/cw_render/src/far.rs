@@ -126,13 +126,20 @@ pub(crate) fn build(data: &FarTerrainData) -> Result<FarGpu, RenderError> {
         })
         .collect();
 
+    // No canopy over water or on the one-cell shoreline extension.
+    let canopy_m = |c: usize| -> f32 {
+        if water_ext[c] != NO_WATER_M {
+            return 0.0;
+        }
+        data.canopy_height_m.get(c).copied().unwrap_or(0.0).max(0.0)
+    };
     let cells: Vec<[f32; 4]> = (0..n)
         .map(|c| {
             [
                 data.height_m[c],
                 water_ext[c],
                 f32::from(data.surface_material[c]),
-                data.height_m[c] + data.canopy_height_m.get(c).copied().unwrap_or(0.0).max(0.0),
+                data.height_m[c] + canopy_m(c),
             ]
         })
         .collect();
@@ -318,6 +325,18 @@ mod tests {
         // Node (9, 5) is at (38 m, 22 m) = column (11, 6): 52 m + 4 m margin = chunk 17 (3.2 m).
         assert_eq!(g.column_top_chunk(11, 6), 17);
         assert_eq!(g.column_top_chunk(100, 100), 13);
+    }
+
+    #[test]
+    fn shoreline_cells_have_no_canopy() {
+        let mut d = flat(8, 8, 10.0, f32::NAN);
+        d.canopy_height_m = vec![5.0; 64];
+        d.water_level_m[3 * 8 + 3] = 20.0;
+        let g = build(&d).expect("build");
+        assert_eq!(g.cells[3 * 8 + 3][3], 10.0);
+        assert_eq!(g.cells[3 * 8 + 4][3], 10.0); // shoreline extension
+        assert_eq!(g.cells[4 * 8 + 4][3], 10.0);
+        assert_eq!(g.cells[3 * 8 + 6][3], 15.0); // dry, away from water
     }
 
     #[test]
