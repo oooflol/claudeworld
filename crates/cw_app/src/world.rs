@@ -144,13 +144,15 @@ pub fn open_or_create(
 /// The height-field maps the renderer draws unloaded and distant terrain from.
 pub fn far_terrain(setup: &WorldSetup) -> FarTerrainData {
     let plan = &setup.plan;
+    let (surface_material, canopy_height_m) = setup.source.far_surface_grids();
     FarTerrainData {
         cells: plan.cells(),
         cell_m: plan.config().plan_cell_m,
         height_m: plan.height_grid().data.clone(),
         water_level_m: plan.water_grid().data.clone(),
-        surface_material: setup.source.surface_material_grid(),
+        surface_material,
         water_material: setup.source.water_material().0,
+        canopy_height_m,
     }
 }
 

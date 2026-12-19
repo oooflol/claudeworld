@@ -491,6 +491,29 @@ fn soil_patches_give_biomes_several_surface_materials() {
     assert!(rich >= 2, "biome surface materials: {per_biome:?}");
 }
 
+/// The far canopy heights: positive somewhere in the forests, zero on water, consistent with
+/// the surface material grid, and identical on a second call.
+#[test]
+fn far_canopy_heights_are_positive_in_forests_zero_on_water_and_deterministic() {
+    let f = fixture();
+    let (surface, canopy) = f.source.far_surface_grids();
+    assert_eq!(surface, f.source.surface_material_grid());
+    let (w, h) = f.plan.cells();
+    assert_eq!(canopy.len(), w * h);
+    assert!(canopy.iter().all(|&c| c.is_finite() && c >= 0.0));
+    assert!(
+        canopy.iter().any(|&c| c > 3.0),
+        "some cell carries a forest canopy"
+    );
+    assert!(canopy.iter().all(|&c| c < 30.0), "no absurd canopy");
+    for (c, &canopy_m) in canopy.iter().enumerate() {
+        if !f.plan.water_grid().at(c % w, c / w).is_nan() {
+            assert_eq!(canopy_m, 0.0, "canopy on water at cell {c}");
+        }
+    }
+    assert_eq!(f.source.far_surface_grids().1, canopy);
+}
+
 /// Berry bushes (M6 task D, decision 2): the forest biomes carry them, they stand on dry ground
 /// (never in the air or on water) and are a pure function of the position, so another
 /// generation of the same chunk gives the same bushes.

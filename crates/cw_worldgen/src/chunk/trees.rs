@@ -107,19 +107,37 @@ impl TreeRt {
         })
     }
 
-    /// Samples a canopy foliage material for a distant-terrain cell when this biome has forest
-    /// cover on a dry, snow-free slope of `slope`, using `u` in `[0, 1)`.
-    pub(super) fn far_canopy_material(&self, slope: f32, u: f32) -> Option<MaterialId> {
+    /// Foliage material of a distant-terrain cell when this biome has forest cover on a dry,
+    /// snow-free slope of `slope` and the cell's coin flip `u` in `[0, 1)` falls under the cover
+    /// (it also picks the species). Drives the ground/foliage colour mix only.
+    pub(super) fn far_foliage(&self, slope: f32, u: f32) -> Option<MaterialId> {
         if slope > self.max_slope || u >= self.cover {
             return None;
         }
         let w = u / self.cover;
-        let sp = self
-            .species
+        self.species
             .iter()
             .find(|s| w <= s.cumulative)
-            .or_else(|| self.species.last())?;
-        Some(sp.mats.foliage.material())
+            .or_else(|| self.species.last())
+            .map(|s| s.mats.foliage.material())
+    }
+
+    /// Continuous canopy height in metres above the ground for a distant-terrain cell on a dry,
+    /// snow-free slope of `slope` (0 above `max_slope`): the species-weighted mean tree height at
+    /// mid growth, scaled by the cover and a growth jitter `v` in `[0, 1)`. Independent of the
+    /// per-cell cover coin flip, so dense forests form a continuous undulating blanket.
+    pub(super) fn far_canopy_height_m(&self, slope: f32, v: f32) -> f32 {
+        if slope > self.max_slope {
+            return 0.0;
+        }
+        let mut prev = 0.0;
+        let mut mean_m = 0.0;
+        for s in &self.species {
+            mean_m += (s.cumulative - prev) * s.morph.max_height_m;
+            prev = s.cumulative;
+        }
+        let mid_growth_t = 0.5 * (self.min_growth_t + self.max_growth_t);
+        mean_m * mid_growth_t * smoothstep(0.10, 0.55, self.cover) * (0.75 + 0.25 * v)
     }
 }
 

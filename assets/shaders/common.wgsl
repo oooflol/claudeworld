@@ -702,9 +702,53 @@ fn far_hw(x: f32, z: f32) -> vec2<f32> {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+// Canopy top (x: bare ground plus canopy height, w channel of the nodes) and water surface (y)
+// at (x, z) metres. The canopy top equals the terrain height where there is no canopy.
+fn far_cw(x: f32, z: f32) -> vec2<f32> {
+    let cs = frame.far_b.x;
+    let u = x / cs - 0.5;
+    let v = z / cs - 0.5;
+    let fu = floor(u);
+    let fv = floor(v);
+    let i = i32(fu);
+    let j = i32(fv);
+    let f = vec2<f32>(u - fu, v - fv);
+    let a = far_node(i, j).wy;
+    let b = far_node(i + 1, j).wy;
+    let c = far_node(i, j + 1).wy;
+    let d = far_node(i + 1, j + 1).wy;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 fn far_top(x: f32, z: f32) -> f32 {
-    let hw = far_hw(x, z);
-    return max(hw.x, hw.y);
+    let cw = far_cw(x, z);
+    return max(cw.x, cw.y);
+}
+
+// Gentle multi-scale crown bump (a 2D gradient of smooth value noise) for the shading normal of
+// canopy hits, a pure function of the world position so it never shimmers.
+fn far_crown_grad(p: vec2<f32>) -> vec2<f32> {
+    var g = vec2<f32>(0.0);
+    var amp = 1.0;
+    var freq = 0.35;
+    for (var o = 0; o < 3; o++) {
+        let q = p * freq;
+        let fq = floor(q);
+        let f = q - fq;
+        let s = f * f * (3.0 - 2.0 * f);
+        let ds = 6.0 * f * (1.0 - f);
+        let ii = vec3<i32>(i32(fq.x), i32(fq.y), 31 + o);
+        let a = hash3(ii);
+        let b = hash3(ii + vec3<i32>(1, 0, 0));
+        let c = hash3(ii + vec3<i32>(0, 1, 0));
+        let d = hash3(ii + vec3<i32>(1, 1, 0));
+        let gx = mix(b - a, d - c, s.y) * ds.x;
+        let gy = mix(c - a, d - b, s.x) * ds.y;
+        g += amp * freq * vec2<f32>(gx, gy);
+        amp *= 0.5;
+        freq *= 2.3;
+    }
+    return g;
 }
 
 // First t in [ta, tb] where the ray o + d t (world metres, unit d) is below max(terrain, water),
@@ -736,14 +780,22 @@ fn hf_segment(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32) -> f32 {
 
 // Material of the height field at a hit point; sets r_far_n to the smooth normal (water is flat).
 fn far_surface(p: vec3<f32>) -> u32 {
-    let hw = far_hw(p.x, p.z);
-    if (hw.y > hw.x) {
+    let cw = far_cw(p.x, p.z);
+    if (cw.y > cw.x) {
         r_far_n = vec3<f32>(0.0, 1.0, 0.0);
         return frame.far_a.w;
     }
     let e = frame.far_b.x;
-    let dx = far_top(p.x + e, p.z) - far_top(p.x - e, p.z);
-    let dz = far_top(p.x, p.z + e) - far_top(p.x, p.z - e);
+    var dx = far_top(p.x + e, p.z) - far_top(p.x - e, p.z);
+    var dz = far_top(p.x, p.z + e) - far_top(p.x, p.z - e);
+    // Canopy: roughen the normal with crown-sized bumps, fading in with the canopy thickness.
+    let ground = far_hw(p.x, p.z).x;
+    let canopy = clamp((cw.x - ground - 0.5) * 0.5, 0.0, 1.0);
+    if (canopy > 0.0) {
+        let cg = far_crown_grad(vec2<f32>(p.x, p.z));
+        dx += cg.x * canopy * 6.0;
+        dz += cg.y * canopy * 6.0;
+    }
     r_far_n = normalize(vec3<f32>(-dx, 2.0 * e, -dz));
     let cs = frame.far_b.x;
     let node = far_node(i32(floor(p.x / cs)), i32(floor(p.z / cs)));
@@ -881,11 +933,12 @@ fn hf_cell(o: vec3<f32>, d: vec3<f32>, ta: f32, tb: f32) -> f32 {
     let cs = frame.far_b.x;
     let pm = o + d * (0.5 * (ta + tb));
     let ij = vec2<i32>(floor(vec2<f32>(pm.x, pm.z) / cs - vec2<f32>(0.5)));
-    // (terrain, water) at the four nodes of the cell.
-    let n00 = far_node(ij.x, ij.y).xy;
-    let n10 = far_node(ij.x + 1, ij.y).xy;
-    let n01 = far_node(ij.x, ij.y + 1).xy;
-    let n11 = far_node(ij.x + 1, ij.y + 1).xy;
+    // (canopy top, water) at the four nodes of the cell; the canopy top is the terrain height
+    // where there is no canopy.
+    let n00 = far_node(ij.x, ij.y).wy;
+    let n10 = far_node(ij.x + 1, ij.y).wy;
+    let n01 = far_node(ij.x, ij.y + 1).wy;
+    let n11 = far_node(ij.x + 1, ij.y + 1).wy;
     let p0 = o + d * ta;
     let s0 = p0.x / cs - 0.5 - f32(ij.x);
     let w0 = p0.z / cs - 0.5 - f32(ij.y);

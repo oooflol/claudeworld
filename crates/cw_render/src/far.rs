@@ -34,6 +34,8 @@ pub struct FarTerrainData {
     pub surface_material: Vec<u16>,
     /// Material of water surfaces.
     pub water_material: u16,
+    /// Canopy height above the terrain in metres (0 = bare ground). Empty means all zeros.
+    pub canopy_height_m: Vec<f32>,
 }
 
 /// One mip level of the max-height chain.
@@ -47,7 +49,8 @@ pub(crate) struct FarLevel {
 
 /// The far terrain in GPU layout plus what the CPU needs to know about it.
 pub(crate) struct FarGpu {
-    /// Per cell: height, extended water surface, surface material (as a float), unused.
+    /// Per cell: ground height, extended water surface, surface material (as a float), canopy
+    /// top (ground height plus canopy height).
     pub cells: Vec<[f32; 4]>,
     /// All mip levels of the max-height chain, level 0 first.
     pub maxes: Vec<f32>,
@@ -83,6 +86,9 @@ pub(crate) fn build(data: &FarTerrainData) -> Result<FarGpu, RenderError> {
     if data.height_m.len() != n || data.water_level_m.len() != n || data.surface_material.len() != n
     {
         return bad("map sizes do not match `cells`");
+    }
+    if !data.canopy_height_m.is_empty() && data.canopy_height_m.len() != n {
+        return bad("canopy_height_m must be empty or match `cells`");
     }
     if !(data.cell_m.is_finite() && data.cell_m > 0.0) {
         return bad("cell_m must be positive");
@@ -120,19 +126,26 @@ pub(crate) fn build(data: &FarTerrainData) -> Result<FarGpu, RenderError> {
         })
         .collect();
 
+    // No canopy over water or on the one-cell shoreline extension.
+    let canopy_m = |c: usize| -> f32 {
+        if water_ext[c] != NO_WATER_M {
+            return 0.0;
+        }
+        data.canopy_height_m.get(c).copied().unwrap_or(0.0).max(0.0)
+    };
     let cells: Vec<[f32; 4]> = (0..n)
         .map(|c| {
             [
                 data.height_m[c],
                 water_ext[c],
                 f32::from(data.surface_material[c]),
-                0.0,
+                data.height_m[c] + canopy_m(c),
             ]
         })
         .collect();
     let top = |i: i64, j: i64| -> f32 {
         let c = j.clamp(0, h as i64 - 1) as usize * w + i.clamp(0, w as i64 - 1) as usize;
-        cells[c][0].max(cells[c][1])
+        cells[c][0].max(cells[c][1]).max(cells[c][3])
     };
 
     // Level 0: one dual cell per (k_i, k_j) in 0..=w x 0..=h, bounded by nodes k-1 and k.
@@ -232,6 +245,7 @@ mod tests {
             water_level_m: vec![water; w * h],
             surface_material: vec![3; w * h],
             water_material: 7,
+            canopy_height_m: Vec::new(),
         }
     }
 
@@ -295,6 +309,47 @@ mod tests {
         let wet = flat(64, 64, 10.0, 80.0);
         let g = build(&wet).expect("build");
         assert_eq!(g.column_top_chunk(3, 3), 26);
+    }
+
+    #[test]
+    fn canopy_is_packed_and_bounds_the_tops() {
+        let mut d = flat(1024, 1024, 40.0, f32::NAN);
+        d.canopy_height_m = vec![0.0; 1024 * 1024];
+        d.canopy_height_m[5 * 1024 + 9] = 12.0;
+        let g = build(&d).expect("build");
+        assert_eq!(g.cells[5 * 1024 + 9][3], 52.0);
+        assert_eq!(g.cells[5 * 1024 + 9][0], 40.0);
+        assert_eq!(g.cells[0][3], 40.0);
+        assert_eq!(g.max_top_m, 52.0);
+        assert_eq!(g.maxes[6 * 1025 + 10], 52.0);
+        // Node (9, 5) is at (38 m, 22 m) = column (11, 6): 52 m + 4 m margin = chunk 17 (3.2 m).
+        assert_eq!(g.column_top_chunk(11, 6), 17);
+        assert_eq!(g.column_top_chunk(100, 100), 13);
+    }
+
+    #[test]
+    fn shoreline_cells_have_no_canopy() {
+        let mut d = flat(8, 8, 10.0, f32::NAN);
+        d.canopy_height_m = vec![5.0; 64];
+        d.water_level_m[3 * 8 + 3] = 20.0;
+        let g = build(&d).expect("build");
+        assert_eq!(g.cells[3 * 8 + 3][3], 10.0);
+        assert_eq!(g.cells[3 * 8 + 4][3], 10.0); // shoreline extension
+        assert_eq!(g.cells[4 * 8 + 4][3], 10.0);
+        assert_eq!(g.cells[3 * 8 + 6][3], 15.0); // dry, away from water
+    }
+
+    #[test]
+    fn empty_canopy_is_bare_ground() {
+        let g = build(&flat(8, 8, 10.0, f32::NAN)).expect("build");
+        assert!(g.cells.iter().all(|c| c[3] == 10.0));
+    }
+
+    #[test]
+    fn rejects_mismatched_canopy() {
+        let mut d = flat(8, 8, 10.0, f32::NAN);
+        d.canopy_height_m = vec![1.0; 3];
+        assert!(build(&d).is_err());
     }
 
     #[test]
