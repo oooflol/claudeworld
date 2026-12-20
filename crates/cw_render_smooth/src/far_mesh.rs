@@ -109,6 +109,16 @@ fn nearest_level(data: &FarTerrainData, x: f32, z: f32) -> f32 {
     data.water_level_m[cj * w + ci]
 }
 
+/// Depth (m) of the plan water above `y_m` at `(x, z)`: positive when a camera at height `y_m`
+/// is under the plan water surface there, 0 over dry land or above the water.
+pub fn plan_water_depth_m(data: &FarTerrainData, x: f64, z: f64, y_m: f64) -> f32 {
+    let level = nearest_level(data, x as f32, z as f32);
+    if !level.is_finite() || level <= bilinear(data, &data.height_m, x as f32, z as f32) {
+        return 0.0;
+    }
+    (f64::from(level) - y_m).max(0.0) as f32
+}
+
 /// Ground colour and roughness at `(x, z)`: the four nearest cells' materials blended bilinearly.
 fn ground_colour(data: &FarTerrainData, table: &MaterialTable, x: f32, z: f32) -> ([f32; 3], f32) {
     let (w, h) = data.cells;

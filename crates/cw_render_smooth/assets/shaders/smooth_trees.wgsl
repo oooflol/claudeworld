@@ -91,7 +91,7 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
     let sd = max(dot(d, sun), 0.0);
     let mie = pow(sd, 6.0) * (0.20 + 0.45 * sunset) * night_scale();
     let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_col * (mie * 0.65);
-    col = mix(col, fog_col, fog);
+    col = apply_underwater(mix(col, fog_col, fog), rel);
     return finish(col);
 }
 

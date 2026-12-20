@@ -590,15 +590,19 @@ pub fn mesh_chunk_water_lod(
             .filter(|v| table.get(v.material().index()).liquid)
     };
     let solid_at = |l: IVec3| sampler.material(l).is_some_and(|m| table.get(m).solid);
-    // Surface height in voxels per cell (NaN = no exposed water).
-    let mut height = vec![f32::NAN; n * n];
+    // Surface height in voxels per cell (NaN = no exposed water), with a one-cell apron read from
+    // the neighbouring chunks so border vertices average the same cells on both sides of a seam.
+    let pn = n + 2;
+    let mut height = vec![f32::NAN; pn * pn];
     let mut any = false;
-    for cz in 0..n {
-        for cx in 0..n {
+    for pz in 0..pn {
+        for px in 0..pn {
+            let (cx, cz) = (px as i32 - 1, pz as i32 - 1);
+            let inside = cx >= 0 && cz >= 0 && (cx as usize) < n && (cz as usize) < n;
             let mut best = f32::NAN;
             for dz in 0..stride {
                 for dx in 0..stride {
-                    let (x, z) = (cx as i32 * stride + dx, cz as i32 * stride + dz);
+                    let (x, z) = (cx * stride + dx, cz * stride + dz);
                     for y in (0..N).rev() {
                         let Some(v) = liquid_at(IVec3::new(x, y, z)) else {
                             continue;
@@ -617,8 +621,8 @@ pub fn mesh_chunk_water_lod(
                 }
             }
             if !best.is_nan() {
-                height[cz * n + cx] = best;
-                any = true;
+                height[pz * pn + px] = best;
+                any |= inside;
             }
         }
     }
@@ -628,36 +632,33 @@ pub fn mesh_chunk_water_lod(
     let g = n + 1;
     let mut index_of = vec![u32::MAX; g * g];
     let mut mesh = WaterMesh::default();
-    let at = |i: usize, j: usize| height[j * n + i];
-    for cz in 0..n {
-        for cx in 0..n {
+    // Cell (i, j) with i, j in -1..=n (the apron included).
+    let at = |i: i32, j: i32| height[(j + 1) as usize * pn + (i + 1) as usize];
+    for cz in 0..n as i32 {
+        for cx in 0..n as i32 {
             if at(cx, cz).is_nan() {
                 continue;
             }
             let mut quad = [0u32; 4];
             for (k, (ox, oz)) in [(0, 0), (1, 0), (1, 1), (0, 1)].into_iter().enumerate() {
                 let (vx, vz) = (cx + ox, cz + oz);
-                let slot = &mut index_of[vz * g + vx];
+                let slot = &mut index_of[vz as usize * g + vx as usize];
                 if *slot == u32::MAX {
-                    // Mean of the wet cells that share this corner.
+                    // Mean of the wet cells that share this corner (some may lie in the apron).
                     let (mut sum, mut count) = (0.0f32, 0u32);
-                    for (nx, nz) in [
-                        (vx.wrapping_sub(1), vz.wrapping_sub(1)),
-                        (vx, vz.wrapping_sub(1)),
-                        (vx.wrapping_sub(1), vz),
-                        (vx, vz),
-                    ] {
-                        if nx < n && nz < n && !at(nx, nz).is_nan() {
-                            sum += at(nx, nz);
+                    for (nx, nz) in [(vx - 1, vz - 1), (vx, vz - 1), (vx - 1, vz), (vx, vz)] {
+                        let h = at(nx, nz);
+                        if !h.is_nan() {
+                            sum += h;
                             count += 1;
                         }
                     }
                     *slot = mesh.vertices.len() as u32;
                     mesh.vertices.push(WaterVertex {
                         pos: [
-                            (vx as i32 * stride) as f32 * VOXEL_SIZE_M,
+                            (vx * stride) as f32 * VOXEL_SIZE_M,
                             sum / count.max(1) as f32 * VOXEL_SIZE_M,
-                            (vz as i32 * stride) as f32 * VOXEL_SIZE_M,
+                            (vz * stride) as f32 * VOXEL_SIZE_M,
                         ],
                     });
                 }
@@ -1494,5 +1495,41 @@ mod tests {
                 .iter()
                 .all(|v| v.pos[1] > 2.04 && v.pos[1] < 2.1)
         );
+    }
+
+    #[test]
+    fn chunk_water_vertices_agree_across_a_chunk_seam() {
+        let table = table();
+        let mut w = empty_world();
+        fill(&mut w, [0, 0, 0], [96, 10, 96]);
+        let water = Voxel::from_material(MaterialId(3));
+        // The surface steps from 2.0 m to 2.4 m exactly at the seam between chunks x = 0 and 1.
+        w.fill_box(VoxelPos::new(20, 10, 20), VoxelPos::new(32, 20, 60), water);
+        w.fill_box(VoxelPos::new(32, 10, 20), VoxelPos::new(50, 24, 60), water);
+        let left = mesh_chunk_water_lod(&w, &table, ChunkPos::new(0, 0, 0), 0);
+        let right = mesh_chunk_water_lod(&w, &table, ChunkPos::new(1, 0, 0), 0);
+        let chunk_m = 32.0 * VOXEL_SIZE_M;
+        let seam = |m: &WaterMesh, x: f32| -> Vec<(i32, f32)> {
+            let mut v: Vec<(i32, f32)> = m
+                .vertices
+                .iter()
+                .filter(|v| (v.pos[0] - x).abs() < 1.0e-4)
+                .map(|v| ((v.pos[2] * 1000.0).round() as i32, v.pos[1]))
+                .collect();
+            v.sort_by_key(|p| p.0);
+            v
+        };
+        let (a, b) = (seam(&left, chunk_m), seam(&right, 0.0));
+        assert!(!a.is_empty());
+        let common = a
+            .iter()
+            .filter(|(z, _)| b.iter().any(|(z2, _)| z2 == z))
+            .count();
+        assert!(common > 10);
+        for (z, y) in &a {
+            if let Some((_, y2)) = b.iter().find(|(z2, _)| z2 == z) {
+                assert!((y - y2).abs() < 1.0e-4, "seam height at z={z}: {y} vs {y2}");
+            }
+        }
     }
 }

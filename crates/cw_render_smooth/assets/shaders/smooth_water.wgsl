@@ -181,12 +181,16 @@ fn vs_water_hydro(@builtin(vertex_index) vi: u32, @builtin(instance_index) insta
 @fragment
 fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     let abs_xz = frame.cam_pos.xz + in.rel.xz;
-    if (in.kind > 0.5 && in.kind < 1.5) {
-        // Far water yields to the voxel water of loaded columns and to the hydro grid.
-        if (column_loaded(abs_xz)) {
-            discard;
-        }
-        if (all(abs_xz >= wd.rect.xy) && all(abs_xz <= wd.rect.zw)) {
+    if (in.kind > 0.5 && in.kind < 1.5 && column_loaded(abs_xz)) {
+        // Far water yields to the voxel water of loaded columns.
+        discard;
+    }
+    if (in.kind < 1.5 && all(abs_xz >= wd.rect.xy) && all(abs_xz <= wd.rect.zw)) {
+        // Mesh water (chunk and far) yields to the hydro grid only where the grid really has
+        // water: outside the simulated area its cells are dry and the meshes must show, or the
+        // river would end in a dry strip. One owner per pixel, so water never blends twice.
+        let local = abs_xz - wp.origin.xz;
+        if (w_bilinear(local.x, local.y).y > W_DEPTH_MIN_M) {
             discard;
         }
     }
@@ -298,5 +302,6 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     let mie = pow(max(dot(d, sun), 0.0), 6.0) * (0.20 + 0.45 * sunset) * night_scale();
     let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_c * (mie * 0.65);
     lit = mix(lit, fog_col * alpha, fog);
+    lit = apply_underwater(lit, in.rel);
     return vec4<f32>(finish(lit).rgb, alpha);
 }

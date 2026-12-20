@@ -83,6 +83,18 @@ struct Mesher {
     crown_c: Vec3,
     crown_r: f32,
     style: u8,
+    /// End rings of the tubes so far by position (mm): a tube that starts there continues it.
+    joints: std::collections::BTreeMap<[i32; 3], Joint>,
+}
+
+/// The end ring of a tube, kept so a tube that starts at the same point shares its vertices and
+/// carries the ring frame on (parallel transport), which hides the step between segments.
+struct Joint {
+    end: Vec3,
+    u: Vec3,
+    sides: usize,
+    radius: f32,
+    ring: Vec<u32>,
 }
 
 impl Mesher {
@@ -119,14 +131,30 @@ impl Mesher {
         (base + tip * 0.4).clamp(0.0, 1.0)
     }
 
-    /// A tapered tube from `a` to `b`. `ridged` displaces the surface radially (hero bark).
+    /// A tapered tube from `a` to `b`. `ridged` displaces the surface radially (hero bark). A
+    /// tube that starts where the previous one ended (same side count, similar radius) reuses
+    /// that end ring and keeps its angular frame, so chained segments read as one continuous
+    /// organic cylinder instead of stepping at every joint.
     #[allow(clippy::too_many_arguments)]
     fn tube(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, sides: usize, order: u8, ridged: bool) {
         let dir = (b - a).normalize_or(Vec3::Y);
-        let u = dir.any_orthonormal_vector();
-        let w = dir.cross(u);
-        let mut rows = [Vec::new(), Vec::new()];
-        for (row, (c, r)) in rows.iter_mut().zip([(a, ra), (b, rb)]) {
+        let key = |p: Vec3| [0, 1, 2].map(|k| (p[k] * 1000.0).round() as i32);
+        let prev = self.joints.get(&key(a)).filter(|j| {
+            j.sides == sides
+                && (j.end - a).length() < 1.0e-3
+                && (j.radius - ra).abs() <= 0.25 * ra.max(j.radius)
+        });
+        // Frame at the start (carried over from the previous ring) and at the end (transported
+        // along the change of direction).
+        let u0 = match &prev {
+            Some(j) => (j.u - dir * j.u.dot(dir)).normalize_or(dir.any_orthonormal_vector()),
+            None => dir.any_orthonormal_vector(),
+        };
+        let u1 = u0;
+        let w0 = dir.cross(u0);
+        let w1 = dir.cross(u1);
+        let ring = |m: &mut Self, c: Vec3, r: f32, u: Vec3, w: Vec3| -> Vec<u32> {
+            let mut row = Vec::with_capacity(sides + 1);
             for k in 0..=sides {
                 let ang = k as f32 / sides as f32 * TAU;
                 let radial = u * ang.cos() + w * ang.sin();
@@ -138,20 +166,36 @@ impl Mesher {
                     n = radial - tang * (0.06 * BARK_RIDGES * ph.cos());
                 }
                 let p = c + radial * rr;
-                let tint = if order == 0 && p.y < self.crown_base_m {
+                let tint = if order == 0 && p.y < m.crown_base_m {
                     1.0
                 } else {
-                    self.crown_tint(p).max(0.55)
+                    m.crown_tint(p).max(0.55)
                 };
-                let wind = self.wind_at(p, order, 0.0);
-                let id = self.push(p, n, [k as f32 / sides as f32, c.y], false, tint, wind);
+                let wind = m.wind_at(p, order, 0.0);
+                let id = m.push(p, n, [k as f32 / sides as f32, c.y], false, tint, wind);
                 row.push(id);
             }
-        }
+            row
+        };
+        let start = match prev {
+            Some(j) => j.ring.clone(),
+            None => ring(self, a, ra, u0, w0),
+        };
+        let end = ring(self, b, rb, u1, w1);
         for k in 0..sides {
-            let (a0, a1, b0, b1) = (rows[0][k], rows[0][k + 1], rows[1][k], rows[1][k + 1]);
+            let (a0, a1, b0, b1) = (start[k], start[k + 1], end[k], end[k + 1]);
             self.i.extend([a0, a1, b0, a1, b1, b0]);
         }
+        self.joints.insert(
+            key(b),
+            Joint {
+                end: b,
+                u: u1,
+                sides,
+                radius: rb,
+                ring: end,
+            },
+        );
     }
 
     /// One leaf-sprig card: base at `base`, pointing along `axis`, `side` across, square `size`.
@@ -237,6 +281,7 @@ pub fn build_botanical_mesh(
         crown_c: centre,
         crown_r,
         style: leaf_style(morph) as u8,
+        joints: std::collections::BTreeMap::new(),
     };
     let hero = tier == TreeDetailTier::Hero && lod == 0;
     let mut rng = Pcg32::from_seed(u64::from(seed) ^ 0xC0DE_CAFE);

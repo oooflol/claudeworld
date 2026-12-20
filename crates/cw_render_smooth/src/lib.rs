@@ -11,6 +11,7 @@ pub mod frustum;
 pub mod ground_cover;
 pub mod mesher;
 pub mod renderer;
+mod smoke;
 pub mod trees;
 pub mod water;
 
