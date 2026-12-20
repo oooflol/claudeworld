@@ -1,8 +1,10 @@
-//! wgpu side of the smooth renderer: chunk mesh cache, three shadow cascades, the main pass
-//! (sky, terrain chunks, far terrain, instanced trees; no MSAA) and the offscreen read-back.
+//! wgpu side of the smooth renderer: chunk mesh cache batched into 4 x 4 x 4 chunk regions, the
+//! far clipmap, three (partly cached) shadow cascades, the main pass (sky, terrain regions, far
+//! terrain, instanced trees; no MSAA) and the offscreen read-back.
 
+use crate::cascade_cache::{self, CachedCascade};
 use crate::dynamic::{self, DynamicGpu};
-use crate::far_mesh::build_far_mesh;
+use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
 use crate::frustum::Frustum;
 use crate::mesher::{
     ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh, mesh_chunk_lod, mesh_chunk_water_lod,
@@ -46,9 +48,9 @@ const BATCH: usize = 128;
 /// Chunk offset slots at the start (grown on demand). Slot 0 is the far terrain.
 const INITIAL_SLOTS: usize = 4096;
 /// Horizontal camera distance (to the chunk centre) where level of detail 1, 2 and 3 start.
-const LOD_THRESHOLDS_M: [f32; 3] = [36.0, 76.0, 132.0];
+const LOD_THRESHOLDS_M: [f32; 3] = [32.0, 64.0, 96.0];
 /// A meshed chunk keeps its level until the distance is this far past the threshold.
-const LOD_HYSTERESIS_M: f32 = 8.0;
+const LOD_HYSTERESIS_M: f32 = 6.0;
 /// Chunks re-meshed per sync because the camera moved (nearest first).
 const MAX_LOD_REMESHES_PER_FRAME: usize = 64;
 
@@ -76,48 +78,118 @@ fn target_lod(distance_m: f32, current: Option<u8>) -> u8 {
         .count() as u8
 }
 
-/// How far a vertex of a chunk mesh can lie outside the chunk box (Dual Contouring overshoot
-/// and skirts, both proportional to the cell size), metres.
-fn chunk_margin_m(lod: u8) -> f32 {
-    (0.17 * (1u32 << lod) as f32).max(0.4)
-}
-
 /// Result of one meshing job: position, level of detail, and the terrain and water meshes with
 /// the time in ms.
 type MeshJob = (ChunkPos, u8, Option<(ChunkMesh, WaterMesh, f32)>);
 
-/// One chunk mesh on the GPU.
-struct GpuChunk {
-    vertex: wgpu::Buffer,
-    index: wgpu::Buffer,
-    index_count: u32,
-    vertex_count: u32,
-    slot: u32,
-    /// Level of detail the mesh was built at.
+/// Position of a region of [`REGION_CHUNKS`]^3 chunks.
+type RegionPos = (i32, i32, i32);
+
+/// Chunks per region side.
+const REGION_CHUNKS: i32 = 4;
+/// Region edge in metres.
+const REGION_M: f32 = REGION_CHUNKS as f32 * CHUNK_SIZE as f32 * VOXEL_SIZE_M;
+/// Cull margin of a region box: the largest overshoot of a chunk mesh outside its chunk box.
+const REGION_MARGIN_M: f32 = 1.5;
+/// Margin of a far clipmap tile box (the far terrain is also pushed down under the voxels).
+const FAR_MARGIN_M: f32 = 2.0;
+
+/// World position of the lower corner of a region, in metres.
+fn region_origin(rp: RegionPos) -> DVec3 {
+    DVec3::new(f64::from(rp.0), f64::from(rp.1), f64::from(rp.2)) * f64::from(REGION_M)
+}
+
+/// The region a chunk belongs to.
+fn region_of(pos: ChunkPos) -> RegionPos {
+    (
+        pos.0.x.div_euclid(REGION_CHUNKS),
+        pos.0.y.div_euclid(REGION_CHUNKS),
+        pos.0.z.div_euclid(REGION_CHUNKS),
+    )
+}
+
+/// The CPU meshes of one chunk, kept so that editing a chunk re-meshes only that chunk and the
+/// region it sits in is rebuilt by concatenation.
+struct CpuChunk {
+    terrain: ChunkMesh,
+    water: WaterMesh,
+    /// Level of detail the meshes were built at.
     lod: u8,
 }
 
-impl GpuChunk {
-    fn bytes(&self) -> u64 {
-        u64::from(self.vertex_count) * size_of::<Vertex>() as u64 + u64::from(self.index_count) * 4
+/// Concatenates the meshes of the chunks of region `rp` into one terrain and one water mesh with
+/// positions in region-local metres (chunk-local position plus the chunk's offset in the region),
+/// in a fixed chunk order. Also returns how many chunks have terrain.
+fn merge_region(cpu: &BTreeMap<ChunkPos, CpuChunk>, rp: RegionPos) -> (ChunkMesh, WaterMesh, u32) {
+    let chunk_m = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
+    let mut terrain = ChunkMesh::default();
+    let mut water = WaterMesh::default();
+    let mut terrain_chunks = 0u32;
+    for dz in 0..REGION_CHUNKS {
+        for dy in 0..REGION_CHUNKS {
+            for dx in 0..REGION_CHUNKS {
+                let pos = ChunkPos(IVec3::new(
+                    rp.0 * REGION_CHUNKS + dx,
+                    rp.1 * REGION_CHUNKS + dy,
+                    rp.2 * REGION_CHUNKS + dz,
+                ));
+                let Some(c) = cpu.get(&pos) else {
+                    continue;
+                };
+                let off = Vec3::new(dx as f32, dy as f32, dz as f32) * chunk_m;
+                if !c.terrain.is_empty() {
+                    terrain_chunks += 1;
+                    let base = terrain.vertices.len() as u32;
+                    terrain.vertices.extend(c.terrain.vertices.iter().map(|v| {
+                        let mut v = *v;
+                        v.pos = (Vec3::from(v.pos) + off).to_array();
+                        v
+                    }));
+                    terrain
+                        .indices
+                        .extend(c.terrain.indices.iter().map(|i| i + base));
+                }
+                if !c.water.is_empty() {
+                    let base = water.vertices.len() as u32;
+                    water.vertices.extend(c.water.vertices.iter().map(|v| {
+                        let mut v = *v;
+                        v.pos = (Vec3::from(v.pos) + off).to_array();
+                        v
+                    }));
+                    water
+                        .indices
+                        .extend(c.water.indices.iter().map(|i| i + base));
+                }
+            }
+        }
     }
+    (terrain, water, terrain_chunks)
 }
 
-struct FarGpu {
+/// Vertex and index buffer of one mesh on the GPU.
+struct GpuBuf {
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
     index_count: u32,
     bytes: u64,
 }
 
-/// The water surface of one chunk on the GPU (drawn by the transparent water pass).
-struct GpuWater {
-    vertex: wgpu::Buffer,
-    index: wgpu::Buffer,
-    index_count: u32,
-    bytes: u64,
-    /// Offset slot (shared pool with the terrain meshes).
+/// The merged meshes of one region on the GPU: terrain and water share one offset slot.
+struct GpuRegion {
+    terrain: Option<GpuBuf>,
+    water: Option<GpuBuf>,
+    /// Offset slot (camera-relative region origin).
     slot: u32,
+    /// Chunks with a terrain mesh in the region.
+    terrain_chunks: u32,
+}
+
+/// One far clipmap tile on the GPU, with its world-space box.
+struct FarTileGpu {
+    terrain: GpuBuf,
+    water: Option<GpuBuf>,
+    min: Vec3,
+    max: Vec3,
 }
 
 /// Frame uniform, mirrors `Frame` in `smooth_terrain.wgsl`.
@@ -148,14 +220,22 @@ struct Cascade {
     view_proj: Mat4,
     texel_m: f32,
     depth_range_m: f32,
+    /// World position of the centre of the slice the cascade covers.
+    centre: DVec3,
 }
 
 /// What the last prepared frame draws.
 #[derive(Default)]
 struct FrameDraw {
-    main: Vec<ChunkPos>,
-    shadow: [Vec<ChunkPos>; CASCADES],
-    water: Vec<ChunkPos>,
+    main: Vec<RegionPos>,
+    shadow: [Vec<RegionPos>; CASCADES],
+    water: Vec<RegionPos>,
+    /// Far clipmap tiles (indices) drawn by the main pass, the last cascade and the water pass.
+    far: Vec<usize>,
+    far_shadow: Vec<usize>,
+    far_water: Vec<usize>,
+    /// Cascades re-rendered this frame (the others keep their cached depth map).
+    render_cascade: [bool; CASCADES],
 }
 
 struct Targets {
@@ -203,8 +283,15 @@ pub struct SmoothRenderer {
     exclude_trees: bool,
     trees: TreeGpu,
     mesher: MesherKind,
-    // Chunk cache.
-    chunks: BTreeMap<ChunkPos, GpuChunk>,
+    // Chunk cache: CPU meshes per chunk, GPU meshes per region.
+    cpu: BTreeMap<ChunkPos, CpuChunk>,
+    regions: BTreeMap<RegionPos, GpuRegion>,
+    /// Regions whose merged GPU mesh is out of date.
+    dirty_regions: BTreeSet<RegionPos>,
+    /// World boxes (min, max) of regions rebuilt since the cascades were last prepared.
+    changed_boxes: Vec<(DVec3, DVec3)>,
+    /// Chunks with a terrain mesh.
+    terrain_chunks: usize,
     /// Every chunk position the world has handed us that is loaded (meshed or empty).
     known: BTreeMap<ChunkPos, u8>,
     dirty: BTreeSet<ChunkPos>,
@@ -217,10 +304,15 @@ pub struct SmoothRenderer {
     mask_words: Vec<u32>,
     column_counts: Vec<u16>,
     mask_dirty: bool,
-    far: Option<FarGpu>,
-    far_water: Option<FarGpu>,
+    // Far clipmap: the plan data (kept for rebuilding), the camera it was built for, its tiles.
+    far_data: Option<FarTerrainData>,
+    far_built_at: Option<(f64, f64)>,
+    far_tiles: Vec<FarTileGpu>,
+    far_triangles: u64,
+    far_water_triangles: u64,
+    /// The clipmap was rebuilt since the last frame (the far shadow caster changed).
+    far_changed: bool,
     // Water meshes of chunks, dynamic boxes, water grid and point lights.
-    waters: BTreeMap<ChunkPos, GpuWater>,
     water_bytes: u64,
     water: WaterGpu,
     dynamic: DynamicGpu,
@@ -234,6 +326,14 @@ pub struct SmoothRenderer {
     mask_buffer: wgpu::Buffer,
     cascade_buffers: [wgpu::Buffer; CASCADES],
     cascade_binds: [wgpu::BindGroup; CASCADES],
+    /// What cascades 1 and 2 hold (cascade 0 is redrawn every frame).
+    cascade_cache: [Option<CachedCascade>; CASCADES],
+    /// A cascade must be redrawn although its slice did not move (terrain or far clipmap changed
+    /// inside it) but staggering has not reached it yet.
+    cascade_forced: [bool; CASCADES],
+    skip_list: Vec<String>,
+    /// Bumped whenever the trees change (their shadows are cached with the cascades).
+    tree_revision: u64,
     _shadow_texture: wgpu::Texture,
     shadow_array_view: wgpu::TextureView,
     shadow_layer_views: [wgpu::TextureView; CASCADES],
@@ -254,7 +354,9 @@ pub struct SmoothRenderer {
     mesh_bytes: u64,
     lod_counts: [usize; 4],
     drawn_chunks: usize,
+    drawn_regions: usize,
     drawn_triangles: u64,
+    drawn_far_tiles: usize,
     /// Camera of the last prepared frame (level of detail is chosen relative to it).
     last_camera_pos: Option<DVec3>,
     /// Camera position of the last level-of-detail scan, and chunks still waiting for a re-mesh.
@@ -571,7 +673,11 @@ impl SmoothRenderer {
             exclude_trees: false,
             trees,
             mesher,
-            chunks: BTreeMap::new(),
+            cpu: BTreeMap::new(),
+            regions: BTreeMap::new(),
+            dirty_regions: BTreeSet::new(),
+            changed_boxes: Vec::new(),
+            terrain_chunks: 0,
             known: BTreeMap::new(),
             dirty: BTreeSet::new(),
             centre: ChunkPos::new(0, 0, 0),
@@ -582,9 +688,12 @@ impl SmoothRenderer {
             mask_words,
             column_counts: vec![0; (cols.0 * cols.1) as usize],
             mask_dirty: false,
-            far: None,
-            far_water: None,
-            waters: BTreeMap::new(),
+            far_data: None,
+            far_built_at: None,
+            far_tiles: Vec::new(),
+            far_triangles: 0,
+            far_water_triangles: 0,
+            far_changed: false,
             water_bytes: 0,
             water,
             dynamic,
@@ -596,6 +705,12 @@ impl SmoothRenderer {
             mask_buffer,
             cascade_buffers,
             cascade_binds,
+            cascade_cache: [None; CASCADES],
+            cascade_forced: [false; CASCADES],
+            skip_list: std::env::var("CW_SMOOTH_SKIP")
+                .map(|v| v.split(',').map(str::to_owned).collect())
+                .unwrap_or_default(),
+            tree_revision: 0,
             _shadow_texture: shadow_texture,
             shadow_array_view,
             shadow_layer_views,
@@ -615,7 +730,9 @@ impl SmoothRenderer {
             mesh_bytes: 0,
             lod_counts: [0; 4],
             drawn_chunks: 0,
+            drawn_regions: 0,
             drawn_triangles: 0,
+            drawn_far_tiles: 0,
             last_camera_pos: None,
             lod_scan_pos: None,
             lod_pending: 0,
@@ -775,6 +892,7 @@ impl SmoothRenderer {
     /// (level of detail 0 under 90 m, 1 under 300 m, 2 out to 900 m); levels 0 and 1 cast shadows.
     pub fn set_trees(&mut self, trees: &[SmoothTreeInstance]) {
         self.trees.set_trees(trees);
+        self.tree_revision += 1;
     }
 
     /// Replaces the dynamic boxes (animals, machines, debris) drawn this frame: one instanced
@@ -813,10 +931,15 @@ impl SmoothRenderer {
         let tree = self.trees.stats();
         SmoothStats {
             mesher: self.mesher,
-            total_chunks: self.chunks.len(),
+            total_chunks: self.terrain_chunks,
             drawn_chunks: self.drawn_chunks,
+            total_regions: self.regions.len(),
+            drawn_regions: self.drawn_regions,
             total_triangles: self.triangles,
             drawn_triangles: self.drawn_triangles,
+            far_triangles: self.far_triangles,
+            far_tiles: (self.far_tiles.len(), self.drawn_far_tiles),
+            cascades_rendered: self.draw.render_cascade.iter().filter(|&&r| r).count(),
             lod_counts: self.lod_counts,
             pending_chunks: self.dirty.len() + self.lod_pending,
             mesh_jobs: self.jobs,
@@ -832,7 +955,7 @@ impl SmoothRenderer {
             trees_drawn: tree.drawn,
             tree_triangles: tree.triangles,
             tree_vram_bytes: tree.bytes,
-            water_chunks: self.waters.len(),
+            water_chunks: self.cpu.values().filter(|c| !c.water.is_empty()).count(),
             water_triangles: self.water_triangles_drawn,
             hydro_patches: u64::from(self.water.patches()),
             dynamic_boxes: self.dynamic.total(),
@@ -869,7 +992,8 @@ impl SmoothRenderer {
         self.centre = centre;
     }
 
-    /// Builds the far terrain mesh from the plan height field.
+    /// Keeps the plan height field and builds the far terrain and water clipmap from it around
+    /// the camera. The clipmap is rebuilt as the camera moves.
     pub fn set_far_terrain(
         &mut self,
         device: &wgpu::Device,
@@ -882,26 +1006,50 @@ impl SmoothRenderer {
                 "the height field needs at least 2 x 2 cells and matching maps".to_owned(),
             ));
         }
-        let far = build_far_mesh(data, &self.table);
-        let (vertex, index) = Self::upload_mesh(device, &far.terrain, "smooth far");
-        self.far = Some(FarGpu {
-            vertex,
-            index,
-            index_count: far.terrain.indices.len() as u32,
-            bytes: Self::mesh_bytes(&far.terrain),
-        });
-        self.far_water = if far.water.is_empty() {
-            None
-        } else {
-            let (vertex, index) = Self::upload_water(device, &far.water, "smooth far water");
-            Some(FarGpu {
-                vertex,
-                index,
-                index_count: far.water.indices.len() as u32,
-                bytes: Self::water_mesh_bytes(&far.water),
-            })
-        };
+        self.far_data = Some(data.clone());
+        let cam = self.lod_camera();
+        self.rebuild_clipmap(device, cam);
         Ok(())
+    }
+
+    /// Meshes the clipmap around `cam` and replaces the GPU tiles.
+    fn rebuild_clipmap(&mut self, device: &wgpu::Device, cam: DVec3) {
+        let Some(data) = &self.far_data else {
+            return;
+        };
+        let map: FarClipmap = build_clipmap(data, &self.table, clipmap_centre(cam.x, cam.z));
+        self.far_triangles = map.terrain_triangles() as u64;
+        self.far_water_triangles = map.water_triangles() as u64;
+        self.far_tiles = map
+            .tiles
+            .iter()
+            .map(|t| {
+                let (vertex, index) = Self::upload_mesh(device, &t.terrain, "smooth far");
+                let terrain = GpuBuf {
+                    vertex,
+                    index,
+                    index_count: t.terrain.indices.len() as u32,
+                    bytes: Self::mesh_bytes(&t.terrain),
+                };
+                let water = (!t.water.is_empty()).then(|| {
+                    let (vertex, index) = Self::upload_water(device, &t.water, "smooth far water");
+                    GpuBuf {
+                        vertex,
+                        index,
+                        index_count: t.water.indices.len() as u32,
+                        bytes: Self::water_mesh_bytes(&t.water),
+                    }
+                });
+                FarTileGpu {
+                    terrain,
+                    water,
+                    min: t.min,
+                    max: t.max,
+                }
+            })
+            .collect();
+        self.far_built_at = Some((cam.x, cam.z));
+        self.far_changed = true;
     }
 
     fn mesh_bytes(mesh: &ChunkMesh) -> u64 {
@@ -1067,8 +1215,7 @@ impl SmoothRenderer {
                         self.job_ms_sum += f64::from(ms);
                         batch_ms += ms;
                         meshed += 1;
-                        self.store_chunk(queue, pos, &mesh, lod);
-                        self.store_water(pos, &water);
+                        self.store_chunk(pos, mesh, water, lod);
                     }
                 }
             }
@@ -1079,6 +1226,7 @@ impl SmoothRenderer {
                 break;
             }
         }
+        self.flush_regions();
         self.flush_mask(queue);
         self.last_sync = started.elapsed();
         stats
@@ -1220,95 +1368,122 @@ impl SmoothRenderer {
 
     /// Frees the terrain and water meshes of a chunk.
     fn drop_chunk(&mut self, pos: ChunkPos) {
-        self.drop_terrain(pos);
-        self.drop_water(pos);
+        if let Some(old) = self.cpu.remove(&pos) {
+            self.forget_stats(&old);
+            self.dirty_regions.insert(region_of(pos));
+            if !old.terrain.is_empty() {
+                self.bump_column(pos, false);
+            }
+            if !old.water.is_empty() {
+                self.bump_column(pos, false);
+            }
+        }
+    }
+
+    /// Takes a chunk's meshes out of the statistics.
+    fn forget_stats(&mut self, old: &CpuChunk) {
+        if !old.terrain.is_empty() {
+            self.terrain_chunks -= 1;
+            self.triangles -= old.terrain.triangle_count() as u64;
+            self.lod_counts[usize::from(old.lod)] -= 1;
+        }
     }
 
     /// Drops every chunk mesh (terrain and water).
     fn drop_all_meshes(&mut self) {
-        let positions: Vec<ChunkPos> = self
-            .chunks
-            .keys()
-            .chain(self.waters.keys())
-            .copied()
-            .collect();
+        let positions: Vec<ChunkPos> = self.cpu.keys().copied().collect();
         for pos in positions {
             self.drop_chunk(pos);
         }
     }
 
-    fn drop_water(&mut self, pos: ChunkPos) {
-        if let Some(old) = self.waters.remove(&pos) {
-            self.water_bytes -= old.bytes;
-            self.free_slots.push(old.slot);
-            self.bump_column(pos, false);
-        }
-    }
-
-    /// Replaces the water surface mesh of a chunk (an empty mesh removes it).
-    fn store_water(&mut self, pos: ChunkPos, mesh: &WaterMesh) {
-        self.drop_water(pos);
-        if mesh.is_empty() {
+    /// Replaces the meshes of a chunk (empty meshes are not kept) and marks its region dirty.
+    fn store_chunk(&mut self, pos: ChunkPos, terrain: ChunkMesh, water: WaterMesh, lod: u8) {
+        self.drop_chunk(pos);
+        if terrain.is_empty() && water.is_empty() {
             return;
         }
-        let slot = self.free_slots.pop().unwrap_or_else(|| {
-            let s = self.next_slot;
-            self.next_slot += 1;
-            s
-        });
-        self.ensure_slot_capacity(slot as usize);
-        let (vertex, index) = Self::upload_water(&self.device, mesh, "smooth chunk water");
-        let bytes = Self::water_mesh_bytes(mesh);
-        self.water_bytes += bytes;
-        self.waters.insert(
+        if !terrain.is_empty() {
+            self.terrain_chunks += 1;
+            self.triangles += terrain.triangle_count() as u64;
+            self.lod_counts[usize::from(lod)] += 1;
+            self.bump_column(pos, true);
+        }
+        if !water.is_empty() {
+            self.bump_column(pos, true);
+        }
+        self.cpu.insert(
             pos,
-            GpuWater {
-                vertex,
-                index,
-                index_count: mesh.indices.len() as u32,
-                bytes,
-                slot,
+            CpuChunk {
+                terrain,
+                water,
+                lod,
             },
         );
-        self.bump_column(pos, true);
+        self.dirty_regions.insert(region_of(pos));
     }
 
-    /// Frees a chunk's terrain buffers and slot.
-    fn drop_terrain(&mut self, pos: ChunkPos) {
-        if let Some(old) = self.chunks.remove(&pos) {
-            self.triangles -= u64::from(old.index_count / 3);
-            self.mesh_bytes -= old.bytes();
-            self.lod_counts[usize::from(old.lod)] -= 1;
-            self.free_slots.push(old.slot);
-            self.bump_column(pos, false);
+    /// Re-merges the meshes of every dirty region into one terrain and one water buffer (chunk
+    /// vertices translated into region-local metres), dropping regions that became empty.
+    fn flush_regions(&mut self) {
+        let dirty = std::mem::take(&mut self.dirty_regions);
+        for rp in dirty {
+            let origin = region_origin(rp);
+            self.changed_boxes
+                .push((origin, origin + DVec3::splat(f64::from(REGION_M))));
+            let (terrain, water, terrain_chunks) = merge_region(&self.cpu, rp);
+            let old = self.regions.remove(&rp);
+            let slot = old.as_ref().map(|r| r.slot);
+            if let Some(old) = &old {
+                self.mesh_bytes -= old.terrain.as_ref().map_or(0, |b| b.bytes);
+                self.water_bytes -= old.water.as_ref().map_or(0, |b| b.bytes);
+            }
+            if terrain.is_empty() && water.is_empty() {
+                if let Some(slot) = slot {
+                    self.free_slots.push(slot);
+                }
+                continue;
+            }
+            let slot = slot.unwrap_or_else(|| {
+                let s = self.free_slots.pop().unwrap_or_else(|| {
+                    let s = self.next_slot;
+                    self.next_slot += 1;
+                    s
+                });
+                self.ensure_slot_capacity(s as usize);
+                s
+            });
+            let terrain_buf = (!terrain.is_empty()).then(|| {
+                let (vertex, index) = Self::upload_mesh(&self.device, &terrain, "smooth region");
+                GpuBuf {
+                    vertex,
+                    index,
+                    index_count: terrain.indices.len() as u32,
+                    bytes: Self::mesh_bytes(&terrain),
+                }
+            });
+            let water_buf = (!water.is_empty()).then(|| {
+                let (vertex, index) =
+                    Self::upload_water(&self.device, &water, "smooth region water");
+                GpuBuf {
+                    vertex,
+                    index,
+                    index_count: water.indices.len() as u32,
+                    bytes: Self::water_mesh_bytes(&water),
+                }
+            });
+            self.mesh_bytes += terrain_buf.as_ref().map_or(0, |b| b.bytes);
+            self.water_bytes += water_buf.as_ref().map_or(0, |b| b.bytes);
+            self.regions.insert(
+                rp,
+                GpuRegion {
+                    terrain: terrain_buf,
+                    water: water_buf,
+                    slot,
+                    terrain_chunks,
+                },
+            );
         }
-    }
-
-    fn store_chunk(&mut self, _queue: &wgpu::Queue, pos: ChunkPos, mesh: &ChunkMesh, lod: u8) {
-        self.drop_terrain(pos);
-        if mesh.is_empty() {
-            return;
-        }
-        let slot = self.free_slots.pop().unwrap_or_else(|| {
-            let s = self.next_slot;
-            self.next_slot += 1;
-            s
-        });
-        self.ensure_slot_capacity(slot as usize);
-        let (vertex, index) = Self::upload_mesh(&self.device, mesh, "smooth chunk");
-        let chunk = GpuChunk {
-            vertex,
-            index,
-            index_count: mesh.indices.len() as u32,
-            vertex_count: mesh.vertices.len() as u32,
-            slot,
-            lod,
-        };
-        self.lod_counts[usize::from(lod)] += 1;
-        self.triangles += u64::from(chunk.index_count / 3);
-        self.mesh_bytes += chunk.bytes();
-        self.chunks.insert(pos, chunk);
-        self.bump_column(pos, true);
     }
 
     fn ensure_slot_capacity(&mut self, slot: usize) {
@@ -1344,8 +1519,11 @@ impl SmoothRenderer {
         let shadow = u64::from(SHADOW_SIZE) * u64::from(SHADOW_SIZE) * 4 * CASCADES as u64;
         self.mesh_bytes
             + self.water_bytes
-            + self.far.as_ref().map_or(0, |f| f.bytes)
-            + self.far_water.as_ref().map_or(0, |f| f.bytes)
+            + self
+                .far_tiles
+                .iter()
+                .map(|t| t.terrain.bytes + t.water.as_ref().map_or(0, |w| w.bytes))
+                .sum::<u64>()
             + self.dynamic.bytes()
             + self.trees.stats().bytes
             + shadow
@@ -1443,6 +1621,7 @@ impl SmoothRenderer {
                 view_proj: m,
                 texel_m: texel as f32,
                 depth_range_m: zr as f32,
+                centre,
             }
         })
     }
@@ -1471,80 +1650,172 @@ impl SmoothRenderer {
             Vec4::new(0.0, 0.0, NEAR_M, 0.0),
         );
         let view_proj = proj * view;
-        let cascades = Self::build_cascades(camera.position_m, forward, tan_y, aspect, sun);
+        let live = Self::build_cascades(camera.position_m, forward, tan_y, aspect, sun);
 
         let cam = camera.position_m;
-        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
-        // Camera-relative chunk offsets (the f64 subtraction keeps far-away worlds jitter free).
+        if self.far_data.is_some()
+            && self
+                .far_built_at
+                .is_none_or(|at| needs_rebuild(at, (cam.x, cam.z)))
+        {
+            let device = self.device.clone();
+            self.rebuild_clipmap(&device, cam);
+        }
+        // Camera-relative region offsets (the f64 subtraction keeps far-away worlds jitter free).
         self.offsets[0] = [(-cam.x) as f32, (-cam.y) as f32, (-cam.z) as f32, 1.0];
         self.last_camera_pos = Some(cam);
-        let mut rel_min: Vec<(ChunkPos, Vec3, u8)> = Vec::with_capacity(self.chunks.len());
-        for (pos, chunk) in &self.chunks {
-            let o = (pos.0.as_dvec3() * chunk_m - cam).as_vec3();
-            self.offsets[chunk.slot as usize] = [o.x, o.y, o.z, 0.0];
-            rel_min.push((*pos, o, chunk.lod));
-        }
-        let mut water_rel: Vec<(ChunkPos, Vec3)> = Vec::with_capacity(self.waters.len());
-        for (pos, w) in &self.waters {
-            let o = (pos.0.as_dvec3() * chunk_m - cam).as_vec3();
-            self.offsets[w.slot as usize] = [o.x, o.y, o.z, 0.0];
-            water_rel.push((*pos, o));
+        let mut rel: Vec<(RegionPos, Vec3)> = Vec::with_capacity(self.regions.len());
+        for (rp, region) in &self.regions {
+            let o = (region_origin(*rp) - cam).as_vec3();
+            self.offsets[region.slot as usize] = [o.x, o.y, o.z, 0.0];
+            rel.push((*rp, o));
         }
         queue.write_buffer(&self.offsets_buffer, 0, bytemuck::cast_slice(&self.offsets));
 
-        // Cull every chunk box against the camera frustum and each cascade's ortho box.
         let main_frustum = Frustum::from_view_proj(view_proj);
-        let cascade_frustums = cascades.map(|c| Frustum::from_view_proj(c.view_proj));
-        let mut draw = FrameDraw::default();
-        let (mut drawn_chunks, mut drawn_triangles) = (0usize, 0u64);
-        for &(pos, o, lod) in &rel_min {
-            let margin = Vec3::splat(chunk_margin_m(lod));
-            let (min, max) = (o - margin, o + Vec3::splat(chunk_m as f32) + margin);
-            if main_frustum.intersects_aabb(min, max) {
-                draw.main.push(pos);
-                drawn_chunks += 1;
-                if let Some(c) = self.chunks.get(&pos) {
-                    drawn_triangles += u64::from(c.index_count / 3);
-                }
-            }
-            for (f, list) in cascade_frustums.iter().zip(draw.shadow.iter_mut()) {
-                if f.intersects_aabb(min, max) {
-                    list.push(pos);
-                }
-            }
-        }
-        // Chunk water surfaces: the main frustum only (water casts no shadow).
-        let mut water_triangles = 0u64;
-        for &(pos, o) in &water_rel {
-            let (min, max) = (o - Vec3::splat(0.1), o + Vec3::splat(chunk_m as f32 + 0.1));
-            if main_frustum.intersects_aabb(min, max) {
-                draw.water.push(pos);
-                if let Some(w) = self.waters.get(&pos) {
-                    water_triangles += u64::from(w.index_count / 3);
-                }
-            }
-        }
-        self.drawn_chunks = drawn_chunks;
-        self.drawn_triangles = drawn_triangles;
-        self.draw = draw;
+        let live_frustums = live.map(|c| Frustum::from_view_proj(c.view_proj));
         self.trees
-            .prepare(&self.device, queue, cam, &main_frustum, &cascade_frustums);
+            .prepare(&self.device, queue, cam, &main_frustum, &live_frustums);
         self.dynamic.prepare(
             &self.device,
             queue,
             cam,
             &self.table,
             &main_frustum,
-            &cascade_frustums[..dynamic::SHADOW_CASCADES],
+            &live_frustums[..dynamic::SHADOW_CASCADES],
         );
-        self.water.prepare(queue, cam);
-        if let Some(f) = &self.far_water {
-            water_triangles += u64::from(f.index_count / 3);
+
+        // Which cascades to re-render. Cascade 0 is cheap and always drawn; 1 and 2 keep their
+        // depth maps while the sun, their slice, what they draw and the terrain inside stay put,
+        // and at most one of them is redrawn per frame.
+        let content = [
+            0,
+            self.tree_revision ^ self.dynamic.shadow_signature(1).rotate_left(17),
+            self.tree_revision,
+        ];
+        let changed = std::mem::take(&mut self.changed_boxes);
+        let far_changed = std::mem::take(&mut self.far_changed);
+        let mut stale = [f32::INFINITY; CASCADES];
+        for i in 1..CASCADES {
+            let Some(cache) = &self.cascade_cache[i] else {
+                continue;
+            };
+            stale[i] = cascade_cache::staleness(Some(cache), i, live[i].centre, sun, content[i]);
+            // A re-meshed region (or, for the last cascade, a rebuilt far clipmap) inside the
+            // cached slice makes the map out of date.
+            let frustum = Frustum::from_view_proj(cache.view_proj);
+            let margin = Vec3::splat(REGION_MARGIN_M);
+            let region_changed = changed.iter().any(|(lo, hi)| {
+                frustum.intersects_aabb(
+                    (*lo - cache.cam).as_vec3() - margin,
+                    (*hi - cache.cam).as_vec3() + margin,
+                )
+            });
+            if region_changed || (far_changed && i == CASCADES - 1) {
+                self.cascade_forced[i] = true;
+            }
+            if self.cascade_forced[i] {
+                stale[i] = f32::INFINITY;
+            }
         }
+        let picked = cascade_cache::pick_staggered([stale[1], stale[2]]);
+        let mut render_cascade = [true, picked[0], picked[1]];
+        for (render, cache) in render_cascade.iter_mut().zip(&self.cascade_cache).skip(1) {
+            // Never rendered: nothing to reuse.
+            *render |= cache.is_none();
+        }
+        let mut cascades = live;
+        for i in 0..CASCADES {
+            if render_cascade[i] {
+                self.cascade_forced[i] = false;
+                if i > 0 {
+                    self.cascade_cache[i] = Some(CachedCascade {
+                        view_proj: live[i].view_proj,
+                        cam,
+                        centre: live[i].centre,
+                        sun,
+                        texel_m: live[i].texel_m,
+                        depth_range_m: live[i].depth_range_m,
+                        content: content[i],
+                    });
+                }
+                queue.write_buffer(
+                    &self.cascade_buffers[i],
+                    0,
+                    bytemuck::cast_slice(&live[i].view_proj.to_cols_array()),
+                );
+            } else if let Some(c) = &self.cascade_cache[i] {
+                // Sample the cached map with the matrix it was drawn with, shifted to the live
+                // camera, so shadows never slide.
+                cascades[i] = Cascade {
+                    view_proj: cascade_cache::relative_to(c.view_proj, c.cam, cam),
+                    texel_m: c.texel_m,
+                    depth_range_m: c.depth_range_m,
+                    centre: c.centre,
+                };
+            }
+        }
+
+        // Cull every region box against the camera frustum and each re-rendered cascade's box.
+        let mut draw = FrameDraw {
+            render_cascade,
+            ..FrameDraw::default()
+        };
+        let (mut drawn_chunks, mut drawn_triangles) = (0usize, 0u64);
+        let mut water_triangles = 0u64;
+        let margin = Vec3::splat(REGION_MARGIN_M);
+        for &(rp, o) in &rel {
+            let (min, max) = (o - margin, o + Vec3::splat(REGION_M) + margin);
+            let Some(region) = self.regions.get(&rp) else {
+                continue;
+            };
+            if let Some(t) = &region.terrain {
+                if main_frustum.intersects_aabb(min, max) {
+                    draw.main.push(rp);
+                    drawn_chunks += region.terrain_chunks as usize;
+                    drawn_triangles += u64::from(t.index_count / 3);
+                }
+                for i in 0..CASCADES {
+                    if render_cascade[i] && live_frustums[i].intersects_aabb(min, max) {
+                        draw.shadow[i].push(rp);
+                    }
+                }
+            }
+            // Water surfaces: the main frustum only (water casts no shadow).
+            if let Some(w) = &region.water
+                && main_frustum.intersects_aabb(min, max)
+            {
+                draw.water.push(rp);
+                water_triangles += u64::from(w.index_count / 3);
+            }
+        }
+        // Far clipmap tiles.
+        let far_margin = Vec3::splat(FAR_MARGIN_M);
+        for (k, tile) in self.far_tiles.iter().enumerate() {
+            let min = (DVec3::from(tile.min) - cam).as_vec3() - far_margin;
+            let max = (DVec3::from(tile.max) - cam).as_vec3() + far_margin;
+            if main_frustum.intersects_aabb(min, max) {
+                draw.far.push(k);
+                if let Some(w) = &tile.water {
+                    draw.far_water.push(k);
+                    water_triangles += u64::from(w.index_count / 3);
+                }
+            }
+            if render_cascade[CASCADES - 1] && live_frustums[CASCADES - 1].intersects_aabb(min, max)
+            {
+                draw.far_shadow.push(k);
+            }
+        }
+        self.drawn_far_tiles = draw.far.len();
+        self.drawn_chunks = drawn_chunks;
+        self.drawn_regions = draw.main.len();
+        self.drawn_triangles = drawn_triangles;
+        self.draw = draw;
+        self.water.prepare(queue, cam);
         water_triangles += 2 * u64::from(self.water.patches());
         self.water_triangles_drawn = water_triangles;
         self.water_active = !self.draw.water.is_empty()
-            || self.far_water.is_some()
+            || !self.draw.far_water.is_empty()
             || (self.water.has_grid() && self.water.patches() > 0);
 
         let mut shadow_vp = [[[0.0f32; 4]; 4]; CASCADES];
@@ -1552,11 +1823,6 @@ impl SmoothRenderer {
         for (i, c) in cascades.iter().enumerate() {
             shadow_vp[i] = c.view_proj.to_cols_array_2d();
             cascade_info[i] = [SPLITS_M[i], c.texel_m, c.depth_range_m, 0.0];
-            queue.write_buffer(
-                &self.cascade_buffers[i],
-                0,
-                bytemuck::cast_slice(&c.view_proj.to_cols_array()),
-            );
         }
         let view_mode = match settings.view_mode {
             ViewMode::Lit => 0,
@@ -1628,18 +1894,29 @@ impl SmoothRenderer {
         }
     }
 
+    /// Debug switch: `CW_SMOOTH_SKIP=far,water,...` leaves passes out to measure what they cost.
+    fn skip(&self, name: &str) -> bool {
+        self.skip_list.iter().any(|s| s == name)
+    }
+
     fn encode(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, timed: bool) {
-        let stamps = |begin: u32, end: u32| {
+        let stamps = |begin: Option<u32>, end: Option<u32>| {
             self.timer
                 .as_ref()
                 .filter(|_| timed)
                 .map(|t| wgpu::RenderPassTimestampWrites {
                     query_set: &t.query_set,
-                    beginning_of_pass_write_index: Some(begin),
-                    end_of_pass_write_index: Some(end),
+                    beginning_of_pass_write_index: begin,
+                    end_of_pass_write_index: end,
                 })
         };
+        // The frame ends at the water pass when there is one (the total covers it).
+        let water_pass = self.water_active && !self.skip("water");
         for (i, view) in self.shadow_layer_views.iter().enumerate() {
+            // Cached cascades keep their depth map from the frame they were drawn in.
+            if !self.draw.render_cascade[i] || self.skip("cascades") {
+                continue;
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("smooth shadow cascade"),
                 color_attachments: &[],
@@ -1651,7 +1928,7 @@ impl SmoothRenderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: stamps(2 * i as u32, 2 * i as u32 + 1),
+                timestamp_writes: stamps(Some(2 * i as u32), Some(2 * i as u32 + 1)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -1659,18 +1936,21 @@ impl SmoothRenderer {
             pass.set_bind_group(0, &self.cascade_binds[i], &[]);
             pass.set_bind_group(1, &self.offsets_bind, &[]);
             // The far terrain only casts from the last cascade (it lies 1 m under the voxels).
-            if i == CASCADES - 1
-                && let Some(far) = &self.far
-            {
-                pass.set_vertex_buffer(0, far.vertex.slice(..));
-                pass.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..far.index_count, 0, 0..1);
+            if i == CASCADES - 1 {
+                for &k in &self.draw.far_shadow {
+                    let t = &self.far_tiles[k].terrain;
+                    pass.set_vertex_buffer(0, t.vertex.slice(..));
+                    pass.set_index_buffer(t.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..t.index_count, 0, 0..1);
+                }
             }
-            for pos in &self.draw.shadow[i] {
-                if let Some(c) = self.chunks.get(pos) {
-                    pass.set_vertex_buffer(0, c.vertex.slice(..));
-                    pass.set_index_buffer(c.index.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..c.index_count, 0, c.slot..c.slot + 1);
+            for rp in &self.draw.shadow[i] {
+                if let Some(region) = self.regions.get(rp)
+                    && let Some(t) = &region.terrain
+                {
+                    pass.set_vertex_buffer(0, t.vertex.slice(..));
+                    pass.set_index_buffer(t.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..t.index_count, 0, region.slot..region.slot + 1);
                 }
             }
             self.trees.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
@@ -1701,47 +1981,67 @@ impl SmoothRenderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: stamps(6, 7),
+            timestamp_writes: stamps(Some(6), (!water_pass).then_some(7)),
             occlusion_query_set: None,
             multiview_mask: None,
         });
         pass.set_bind_group(0, &self.frame_bind, &[]);
-        pass.set_pipeline(&self.sky_pipeline);
-        pass.draw(0..3, 0..1);
-        pass.set_pipeline(&self.terrain_pipeline);
-        if let Some(far) = &self.far {
-            pass.set_vertex_buffer(0, far.vertex.slice(..));
-            pass.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..far.index_count, 0, 0..1);
+        if !self.skip("sky") {
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
         }
-        for pos in &self.draw.main {
-            if let Some(c) = self.chunks.get(pos) {
-                pass.set_vertex_buffer(0, c.vertex.slice(..));
-                pass.set_index_buffer(c.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..c.index_count, 0, c.slot..c.slot + 1);
+        pass.set_pipeline(&self.terrain_pipeline);
+        // Voxel regions first: they hide most of the far terrain under them, which then fails
+        // the depth test before it is shaded.
+        if !self.skip("chunks") {
+            for rp in &self.draw.main {
+                if let Some(region) = self.regions.get(rp)
+                    && let Some(t) = &region.terrain
+                {
+                    pass.set_vertex_buffer(0, t.vertex.slice(..));
+                    pass.set_index_buffer(t.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..t.index_count, 0, region.slot..region.slot + 1);
+                }
             }
         }
-        self.trees.draw_main(&mut pass, &self.frame_bind);
+        if !self.skip("far") {
+            for &k in &self.draw.far {
+                let t = &self.far_tiles[k].terrain;
+                pass.set_vertex_buffer(0, t.vertex.slice(..));
+                pass.set_index_buffer(t.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..t.index_count, 0, 0..1);
+            }
+        }
+        if !self.skip("trees") {
+            self.trees.draw_main(&mut pass, &self.frame_bind);
+        }
         self.dynamic.draw_main(&mut pass, &self.frame_bind);
         drop(pass);
-        if self.water_active {
-            self.encode_water(encoder, target);
+        if water_pass {
+            self.encode_water(encoder, target, stamps(None, Some(7)));
         }
     }
 
     /// The transparent water pass: copies the opaque depth so the shader can measure the water
     /// column, then draws far water, chunk water and the hydro grid over the finished frame.
-    fn encode_water(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+    fn encode_water(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let (w, h) = self.targets.size;
-        encoder.copy_texture_to_texture(
-            self.targets.depth_texture.as_image_copy(),
-            self.targets.depth_copy.as_image_copy(),
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        if !self.skip("depthcopy") {
+            encoder.copy_texture_to_texture(
+                self.targets.depth_texture.as_image_copy(),
+                self.targets.depth_copy.as_image_copy(),
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("smooth water"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1761,25 +2061,31 @@ impl SmoothRenderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: timestamps,
             occlusion_query_set: None,
             multiview_mask: None,
         });
         self.water.begin_meshes(&mut pass, &self.frame_bind);
         // The far water is instance 0 of the offsets (camera relative, flag 1).
-        if let Some(far) = &self.far_water {
-            pass.set_vertex_buffer(0, far.vertex.slice(..));
-            pass.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..far.index_count, 0, 0..1);
-        }
-        for pos in &self.draw.water {
-            if let Some(wt) = self.waters.get(pos) {
-                pass.set_vertex_buffer(0, wt.vertex.slice(..));
-                pass.set_index_buffer(wt.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..wt.index_count, 0, wt.slot..wt.slot + 1);
+        for &k in &self.draw.far_water {
+            if let Some(w) = &self.far_tiles[k].water {
+                pass.set_vertex_buffer(0, w.vertex.slice(..));
+                pass.set_index_buffer(w.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..w.index_count, 0, 0..1);
             }
         }
-        self.water.draw_hydro(&mut pass, &self.frame_bind);
+        for rp in &self.draw.water {
+            if let Some(region) = self.regions.get(rp)
+                && let Some(w) = &region.water
+            {
+                pass.set_vertex_buffer(0, w.vertex.slice(..));
+                pass.set_index_buffer(w.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..w.index_count, 0, region.slot..region.slot + 1);
+            }
+        }
+        if !self.skip("hydro") {
+            self.water.draw_hydro(&mut pass, &self.frame_bind);
+        }
     }
 
     /// Re-renders the last frame offscreen and returns it as tightly packed RGBA8 with sRGB
@@ -1865,28 +2171,87 @@ mod tests {
     fn lod_follows_distance_with_hysteresis() {
         for (d, lod) in [
             (0.0, 0),
-            (35.9, 0),
-            (36.0, 1),
-            (75.9, 1),
-            (76.0, 2),
-            (131.9, 2),
-            (132.0, 3),
+            (31.9, 0),
+            (32.0, 1),
+            (63.9, 1),
+            (64.0, 2),
+            (95.9, 2),
+            (96.0, 3),
             (900.0, 3),
         ] {
             assert_eq!(target_lod(d, None), lod, "fresh chunk at {d} m");
         }
-        // Already meshed chunks hold their level inside the +-8 m band around each threshold.
-        assert_eq!(target_lod(43.0, Some(0)), 0);
-        assert_eq!(target_lod(44.0, Some(0)), 1);
-        assert_eq!(target_lod(29.0, Some(1)), 1);
-        assert_eq!(target_lod(27.9, Some(1)), 0);
-        assert_eq!(target_lod(139.0, Some(2)), 2);
-        assert_eq!(target_lod(140.0, Some(2)), 3);
-        assert_eq!(target_lod(125.0, Some(3)), 3);
-        assert_eq!(target_lod(123.0, Some(3)), 2);
+        // Already meshed chunks hold their level inside the +-6 m band around each threshold.
+        assert_eq!(target_lod(37.0, Some(0)), 0);
+        assert_eq!(target_lod(38.0, Some(0)), 1);
+        assert_eq!(target_lod(27.0, Some(1)), 1);
+        assert_eq!(target_lod(25.9, Some(1)), 0);
+        assert_eq!(target_lod(101.0, Some(2)), 2);
+        assert_eq!(target_lod(102.0, Some(2)), 3);
+        assert_eq!(target_lod(91.0, Some(3)), 3);
+        assert_eq!(target_lod(89.0, Some(3)), 2);
         // A big jump skips levels.
         assert_eq!(target_lod(300.0, Some(0)), 3);
         assert_eq!(target_lod(0.0, Some(3)), 0);
+    }
+
+    /// A one-triangle chunk mesh whose first vertex sits at `p` (chunk-local metres).
+    fn tri(p: [f32; 3]) -> ChunkMesh {
+        let v = |d: [f32; 3]| Vertex {
+            pos: [p[0] + d[0], p[1] + d[1], p[2] + d[2]],
+            ..Vertex::default()
+        };
+        ChunkMesh {
+            vertices: vec![v([0.0; 3]), v([0.1, 0.0, 0.0]), v([0.0, 0.0, 0.1])],
+            indices: vec![0, 2, 1],
+        }
+    }
+
+    fn cpu_chunk(p: [f32; 3]) -> CpuChunk {
+        CpuChunk {
+            terrain: tri(p),
+            water: WaterMesh::default(),
+            lod: 0,
+        }
+    }
+
+    #[test]
+    fn chunks_map_to_regions_of_four_cubed_chunks() {
+        assert_eq!(region_of(ChunkPos::new(0, 0, 0)), (0, 0, 0));
+        assert_eq!(region_of(ChunkPos::new(3, 3, 3)), (0, 0, 0));
+        assert_eq!(region_of(ChunkPos::new(4, 0, 7)), (1, 0, 1));
+        assert_eq!(region_of(ChunkPos::new(-1, -4, -5)), (-1, -1, -2));
+        assert!((REGION_M - 12.8).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn a_region_merges_its_chunks_with_exact_positions_and_forgets_dropped_ones() {
+        let mut cpu = BTreeMap::new();
+        // Two chunks of region (1, 0, -1) and one of another region.
+        cpu.insert(ChunkPos::new(4, 0, -4), cpu_chunk([0.5, 0.25, 0.75]));
+        cpu.insert(ChunkPos::new(6, 2, -3), cpu_chunk([1.0, 2.0, 3.0]));
+        cpu.insert(ChunkPos::new(0, 0, 0), cpu_chunk([9.0, 9.0, 9.0]));
+        let (terrain, water, chunks) = merge_region(&cpu, (1, 0, -1));
+        assert_eq!(chunks, 2);
+        assert!(water.is_empty());
+        assert!(terrain.is_valid());
+        assert_eq!(terrain.triangle_count(), 2);
+        assert_eq!(terrain.vertices.len(), 6);
+        // Chunk (4, 0, -4) is the region's chunk (0, 0, 0); (6, 2, -3) is its chunk (2, 2, 1).
+        assert_eq!(terrain.vertices[0].pos, [0.5, 0.25, 0.75]);
+        let c = 3.2;
+        let second = terrain.vertices[3].pos;
+        for (got, want) in second.iter().zip([1.0 + 2.0 * c, 2.0 + 2.0 * c, 3.0 + c]) {
+            assert!((got - want).abs() < 1.0e-5, "{second:?}");
+        }
+        // The second chunk's indices point into its own vertices.
+        assert_eq!(&terrain.indices[3..], &[3, 5, 4]);
+        // Dropping a chunk removes exactly its triangles.
+        cpu.remove(&ChunkPos::new(6, 2, -3));
+        let (terrain, _, chunks) = merge_region(&cpu, (1, 0, -1));
+        assert_eq!((chunks, terrain.triangle_count()), (1, 1));
+        cpu.remove(&ChunkPos::new(4, 0, -4));
+        assert!(merge_region(&cpu, (1, 0, -1)).0.is_empty());
     }
 
     #[test]

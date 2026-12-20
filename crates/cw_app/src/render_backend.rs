@@ -39,7 +39,7 @@ pub enum BackendInfo<'a> {
     /// Ray marcher: the brick pool.
     Voxel(&'a cw_render::WorldUploader),
     /// Smooth renderer: meshing statistics.
-    Smooth(SmoothStats),
+    Smooth(Box<SmoothStats>),
 }
 
 /// The renderer in use.
@@ -142,7 +142,7 @@ impl RenderBackend {
     pub fn info(&self) -> BackendInfo<'_> {
         match self {
             Self::Voxel(r) => BackendInfo::Voxel(r.uploader()),
-            Self::Smooth(r) => BackendInfo::Smooth(r.stats()),
+            Self::Smooth(r) => BackendInfo::Smooth(Box::new(r.stats())),
         }
     }
 

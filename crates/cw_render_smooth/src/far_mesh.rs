@@ -1,26 +1,83 @@
-//! Smooth triangle mesh of the plan height field ([`FarTerrainData`]) out to the horizon.
+//! Multi-resolution terrain and water clipmap of the plan height field ([`FarTerrainData`]).
 //!
-//! One grid for the whole plan: heights and colours are sampled bilinearly at a stride chosen so
-//! the grid has at most [`MAX_GRID`] vertices per side, normals come from the sampled surface.
-//! The terrain mesh always sits at the bare `height_m` (river and sea beds stay under the water);
-//! cells with a water level get a separate [`WaterMesh`] at `water_level_m`, drawn by the
-//! transparent water pass. Vertices hold absolute world metres; the renderer shifts the meshes by
-//! the (f64) camera position every frame.
+//! Four nested square rings centred on the camera (snapped to the coarsest grid step): 4 m cells
+//! out to 256 m, 8 m to 640 m, 16 m to 1536 m and 32 m to the world edge. Every ring is a hollow
+//! square whose hole is filled by the finer ring inside it. Each ring is split into four
+//! quadrants (tiles) with their own bounding boxes so the renderer can cull them.
+//!
+//! The terrain sits at the bare `height_m` (river and sea beds stay under the water); cells with a
+//! water level get a separate [`WaterMesh`] at `water_level_m`, drawn by the transparent water
+//! pass. The outer edge of every ring but the last is stitched to the coarser ring beyond it: its
+//! vertices between two coarse vertices lie on the straight line between them, so the rings meet
+//! without cracks. Vertices hold absolute world metres; the renderer shifts the meshes by the
+//! (f64) camera position every frame.
 
 use crate::mesher::{ChunkMesh, MaterialTable, Vertex, WaterMesh, WaterVertex};
 use cw_core::glam::Vec3;
 use cw_render::FarTerrainData;
+use rayon::prelude::*;
 
-/// Largest number of grid cells per side.
-pub const MAX_GRID: usize = 512;
+/// Grid step of every ring in metres, finest first. Each step is twice the one before, which is
+/// what the stitching of the ring borders relies on.
+pub const RING_STEPS_M: [f32; 4] = [4.0, 8.0, 16.0, 32.0];
+/// Half extent of the outer edge of rings 0 to 2 around the clipmap centre, in metres. The last
+/// ring reaches the world edge.
+pub const RING_EXTENTS_M: [f32; 3] = [256.0, 640.0, 1536.0];
+/// The clipmap is rebuilt when the camera is this far (horizontally) from where it was built.
+pub const REBUILD_DISTANCE_M: f32 = 32.0;
+/// Number of rings.
+const RINGS: usize = RING_STEPS_M.len();
 
-/// The far terrain: opaque ground at `height_m` and the water surface above wet cells.
+/// One quadrant of one ring: terrain and water meshes in absolute world metres plus bounds.
 #[derive(Clone, Debug, Default)]
-pub struct FarMesh {
+pub struct FarTile {
+    /// Ring index (0 is the finest).
+    pub ring: usize,
     /// Terrain at the bare height field (never lifted to the water level).
     pub terrain: ChunkMesh,
     /// Water surface at `water_level_m` over the cells that have one.
     pub water: WaterMesh,
+    /// Lower corner of the bounding box of both meshes, world metres.
+    pub min: Vec3,
+    /// Upper corner of the bounding box of both meshes, world metres.
+    pub max: Vec3,
+}
+
+/// The whole clipmap built for one camera position.
+#[derive(Clone, Debug, Default)]
+pub struct FarClipmap {
+    /// Centre of the rings in world metres `(x, z)`, a multiple of the coarsest step.
+    pub centre_m: (f32, f32),
+    /// Non-empty tiles, ring by ring.
+    pub tiles: Vec<FarTile>,
+}
+
+impl FarClipmap {
+    /// Terrain triangles of all tiles.
+    pub fn terrain_triangles(&self) -> usize {
+        self.tiles.iter().map(|t| t.terrain.triangle_count()).sum()
+    }
+
+    /// Water triangles of all tiles.
+    pub fn water_triangles(&self) -> usize {
+        self.tiles.iter().map(|t| t.water.triangle_count()).sum()
+    }
+}
+
+/// The clipmap centre for a camera at world `(x, z)`: snapped to the coarsest grid step so every
+/// ring's grid stays aligned with the finer ones.
+pub fn clipmap_centre(x_m: f64, z_m: f64) -> (f32, f32) {
+    let step = f64::from(RING_STEPS_M[RINGS - 1]);
+    (
+        ((x_m / step).round() * step) as f32,
+        ((z_m / step).round() * step) as f32,
+    )
+}
+
+/// Whether a clipmap built around `built_at` (camera `(x, z)`) is stale for a camera at `now`.
+pub fn needs_rebuild(built_at: (f64, f64), now: (f64, f64)) -> bool {
+    let (dx, dz) = (now.0 - built_at.0, now.1 - built_at.1);
+    dx * dx + dz * dz > f64::from(REBUILD_DISTANCE_M).powi(2)
 }
 
 /// Samples a per-cell map bilinearly at world position `(x, z)` (cell centres at half cells).
@@ -39,188 +96,265 @@ fn bilinear(data: &FarTerrainData, map: &[f32], x: f32, z: f32) -> f32 {
     top * (1.0 - fv) + bottom * fv
 }
 
-/// Builds the far terrain and water meshes. Returns empty meshes when the data is degenerate.
-pub fn build_far_mesh(data: &FarTerrainData, table: &MaterialTable) -> FarMesh {
+/// Water level of the cell containing `(x, z)` (`NaN` = dry or no water data).
+fn nearest_level(data: &FarTerrainData, x: f32, z: f32) -> f32 {
     let (w, h) = data.cells;
-    if w < 2 || h < 2 || data.height_m.len() != w * h {
-        return FarMesh::default();
+    if data.water_level_m.len() != w * h {
+        return f32::NAN;
     }
-    let stride_cells = w.max(h).div_ceil(MAX_GRID).max(1);
-    let step_m = stride_cells as f32 * data.cell_m;
-    let (size_x, size_z) = (w as f32 * data.cell_m, h as f32 * data.cell_m);
-    let (nx, nz) = (
-        (size_x / step_m).ceil() as usize + 1,
-        (size_z / step_m).ceil() as usize + 1,
+    let (ci, cj) = (
+        ((x / data.cell_m) as usize).min(w - 1),
+        ((z / data.cell_m) as usize).min(h - 1),
     );
-    let has_water = data.water_level_m.len() == w * h;
-
-    // Ground height, water level (NaN = dry) and colour per grid vertex.
-    let mut height = vec![0.0f32; nx * nz];
-    let mut level_at = vec![f32::NAN; nx * nz];
-    let mut color = vec![[0.0f32; 3]; nx * nz];
-    let mut rough = vec![0.0f32; nx * nz];
-    for j in 0..nz {
-        for i in 0..nx {
-            let (x, z) = (
-                (i as f32 * step_m).min(size_x),
-                (j as f32 * step_m).min(size_z),
-            );
-            let k = j * nx + i;
-            let ground = bilinear(data, &data.height_m, x, z);
-            // The water level of the nearest cell (NaN = dry) decides wet or dry.
-            let (ci, cj) = (
-                ((x / data.cell_m) as usize).min(w - 1),
-                ((z / data.cell_m) as usize).min(h - 1),
-            );
-            let level = if has_water {
-                data.water_level_m[cj * w + ci]
-            } else {
-                f32::NAN
-            };
-            height[k] = ground;
-            if level.is_finite() && level > ground {
-                level_at[k] = level;
-            }
-            // Ground colour: the four nearest cells' materials blended bilinearly.
-            let (u, v) = (
-                (x / data.cell_m - 0.5).clamp(0.0, (w - 1) as f32),
-                (z / data.cell_m - 0.5).clamp(0.0, (h - 1) as f32),
-            );
-            let (i0, j0) = (
-                (u.floor() as usize).min(w - 2),
-                (v.floor() as usize).min(h - 2),
-            );
-            let (fu, fv) = (u - i0 as f32, v - j0 as f32);
-            let (mut c, mut r) = (Vec3::ZERO, 0.0f32);
-            for (di, dj, wt) in [
-                (0, 0, (1.0 - fu) * (1.0 - fv)),
-                (1, 0, fu * (1.0 - fv)),
-                (0, 1, (1.0 - fu) * fv),
-                (1, 1, fu * fv),
-            ] {
-                let m = table.entry(usize::from(data.surface_material[(j0 + dj) * w + i0 + di]));
-                c += Vec3::from(m.color) * wt;
-                r += m.roughness * wt;
-            }
-            color[k] = c.to_array();
-            rough[k] = r;
-        }
-    }
-
-    let mut mesh = ChunkMesh::default();
-    mesh.vertices.reserve(nx * nz);
-    for j in 0..nz {
-        for i in 0..nx {
-            let k = j * nx + i;
-            let at = |i: usize, j: usize| height[j.min(nz - 1) * nx + i.min(nx - 1)];
-            let normal = {
-                let dx = at(i + 1, j) - at(i.saturating_sub(1), j);
-                let dz = at(i, j + 1) - at(i, j.saturating_sub(1));
-                let span_x = (i + 1).min(nx - 1) - i.saturating_sub(1);
-                let span_z = (j + 1).min(nz - 1) - j.saturating_sub(1);
-                Vec3::new(
-                    -dx / (span_x.max(1) as f32 * step_m),
-                    1.0,
-                    -dz / (span_z.max(1) as f32 * step_m),
-                )
-                .normalize()
-            };
-            mesh.vertices.push(Vertex {
-                pos: [
-                    (i as f32 * step_m).min(size_x),
-                    height[k],
-                    (j as f32 * step_m).min(size_z),
-                ],
-                normal: normal.to_array(),
-                color: color[k],
-                roughness: rough[k],
-            });
-        }
-    }
-    mesh.indices.reserve((nx - 1) * (nz - 1) * 6);
-    for j in 0..nz - 1 {
-        for i in 0..nx - 1 {
-            let a = (j * nx + i) as u32;
-            let (b, c, d) = (a + 1, a + nx as u32 + 1, a + nx as u32);
-            // Counter-clockwise seen from above (+y): x to the right, z towards the viewer.
-            mesh.indices.extend_from_slice(&[a, d, c, a, c, b]);
-        }
-    }
-    let water = build_far_water(&level_at, (nx, nz), step_m, (size_x, size_z));
-    FarMesh {
-        terrain: mesh,
-        water,
-    }
+    data.water_level_m[cj * w + ci]
 }
 
-/// Water surface over the grid vertices that have a level. A quad is drawn when any corner is
-/// wet; its dry corners take the highest level of the wet vertices around them, so the sheet runs
-/// under the shore (the opaque ground hides that part and the shader fades the water out where the
-/// column of water above the ground gets thin).
-fn build_far_water(
-    level_at: &[f32],
-    (nx, nz): (usize, usize),
-    step_m: f32,
-    (size_x, size_z): (f32, f32),
-) -> WaterMesh {
-    let mut mesh = WaterMesh::default();
-    if !level_at.iter().any(|l| l.is_finite()) {
-        return mesh;
+/// Ground colour and roughness at `(x, z)`: the four nearest cells' materials blended bilinearly.
+fn ground_colour(data: &FarTerrainData, table: &MaterialTable, x: f32, z: f32) -> ([f32; 3], f32) {
+    let (w, h) = data.cells;
+    let u = (x / data.cell_m - 0.5).clamp(0.0, (w - 1) as f32);
+    let v = (z / data.cell_m - 0.5).clamp(0.0, (h - 1) as f32);
+    let (i0, j0) = (
+        (u.floor() as usize).min(w - 2),
+        (v.floor() as usize).min(h - 2),
+    );
+    let (fu, fv) = (u - i0 as f32, v - j0 as f32);
+    let (mut c, mut r) = (Vec3::ZERO, 0.0f32);
+    for (di, dj, wt) in [
+        (0, 0, (1.0 - fu) * (1.0 - fv)),
+        (1, 0, fu * (1.0 - fv)),
+        (0, 1, (1.0 - fu) * fv),
+        (1, 1, fu * fv),
+    ] {
+        let m = table.entry(usize::from(data.surface_material[(j0 + dj) * w + i0 + di]));
+        c += Vec3::from(m.color) * wt;
+        r += m.roughness * wt;
     }
-    // Dry vertices next to a wet one inherit its (highest) level.
-    let mut level = level_at.to_vec();
-    for j in 0..nz {
-        for i in 0..nx {
-            if level_at[j * nx + i].is_finite() {
-                continue;
+    (c.to_array(), r)
+}
+
+/// One quadrant of a ring, in grid indices of the ring's step.
+struct TileSpec {
+    ring: usize,
+    step_m: f32,
+    /// Vertex index range of the quadrant, inclusive of the far edge: cells `i0..i1`, `j0..j1`.
+    i0: i64,
+    i1: i64,
+    j0: i64,
+    j1: i64,
+    /// Hole left to the finer rings (cell index range), `None` for ring 0.
+    hole: Option<(i64, i64, i64, i64)>,
+    /// Outer border of the ring in vertex indices, `None` for the last ring (the world edge).
+    outer: Option<(i64, i64, i64, i64)>,
+}
+
+/// The tile specs of the four rings around `centre_m` for a world of `size_m`.
+fn tile_specs(centre_m: (f32, f32), size_m: (f32, f32)) -> Vec<TileSpec> {
+    let mut specs = Vec::new();
+    for (ring, &step) in RING_STEPS_M.iter().enumerate() {
+        let idx = |m: f32| (m / step).round() as i64;
+        let (ic, jc) = (idx(centre_m.0), idx(centre_m.1));
+        // The world in cells of this step (the last cell may be cut short by the world edge).
+        let (nx, nz) = (
+            (size_m.0 / step).ceil() as i64,
+            (size_m.1 / step).ceil() as i64,
+        );
+        let (ext, outer) = match RING_EXTENTS_M.get(ring) {
+            Some(&e) => {
+                let e = idx(e);
+                (e, Some((ic - e, ic + e, jc - e, jc + e)))
             }
-            let mut best = f32::NAN;
-            for dj in -1i32..=1 {
-                for di in -1i32..=1 {
-                    let (ni, nj) = (i as i32 + di, j as i32 + dj);
-                    if ni < 0 || nj < 0 || ni >= nx as i32 || nj >= nz as i32 {
-                        continue;
-                    }
-                    let l = level_at[nj as usize * nx + ni as usize];
-                    if l.is_finite() && (best.is_nan() || l > best) {
-                        best = l;
-                    }
+            None => (i64::MAX / 4, None),
+        };
+        let hole = ring.checked_sub(1).map(|r| {
+            let e = (RING_EXTENTS_M[r] / step).round() as i64;
+            (ic - e, ic + e, jc - e, jc + e)
+        });
+        for (qx, qz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let range = |c: i64, e: i64, n: i64, q: i64| {
+                if q == 0 {
+                    ((c - e).clamp(0, n), c.clamp(0, n))
+                } else {
+                    (c.clamp(0, n), c.saturating_add(e).clamp(0, n))
                 }
+            };
+            let (i0, i1) = range(ic, ext, nx, qx);
+            let (j0, j1) = range(jc, ext, nz, qz);
+            if i1 > i0 && j1 > j0 {
+                specs.push(TileSpec {
+                    ring,
+                    step_m: step,
+                    i0,
+                    i1,
+                    j0,
+                    j1,
+                    hole,
+                    outer,
+                });
             }
-            level[j * nx + i] = best;
         }
     }
+    specs
+}
+
+/// Builds the clipmap around `centre_m` (see [`clipmap_centre`]). Returns no tiles when the data
+/// is degenerate. Tiles are meshed in parallel.
+pub fn build_clipmap(
+    data: &FarTerrainData,
+    table: &MaterialTable,
+    centre_m: (f32, f32),
+) -> FarClipmap {
+    let (w, h) = data.cells;
+    if w < 2 || h < 2 || data.height_m.len() != w * h || data.surface_material.len() != w * h {
+        return FarClipmap {
+            centre_m,
+            tiles: Vec::new(),
+        };
+    }
+    let size_m = (w as f32 * data.cell_m, h as f32 * data.cell_m);
+    let specs = tile_specs(centre_m, size_m);
+    let tiles: Vec<FarTile> = specs
+        .par_iter()
+        .map(|spec| build_tile(data, table, spec, size_m))
+        .filter(|t| !t.terrain.is_empty())
+        .collect();
+    FarClipmap { centre_m, tiles }
+}
+
+fn build_tile(
+    data: &FarTerrainData,
+    table: &MaterialTable,
+    spec: &TileSpec,
+    size_m: (f32, f32),
+) -> FarTile {
+    let step = spec.step_m;
+    let pos_of = |i: i64, j: i64| {
+        (
+            (i as f32 * step).min(size_m.0),
+            (j as f32 * step).min(size_m.1),
+        )
+    };
+    let height_at = |x: f32, z: f32| bilinear(data, &data.height_m, x, z);
+    let (nx, nz) = (
+        (spec.i1 - spec.i0 + 1) as usize,
+        (spec.j1 - spec.j0 + 1) as usize,
+    );
+    let in_hole = |i: i64, j: i64| {
+        spec.hole
+            .is_some_and(|(a, b, c, d)| i >= a && i < b && j >= c && j < d)
+    };
+
+    let vertex = |i: i64, j: i64| {
+        let (x, z) = pos_of(i, j);
+        let mut y = height_at(x, z);
+        if let Some((oi0, oi1, oj0, oj1)) = spec.outer {
+            // On the outer border, vertices between two coarse-grid vertices lie on the straight
+            // line between them: this is the edge the coarser ring draws.
+            let on_x_edge = i == oi0 || i == oi1;
+            let on_z_edge = j == oj0 || j == oj1;
+            if on_x_edge && !on_z_edge && (j - oj0) % 2 != 0 {
+                let (_, za) = pos_of(i, j - 1);
+                let (_, zb) = pos_of(i, j + 1);
+                y = 0.5 * (height_at(x, za) + height_at(x, zb));
+            } else if on_z_edge && !on_x_edge && (i - oi0) % 2 != 0 {
+                let (xa, _) = pos_of(i - 1, j);
+                let (xb, _) = pos_of(i + 1, j);
+                y = 0.5 * (height_at(xa, z) + height_at(xb, z));
+            }
+        }
+        let dx = height_at(x + step, z) - height_at(x - step, z);
+        let dz = height_at(x, z + step) - height_at(x, z - step);
+        let normal = Vec3::new(-dx / (2.0 * step), 1.0, -dz / (2.0 * step)).normalize();
+        let (color, roughness) = ground_colour(data, table, x, z);
+        Vertex {
+            pos: [x, y, z],
+            normal: normal.to_array(),
+            color,
+            roughness,
+        }
+    };
+
+    let mut terrain = ChunkMesh::default();
+    let mut water = WaterMesh::default();
     let mut index_of = vec![u32::MAX; nx * nz];
-    for j in 0..nz - 1 {
-        for i in 0..nx - 1 {
-            let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
-            if !corners
-                .iter()
-                .any(|&(ci, cj)| level_at[cj * nx + ci].is_finite())
-            {
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for j in spec.j0..spec.j1 {
+        for i in spec.i0..spec.i1 {
+            if in_hole(i, j) {
                 continue;
             }
+            let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
             let mut quad = [0u32; 4];
             for (q, &(ci, cj)) in quad.iter_mut().zip(&corners) {
-                let k = cj * nx + ci;
+                let k = (cj - spec.j0) as usize * nx + (ci - spec.i0) as usize;
                 if index_of[k] == u32::MAX {
-                    index_of[k] = mesh.vertices.len() as u32;
-                    mesh.vertices.push(WaterVertex {
-                        pos: [
-                            (ci as f32 * step_m).min(size_x),
-                            level[k],
-                            (cj as f32 * step_m).min(size_z),
-                        ],
-                    });
+                    index_of[k] = terrain.vertices.len() as u32;
+                    let v = vertex(ci, cj);
+                    lo = lo.min(Vec3::from(v.pos));
+                    hi = hi.max(Vec3::from(v.pos));
+                    terrain.vertices.push(v);
                 }
                 *q = index_of[k];
             }
-            // Counter-clockwise seen from above (+y).
-            mesh.indices
+            // Counter-clockwise seen from above (+y): x to the right, z towards the viewer.
+            terrain
+                .indices
                 .extend_from_slice(&[quad[0], quad[3], quad[2], quad[0], quad[2], quad[1]]);
+            add_water_quad(
+                data,
+                &corners.map(|(ci, cj)| pos_of(ci, cj)),
+                &mut water,
+                |q| bounds(&mut lo, &mut hi, q),
+            );
         }
     }
-    mesh
+    FarTile {
+        ring: spec.ring,
+        terrain,
+        water,
+        min: lo,
+        max: hi,
+    }
+}
+
+fn bounds(lo: &mut Vec3, hi: &mut Vec3, p: Vec3) {
+    *lo = lo.min(p);
+    *hi = hi.max(p);
+}
+
+/// Adds the water quad over one grid cell when any corner is wet. Its dry corners take the
+/// highest level of the wet corners, so the sheet runs under the shore (the opaque ground hides
+/// that part and the shader fades the water out where the column of water gets thin).
+fn add_water_quad(
+    data: &FarTerrainData,
+    corners: &[(f32, f32); 4],
+    water: &mut WaterMesh,
+    mut grow: impl FnMut(Vec3),
+) {
+    let mut level = [f32::NAN; 4];
+    let mut best = f32::NAN;
+    for (l, &(x, z)) in level.iter_mut().zip(corners) {
+        let cell = nearest_level(data, x, z);
+        if cell.is_finite() && cell > bilinear(data, &data.height_m, x, z) {
+            *l = cell;
+            if best.is_nan() || cell > best {
+                best = cell;
+            }
+        }
+    }
+    if best.is_nan() {
+        return;
+    }
+    let base = water.vertices.len() as u32;
+    for (l, &(x, z)) in level.iter().zip(corners) {
+        let y = if l.is_finite() { *l } else { best };
+        grow(Vec3::new(x, y, z));
+        water.vertices.push(WaterVertex { pos: [x, y, z] });
+    }
+    // Counter-clockwise seen from above (+y).
+    water
+        .indices
+        .extend_from_slice(&[base, base + 3, base + 2, base, base + 2, base + 1]);
 }
 
 #[cfg(test)]
@@ -239,14 +373,25 @@ mod tests {
         MaterialTable::new(vec![m(0.0), m(0.3), m(0.6)])
     }
 
-    #[test]
-    fn builds_a_valid_smooth_grid_with_water() {
-        let (w, h) = (64usize, 48usize);
-        let height_m: Vec<f32> = (0..w * h).map(|k| 10.0 + (k % w) as f32 * 0.5).collect();
-        let water_level_m: Vec<f32> = (0..w * h)
-            .map(|k| if k % w < 8 { 12.0 } else { f32::NAN })
+    /// A 4096 m world of 4 m cells: a gentle slope with bumps and a lake in one corner.
+    fn world() -> FarTerrainData {
+        let (w, h) = (1024usize, 1024usize);
+        let height_m = (0..w * h)
+            .map(|k| {
+                let (i, j) = ((k % w) as f32, (k / w) as f32);
+                50.0 + 0.02 * i + 8.0 * (i * 0.05).sin() * (j * 0.03).cos()
+            })
             .collect();
-        let data = FarTerrainData {
+        let water_level_m = (0..w * h)
+            .map(|k| {
+                if k % w < 200 && k / w < 200 {
+                    80.0
+                } else {
+                    f32::NAN
+                }
+            })
+            .collect();
+        FarTerrainData {
             cells: (w, h),
             cell_m: 4.0,
             height_m,
@@ -254,49 +399,135 @@ mod tests {
             surface_material: vec![1; w * h],
             water_material: 2,
             canopy_height_m: Vec::new(),
-        };
-        let far = build_far_mesh(&data, &table());
-        let mesh = &far.terrain;
-        assert!(mesh.is_valid());
-        assert_eq!(mesh.triangle_count(), 2 * 64 * 48);
-        // Every triangle faces up.
-        for t in mesh.indices.chunks_exact(3) {
-            let p = |i: u32| Vec3::from(mesh.vertices[i as usize].pos);
-            let n = (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0]));
-            assert!(n.y > 0.0, "{n:?}");
         }
-        // The terrain is never lifted to the water level: it stays at the bare height field.
-        for v in &mesh.vertices {
-            let u = (v.pos[0] / 4.0 - 0.5).clamp(0.0, (w - 1) as f32);
-            assert!((v.pos[1] - (10.0 + u * 0.5)).abs() < 1.0e-3, "{v:?}");
+    }
+
+    /// Area of a mesh seen from above.
+    fn area_xz(mesh: &ChunkMesh) -> f64 {
+        mesh.indices
+            .chunks_exact(3)
+            .map(|t| {
+                let p = |i: u32| Vec3::from(mesh.vertices[i as usize].pos);
+                let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+                let cross = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
+                f64::from(cross.abs()) * 0.5
+            })
+            .sum()
+    }
+
+    #[test]
+    fn the_centre_snaps_to_the_coarsest_step() {
+        assert_eq!(clipmap_centre(2000.0, 2010.0), (2016.0, 2016.0));
+        assert_eq!(clipmap_centre(15.9, 16.1), (0.0, 32.0));
+        assert!(!needs_rebuild((100.0, 100.0), (120.0, 120.0)));
+        assert!(needs_rebuild((100.0, 100.0), (140.0, 100.0)));
+    }
+
+    #[test]
+    fn rings_are_valid_strictly_coarser_and_cover_the_world_once() {
+        let data = world();
+        let map = build_clipmap(&data, &table(), clipmap_centre(2000.0, 2100.0));
+        assert!(!map.tiles.is_empty());
+        // Every ring is present, with cells of exactly its step.
+        for (ring, &step) in RING_STEPS_M.iter().enumerate() {
+            let tiles: Vec<&FarTile> = map.tiles.iter().filter(|t| t.ring == ring).collect();
+            assert!(!tiles.is_empty(), "ring {ring}");
+            for t in tiles {
+                assert!(t.terrain.is_valid());
+                for tri in t.terrain.indices.chunks_exact(3) {
+                    let p = |i: u32| Vec3::from(t.terrain.vertices[i as usize].pos);
+                    let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+                    let span = (a.x - b.x)
+                        .abs()
+                        .max((a.z - b.z).abs())
+                        .max((a.x - c.x).abs());
+                    assert!(span <= step + 1.0e-3, "ring {ring} span {span}");
+                }
+            }
         }
-        // The water surface sits at the level, over the wet columns (plus a shore row) only.
-        let water = &far.water;
-        assert!(!water.is_empty());
-        assert!(
-            water
-                .vertices
-                .iter()
-                .all(|v| (v.pos[1] - 12.0).abs() < 1.0e-4 && v.pos[0] <= 10.0 * 4.0 + 1.0e-3)
-        );
-        for t in water.indices.chunks_exact(3) {
-            let p = |i: u32| Vec3::from(water.vertices[i as usize].pos);
-            assert!((p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0])).y > 0.0);
+        // The terrain tiles tile the world exactly once (no holes, no overlap).
+        let area: f64 = map.tiles.iter().map(|t| area_xz(&t.terrain)).sum();
+        assert!((area - 4096.0 * 4096.0).abs() < 1.0, "{area}");
+        // Triangle counts stay in the intended range, far below the old 524k.
+        let tris = map.terrain_triangles();
+        assert!(tris > 60_000 && tris < 160_000, "{tris}");
+        // Finite values everywhere, every triangle faces up, bounds hold every vertex.
+        for t in &map.tiles {
+            for v in &t.terrain.vertices {
+                assert!(
+                    v.pos
+                        .iter()
+                        .chain(&v.normal)
+                        .chain(&v.color)
+                        .all(|x| x.is_finite())
+                );
+                let p = Vec3::from(v.pos);
+                assert!(p.cmpge(t.min - Vec3::splat(1.0e-3)).all());
+                assert!(p.cmple(t.max + Vec3::splat(1.0e-3)).all());
+            }
+            for tri in t.terrain.indices.chunks_exact(3) {
+                let p = |i: u32| Vec3::from(t.terrain.vertices[i as usize].pos);
+                assert!((p(tri[1]) - p(tri[0])).cross(p(tri[2]) - p(tri[0])).y > 0.0);
+            }
+            for v in &t.water.vertices {
+                assert!(v.pos.iter().all(|x| x.is_finite()));
+            }
         }
     }
 
     #[test]
-    fn dry_data_has_no_water() {
-        let (w, h) = (16usize, 16usize);
-        let data = FarTerrainData {
-            cells: (w, h),
-            cell_m: 4.0,
-            height_m: vec![5.0; w * h],
-            water_level_m: vec![f32::NAN; w * h],
-            surface_material: vec![1; w * h],
-            water_material: 2,
-            canopy_height_m: Vec::new(),
-        };
-        assert!(build_far_mesh(&data, &table()).water.is_empty());
+    fn rings_meet_without_cracks() {
+        let data = world();
+        let centre = clipmap_centre(2048.0, 2048.0);
+        let map = build_clipmap(&data, &table(), centre);
+        // Along the outer border of ring 0 every vertex lies on the line between the two
+        // nearest vertices of the coarse grid (the edge ring 1 draws).
+        let e = RING_EXTENTS_M[0];
+        let step = RING_STEPS_M[0];
+        let mut checked = 0;
+        for t in map.tiles.iter().filter(|t| t.ring == 0) {
+            for v in &t.terrain.vertices {
+                let (dx, dz) = (v.pos[0] - centre.0, v.pos[2] - centre.1);
+                if (dx.abs() - e).abs() > 1.0e-3 || dz.abs() >= e - 1.0e-3 {
+                    continue;
+                }
+                let k = ((v.pos[2] / step).round() as i64) % 2;
+                if k == 0 {
+                    continue;
+                }
+                let h = |z: f32| bilinear(&data, &data.height_m, v.pos[0], z);
+                let expect = 0.5 * (h(v.pos[2] - step) + h(v.pos[2] + step));
+                assert!((v.pos[1] - expect).abs() < 1.0e-3, "{v:?} {expect}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 20, "{checked}");
+    }
+
+    #[test]
+    fn water_follows_the_wet_cells_and_the_camera_moves_the_rings() {
+        let data = world();
+        let map = build_clipmap(&data, &table(), clipmap_centre(100.0, 100.0));
+        let water: Vec<&FarTile> = map.tiles.iter().filter(|t| !t.water.is_empty()).collect();
+        assert!(!water.is_empty());
+        for t in water {
+            for v in &t.water.vertices {
+                assert!((v.pos[1] - 80.0).abs() < 1.0e-3 && v.pos[0] < 900.0 && v.pos[2] < 900.0);
+            }
+            for tri in t.water.indices.chunks_exact(3) {
+                let p = |i: u32| Vec3::from(t.water.vertices[i as usize].pos);
+                assert!((p(tri[1]) - p(tri[0])).cross(p(tri[2]) - p(tri[0])).y > 0.0);
+            }
+        }
+        // A corner camera still covers the whole world once.
+        let area: f64 = map.tiles.iter().map(|t| area_xz(&t.terrain)).sum();
+        assert!((area - 4096.0 * 4096.0).abs() < 1.0, "{area}");
+    }
+
+    #[test]
+    fn degenerate_data_gives_no_tiles() {
+        let mut data = world();
+        data.cells = (1, 1);
+        assert!(build_clipmap(&data, &table(), (0.0, 0.0)).tiles.is_empty());
     }
 }

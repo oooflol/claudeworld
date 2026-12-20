@@ -62,6 +62,10 @@ const SCREENSHOT_FRAMES: u32 = 30;
 const SCENE_SEED: u64 = 1;
 /// Seconds between repeated edits while a mouse button is held.
 const EDIT_REPEAT_S: f32 = 0.12;
+/// Default `--renderer smooth` voxel streaming radius, in metres (the voxel renderer keeps
+/// the streamer's own default).
+const SMOOTH_STREAM_RADIUS_M: f32 = 96.0;
+
 /// Brush radius of `--debug-dig`, in metres.
 const DEBUG_DIG_RADIUS_M: f32 = 2.5;
 /// Distance ahead of the camera at which the dynamic box demo is anchored, in metres.
@@ -774,6 +778,13 @@ impl Game {
             insert_budget_ms: 5.0,
             ..StreamConfig::default()
         };
+        // The smooth renderer hands the ground beyond the voxel zone to the far clipmap, so it
+        // streams a much smaller disc unless the user asked for a radius.
+        if opts.renderer == RendererKind::Smooth
+            && !opts.stream_overrides.iter().any(|(k, _)| k == "radius")
+        {
+            stream_cfg.horizontal_radius_m = SMOOTH_STREAM_RADIUS_M;
+        }
         for (key, value) in &opts.stream_overrides {
             if !apply_stream_setting(&mut stream_cfg, key, *value) {
                 bail!("--stream: unknown key `{key}`");
@@ -2608,6 +2619,12 @@ impl App {
                     mesher = st.mesher.label(),
                     total_chunks = st.total_chunks,
                     drawn_chunks = st.drawn_chunks,
+                    total_regions = st.total_regions,
+                    drawn_regions = st.drawn_regions,
+                    far_triangles = st.far_triangles,
+                    far_tiles_total = st.far_tiles.0,
+                    far_tiles_drawn = st.far_tiles.1,
+                    cascades_rendered = st.cascades_rendered,
                     total_triangles = st.total_triangles,
                     drawn_triangles = st.drawn_triangles,
                     lod_counts = ?st.lod_counts,
