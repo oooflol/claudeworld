@@ -20,7 +20,7 @@ struct Frame {
     params: vec4<f32>,
     // view mode, 1 when the target is sRGB (hardware encodes), loaded-mask columns x and z
     misc: vec4<u32>,
-    // x = animation time (s), y = rain 0..1
+    // x = animation time (s), y = rain 0..1, z = camera under water 0..1
     extra: vec4<f32>,
     // x = number of point lights
     lights_info: vec4<u32>,
@@ -52,29 +52,158 @@ fn night_scale() -> f32 {
     return mix(NIGHT_FLOOR, 1.0, frame.params.w);
 }
 
+// Henyey-Greenstein phase function (g = 0.65, normalised so the forward peak is about 1).
+fn hg_phase(cos_t: f32) -> f32 {
+    let g = 0.65;
+    let denom = 1.0 + g * g - 2.0 * g * cos_t;
+    return (1.0 - g * g) / (12.566 * denom * sqrt(denom));
+}
+
+// Sky without clouds or sun disk (also the fog colour of aerial perspective and the water
+// reflection): Rayleigh-style zenith blue and horizon haze, warm sunset band around the sun's
+// azimuth, Mie forward-scatter halo, dim blue twilight after sunset.
 fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
     let sun = frame.sun.xyz;
-    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.08, 0.04, sun.y);
-    let sd = max(dot(dir, sun), 0.0);
+    let sunset = (1.0 - smoothstep(0.08, 0.40, sun.y)) * smoothstep(-0.08, 0.04, sun.y);
+    let sd = dot(dir, sun);
     let horizon_band = pow(1.0 - up, 3.0);
     let zenith = mix(SKY_ZENITH, vec3<f32>(0.14, 0.22, 0.44), sunset * 0.65);
-    let horizon = mix(SKY_HORIZON, vec3<f32>(0.88, 0.56, 0.38), sunset * 0.60);
+    let horizon = mix(SKY_HORIZON, vec3<f32>(0.92, 0.50, 0.30), sunset * 0.85);
     var col = mix(horizon, zenith, pow(up, 0.5));
-    let mie = pow(sd, 5.0) * (0.14 + 0.55 * sunset) * (0.35 + 0.65 * horizon_band);
-    col += vec3<f32>(1.15, 0.68, 0.34) * mie;
+    // Mie forward scatter: a warm halo that widens and reddens as the sun gets low.
+    let mie = hg_phase(sd) * (0.10 + 0.40 * sunset) * (0.35 + 0.65 * horizon_band);
+    col += vec3<f32>(1.3, 0.62, 0.26) * mie;
+    // Golden-hour glow hugging the horizon towards the sun.
+    let glow = pow(max(sd, 0.0), 2.5) * exp(-up * 5.0) * sunset;
+    col += vec3<f32>(1.0, 0.42, 0.16) * (glow * 1.8);
+    // Dusk afterglow: the sun is just below the horizon.
+    let dusk = smoothstep(-0.25, -0.03, sun.y) * (1.0 - smoothstep(-0.03, 0.05, sun.y));
+    col += vec3<f32>(0.55, 0.22, 0.20) * (dusk * pow(max(sd, 0.0), 2.0) * exp(-up * 6.0) * 0.5);
     col = mix(col, horizon * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
     return col * (SKY_DISPLAY_SCALE * night_scale());
 }
 
+// Altitude (m above sea level) of the flat cloud layer and its wind drift (m/s).
+const CLOUD_ALT_M: f32 = 1800.0;
+const CLOUD_WIND: vec2<f32> = vec2<f32>(7.0, 3.0);
+
+fn cloud_fbm(p: vec2<f32>, z: f32, octaves: i32) -> f32 {
+    var amp = 0.5;
+    var freq = 1.0;
+    var sum = 0.0;
+    var norm = 0.0;
+    for (var i = 0; i < octaves; i++) {
+        sum += amp * vnoise3(vec3<f32>(p * freq, z * freq + f32(i) * 1.7));
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.03;
+    }
+    return sum / norm;
+}
+
+// Procedural cloud layer seen along `dir`: rgb colour and coverage alpha. Sun lit warm tops,
+// sky tinted undersides, fading into the horizon haze so there is never a hard cut-off.
+fn clouds(dir: vec3<f32>) -> vec4<f32> {
+    let h = CLOUD_ALT_M - frame.cam_pos.y;
+    if (dir.y <= 0.02 || h <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let sun = frame.sun.xyz;
+    let t_s = frame.extra.x;
+    let hit = frame.cam_pos.xz + dir.xz * (h / dir.y) + CLOUD_WIND * t_s;
+    let uv = hit / 2600.0;
+    let z = t_s * 0.004;
+    let n = cloud_fbm(uv, z, 4);
+    let d = smoothstep(0.50, 0.68, n);
+    if (d <= 0.001) {
+        return vec4<f32>(0.0);
+    }
+    // One cheap tap towards the sun: thicker cloud there shades this point.
+    let toward = sun.xz / max(sun.y, 0.25) * 0.05;
+    let d_sun = smoothstep(0.50, 0.68, cloud_fbm(uv + toward, z, 2));
+    let lit = clamp(1.0 - 0.85 * d_sun + 0.35 * (1.0 - d), 0.0, 1.0);
+    let sunset = (1.0 - smoothstep(0.08, 0.40, sun.y)) * smoothstep(-0.08, 0.04, sun.y);
+    let sun_c = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.34, 0.12), sunset);
+    let sun_amt = frame.sun.w * (1.0 / 3.2);
+    let under = sky_base(vec3<f32>(0.0, 1.0, 0.0)) * vec3<f32>(0.80, 0.85, 0.95) + vec3<f32>(0.03, 0.035, 0.05) * night_scale();
+    // Silver lining: thin edges forward-scatter the sun.
+    let sd = max(dot(dir, sun), 0.0);
+    let silver = pow(sd, 6.0) * (1.0 - d) * 1.2;
+    let top = sun_c * (sun_amt * (0.55 + 0.75 * lit + silver * lit)) + under * 0.45;
+    var col = mix(under, top, lit);
+    col += sun_c * (pow(sd, 3.0) * 1.1 * sunset * (0.3 + 0.7 * lit) * min(sun_amt, 1.0));
+    let haze = smoothstep(0.02, 0.22, dir.y);
+    col = mix(sky_base(dir), col, haze);
+    return vec4<f32>(col, d * haze);
+}
+
+// Faint stars on the night sky.
+fn stars(dir: vec3<f32>) -> vec3<f32> {
+    let night = 1.0 - smoothstep(-0.12, 0.0, frame.sun.y);
+    if (night <= 0.0 || dir.y <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let cell = dir * 160.0;
+    let h = hash3(vec3<i32>(floor(cell)));
+    if (h < 0.9965) {
+        return vec3<f32>(0.0);
+    }
+    let local = fract(cell) - 0.5;
+    let spot = smoothstep(0.35, 0.0, length(local));
+    let tint = mix(vec3<f32>(0.8, 0.9, 1.2), vec3<f32>(1.2, 1.0, 0.8), fract(h * 977.0));
+    return tint * (spot * night * 0.9 * smoothstep(0.0, 0.1, dir.y) * (h - 0.9965) * 285.0);
+}
+
 fn sky(dir: vec3<f32>) -> vec3<f32> {
     let sd = max(dot(dir, frame.sun.xyz), 0.0);
+    let sunset = (1.0 - smoothstep(0.08, 0.40, frame.sun.y)) * smoothstep(-0.08, 0.04, frame.sun.y);
+    let sun_tint = mix(SUN_COLOR, vec3<f32>(1.0, 0.33, 0.08), sunset * 0.95);
     var col = sky_base(dir);
-    col += SUN_COLOR * (pow(sd, 300.0) * 0.5 + pow(sd, 12.0) * 0.12);
-    if (sd > 0.99985 && frame.sun.w > 0.0) {
-        col = SUN_COLOR * 40.0;
+    let cl = clouds(dir);
+    // Sun: crisp disk with a soft limb, plus the near halo; dimmed behind clouds.
+    var sun_light = sun_tint * (pow(sd, 300.0) * 0.5 + pow(sd, 12.0) * 0.12);
+    if (frame.sun.w > 0.0) {
+        sun_light += sun_tint * (smoothstep(0.99975, 0.99992, sd) * 6.0);
     }
-    return col;
+    col += sun_light * (1.0 - cl.a);
+    col += stars(dir) * (1.0 - cl.a);
+    return mix(col, cl.rgb, cl.a);
+}
+
+// ---- underwater ----
+
+// Absorption (1/m) of the water the camera is in, red, green, blue.
+const UW_ABSORB: vec3<f32> = vec3<f32>(0.34, 0.10, 0.07);
+
+// Deep teal light scattered back towards the camera from the water body.
+fn uw_scatter() -> vec3<f32> {
+    let sun = frame.sun.xyz;
+    let light = (0.25 + 0.75 * clamp(sun.y * 1.4, 0.0, 1.0)) * night_scale();
+    return vec3<f32>(0.020, 0.150, 0.185) * light;
+}
+
+// Beer-Lambert fog and a faint caustic shimmer when the camera is under water (`extra.z` > 0).
+// `rel` is the camera relative position of the shaded point; a big distance suits the sky.
+fn apply_underwater(col: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
+    let uw = frame.extra.z;
+    if (uw <= 0.0) {
+        return col;
+    }
+    let dist = length(rel);
+    var c = col;
+    let near = 1.0 - smoothstep(6.0, 40.0, dist);
+    if (near > 0.0 && frame.sun.y > 0.0) {
+        let wp = frame.cam_pos.xyz + rel;
+        let tt = frame.extra.x;
+        let a = vnoise3(vec3<f32>(wp.x * 0.9, wp.z * 0.9, tt * 0.35));
+        let b = vnoise3(vec3<f32>(wp.x * 1.7 + 11.0, wp.z * 1.7, tt * 0.5 + 5.0));
+        let ridge = 1.0 - abs(a + b - 1.0);
+        c *= 1.0 + 0.9 * pow(ridge, 8.0) * near * min(frame.sun.w * 0.3, 1.0);
+    }
+    let trans = exp(-UW_ABSORB * dist);
+    let uw_col = c * trans + uw_scatter() * (vec3<f32>(1.0) - trans);
+    return mix(col, uw_col, uw);
 }
 
 fn aces(x: vec3<f32>) -> vec3<f32> {
@@ -116,7 +245,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     if (frame.misc.x != 0u) {
         return finish(vec3<f32>(0.02) / frame.params.x);
     }
-    return finish(sky(dir));
+    return finish(apply_underwater(sky(dir), dir * 400.0));
 }
 
 // ---- noise ----
@@ -304,7 +433,7 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     let sd = max(dot(d, sun), 0.0);
     let mie = pow(sd, 6.0) * (0.20 + 0.45 * sunset) * night_scale();
     let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_col * (mie * 0.65);
-    return mix(col, fog_col, fog);
+    return apply_underwater(mix(col, fog_col, fog), rel);
 }
 
 @fragment

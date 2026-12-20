@@ -71,6 +71,8 @@ pub(crate) struct WaterGpu {
     hydro_pipeline: wgpu::RenderPipeline,
     depth_bgl: wgpu::BindGroupLayout,
     hydro_bgl: wgpu::BindGroupLayout,
+    dummy_bind: wgpu::BindGroup,
+    _dummy_buffers: [wgpu::Buffer; 2],
     depth_bind: Option<wgpu::BindGroup>,
     params_buffer: wgpu::Buffer,
     draw_buffer: wgpu::Buffer,
@@ -122,7 +124,7 @@ impl WaterGpu {
         });
         let storage = |binding| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::VERTEX,
+            visibility: both,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
@@ -132,11 +134,7 @@ impl WaterGpu {
         };
         let hydro_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("smooth hydro bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX),
-                storage(1),
-                storage(2),
-            ],
+            entries: &[uniform_entry(0, both), storage(1), storage(2)],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("smooth water"),
@@ -144,7 +142,7 @@ impl WaterGpu {
         });
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("smooth water mesh"),
-            bind_group_layouts: &[Some(frame_bgl), Some(&depth_bgl)],
+            bind_group_layouts: &[Some(frame_bgl), Some(&depth_bgl), Some(&hydro_bgl)],
             immediate_size: 0,
         });
         let hydro_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -224,13 +222,48 @@ impl WaterGpu {
                 mapped_at_creation: false,
             })
         };
+        let params_buffer = buffer("smooth hydro params", size_of::<HydroParams>());
+        // Stand-in for the hydro bindings while no grid is bound (the mesh pipeline always
+        // declares them; the shader skips them when the window rect is empty).
+        let dummy = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 256,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        let (dummy_gd, dummy_flux) = (
+            dummy("smooth hydro dummy gd"),
+            dummy("smooth hydro dummy flux"),
+        );
+        let dummy_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smooth hydro dummy bind"),
+            layout: &hydro_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: dummy_gd.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dummy_flux.as_entire_binding(),
+                },
+            ],
+        });
         Self {
             mesh_pipeline,
             hydro_pipeline,
             depth_bgl,
             hydro_bgl,
+            dummy_bind,
+            _dummy_buffers: [dummy_gd, dummy_flux],
             depth_bind: None,
-            params_buffer: buffer("smooth hydro params", size_of::<HydroParams>()),
+            params_buffer,
             draw_buffer: buffer("smooth water draw", size_of::<DrawUniform>()),
             bound: None,
             state: WaterState::default(),
@@ -365,6 +398,8 @@ impl WaterGpu {
         if let Some(b) = &self.depth_bind {
             pass.set_bind_group(1, b, &[]);
         }
+        let hydro = self.bound.as_ref().map_or(&self.dummy_bind, |b| &b.bind);
+        pass.set_bind_group(2, hydro, &[]);
     }
 
     /// Draws the hydro grid (call after [`WaterGpu::begin_meshes`], which binds groups 0 and 1).

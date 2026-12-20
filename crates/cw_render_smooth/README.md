@@ -12,7 +12,7 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`.
 - **Dependencies:** `cw_core`, `cw_data`, `cw_flora`, `cw_voxel`, `cw_render` (camera, settings, far terrain
   and timing types only), `wgpu`, `rayon`.
-- **Not yet drawn:** smoke.
+- **Smoke:** `set_smoke_grid` binds the atmosphere window; `smooth_smoke.wgsl` marches it after the water pass.
 
 Both meshers share everything but the vertex placement: a blurred `[1, 2, 1]^3` density, one vertex
 per sign-change cell, one quad per sign-change edge, the chunk mesh depends only on a 36^3 voxel

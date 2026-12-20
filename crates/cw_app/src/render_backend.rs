@@ -1,6 +1,6 @@
 //! The renderer the app draws with: the ray marcher (`--renderer voxel`, the default) or the
 //! smooth mesh renderer (`--renderer smooth`). The smooth renderer draws water, dynamic boxes and
-//! point lights; it does not draw smoke yet, so that call is a no-op on it.
+//! point lights; it draws smoke by marching the atmosphere window after the water pass.
 
 use anyhow::{Context, Result};
 use cw_core::coords::ChunkPos;
@@ -245,10 +245,11 @@ impl RenderBackend {
         }
     }
 
-    /// Smoke grid (Stage 3: not drawn by the smooth renderer).
+    /// Smoke grid (the atmosphere window).
     pub fn set_smoke_grid(&mut self, device: &wgpu::Device, grid: Option<SmokeGrid>) {
-        if let Self::Voxel(r) = self {
-            r.set_smoke_grid(device, grid);
+        match self {
+            Self::Voxel(r) => r.set_smoke_grid(device, grid),
+            Self::Smooth(r) => r.set_smoke_grid(device, grid),
         }
     }
 

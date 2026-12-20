@@ -211,7 +211,7 @@ struct FrameUniform {
     cam_up: [f32; 4],
     params: [f32; 4],
     misc: [u32; 4],
-    /// x: animation time (s), y: rain.
+    /// x: animation time (s), y: rain, z: camera under water 0..1.
     extra: [f32; 4],
     /// x: number of point lights.
     lights_info: [u32; 4],
@@ -322,10 +322,13 @@ pub struct SmoothRenderer {
     // Water meshes of chunks, dynamic boxes, water grid and point lights.
     water_bytes: u64,
     water: WaterGpu,
+    smoke: crate::smoke::SmokeGpu,
     dynamic: DynamicGpu,
     point_lights: Vec<PointLight>,
     /// The last prepared frame has water to draw (opaque depth is copied and the water drawn).
     water_active: bool,
+    /// The last prepared frame draws smoke (opaque depth is copied and the smoke marched).
+    smoke_active: bool,
     water_triangles_drawn: u64,
     // GPU objects.
     frame_buffer: wgpu::Buffer,
@@ -671,17 +674,17 @@ impl SmoothRenderer {
             &cascade_bgl,
         );
         let mut water = WaterGpu::new(device, format, DEPTH_FORMAT, SAMPLES, &frame_bgl);
+        let mut smoke = crate::smoke::SmokeGpu::new(device, format, &frame_bgl);
         let timer = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| GpuTimer::new(device, queue));
         let targets = Self::create_targets(device, output_size);
-        water.bind_depth(
-            device,
-            &targets
-                .depth_copy
-                .create_view(&wgpu::TextureViewDescriptor::default()),
-        );
+        let depth_view = targets
+            .depth_copy
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        water.bind_depth(device, &depth_view);
+        smoke.bind_depth(device, &depth_view);
         let mut renderer = Self {
             device: device.clone(),
             format,
@@ -705,6 +708,7 @@ impl SmoothRenderer {
             mask_words,
             column_counts: vec![0; (cols.0 * cols.1) as usize],
             mask_dirty: false,
+            smoke,
             far_data: None,
             far_built_at: None,
             far_tiles: Vec::new(),
@@ -716,6 +720,7 @@ impl SmoothRenderer {
             dynamic,
             point_lights: Vec::new(),
             water_active: false,
+            smoke_active: false,
             water_triangles_drawn: 0,
             frame_buffer,
             offsets_buffer,
@@ -961,6 +966,12 @@ impl SmoothRenderer {
         self.water.set_grid(device, grid);
     }
 
+    /// Binds (or unbinds with `None`) the atmosphere window whose aerosols are drawn as smoke
+    /// after the water. The simulation's GPU buffers are read directly; nothing is copied.
+    pub fn set_smoke_grid(&mut self, device: &wgpu::Device, grid: Option<cw_render::SmokeGrid>) {
+        self.smoke.set_grid(device, grid);
+    }
+
     /// Sets the water animation state (ripple and foam time, rain).
     pub fn set_water_state(&mut self, state: WaterState) {
         self.water.set_state(state);
@@ -1030,13 +1041,12 @@ impl SmoothRenderer {
         let size = (size.0.max(1), size.1.max(1));
         if size != self.targets.size {
             self.targets = Self::create_targets(device, size);
-            self.water.bind_depth(
-                device,
-                &self
-                    .targets
-                    .depth_copy
-                    .create_view(&wgpu::TextureViewDescriptor::default()),
-            );
+            let view = self
+                .targets
+                .depth_copy
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.water.bind_depth(device, &view);
+            self.smoke.bind_depth(device, &view);
         }
     }
 
@@ -1880,6 +1890,9 @@ impl SmoothRenderer {
         self.water.prepare(queue, cam);
         water_triangles += 2 * u64::from(self.water.patches());
         self.water_triangles_drawn = water_triangles;
+        self.smoke_active = self.smoke.prepare(queue, cam, settings.smoke, |lo, hi| {
+            main_frustum.intersects_aabb(lo, hi)
+        });
         self.water_active = !self.draw.water.is_empty()
             || !self.draw.far_water.is_empty()
             || (self.water.has_grid() && self.water.patches() > 0);
@@ -1908,6 +1921,14 @@ impl SmoothRenderer {
                 l.flicker.clamp(0.0, 1.0),
             ];
         }
+        // 0..1 under the plan water surface (eases in over 25 cm so the surface crossing is soft).
+        let underwater = self.far_data.as_ref().map_or(0.0, |d| {
+            smoothstep(
+                0.0,
+                0.25,
+                crate::far_mesh::plan_water_depth_m(d, cam.x, cam.z, cam.y),
+            )
+        });
         let uniform = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             shadow_vp,
@@ -1934,7 +1955,12 @@ impl SmoothRenderer {
                 self.mask_cols.0,
                 self.mask_cols.1,
             ],
-            extra: [self.water.state().time_s, self.water.state().rain, 0.0, 0.0],
+            extra: [
+                self.water.state().time_s,
+                self.water.state().rain,
+                underwater,
+                0.0,
+            ],
             lights_info: [self.point_lights.len() as u32, 0, 0, 0],
             lights,
         };
@@ -1978,6 +2004,7 @@ impl SmoothRenderer {
         };
         // The frame ends at the water pass when there is one (the total covers it).
         let water_pass = self.water_active && !self.skip("water");
+        let smoke_pass = self.smoke_active && !self.skip("smoke");
         for (i, view) in self.shadow_layer_views.iter().enumerate() {
             // Cached cascades keep their depth map from the frame they were drawn in.
             if !self.draw.render_cascade[i] || self.skip("cascades") {
@@ -2039,7 +2066,7 @@ impl SmoothRenderer {
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.0),
                     // Kept only when the water pass reads it back.
-                    store: if self.water_active {
+                    store: if self.water_active || self.smoke_active {
                         wgpu::StoreOp::Store
                     } else {
                         wgpu::StoreOp::Discard
@@ -2047,7 +2074,7 @@ impl SmoothRenderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: stamps(Some(6), (!water_pass).then_some(7)),
+            timestamp_writes: stamps(Some(6), (!water_pass && !smoke_pass).then_some(7)),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2086,19 +2113,24 @@ impl SmoothRenderer {
         }
         self.dynamic.draw_main(&mut pass, &self.frame_bind);
         drop(pass);
+        if water_pass || smoke_pass {
+            self.copy_depth(encoder);
+        }
         if water_pass {
-            self.encode_water(encoder, target, stamps(None, Some(7)));
+            let end = if smoke_pass {
+                None
+            } else {
+                stamps(None, Some(7))
+            };
+            self.encode_water(encoder, target, end);
+        }
+        if smoke_pass {
+            self.encode_smoke(encoder, target, stamps(None, Some(7)));
         }
     }
 
-    /// The transparent water pass: copies the opaque depth so the shader can measure the water
-    /// column, then draws far water, chunk water and the hydro grid over the finished frame.
-    fn encode_water(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
-    ) {
+    /// Copies the opaque depth so the water and smoke shaders can read it.
+    fn copy_depth(&self, encoder: &mut wgpu::CommandEncoder) {
         let (w, h) = self.targets.size;
         if !self.skip("depthcopy") {
             encoder.copy_texture_to_texture(
@@ -2111,6 +2143,42 @@ impl SmoothRenderer {
                 },
             );
         }
+    }
+
+    /// The smoke pass: marches the atmosphere window over the finished frame.
+    fn encode_smoke(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("smooth smoke"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.smoke.draw(&mut pass, &self.frame_bind);
+    }
+
+    /// The transparent water pass: copies the opaque depth so the shader can measure the water
+    /// column, then draws far water, chunk water and the hydro grid over the finished frame.
+    fn encode_water(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("smooth water"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2433,7 +2501,11 @@ mod tests {
             ]
         };
         let (sky, ground) = (px(w / 2, 4), px(w / 2, h - 4));
-        assert!(sky[2] - sky[0] > 25, "the sky is blue: {sky:?}");
+        // Blue sky or a bright (slightly blue) cloud, never warm or dark.
+        assert!(
+            sky[2] >= sky[0] && sky[2] > 120,
+            "the sky is blue or cloud: {sky:?}"
+        );
         assert!(ground[2] - ground[0] < 15, "rock is not blue: {ground:?}");
         assert!(
             ground.iter().sum::<i32>() > 30,
