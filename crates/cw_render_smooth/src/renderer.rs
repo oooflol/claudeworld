@@ -2,7 +2,8 @@
 //! (sky, terrain chunks, far terrain) and the offscreen read-back.
 
 use crate::far_mesh::build_far_mesh;
-use crate::mesher::{ChunkMesh, MaterialTable, Vertex, mesh_chunk};
+use crate::frustum::Frustum;
+use crate::mesher::{ChunkMesh, MAX_LOD, MaterialTable, Vertex, mesh_chunk_lod};
 use crate::{MesherKind, SmoothError, SmoothStats};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
@@ -35,8 +36,45 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const BATCH: usize = 128;
 /// Chunk offset slots at the start (grown on demand). Slot 0 is the far terrain.
 const INITIAL_SLOTS: usize = 4096;
-/// Largest distance of a vertex outside its chunk box (the Dual Contouring margin), metres.
-const CHUNK_MARGIN_M: f32 = 0.3;
+/// Horizontal camera distance (to the chunk centre) where level of detail 1, 2 and 3 start.
+const LOD_THRESHOLDS_M: [f32; 3] = [36.0, 76.0, 132.0];
+/// A meshed chunk keeps its level until the distance is this far past the threshold.
+const LOD_HYSTERESIS_M: f32 = 8.0;
+/// Chunks re-meshed per sync because the camera moved (nearest first).
+const MAX_LOD_REMESHES_PER_FRAME: usize = 64;
+
+/// Level of detail for a chunk `distance_m` from the camera. A chunk that already has a mesh at
+/// level `current` keeps it while the distance stays within the hysteresis band around its
+/// thresholds, so walking back and forth across a boundary never re-meshes.
+fn target_lod(distance_m: f32, current: Option<u8>) -> u8 {
+    if let Some(c) = current {
+        let c = usize::from(c.min(MAX_LOD));
+        let lo = if c == 0 {
+            f32::NEG_INFINITY
+        } else {
+            LOD_THRESHOLDS_M[c - 1] - LOD_HYSTERESIS_M
+        };
+        let hi = LOD_THRESHOLDS_M
+            .get(c)
+            .map_or(f32::INFINITY, |t| t + LOD_HYSTERESIS_M);
+        if distance_m >= lo && distance_m < hi {
+            return c as u8;
+        }
+    }
+    LOD_THRESHOLDS_M
+        .iter()
+        .filter(|&&t| distance_m >= t)
+        .count() as u8
+}
+
+/// How far a vertex of a chunk mesh can lie outside the chunk box (Dual Contouring overshoot
+/// and skirts, both proportional to the cell size), metres.
+fn chunk_margin_m(lod: u8) -> f32 {
+    (0.17 * (1u32 << lod) as f32).max(0.4)
+}
+
+/// Result of one meshing job: position, level of detail, and the mesh with its time in ms.
+type MeshJob = (ChunkPos, u8, Option<(ChunkMesh, f32)>);
 
 /// One chunk mesh on the GPU.
 struct GpuChunk {
@@ -45,6 +83,8 @@ struct GpuChunk {
     index_count: u32,
     vertex_count: u32,
     slot: u32,
+    /// Level of detail the mesh was built at.
+    lod: u8,
 }
 
 impl GpuChunk {
@@ -76,15 +116,10 @@ struct FrameUniform {
     misc: [u32; 4],
 }
 
-/// One shadow cascade: its matrix and what the CPU needs to cull casters.
+/// One shadow cascade: its matrix (also what the CPU culls casters with) and uniform values.
 #[derive(Clone, Copy)]
 struct Cascade {
     view_proj: Mat4,
-    lx: Vec3,
-    ly: Vec3,
-    ox: f32,
-    oy: f32,
-    radius_m: f32,
     texel_m: f32,
     depth_range_m: f32,
 }
@@ -140,7 +175,7 @@ pub struct SmoothRenderer {
     // Chunk cache.
     chunks: BTreeMap<ChunkPos, GpuChunk>,
     /// Every chunk position the world has handed us that is loaded (meshed or empty).
-    known: BTreeSet<ChunkPos>,
+    known: BTreeMap<ChunkPos, u8>,
     dirty: BTreeSet<ChunkPos>,
     centre: ChunkPos,
     free_slots: Vec<u32>,
@@ -176,6 +211,14 @@ pub struct SmoothRenderer {
     // Statistics.
     triangles: u64,
     mesh_bytes: u64,
+    lod_counts: [usize; 4],
+    drawn_chunks: usize,
+    drawn_triangles: u64,
+    /// Camera of the last prepared frame (level of detail is chosen relative to it).
+    last_camera_pos: Option<DVec3>,
+    /// Camera position of the last level-of-detail scan, and chunks still waiting for a re-mesh.
+    lod_scan_pos: Option<DVec3>,
+    lod_pending: usize,
     jobs: u64,
     job_ms_sum: f64,
     last_batch_ms: f32,
@@ -460,7 +503,7 @@ impl SmoothRenderer {
             table: MaterialTable::from_registry(registry),
             mesher,
             chunks: BTreeMap::new(),
-            known: BTreeSet::new(),
+            known: BTreeMap::new(),
             dirty: BTreeSet::new(),
             centre: ChunkPos::new(0, 0, 0),
             free_slots: Vec::new(),
@@ -493,6 +536,12 @@ impl SmoothRenderer {
             draw: FrameDraw::default(),
             triangles: 0,
             mesh_bytes: 0,
+            lod_counts: [0; 4],
+            drawn_chunks: 0,
+            drawn_triangles: 0,
+            last_camera_pos: None,
+            lod_scan_pos: None,
+            lod_pending: 0,
             jobs: 0,
             job_ms_sum: 0.0,
             last_batch_ms: 0.0,
@@ -615,7 +664,7 @@ impl SmoothRenderer {
         for pos in positions {
             self.drop_chunk(pos);
         }
-        self.dirty = self.known.clone();
+        self.dirty = self.known.keys().copied().collect();
         self.jobs = 0;
         self.job_ms_sum = 0.0;
         self.last_batch_ms = 0.0;
@@ -630,9 +679,12 @@ impl SmoothRenderer {
     pub fn stats(&self) -> SmoothStats {
         SmoothStats {
             mesher: self.mesher,
-            meshed_chunks: self.chunks.len(),
-            triangles: self.triangles,
-            pending_chunks: self.dirty.len(),
+            total_chunks: self.chunks.len(),
+            drawn_chunks: self.drawn_chunks,
+            total_triangles: self.triangles,
+            drawn_triangles: self.drawn_triangles,
+            lod_counts: self.lod_counts,
+            pending_chunks: self.dirty.len() + self.lod_pending,
             mesh_jobs: self.jobs,
             last_ms_per_chunk: self.last_batch_ms,
             avg_ms_per_chunk: if self.jobs == 0 {
@@ -640,7 +692,7 @@ impl SmoothRenderer {
             } else {
                 (self.job_ms_sum / self.jobs as f64) as f32
             },
-            mesh_gpu_bytes: self.mesh_bytes,
+            mesh_vram_bytes: self.mesh_bytes,
         }
     }
 
@@ -752,29 +804,62 @@ impl SmoothRenderer {
             self.mark_dirty(world, &delta);
         }
         let mut stats = SyncStats::default();
-        let mut order: Vec<ChunkPos> = self.dirty.iter().copied().collect();
+        let cam = self.lod_camera();
+        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+        let distance_m = |pos: ChunkPos| {
+            let c = (pos.0.as_dvec3() + DVec3::new(0.5, 0.5, 0.5)) * chunk_m;
+            ((c.x - cam.x).powi(2) + (c.z - cam.z).powi(2)).sqrt() as f32
+        };
         let c = self.centre.0;
+        let mut order: Vec<ChunkPos> = self.dirty.iter().copied().collect();
         order.sort_by_key(|p| {
             let (dx, dz) = (i64::from(p.0.x - c.x), i64::from(p.0.z - c.z));
             (dx * dx + dz * dz, *p)
         });
+        // New and edited chunks are meshed at their target level right away; behind them come
+        // the chunks whose level changed because the camera moved, nearest first, a few per sync.
+        let mut jobs: Vec<(ChunkPos, u8)> = order
+            .iter()
+            .map(|&p| (p, target_lod(distance_m(p), self.known.get(&p).copied())))
+            .collect();
+        if self.lod_scan_pos != Some(cam) || self.lod_pending > 0 {
+            self.lod_scan_pos = Some(cam);
+            let mut changes: Vec<(f32, ChunkPos, u8)> = self
+                .known
+                .iter()
+                .filter(|(p, _)| !self.dirty.contains(p))
+                .filter_map(|(&p, &lod)| {
+                    let d = distance_m(p);
+                    let t = target_lod(d, Some(lod));
+                    (t != lod).then_some((d, p, t))
+                })
+                .collect();
+            self.lod_pending = changes.len();
+            changes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            jobs.extend(
+                changes
+                    .into_iter()
+                    .take(MAX_LOD_REMESHES_PER_FRAME)
+                    .map(|(_, p, t)| (p, t)),
+            );
+        }
         let world: &VoxelWorld = world;
-        for batch in order.chunks(BATCH) {
+        for batch in jobs.chunks(BATCH) {
             let (table, kind) = (&self.table, self.mesher);
-            let results: Vec<(ChunkPos, Option<(ChunkMesh, f32)>)> = batch
+            let results: Vec<MeshJob> = batch
                 .par_iter()
-                .map(|&pos| {
+                .map(|&(pos, lod)| {
                     if world.slot(pos).is_none() {
-                        return (pos, None);
+                        return (pos, lod, None);
                     }
                     let t = Instant::now();
-                    let mesh = mesh_chunk(world, table, pos, kind);
-                    (pos, Some((mesh, t.elapsed().as_secs_f32() * 1000.0)))
+                    let mesh = mesh_chunk_lod(world, table, pos, kind, lod);
+                    (pos, lod, Some((mesh, t.elapsed().as_secs_f32() * 1000.0)))
                 })
                 .collect();
             let mut batch_ms = 0.0;
             let mut meshed = 0u32;
-            for (pos, result) in results {
+            for (pos, lod, result) in results {
                 self.dirty.remove(&pos);
                 stats.chunks_examined += 1;
                 match result {
@@ -783,12 +868,12 @@ impl SmoothRenderer {
                         self.drop_chunk(pos);
                     }
                     Some((mesh, ms)) => {
-                        self.known.insert(pos);
+                        self.known.insert(pos, lod);
                         self.jobs += 1;
                         self.job_ms_sum += f64::from(ms);
                         batch_ms += ms;
                         meshed += 1;
-                        self.store_chunk(queue, pos, &mesh);
+                        self.store_chunk(queue, pos, &mesh, lod);
                     }
                 }
             }
@@ -802,6 +887,14 @@ impl SmoothRenderer {
         self.flush_mask(queue);
         self.last_sync = started.elapsed();
         stats
+    }
+
+    /// Camera the level of detail is chosen for: the last rendered one, else the window centre.
+    fn lod_camera(&self) -> DVec3 {
+        self.last_camera_pos.unwrap_or_else(|| {
+            let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+            (self.centre.0.as_dvec3() + DVec3::new(0.5, 0.5, 0.5)) * chunk_m
+        })
     }
 
     /// Solidity of a chunk stored as one value (`None` for mixed chunks).
@@ -925,12 +1018,13 @@ impl SmoothRenderer {
         if let Some(old) = self.chunks.remove(&pos) {
             self.triangles -= u64::from(old.index_count / 3);
             self.mesh_bytes -= old.bytes();
+            self.lod_counts[usize::from(old.lod)] -= 1;
             self.free_slots.push(old.slot);
             self.bump_column(pos, false);
         }
     }
 
-    fn store_chunk(&mut self, _queue: &wgpu::Queue, pos: ChunkPos, mesh: &ChunkMesh) {
+    fn store_chunk(&mut self, _queue: &wgpu::Queue, pos: ChunkPos, mesh: &ChunkMesh, lod: u8) {
         self.drop_chunk(pos);
         if mesh.is_empty() {
             return;
@@ -948,7 +1042,9 @@ impl SmoothRenderer {
             index_count: mesh.indices.len() as u32,
             vertex_count: mesh.vertices.len() as u32,
             slot,
+            lod,
         };
+        self.lod_counts[usize::from(lod)] += 1;
         self.triangles += u64::from(chunk.index_count / 3);
         self.mesh_bytes += chunk.bytes();
         self.chunks.insert(pos, chunk);
@@ -1080,11 +1176,6 @@ impl SmoothRenderer {
             );
             Cascade {
                 view_proj: m,
-                lx: lx.as_vec3(),
-                ly: ly.as_vec3(),
-                ox: ox as f32,
-                oy: oy as f32,
-                radius_m: radius as f32,
                 texel_m: texel as f32,
                 depth_range_m: zr as f32,
             }
@@ -1121,49 +1212,38 @@ impl SmoothRenderer {
         let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
         // Camera-relative chunk offsets (the f64 subtraction keeps far-away worlds jitter free).
         self.offsets[0] = [(-cam.x) as f32, (-cam.y) as f32, (-cam.z) as f32, 1.0];
-        let mut rel_min: Vec<(ChunkPos, Vec3)> = Vec::with_capacity(self.chunks.len());
+        self.last_camera_pos = Some(cam);
+        let mut rel_min: Vec<(ChunkPos, Vec3, u8)> = Vec::with_capacity(self.chunks.len());
         for (pos, chunk) in &self.chunks {
             let o = (pos.0.as_dvec3() * chunk_m - cam).as_vec3();
             self.offsets[chunk.slot as usize] = [o.x, o.y, o.z, 0.0];
-            rel_min.push((*pos, o));
+            rel_min.push((*pos, o, chunk.lod));
         }
         queue.write_buffer(&self.offsets_buffer, 0, bytemuck::cast_slice(&self.offsets));
 
-        // Frustum planes (left, right, bottom, top, near) of the camera-relative view_proj.
-        let rows = [
-            view_proj.row(0),
-            view_proj.row(1),
-            view_proj.row(2),
-            view_proj.row(3),
-        ];
-        let planes = [
-            rows[3] + rows[0],
-            rows[3] - rows[0],
-            rows[3] + rows[1],
-            rows[3] - rows[1],
-            rows[3] - rows[2],
-        ];
-        let size = Vec3::splat(chunk_m as f32 + 2.0 * CHUNK_MARGIN_M);
+        // Cull every chunk box against the camera frustum and each cascade's ortho box.
+        let main_frustum = Frustum::from_view_proj(view_proj);
+        let cascade_frustums = cascades.map(|c| Frustum::from_view_proj(c.view_proj));
         let mut draw = FrameDraw::default();
-        for &(pos, o) in &rel_min {
-            let min = o - Vec3::splat(CHUNK_MARGIN_M);
-            let centre = min + size * 0.5;
-            let inside = planes.iter().all(|p| {
-                let n = Vec3::new(p.x, p.y, p.z);
-                let far_corner = centre + size * 0.5 * n.signum();
-                n.dot(far_corner) + p.w >= 0.0
-            });
-            if inside {
+        let (mut drawn_chunks, mut drawn_triangles) = (0usize, 0u64);
+        for &(pos, o, lod) in &rel_min {
+            let margin = Vec3::splat(chunk_margin_m(lod));
+            let (min, max) = (o - margin, o + Vec3::splat(chunk_m as f32) + margin);
+            if main_frustum.intersects_aabb(min, max) {
                 draw.main.push(pos);
+                drawn_chunks += 1;
+                if let Some(c) = self.chunks.get(&pos) {
+                    drawn_triangles += u64::from(c.index_count / 3);
+                }
             }
-            let reach = size.length() * 0.5;
-            for (c, list) in cascades.iter().zip(draw.shadow.iter_mut()) {
-                let (x, y) = (c.lx.dot(centre) + c.ox, c.ly.dot(centre) + c.oy);
-                if x.abs() <= c.radius_m + reach && y.abs() <= c.radius_m + reach {
+            for (f, list) in cascade_frustums.iter().zip(draw.shadow.iter_mut()) {
+                if f.intersects_aabb(min, max) {
                     list.push(pos);
                 }
             }
         }
+        self.drawn_chunks = drawn_chunks;
+        self.drawn_triangles = drawn_triangles;
         self.draw = draw;
 
         let mut shadow_vp = [[[0.0f32; 4]; 4]; CASCADES];
@@ -1400,6 +1480,34 @@ mod tests {
     use cw_voxel::{Voxel, VoxelBounds};
 
     #[test]
+    fn lod_follows_distance_with_hysteresis() {
+        for (d, lod) in [
+            (0.0, 0),
+            (35.9, 0),
+            (36.0, 1),
+            (75.9, 1),
+            (76.0, 2),
+            (131.9, 2),
+            (132.0, 3),
+            (900.0, 3),
+        ] {
+            assert_eq!(target_lod(d, None), lod, "fresh chunk at {d} m");
+        }
+        // Already meshed chunks hold their level inside the +-8 m band around each threshold.
+        assert_eq!(target_lod(43.0, Some(0)), 0);
+        assert_eq!(target_lod(44.0, Some(0)), 1);
+        assert_eq!(target_lod(29.0, Some(1)), 1);
+        assert_eq!(target_lod(27.9, Some(1)), 0);
+        assert_eq!(target_lod(139.0, Some(2)), 2);
+        assert_eq!(target_lod(140.0, Some(2)), 3);
+        assert_eq!(target_lod(125.0, Some(3)), 3);
+        assert_eq!(target_lod(123.0, Some(3)), 2);
+        // A big jump skips levels.
+        assert_eq!(target_lod(300.0, Some(0)), 3);
+        assert_eq!(target_lod(0.0, Some(3)), 0);
+    }
+
+    #[test]
     fn shaders_validate() {
         for (name, src) in [("terrain", TERRAIN_WGSL), ("shadow", SHADOW_WGSL)] {
             let module =
@@ -1458,7 +1566,10 @@ mod tests {
         renderer.set_output_size(&gpu.device, size);
         renderer.sync_world(&gpu.queue, &mut world);
         let stats = renderer.stats();
-        assert!(stats.meshed_chunks > 0 && stats.triangles > 0, "{stats:?}");
+        assert!(
+            stats.total_chunks > 0 && stats.total_triangles > 0,
+            "{stats:?}"
+        );
         let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test target"),
             size: wgpu::Extent3d {

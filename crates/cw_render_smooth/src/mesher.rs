@@ -8,25 +8,26 @@
 //! * Dual Contouring: the minimiser of the quadratic error function of the crossings, each with
 //!   a tight surface normal taken from the unblurred occupancy, so rock ledges stay sharp.
 //!
-//! Everything a chunk needs is a pure function of the voxels in a 36^3 window (the chunk plus a
-//! 2 voxel halo), so neighbouring chunks produce bit-identical vertices on their shared cells and
-//! the seams are closed by construction.
+//! Everything a chunk needs is a pure function of the voxels in a window (the chunk plus a 2 cell
+//! halo), so neighbouring chunks of the same level of detail produce bit-identical vertices on
+//! their shared cells and the seams are closed by construction. Level of detail `lod` meshes the
+//! same grid with cells of `2^lod` voxels (box-averaged density); boundary skirts hide the cracks
+//! between chunks of different levels.
 
 use crate::MesherKind;
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Mat3, UVec3, Vec3};
 use cw_data::{MaterialRegistry, MicroShape, Phase};
-use cw_voxel::{ChunkSlot, VoxelWorld};
+use cw_voxel::{ChunkSlot, VoxelBounds, VoxelWorld};
 
 /// Voxels per chunk edge.
 const N: i32 = CHUNK_SIZE;
-/// Halo of the sampled window on each side of the chunk, in voxels.
+/// Halo of the sampled window on each side of the chunk, in cells.
 const HALO: i32 = 2;
-/// Edge of the sampled window (`N + 2 * HALO`).
-const G: usize = (N + 2 * HALO) as usize;
-/// Cells per axis owned by one chunk's quad set: lower corners `-1..=N - 1`.
-const CELLS: usize = (N + 1) as usize;
+/// Finest levels that blur the density (coarser levels keep the box average, which is smooth
+/// enough and does not erode thin ridges).
+const BLUR_MAX_LOD: u8 = 1;
 /// Density level of the surface. Slightly below zero so the blur does not erode convex corners
 /// (a lone corner voxel blurs to -0.156) and a sharp box keeps its corner cell.
 const ISO: f32 = -0.17;
@@ -188,90 +189,162 @@ impl MaterialTable {
     }
 }
 
-/// The sampled window: occupancy and material of 36^3 voxels around a chunk.
+/// Highest supported level of detail (`stride = 8` voxels, 80 cm cells).
+pub const MAX_LOD: u8 = 3;
+
+/// The sampled window: a padded grid of `n + 4` cells per axis around a chunk, each cell a box of
+/// `stride^3` voxels. At `lod = 0` a cell is one voxel.
 struct Window {
-    solid: Vec<bool>,
-    material: Vec<u16>,
+    /// Cells per chunk edge (`32 / stride`).
+    n: i32,
+    /// Edge of the padded grid (`n + 2 * HALO`).
+    g: usize,
+    /// Voxels per cell edge.
+    stride: i32,
+    /// Whether the density is blurred before meshing (fine levels only).
+    blur: bool,
+    /// Mean occupancy of every cell in `[-1, 1]` (`+1` solid, `-1` air), unblurred.
+    density: Vec<f32>,
+    /// Mean linear albedo (rgb) and roughness (w) of the solid voxels of every cell.
+    albedo: Vec<[f32; 4]>,
+    /// Whether the cell holds any solid voxel (its `albedo` is meaningful).
+    colored: Vec<bool>,
     any_solid: bool,
     any_air: bool,
 }
 
-#[inline]
-fn gi(x: usize, y: usize, z: usize) -> usize {
-    x + G * (y + G * z)
+impl Window {
+    #[inline]
+    fn gi(&self, x: usize, y: usize, z: usize) -> usize {
+        x + self.g * (y + self.g * z)
+    }
 }
 
-/// Reads the 36^3 window. Voxels of chunks that are not loaded repeat the nearest voxel of the
-/// chunk being meshed, so an unloaded neighbour neither adds a wall nor a hole.
-fn sample_window(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos) -> Window {
-    let mut slots: [Option<&ChunkSlot>; 27] = [None; 27];
-    for dz in -1..=1 {
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let i = ((dx + 1) + 3 * ((dy + 1) + 3 * (dz + 1))) as usize;
-                slots[i] = world.slot(ChunkPos(pos.0 + IVec3::new(dx, dy, dz)));
+/// Voxel access around one chunk through its 3^3 neighbourhood of slots.
+struct Sampler<'a> {
+    slots: [Option<&'a ChunkSlot>; 27],
+    bounds: VoxelBounds,
+    pos: ChunkPos,
+}
+
+impl<'a> Sampler<'a> {
+    fn new(world: &'a VoxelWorld, pos: ChunkPos) -> Self {
+        let mut slots: [Option<&ChunkSlot>; 27] = [None; 27];
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let i = ((dx + 1) + 3 * ((dy + 1) + 3 * (dz + 1))) as usize;
+                    slots[i] = world.slot(ChunkPos(pos.0 + IVec3::new(dx, dy, dz)));
+                }
             }
         }
+        Self {
+            slots,
+            bounds: world.bounds(),
+            pos,
+        }
     }
-    let bounds = world.bounds();
+
+    /// Material index of the voxel at chunk-local voxel coordinates `l` (which may lie up to one
+    /// chunk outside). Outside the world is air (`None`; the world's edge gets walls); a chunk
+    /// that is merely not loaded yet repeats the nearest voxel of the chunk being meshed.
+    fn material(&self, l: IVec3) -> Option<usize> {
+        let c = IVec3::new(l.x.div_euclid(N), l.y.div_euclid(N), l.z.div_euclid(N));
+        let si = ((c.x + 1) + 3 * ((c.y + 1) + 3 * (c.z + 1))) as usize;
+        let (slot, r) = match self.slots[si] {
+            Some(s) => (
+                s,
+                IVec3::new(l.x.rem_euclid(N), l.y.rem_euclid(N), l.z.rem_euclid(N)),
+            ),
+            None if !self.bounds.contains(VoxelPos((self.pos.0 + c) * N)) => return None,
+            None => (self.slots[13]?, l.clamp(IVec3::ZERO, IVec3::splat(N - 1))),
+        };
+        Some(match slot {
+            ChunkSlot::Uniform(v) => v.material().index(),
+            ChunkSlot::Mixed(chunk) => chunk
+                .get(UVec3::new(r.x as u32, r.y as u32, r.z as u32))
+                .material()
+                .index(),
+        })
+    }
+}
+
+/// Reads the padded grid of cells (`stride^3` voxels each) around `pos`. A cell never straddles
+/// two chunks because the stride divides the chunk size.
+fn sample_window(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos, lod: u8) -> Window {
+    let stride = 1i32 << lod;
+    let n = N / stride;
+    let g = (n + 2 * HALO) as usize;
+    let sampler = Sampler::new(world, pos);
     let mut w = Window {
-        solid: vec![false; G * G * G],
-        material: vec![0; G * G * G],
+        n,
+        g,
+        stride,
+        blur: lod <= BLUR_MAX_LOD,
+        density: vec![-1.0; g * g * g],
+        albedo: vec![[0.0; 4]; g * g * g],
+        colored: vec![false; g * g * g],
         any_solid: false,
         any_air: false,
     };
-    for pz in 0..G {
-        for py in 0..G {
-            for px in 0..G {
-                let l = IVec3::new(px as i32, py as i32, pz as i32) - IVec3::splat(HALO);
-                let c = IVec3::new(l.x.div_euclid(N), l.y.div_euclid(N), l.z.div_euclid(N));
-                let si = ((c.x + 1) + 3 * ((c.y + 1) + 3 * (c.z + 1))) as usize;
-                let (slot, r) = match slots[si] {
-                    Some(s) => (
-                        s,
-                        IVec3::new(l.x.rem_euclid(N), l.y.rem_euclid(N), l.z.rem_euclid(N)),
-                    ),
-                    // Outside the world is air (the world's edge gets walls); a chunk that is
-                    // merely not loaded yet repeats the nearest voxel of this one.
-                    None if !bounds.contains(VoxelPos((pos.0 + c) * N)) => {
-                        w.any_air = true;
-                        continue;
+    let volume = (stride * stride * stride) as f32;
+    for sz in 0..g {
+        for sy in 0..g {
+            for sx in 0..g {
+                let origin =
+                    IVec3::new(sx as i32 - HALO, sy as i32 - HALO, sz as i32 - HALO) * stride;
+                let (mut count, mut col, mut rough) = (0u32, Vec3::ZERO, 0.0f32);
+                for dz in 0..stride {
+                    for dy in 0..stride {
+                        for dx in 0..stride {
+                            let l = origin + IVec3::new(dx, dy, dz);
+                            let Some(id) = sampler.material(l) else {
+                                continue;
+                            };
+                            let mut m = table.get(id);
+                            if !m.solid {
+                                continue;
+                            }
+                            // Ground cover above tints the ground it grows on.
+                            if let Some(above) = sampler.material(l + IVec3::Y) {
+                                let above = table.get(above);
+                                if above.cover {
+                                    m = above;
+                                }
+                            }
+                            count += 1;
+                            col += Vec3::from(m.color);
+                            rough += m.roughness;
+                        }
                     }
-                    None => match slots[13] {
-                        Some(s) => (s, l.clamp(IVec3::ZERO, IVec3::splat(N - 1))),
-                        None => continue,
-                    },
-                };
-                let voxel = match slot {
-                    ChunkSlot::Uniform(v) => *v,
-                    ChunkSlot::Mixed(chunk) => {
-                        chunk.get(UVec3::new(r.x as u32, r.y as u32, r.z as u32))
-                    }
-                };
-                let id = voxel.material().index();
-                let solid = table.get(id).solid;
-                let i = gi(px, py, pz);
-                w.solid[i] = solid;
-                w.material[i] = id as u16;
-                w.any_solid |= solid;
-                w.any_air |= !solid;
+                }
+                let i = w.gi(sx, sy, sz);
+                w.density[i] = 2.0 * count as f32 / volume - 1.0;
+                if count > 0 {
+                    let k = 1.0 / count as f32;
+                    w.albedo[i] = [col.x * k, col.y * k, col.z * k, rough * k];
+                    w.colored[i] = true;
+                }
+                w.any_solid |= w.density[i] >= 0.0;
+                w.any_air |= w.density[i] < 0.0;
             }
         }
     }
     w
 }
 
-/// Separable `[1, 2, 1] / 4` blur of the +-1 occupancy; valid for window indices `1..=G - 2`.
-fn blurred_density(solid: &[bool]) -> Vec<f32> {
-    let mut a: Vec<f32> = solid.iter().map(|&s| if s { 1.0 } else { -1.0 }).collect();
+/// Separable `[1, 2, 1] / 4` blur of the density; valid for grid indices `1..=g - 2`.
+fn blurred_density(density: &[f32], g: usize) -> Vec<f32> {
+    let gi = |x: usize, y: usize, z: usize| x + g * (y + g * z);
+    let mut a = density.to_vec();
     let mut b = vec![0.0f32; a.len()];
     for axis in 0..3 {
-        let stride = [1, G, G * G][axis];
-        for z in 0..G {
-            for y in 0..G {
-                for x in 0..G {
+        let stride = [1, g, g * g][axis];
+        for z in 0..g {
+            for y in 0..g {
+                for x in 0..g {
                     let c = [x, y, z][axis];
-                    if c == 0 || c == G - 1 {
+                    if c == 0 || c == g - 1 {
                         continue;
                     }
                     let i = gi(x, y, z);
@@ -284,22 +357,23 @@ fn blurred_density(solid: &[bool]) -> Vec<f32> {
     a
 }
 
-/// Outward unit normal from the occupancy at window sample `(x, y, z)`: a central difference
-/// along each axis smoothed only across the other two (tighter than the blurred field).
-fn tight_normal(solid: &[bool], x: usize, y: usize, z: usize) -> Vec3 {
+/// Outward unit normal from the unblurred density at grid sample `(x, y, z)`: a central
+/// difference along each axis smoothed only across the other two (tighter than the blurred
+/// field).
+fn tight_normal(density: &[f32], g: usize, x: usize, y: usize, z: usize) -> Vec3 {
     const W: [f32; 3] = [1.0, 2.0, 1.0];
-    let b = |x: usize, y: usize, z: usize| if solid[gi(x, y, z)] { 1.0 } else { -1.0 };
-    let mut g = Vec3::ZERO;
+    let b = |x: usize, y: usize, z: usize| density[x + g * (y + g * z)];
+    let mut v = Vec3::ZERO;
     #[allow(clippy::needless_range_loop)]
     for j in 0..3 {
         for k in 0..3 {
             let w = W[j] * W[k];
-            g.x += w * (b(x + 1, y + j - 1, z + k - 1) - b(x - 1, y + j - 1, z + k - 1));
-            g.y += w * (b(x + j - 1, y + 1, z + k - 1) - b(x + j - 1, y - 1, z + k - 1));
-            g.z += w * (b(x + j - 1, y + k - 1, z + 1) - b(x + j - 1, y + k - 1, z - 1));
+            v.x += w * (b(x + 1, y + j - 1, z + k - 1) - b(x - 1, y + j - 1, z + k - 1));
+            v.y += w * (b(x + j - 1, y + 1, z + k - 1) - b(x + j - 1, y - 1, z + k - 1));
+            v.z += w * (b(x + j - 1, y + k - 1, z + 1) - b(x + j - 1, y + k - 1, z - 1));
         }
     }
-    (-g).normalize_or_zero()
+    (-v).normalize_or_zero()
 }
 
 /// Outward unit normal from the corner densities of one cell (trilinear gradient at `p`).
@@ -349,31 +423,111 @@ fn solve_qef(planes: &[(Vec3, Vec3)], mass: Vec3) -> Vec3 {
     mass + ata.inverse() * atb
 }
 
-/// Meshes one chunk with the chosen vertex placement.
+/// Meshes one chunk at full resolution (10 cm cells) with the chosen vertex placement.
 pub fn mesh_chunk(
     world: &VoxelWorld,
     table: &MaterialTable,
     pos: ChunkPos,
     kind: MesherKind,
 ) -> ChunkMesh {
-    let window = sample_window(world, table, pos);
-    mesh_window(&window, table, kind)
+    mesh_chunk_lod(world, table, pos, kind, 0)
 }
 
-fn mesh_window(w: &Window, table: &MaterialTable, kind: MesherKind) -> ChunkMesh {
+/// Meshes one chunk at level of detail `lod` (clamped to `0..=3`): cells of `2^lod` voxels, so
+/// 10, 20, 40 or 80 cm. Boundary skirts hide the cracks against neighbours of another level.
+pub fn mesh_chunk_lod(
+    world: &VoxelWorld,
+    table: &MaterialTable,
+    pos: ChunkPos,
+    kind: MesherKind,
+    lod: u8,
+) -> ChunkMesh {
+    let lod = lod.min(MAX_LOD);
+    let mut mesh = mesh_chunk_lod_no_skirts(world, table, pos, kind, lod);
+    append_boundary_skirts(&mut mesh, 1usize << lod);
+    mesh
+}
+
+/// The chunk surface alone: neighbours of the same level share their seam vertices exactly.
+fn mesh_chunk_lod_no_skirts(
+    world: &VoxelWorld,
+    table: &MaterialTable,
+    pos: ChunkPos,
+    kind: MesherKind,
+    lod: u8,
+) -> ChunkMesh {
+    let window = sample_window(world, table, pos, lod);
+    mesh_window(&window, kind, lod)
+}
+
+/// Hangs a skirt under every boundary edge of the mesh (an edge of exactly one triangle: the
+/// seam against the neighbouring chunk). Each skirt quad runs from the edge to the same edge
+/// moved `0.65 * stride` voxels against the vertex normal (into the ground), with the vertex
+/// attributes copied, so it closes hairline cracks against a neighbour of another level without
+/// ever showing in front of the surface.
+pub fn append_boundary_skirts(mesh: &mut ChunkMesh, stride: usize) {
+    let depth = 0.65 * stride as f32 * VOXEL_SIZE_M;
+    // (low index, high index, directed from, directed to), sorted so equal edges are adjacent.
+    let mut edges: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(mesh.indices.len());
+    for t in mesh.indices.chunks_exact(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            edges.push((a.min(b), a.max(b), a, b));
+        }
+    }
+    edges.sort_unstable();
+    let base = mesh.vertices.len();
+    let mut skirt_of = vec![u32::MAX; base];
+    let mut i = 0;
+    while i < edges.len() {
+        let mut j = i + 1;
+        while j < edges.len() && edges[j].0 == edges[i].0 && edges[j].1 == edges[i].1 {
+            j += 1;
+        }
+        if j == i + 1 {
+            let (_, _, a, b) = edges[i];
+            let mut lowered = |v: u32| {
+                let slot = &mut skirt_of[v as usize];
+                if *slot == u32::MAX {
+                    let mut s = mesh.vertices[v as usize];
+                    for (p, n) in s.pos.iter_mut().zip(s.normal) {
+                        *p -= n * depth;
+                    }
+                    *slot = mesh.vertices.len() as u32;
+                    mesh.vertices.push(s);
+                }
+                *slot
+            };
+            let (a2, b2) = (lowered(a), lowered(b));
+            // Counter-clockwise seen from outside the chunk.
+            mesh.indices.extend_from_slice(&[a, a2, b2, a, b2, b]);
+        }
+        i = j;
+    }
+}
+
+fn mesh_window(w: &Window, kind: MesherKind, lod: u8) -> ChunkMesh {
     let mut mesh = ChunkMesh::default();
     if !(w.any_solid && w.any_air) {
         return mesh;
     }
-    let den = blurred_density(&w.solid);
-    // Cell lower corner `c` (chunk-local, -1..=N-1) is window index `c + HALO`.
-    let mut cell_vertex = vec![u32::MAX; CELLS * CELLS * CELLS];
-    let ci = |x: i32, y: i32, z: i32| {
-        ((x + 1) + CELLS as i32 * ((y + 1) + CELLS as i32 * (z + 1))) as usize
+    let (n, g) = (w.n, w.g);
+    let iso = if w.blur { ISO } else { 0.0 };
+    let den = if w.blur {
+        blurred_density(&w.density, g)
+    } else {
+        w.density.clone()
     };
-    for cz in -1..N {
-        for cy in -1..N {
-            for cx in -1..N {
+    let cell_m = w.stride as f32 * VOXEL_SIZE_M;
+    let cells = (n + 1) as usize;
+    // Cell lower corner `c` (chunk-local, -1..=n-1) is grid index `c + HALO`.
+    let mut cell_vertex = vec![u32::MAX; cells * cells * cells];
+    let ci = |x: i32, y: i32, z: i32| {
+        ((x + 1) + cells as i32 * ((y + 1) + cells as i32 * (z + 1))) as usize
+    };
+    for cz in -1..n {
+        for cy in -1..n {
+            for cx in -1..n {
                 let (px, py, pz) = (
                     (cx + HALO) as usize,
                     (cy + HALO) as usize,
@@ -382,8 +536,8 @@ fn mesh_window(w: &Window, table: &MaterialTable, kind: MesherKind) -> ChunkMesh
                 let mut d = [0.0f32; 8];
                 let mut mask = 0u32;
                 for (i, di) in d.iter_mut().enumerate() {
-                    *di = den[gi(px + (i & 1), py + ((i >> 1) & 1), pz + (i >> 2))];
-                    mask |= u32::from(*di >= ISO) << i;
+                    *di = den[w.gi(px + (i & 1), py + ((i >> 1) & 1), pz + (i >> 2))];
+                    mask |= u32::from(*di >= iso) << i;
                 }
                 if mask == 0 || mask == 0xFF {
                     continue;
@@ -394,11 +548,14 @@ fn mesh_window(w: &Window, table: &MaterialTable, kind: MesherKind) -> ChunkMesh
                 let mut crossing_corners: Vec<(usize, usize, f32)> = Vec::with_capacity(12);
                 for &(a, b) in &EDGES {
                     if ((mask >> a) & 1) != ((mask >> b) & 1) {
-                        let mut t = (d[a] - ISO) / (d[a] - d[b]);
+                        let mut t = (d[a] - iso) / (d[a] - d[b]);
                         let occupied = |i: usize| {
-                            w.solid[gi(px + (i & 1), py + ((i >> 1) & 1), pz + (i >> 2))]
+                            w.density[w.gi(px + (i & 1), py + ((i >> 1) & 1), pz + (i >> 2))] > 0.0
                         };
-                        if kind == MesherKind::DualContouring && occupied(a) != occupied(b) {
+                        if kind == MesherKind::DualContouring
+                            && lod == 0
+                            && occupied(a) != occupied(b)
+                        {
                             // Dual Contouring trusts the voxel face where the occupancy flips: the
                             // crossing sits exactly on it, so box corners keep their position.
                             t = 0.5;
@@ -417,13 +574,15 @@ fn mesh_window(w: &Window, table: &MaterialTable, kind: MesherKind) -> ChunkMesh
                             .iter()
                             .map(|&(a, b, t)| {
                                 let na = tight_normal(
-                                    &w.solid,
+                                    &w.density,
+                                    g,
                                     px + (a & 1),
                                     py + ((a >> 1) & 1),
                                     pz + (a >> 2),
                                 );
                                 let nb = tight_normal(
-                                    &w.solid,
+                                    &w.density,
+                                    g,
                                     px + (b & 1),
                                     py + ((b >> 1) & 1),
                                     pz + (b >> 2),
@@ -455,41 +614,34 @@ fn mesh_window(w: &Window, table: &MaterialTable, kind: MesherKind) -> ChunkMesh
                         )
                     }
                 };
-                // Colour and roughness from the solid voxels at the cell corners, weighted
-                // trilinearly; a cell with no solid corner looks at its 4^3 neighbourhood.
+                // Colour and roughness from the cells with solid voxels at the cell corners,
+                // weighted trilinearly; a cell with none looks at its 4^3 neighbourhood.
                 let (mut col, mut rough, mut wsum) = (Vec3::ZERO, 0.0f32, 0.0f32);
                 let pc = p.clamp(Vec3::ZERO, Vec3::ONE);
                 for i in 0..8 {
                     let (ox, oy, oz) = (i & 1, (i >> 1) & 1, i >> 2);
-                    let idx = gi(px + ox, py + oy, pz + oz);
-                    if !w.solid[idx] {
+                    let idx = w.gi(px + ox, py + oy, pz + oz);
+                    if !w.colored[idx] {
                         continue;
                     }
                     let wt = (if ox == 0 { 1.0 - pc.x } else { pc.x })
                         * (if oy == 0 { 1.0 - pc.y } else { pc.y })
                         * (if oz == 0 { 1.0 - pc.z } else { pc.z });
-                    let mut m = table.get(usize::from(w.material[idx]));
-                    if py + oy + 1 < G {
-                        let above =
-                            table.get(usize::from(w.material[gi(px + ox, py + oy + 1, pz + oz)]));
-                        if above.cover {
-                            m = above;
-                        }
-                    }
-                    col += Vec3::from(m.color) * wt;
-                    rough += m.roughness * wt;
+                    let a = w.albedo[idx];
+                    col += Vec3::new(a[0], a[1], a[2]) * wt;
+                    rough += a[3] * wt;
                     wsum += wt;
                 }
                 if wsum < 1.0e-4 {
                     (col, rough, wsum) = (Vec3::ZERO, 0.0, 0.0);
-                    for z in pz.saturating_sub(1)..(pz + 3).min(G) {
-                        for y in py.saturating_sub(1)..(py + 3).min(G) {
-                            for x in px.saturating_sub(1)..(px + 3).min(G) {
-                                let idx = gi(x, y, z);
-                                if w.solid[idx] {
-                                    let m = table.get(usize::from(w.material[idx]));
-                                    col += Vec3::from(m.color);
-                                    rough += m.roughness;
+                    for z in pz.saturating_sub(1)..(pz + 3).min(g) {
+                        for y in py.saturating_sub(1)..(py + 3).min(g) {
+                            for x in px.saturating_sub(1)..(px + 3).min(g) {
+                                let idx = w.gi(x, y, z);
+                                if w.colored[idx] {
+                                    let a = w.albedo[idx];
+                                    col += Vec3::new(a[0], a[1], a[2]);
+                                    rough += a[3];
                                     wsum += 1.0;
                                 }
                             }
@@ -501,8 +653,8 @@ fn mesh_window(w: &Window, table: &MaterialTable, kind: MesherKind) -> ChunkMesh
                 } else {
                     (Vec3::splat(0.5), 0.85)
                 };
-                let local = (Vec3::new(cx as f32, cy as f32, cz as f32) + p + Vec3::splat(0.5))
-                    * VOXEL_SIZE_M;
+                let local =
+                    (Vec3::new(cx as f32, cy as f32, cz as f32) + p + Vec3::splat(0.5)) * cell_m;
                 cell_vertex[ci(cx, cy, cz)] = mesh.vertices.len() as u32;
                 mesh.vertices.push(Vertex {
                     pos: local.to_array(),
@@ -514,22 +666,22 @@ fn mesh_window(w: &Window, table: &MaterialTable, kind: MesherKind) -> ChunkMesh
         }
     }
     // One quad per sign-change edge whose lower sample belongs to this chunk.
-    for z in 0..N {
-        for y in 0..N {
-            for x in 0..N {
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
                 let (px, py, pz) = (
                     (x + HALO) as usize,
                     (y + HALO) as usize,
                     (z + HALO) as usize,
                 );
-                let lo = den[gi(px, py, pz)] >= ISO;
+                let lo = den[w.gi(px, py, pz)] >= iso;
                 for axis in 0..3usize {
                     let hi_idx = match axis {
-                        0 => gi(px + 1, py, pz),
-                        1 => gi(px, py + 1, pz),
-                        _ => gi(px, py, pz + 1),
+                        0 => w.gi(px + 1, py, pz),
+                        1 => w.gi(px, py + 1, pz),
+                        _ => w.gi(px, py, pz + 1),
                     };
-                    if lo == (den[hi_idx] >= ISO) {
+                    if lo == (den[hi_idx] >= iso) {
                         continue;
                     }
                     let e = |a: usize| {
@@ -625,6 +777,28 @@ mod tests {
     }
 
     const KINDS: [MesherKind; 2] = [MesherKind::SurfaceNets, MesherKind::DualContouring];
+
+    /// The bare surface (no skirts) at full resolution: the tests below look at the surface.
+    fn mesh_chunk(
+        world: &VoxelWorld,
+        table: &MaterialTable,
+        pos: ChunkPos,
+        kind: MesherKind,
+    ) -> ChunkMesh {
+        mesh_chunk_lod_no_skirts(world, table, pos, kind, 0)
+    }
+
+    /// Rolling rock hills across the 96^3 world (surface 35..=51 voxels high).
+    fn wavy_world() -> VoxelWorld {
+        let mut w = empty_world();
+        for z in 0..96 {
+            for x in 0..96 {
+                let h = 43.0 + 6.0 * (x as f32 / 9.0).sin() + 3.0 * (z as f32 / 7.0).cos();
+                fill(&mut w, [x, 0, z], [x + 1, h as i32, z + 1]);
+            }
+        }
+        w
+    }
 
     #[test]
     fn plane_sphere_and_box_mesh_validly() {
@@ -795,6 +969,120 @@ mod tests {
                 "{kind:?}: {wrong} of {} triangles face the solid",
                 m.triangle_count()
             );
+        }
+    }
+
+    #[test]
+    fn every_lod_meshes_validly_facing_the_air_and_deterministically() {
+        let t = table();
+        let w = wavy_world();
+        for kind in KINDS {
+            for lod in 0..=MAX_LOD {
+                let m = mesh_chunk_lod(&w, &t, ChunkPos::new(1, 1, 1), kind, lod);
+                assert!(m.is_valid(), "{kind:?} lod {lod}");
+                assert!(m.triangle_count() > 0, "{kind:?} lod {lod}");
+                assert_eq!(
+                    m,
+                    mesh_chunk_lod(&w, &t, ChunkPos::new(1, 1, 1), kind, lod),
+                    "{kind:?} lod {lod} is deterministic"
+                );
+                // The surface alone (skirts face sideways by design) faces the air.
+                let bare = mesh_chunk_lod_no_skirts(&w, &t, ChunkPos::new(1, 1, 1), kind, lod);
+                let wrong = bare
+                    .indices
+                    .chunks_exact(3)
+                    .filter(|tri| {
+                        let p = |i: u32| Vec3::from(bare.vertices[i as usize].pos);
+                        let face = (p(tri[1]) - p(tri[0])).cross(p(tri[2]) - p(tri[0]));
+                        let n: Vec3 = tri
+                            .iter()
+                            .map(|&i| Vec3::from(bare.vertices[i as usize].normal))
+                            .sum();
+                        face.dot(n) <= 0.0
+                    })
+                    .count();
+                assert!(
+                    wrong * 20 < bare.triangle_count(),
+                    "{kind:?} lod {lod}: {wrong} of {} triangles face the solid",
+                    bare.triangle_count()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn triangle_count_falls_with_every_lod() {
+        let t = table();
+        let w = wavy_world();
+        for kind in KINDS {
+            let counts: Vec<usize> = (0..=MAX_LOD)
+                .map(|lod| {
+                    mesh_chunk_lod(&w, &t, ChunkPos::new(1, 1, 1), kind, lod).triangle_count()
+                })
+                .collect();
+            assert!(
+                counts.windows(2).all(|c| c[0] > c[1]),
+                "{kind:?}: triangles per lod {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coarse_chunks_share_their_seam_vertices() {
+        let t = table();
+        let w = wavy_world();
+        for kind in KINDS {
+            for lod in 1..=MAX_LOD {
+                let a = mesh_chunk_lod_no_skirts(&w, &t, ChunkPos::new(0, 1, 1), kind, lod);
+                let b = mesh_chunk_lod_no_skirts(&w, &t, ChunkPos::new(1, 1, 1), kind, lod);
+                let edge = 3.2 - 0.04 * (1 << lod) as f32;
+                let on_seam: Vec<_> = a.vertices.iter().filter(|v| v.pos[0] > edge).collect();
+                assert!(!on_seam.is_empty(), "{kind:?} lod {lod}");
+                for va in on_seam {
+                    let x = va.pos[0] - 3.2;
+                    let hit = b.vertices.iter().any(|vb| {
+                        (vb.pos[0] - x).abs() < 1.0e-5
+                            && (vb.pos[1] - va.pos[1]).abs() < 1.0e-5
+                            && (vb.pos[2] - va.pos[2]).abs() < 1.0e-5
+                    });
+                    assert!(hit, "{kind:?} lod {lod}: no matching vertex for {va:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skirts_hang_into_the_ground_and_stay_small() {
+        let t = table();
+        let w = wavy_world();
+        for kind in KINDS {
+            for lod in 0..=MAX_LOD {
+                let stride = 1usize << lod;
+                let bare = mesh_chunk_lod_no_skirts(&w, &t, ChunkPos::new(1, 1, 1), kind, lod);
+                let full = mesh_chunk_lod(&w, &t, ChunkPos::new(1, 1, 1), kind, lod);
+                assert!(full.is_valid(), "{kind:?} lod {lod}");
+                assert_eq!(full.vertices[..bare.vertices.len()], bare.vertices[..]);
+                assert_eq!(full.indices[..bare.indices.len()], bare.indices[..]);
+                let depth = 0.65 * stride as f32 * VOXEL_SIZE_M;
+                // Every skirt vertex is a surface vertex moved `depth` against its normal.
+                for s in &full.vertices[bare.vertices.len()..] {
+                    let n = Vec3::from(s.normal);
+                    let moved = bare.vertices.iter().any(|v| {
+                        v.normal == s.normal
+                            && (Vec3::from(v.pos) - n * depth - Vec3::from(s.pos)).length() < 1.0e-5
+                    });
+                    assert!(moved, "{kind:?} lod {lod}: stray skirt vertex {s:?}");
+                }
+                let extra = full.triangle_count() - bare.triangle_count();
+                assert!(extra > 0, "{kind:?} lod {lod}: a chunk seam needs skirts");
+                if lod <= 1 {
+                    assert!(
+                        extra * 4 < bare.triangle_count(),
+                        "{kind:?} lod {lod}: {extra} skirt triangles on {}",
+                        bare.triangle_count()
+                    );
+                }
+            }
         }
     }
 }

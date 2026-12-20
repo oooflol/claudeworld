@@ -2331,16 +2331,25 @@ impl App {
                                 mesher_choice = Some(kind);
                             }
                             ui.label(format!(
-                                "Smooth meshes: {} chunks, {:.2} M triangles, {} queued",
-                                st.meshed_chunks,
-                                st.triangles as f64 / 1.0e6,
+                                "Smooth meshes: {} / {} chunks drawn, {:.2} / {:.2} M triangles, {} queued",
+                                st.drawn_chunks,
+                                st.total_chunks,
+                                st.drawn_triangles as f64 / 1.0e6,
+                                st.total_triangles as f64 / 1.0e6,
                                 st.pending_chunks
+                            ));
+                            ui.label(format!(
+                                "LOD chunks (10/20/40/80 cm): {} / {} / {} / {}",
+                                st.lod_counts[0],
+                                st.lod_counts[1],
+                                st.lod_counts[2],
+                                st.lod_counts[3]
                             ));
                             ui.label(format!(
                                 "Meshing: {:.2} ms/chunk (last {:.2}), {:.0} MiB of meshes",
                                 st.avg_ms_per_chunk,
                                 st.last_ms_per_chunk,
-                                mib(st.mesh_gpu_bytes)
+                                mib(st.mesh_vram_bytes)
                             ));
                         }
                     }
@@ -2556,13 +2565,16 @@ impl App {
             if let BackendInfo::Smooth(st) = game.renderer.info() {
                 tracing::info!(
                     mesher = st.mesher.label(),
-                    meshed_chunks = st.meshed_chunks,
-                    triangles = st.triangles,
+                    total_chunks = st.total_chunks,
+                    drawn_chunks = st.drawn_chunks,
+                    total_triangles = st.total_triangles,
+                    drawn_triangles = st.drawn_triangles,
+                    lod_counts = ?st.lod_counts,
                     pending_chunks = st.pending_chunks,
                     mesh_jobs = st.mesh_jobs,
                     avg_ms_per_chunk = st.avg_ms_per_chunk,
                     last_ms_per_chunk = st.last_ms_per_chunk,
-                    mesh_mib = st.mesh_gpu_bytes as f64 / (1024.0 * 1024.0),
+                    mesh_mib = st.mesh_vram_bytes as f64 / (1024.0 * 1024.0),
                     "smooth mesher stats at screenshot"
                 );
             }
@@ -2803,13 +2815,14 @@ impl App {
         );
         if let BackendInfo::Smooth(st) = game.renderer.info() {
             println!(
-                "smooth ({}): {} chunk meshes, {} triangles, {:.3} ms/chunk avg ({} jobs), mesh GPU {:.0} MiB",
+                "smooth ({}): {} chunk meshes, {} triangles, {:.3} ms/chunk avg ({} jobs), mesh GPU {:.0} MiB, LODs {:?}",
                 st.mesher.label(),
-                st.meshed_chunks,
-                st.triangles,
+                st.total_chunks,
+                st.total_triangles,
                 st.avg_ms_per_chunk,
                 st.mesh_jobs,
-                st.mesh_gpu_bytes as f64 / (1024.0 * 1024.0)
+                st.mesh_vram_bytes as f64 / (1024.0 * 1024.0),
+                st.lod_counts
             );
         }
         if let Some(session) = game.session.as_ref() {

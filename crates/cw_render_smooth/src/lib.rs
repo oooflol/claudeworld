@@ -3,10 +3,13 @@
 //! marcher and a smooth far terrain, as a sibling of [`cw_render`] for side-by-side comparison.
 
 pub mod far_mesh;
+pub mod frustum;
 pub mod mesher;
 pub mod renderer;
 
-pub use mesher::{ChunkMesh, MaterialEntry, MaterialTable, Vertex, mesh_chunk};
+pub use mesher::{
+    ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, mesh_chunk, mesh_chunk_lod,
+};
 pub use renderer::SmoothRenderer;
 
 /// Which dual mesher places the vertices.
@@ -44,10 +47,16 @@ pub struct SmoothStats {
     /// The active mesher.
     pub mesher: MesherKind,
     /// Chunks that currently have a (non-empty) mesh on the GPU.
-    pub meshed_chunks: usize,
+    pub total_chunks: usize,
+    /// Chunks drawn by the last frame's main pass (inside the view frustum).
+    pub drawn_chunks: usize,
     /// Triangles of all chunk meshes.
-    pub triangles: u64,
-    /// Chunks waiting to be (re-)meshed.
+    pub total_triangles: u64,
+    /// Triangles drawn by the last frame's main pass.
+    pub drawn_triangles: u64,
+    /// Chunk meshes per level of detail (10, 20, 40, 80 cm cells).
+    pub lod_counts: [usize; 4],
+    /// Chunks waiting to be (re-)meshed, including level-of-detail changes.
     pub pending_chunks: usize,
     /// Chunk meshing jobs since the mesher was selected.
     pub mesh_jobs: u64,
@@ -56,7 +65,7 @@ pub struct SmoothStats {
     /// Mean single-thread meshing time of all jobs since the mesher was selected.
     pub avg_ms_per_chunk: f32,
     /// GPU bytes of the chunk meshes.
-    pub mesh_gpu_bytes: u64,
+    pub mesh_vram_bytes: u64,
 }
 
 /// Errors of the smooth renderer.
