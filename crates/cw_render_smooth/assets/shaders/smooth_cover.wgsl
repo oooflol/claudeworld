@@ -60,7 +60,10 @@ fn fs_cover(in: CoverVs) -> @location(0) vec4<f32> {
     // Lean the normal upwards so blades light like the ground they grow from.
     n = normalize(n + vec3<f32>(0.0, 0.9, 0.0));
     let h = in.data.x;
-    var albedo = in.color * mix(0.45, 1.05, h);
+    var albedo = in.color * mix(0.55, 1.10, h);
+    // Backlit tips: a little sun translucency when looking towards the sun.
+    let back = pow(max(dot(normalize(in.rel), frame.sun.xyz), 0.0), 3.0);
+    albedo += in.color * vec3<f32>(0.9, 0.8, 0.2) * (0.18 * back * h * h * step(0.0, frame.sun.y));
     if (in.data.y > 0.5) {
         // Blossom heads: a few bright hues picked per plant.
         let k = in.id % 4u;
