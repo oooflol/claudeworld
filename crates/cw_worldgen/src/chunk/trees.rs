@@ -485,8 +485,9 @@ impl PlanChunkSource {
         &self,
         center_m: (f32, f32),
         max_radius_m: f32,
-        skip_loaded: impl Fn(i32, i32) -> bool,
+        skip_loaded: impl Fn(i32, i32) -> bool + Sync,
     ) -> Vec<TreeProxy> {
+        use rayon::prelude::*;
         let cs = CS as i32;
         let mut out = Vec::new();
         for (bi, b) in self.biomes.iter().enumerate() {
@@ -497,29 +498,37 @@ impl PlanChunkSource {
             let hi = |c: f32| ((c + max_radius_m) / cell_m).floor() as i32;
             // A cell can hold an anchor anywhere inside it: reject cells wholly outside the circle.
             let reach = max_radius_m + cell_m * std::f32::consts::SQRT_2;
-            for gz in lo(center_m.1)..=hi(center_m.1) {
-                for gx in lo(center_m.0)..=hi(center_m.0) {
-                    let mid = ((gx as f32 + 0.5) * cell_m, (gz as f32 + 0.5) * cell_m);
-                    let (dx, dz) = (mid.0 - center_m.0, mid.1 - center_m.1);
-                    if dx * dx + dz * dz > reach * reach {
-                        continue;
+            let rows: Vec<i32> = (lo(center_m.1)..=hi(center_m.1)).collect();
+            // Rows run in parallel; collecting keeps the row order, so the result is deterministic.
+            let per_row: Vec<Vec<TreeProxy>> = rows
+                .par_iter()
+                .map(|&gz| {
+                    let mut row = Vec::new();
+                    for gx in lo(center_m.0)..=hi(center_m.0) {
+                        let mid = ((gx as f32 + 0.5) * cell_m, (gz as f32 + 0.5) * cell_m);
+                        let (dx, dz) = (mid.0 - center_m.0, mid.1 - center_m.1);
+                        if dx * dx + dz * dz > reach * reach {
+                            continue;
+                        }
+                        let Some(anchor) = self.tree_anchor(bi, t, gx, gz) else {
+                            continue;
+                        };
+                        let (dx, dz) = (anchor.xm - center_m.0, anchor.zm - center_m.1);
+                        if dx * dx + dz * dz > max_radius_m * max_radius_m
+                            || skip_loaded(anchor.ax.div_euclid(cs), anchor.az.div_euclid(cs))
+                        {
+                            continue;
+                        }
+                        let Some(site) = self.tree_site(bi, t, &anchor) else {
+                            continue;
+                        };
+                        let env = self.tree_env(bi, t, (gx, gz), &anchor, &site, false);
+                        row.push(proxy_of(site.species, &site, &anchor, env));
                     }
-                    let Some(anchor) = self.tree_anchor(bi, t, gx, gz) else {
-                        continue;
-                    };
-                    let (dx, dz) = (anchor.xm - center_m.0, anchor.zm - center_m.1);
-                    if dx * dx + dz * dz > max_radius_m * max_radius_m
-                        || skip_loaded(anchor.ax.div_euclid(cs), anchor.az.div_euclid(cs))
-                    {
-                        continue;
-                    }
-                    let Some(site) = self.tree_site(bi, t, &anchor) else {
-                        continue;
-                    };
-                    let env = self.tree_env(bi, t, (gx, gz), &anchor, &site, false);
-                    out.push(proxy_of(site.species, &site, &anchor, env));
-                }
-            }
+                    row
+                })
+                .collect();
+            out.extend(per_row.into_iter().flatten());
         }
         out
     }

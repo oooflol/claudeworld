@@ -27,6 +27,7 @@ mod sim_hydro;
 mod sim_industry;
 mod sim_plants;
 mod sim_structural;
+mod smooth_trees;
 mod stats;
 mod survival;
 mod wet_soil;

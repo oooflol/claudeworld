@@ -1,16 +1,18 @@
 //! Smooth terrain renderer (Stage 1): meshes a [`cw_voxel::VoxelWorld`] with Surface Nets or
 //! Dual Contouring and draws it with three shadow cascades, the "look B" lighting of the ray
-//! marcher and a smooth far terrain, as a sibling of [`cw_render`] for side-by-side comparison.
+//! marcher, a smooth far terrain and instanced multi-LOD trees, as a sibling of [`cw_render`] for side-by-side comparison.
 
 pub mod far_mesh;
 pub mod frustum;
 pub mod mesher;
 pub mod renderer;
+pub mod trees;
 
 pub use mesher::{
     ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, mesh_chunk, mesh_chunk_lod,
 };
 pub use renderer::SmoothRenderer;
+pub use trees::{SmoothTreeInstance, TreeArchetype, TreeMesh, TreeVertex, build_tree_mesh};
 
 /// Which dual mesher places the vertices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -66,6 +68,17 @@ pub struct SmoothStats {
     pub avg_ms_per_chunk: f32,
     /// GPU bytes of the chunk meshes.
     pub mesh_vram_bytes: u64,
+    /// Samples per pixel of the main pass (1: no MSAA).
+    pub msaa_samples: u32,
+    /// Instanced trees handed to the renderer.
+    pub tree_count: usize,
+    /// Trees drawn by the last frame's main pass per level of detail (under 90 m, 90 to 300 m,
+    /// 300 to 900 m).
+    pub trees_drawn: [usize; 3],
+    /// Triangles of the trees drawn by the last frame's main pass.
+    pub tree_triangles: u64,
+    /// GPU bytes of the tree meshes and instance buffers.
+    pub tree_vram_bytes: u64,
 }
 
 /// Errors of the smooth renderer.
