@@ -7,11 +7,12 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, a
   main pass without MSAA, sky, aerial perspective and ACES.
 - **Public API:** `SmoothRenderer` (`new`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
-  `render`, `end_frame`, `read_lit_image_srgb8`, `stats`), `MesherKind`, `SmoothStats`,
+  `set_dynamic_boxes`, `set_water_grid`, `set_water_state`, `set_point_lights`, `render`,
+  `end_frame`, `read_lit_image_srgb8`, `stats`), `MesherKind`, `SmoothStats`,
   `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`.
 - **Dependencies:** `cw_core`, `cw_data`, `cw_voxel`, `cw_render` (camera, settings, far terrain
   and timing types only), `wgpu`, `rayon`.
-- **Not yet drawn:** water, smoke, dynamic boxes, point lights (Stages 2 and 3).
+- **Not yet drawn:** smoke.
 
 Both meshers share everything but the vertex placement: a blurred `[1, 2, 1]^3` density, one vertex
 per sign-change cell, one quad per sign-change edge, the chunk mesh depends only on a 36^3 voxel
@@ -33,3 +34,14 @@ shader deforms the unit mesh per instance; `smooth_trees.wgsl` is appended to th
 trees share its lighting. In world mode `set_exclude_trees(registry, true)` leaves wood, foliage and
 berry voxels (by material tag) out of the terrain meshes. The main pass no longer uses MSAA
 (measured: about 1.3 ms of the main pass, not the 16 ms assumed).
+
+**Water, boxes, point lights (Stage 3A):** one transparent water pass (`smooth_water.wgsl`) runs
+after the opaque passes, depth tested against a copy of the opaque depth buffer (so it knows the
+water column and absorbs with Beer-Lambert), with Fresnel sky reflection, a sun glint, flow-advected
+ripples, shore and fast-flow foam, cascaded shadows and aerial perspective. Three sources feed it:
+chunk water meshes (`mesh_chunk_water_lod`: exposed liquid tops at the chunk's LOD), the far water
+mesh (`far_mesh::FarMesh`: terrain stays at bare `height_m`, water at `water_level_m`), and the
+hydro grid (`set_water_grid`), drawn vertex-pulled from the simulation's GPU buffers with no
+readback, in a window of at most 512 x 512 patches around the camera. `DynamicBox`es are one
+instanced unit-cube draw (`dynamic.rs`), cast into cascades 0 and 1, and share the terrain's
+lighting (`shade_surface`). Up to 64 point lights add to terrain, trees and boxes.

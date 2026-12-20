@@ -1,6 +1,6 @@
 //! The renderer the app draws with: the ray marcher (`--renderer voxel`, the default) or the
-//! smooth mesh renderer (`--renderer smooth`). The smooth renderer does not draw water, smoke,
-//! dynamic boxes or point lights yet (Stages 2 and 3), so those calls are no-ops on it.
+//! smooth mesh renderer (`--renderer smooth`). The smooth renderer draws water, dynamic boxes and
+//! point lights; it does not draw smoke yet, so that call is a no-op on it.
 
 use anyhow::{Context, Result};
 use cw_core::coords::ChunkPos;
@@ -221,24 +221,27 @@ impl RenderBackend {
         Ok(())
     }
 
-    /// Dynamic boxes (Stage 2: not drawn by the smooth renderer).
+    /// Dynamic boxes (animals, machines, debris).
     pub fn set_dynamic_boxes(&mut self, device: &wgpu::Device, boxes: &[DynamicBox], dt_s: f32) {
-        if let Self::Voxel(r) = self {
-            r.set_dynamic_boxes(device, boxes, dt_s);
+        match self {
+            Self::Voxel(r) => r.set_dynamic_boxes(device, boxes, dt_s),
+            Self::Smooth(r) => r.set_dynamic_boxes(device, boxes, dt_s),
         }
     }
 
-    /// Hydro water grid (Stage 2: not drawn by the smooth renderer).
+    /// Hydro water grid.
     pub fn set_water_grid(&mut self, device: &wgpu::Device, grid: Option<WaterGrid>) {
-        if let Self::Voxel(r) = self {
-            r.set_water_grid(device, grid);
+        match self {
+            Self::Voxel(r) => r.set_water_grid(device, grid),
+            Self::Smooth(r) => r.set_water_grid(device, grid),
         }
     }
 
-    /// Water animation state (Stage 2: not drawn by the smooth renderer).
+    /// Water animation state.
     pub fn set_water_state(&mut self, state: WaterState) {
-        if let Self::Voxel(r) = self {
-            r.set_water_state(state);
+        match self {
+            Self::Voxel(r) => r.set_water_state(state),
+            Self::Smooth(r) => r.set_water_state(state),
         }
     }
 
@@ -249,10 +252,11 @@ impl RenderBackend {
         }
     }
 
-    /// Point lights (Stage 3: not used by the smooth renderer).
+    /// Point lights (fires, hot furnaces).
     pub fn set_point_lights(&mut self, lights: &[PointLight]) {
-        if let Self::Voxel(r) = self {
-            r.set_point_lights(lights);
+        match self {
+            Self::Voxel(r) => r.set_point_lights(lights),
+            Self::Smooth(r) => r.set_point_lights(lights),
         }
     }
 

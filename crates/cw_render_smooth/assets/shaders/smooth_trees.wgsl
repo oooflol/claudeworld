@@ -83,6 +83,9 @@ fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> @location(0) vec4<
         col += albedo * vec3<f32>(1.0, 1.1, 0.5) * sun_col * (through * sun_i * vis * shade);
     }
 
+    // Local point lights (fires, furnaces); foliage wraps the light around its edges.
+    col += point_light_sum(in.rel, n, albedo, select(0.0, 0.35, foliage)) * shade;
+
     // Aerial perspective, as for the terrain.
     let cam_y = frame.cam_pos.y;
     let avg_y = cam_y + 0.5 * d.y * dist;
