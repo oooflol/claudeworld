@@ -38,6 +38,8 @@ const ROOT_DEPTH: i32 = 2;
 
 /// One species of a biome's tree list, resolved.
 struct SpeciesRt {
+    /// Index of the species in the `PlantRegistry` (its `SpeciesId`).
+    species_index: u16,
     morph: PlantMorphology,
     mats: PlantMaterials,
     /// Cumulative weight share, the last entry is 1.
@@ -117,9 +119,11 @@ impl TreeRt {
         let mut acc = 0.0;
         let mut species = Vec::with_capacity(t.species.len());
         for (name, weight) in &t.species {
-            let sp = plants
+            let id = plants
                 .id_of(name)
-                .and_then(|id| plants.get(id))
+                .ok_or_else(|| bad(format!("tree species `{name}` is not in plants.ron")))?;
+            let sp = plants
+                .get(id)
                 .ok_or_else(|| bad(format!("tree species `{name}` is not in plants.ron")))?;
             let morph = sp
                 .morphology
@@ -130,6 +134,7 @@ impl TreeRt {
             acc += weight / total;
             let shape = CrownShape::measure(&morph);
             species.push(SpeciesRt {
+                species_index: id.0,
                 morph,
                 shape,
                 mats: resolved,
@@ -293,6 +298,8 @@ pub struct TreeProxy {
     pub trunk_material: MaterialId,
     /// Material of the foliage.
     pub foliage_material: MaterialId,
+    /// Index of the species in the `PlantRegistry` (its `SpeciesId`).
+    pub species_index: u16,
     /// Deterministic per-tree seed (yaw, lobe offsets, box ids).
     pub seed: u32,
 }
@@ -317,6 +324,7 @@ fn proxy_of(sp: &SpeciesRt, site: &TreeSite, anchor: &TreeAnchor, env: EnvFactor
         conical,
         trunk_material: sp.mats.trunk.unwrap_or(sp.mats.foliage).material(),
         foliage_material: sp.mats.foliage.material(),
+        species_index: sp.species_index,
         seed: (anchor.shape >> 16) as u32 ^ (anchor.shape as u32).rotate_left(7),
     }
 }

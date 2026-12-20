@@ -8,6 +8,7 @@ use crate::sim_industry::IndustryTool;
 use crate::sim_plants::PlantsTool;
 use cw_core::glam::DVec3;
 use cw_render::RenderSettings;
+use cw_render_smooth::TreeDetailTier;
 use cw_ui::LabPanelState;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -155,6 +156,7 @@ impl LabState {
 
     /// The Lab panel, with the Plants & Soil, Animals and Industry sections when they run. The window is drawn by
     /// `cw_ui`; this copies the settings in and applies what the user did.
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
@@ -163,6 +165,7 @@ impl LabState {
         plants: Option<&mut PlantsTool>,
         animals: Option<&mut AnimalsTool>,
         industry: Option<&mut IndustryTool>,
+        tree_tier: Option<&mut TreeDetailTier>,
     ) {
         let mut panel = LabPanelState {
             preset: self.preset,
@@ -175,6 +178,15 @@ impl LabState {
             error: self.error.take(),
         };
         let out = panel.show(ctx, &SPEEDS, |ui| {
+            if let Some(tier) = tree_tier {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Trees (smooth):");
+                    for t in [TreeDetailTier::Game, TreeDetailTier::Hero] {
+                        ui.selectable_value(tier, t, t.label());
+                    }
+                });
+            }
             if let Some(plants) = plants {
                 ui.separator();
                 plants.ui(ui);

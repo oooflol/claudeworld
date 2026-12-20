@@ -12,18 +12,20 @@
 //!   `[0, 1]` from crown start to the top), `offset` the ring offset in trunk radii.
 //! * `part = 1` foliage: `pos` in crown space, `offset = 0`.
 
+use crate::botanical::BotanicalGpu;
 use crate::frustum::Frustum;
 use cw_core::glam::{DVec3, Vec3};
 use cw_core::rng::Pcg32;
+use cw_data::PlantMorphology;
 
 const DEFORM_WGSL: &str = include_str!("../assets/shaders/smooth_trees_deform.wgsl");
 const TREES_WGSL: &str = include_str!("../assets/shaders/smooth_trees.wgsl");
 const TREES_SHADOW_WGSL: &str = include_str!("../assets/shaders/smooth_trees_shadow.wgsl");
 
 /// Distance where level of detail 1 starts, in metres.
-pub const LOD1_START_M: f32 = 90.0;
+pub const LOD1_START_M: f32 = 55.0;
 /// Distance where level of detail 2 starts, in metres.
-pub const LOD2_START_M: f32 = 300.0;
+pub const LOD2_START_M: f32 = 200.0;
 /// Farthest distance a tree is drawn at, in metres.
 pub const MAX_TREE_DISTANCE_M: f32 = 900.0;
 /// Levels of detail per archetype.
@@ -33,6 +35,35 @@ const SHADOW_LODS: usize = 2;
 const CASCADES: usize = 3;
 /// Share of the crown height the trunk reaches into the crown, per archetype.
 const TRUNK_INTO_CROWN: [f32; 2] = [0.55, 0.92];
+
+/// How detailed the botanical (`cw_flora` skeleton) trees are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TreeDetailTier {
+    /// Tier B: 2 000 to 5 000 triangles per tree at level 0, 256 x 256 leaf sprigs.
+    #[default]
+    Game,
+    /// Tier C: 25 000 to 50 000 triangles per tree at level 0, 512 x 512 leaf sprigs, bark ridges.
+    Hero,
+}
+
+impl TreeDetailTier {
+    /// Name for the command line and the panels.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Game => "game",
+            Self::Hero => "hero",
+        }
+    }
+
+    /// Parses `game` or `hero`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "game" => Some(Self::Game),
+            "hero" => Some(Self::Hero),
+            _ => None,
+        }
+    }
+}
 
 /// Which tree shape an instance uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +106,8 @@ pub struct SmoothTreeInstance {
     pub conical: bool,
     /// Per-tree seed for the colour variation.
     pub seed: u32,
+    /// Index of the species in the plant registry: picks its botanical mesh.
+    pub species_index: u16,
 }
 
 impl SmoothTreeInstance {
@@ -433,7 +466,7 @@ pub fn build_tree_mesh(archetype: TreeArchetype, lod: usize) -> TreeMesh {
 /// Per-instance data, mirrors the instance attributes of `smooth_trees_deform.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct TreeInstGpu {
+pub(crate) struct TreeInstGpu {
     /// Camera-relative anchor and yaw.
     a: [f32; 4],
     /// Height, crown start, crown radius, trunk radius.
@@ -464,7 +497,7 @@ impl TreeInstGpu {
 
 const VERTEX_ATTRS: [wgpu::VertexAttribute; 4] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2];
-const INSTANCE_ATTRS: [wgpu::VertexAttribute; 4] =
+pub(crate) const INSTANCE_ATTRS: [wgpu::VertexAttribute; 4] =
     wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
 
 fn layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
@@ -492,30 +525,88 @@ pub(crate) fn shadow_wgsl() -> String {
     format!("{DEFORM_WGSL}\n{TREES_SHADOW_WGSL}")
 }
 
-struct GpuMesh {
+pub(crate) struct GpuMesh {
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
     index_count: u32,
+    pub(crate) triangles: u64,
+    pub(crate) bytes: u64,
+}
+
+/// Uploads vertex and index bytes as a [`GpuMesh`].
+pub(crate) fn upload_mesh(
+    device: &wgpu::Device,
+    vertices: &[u8],
+    indices: &[u8],
+    index_count: u32,
     triangles: u64,
     bytes: u64,
+) -> GpuMesh {
+    let make = |data: &[u8], usage| {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smooth tree mesh"),
+            size: data.len() as u64,
+            usage,
+            mapped_at_creation: true,
+        });
+        buffer
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(data);
+        buffer.unmap();
+        buffer
+    };
+    GpuMesh {
+        vertex: make(vertices, wgpu::BufferUsages::VERTEX),
+        index: make(indices, wgpu::BufferUsages::INDEX),
+        index_count,
+        triangles,
+        bytes,
+    }
+}
+
+/// Draws `range` of the instances in `bucket` with `mesh`.
+pub(crate) fn draw_instanced(
+    pass: &mut wgpu::RenderPass<'_>,
+    mesh: &GpuMesh,
+    bucket: &Bucket,
+    range: std::ops::Range<u32>,
+) {
+    let Some(buffer) = &bucket.buffer else {
+        return;
+    };
+    if range.is_empty() {
+        return;
+    }
+    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+    pass.set_vertex_buffer(1, buffer.slice(..));
+    pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+    pass.draw_indexed(0..mesh.index_count, 0, range);
 }
 
 /// A growable instance buffer.
 #[derive(Default)]
-struct Bucket {
-    buffer: Option<wgpu::Buffer>,
+pub(crate) struct Bucket {
+    pub(crate) buffer: Option<wgpu::Buffer>,
     capacity: usize,
-    len: u32,
+    stride: usize,
+    pub(crate) len: u32,
 }
 
 impl Bucket {
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[TreeInstGpu]) {
+    pub(crate) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &[TreeInstGpu],
+    ) {
         self.len = data.len() as u32;
         if data.is_empty() {
             return;
         }
         if self.capacity < data.len() || self.buffer.is_none() {
             self.capacity = data.len().next_power_of_two().max(64);
+            self.stride = size_of::<TreeInstGpu>();
             self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("smooth tree instances"),
                 size: (self.capacity * size_of::<TreeInstGpu>()) as u64,
@@ -528,8 +619,36 @@ impl Bucket {
         }
     }
 
-    fn bytes(&self) -> u64 {
-        (self.capacity * size_of::<TreeInstGpu>()) as u64
+    /// Uploads raw instance data of `count` items of `stride` bytes.
+    pub(crate) fn upload_bytes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &[u8],
+        count: usize,
+        stride: usize,
+    ) {
+        self.len = count as u32;
+        if count == 0 {
+            return;
+        }
+        if self.capacity * self.stride < data.len() || self.buffer.is_none() {
+            self.capacity = count.next_power_of_two().max(64);
+            self.stride = stride;
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smooth instances"),
+                size: (self.capacity * stride) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(b) = &self.buffer {
+            queue.write_buffer(b, 0, data);
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.capacity * self.stride) as u64
     }
 }
 
@@ -556,6 +675,7 @@ pub(crate) struct TreeGpu {
     shadow_ranges: [[(u32, u32); CASCADES]; 2 * SHADOW_LODS],
     main_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+    botanical: BotanicalGpu,
     trees: Vec<SmoothTreeInstance>,
     stats: TreeStats,
 }
@@ -564,6 +684,7 @@ impl TreeGpu {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         samples: u32,
@@ -575,33 +696,14 @@ impl TreeGpu {
         for archetype in [TreeArchetype::Broadleaf, TreeArchetype::Conifer] {
             for lod in 0..TREE_LODS {
                 let mesh = build_tree_mesh(archetype, lod);
-                let make = |bytes: &[u8], usage| {
-                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("smooth tree mesh"),
-                        size: bytes.len() as u64,
-                        usage,
-                        mapped_at_creation: true,
-                    });
-                    buffer
-                        .slice(..)
-                        .get_mapped_range_mut()
-                        .copy_from_slice(bytes);
-                    buffer.unmap();
-                    buffer
-                };
-                meshes.push(GpuMesh {
-                    vertex: make(
-                        bytemuck::cast_slice(&mesh.vertices),
-                        wgpu::BufferUsages::VERTEX,
-                    ),
-                    index: make(
-                        bytemuck::cast_slice(&mesh.indices),
-                        wgpu::BufferUsages::INDEX,
-                    ),
-                    index_count: mesh.indices.len() as u32,
-                    triangles: mesh.triangle_count() as u64,
-                    bytes: mesh.bytes(),
-                });
+                meshes.push(upload_mesh(
+                    device,
+                    bytemuck::cast_slice(&mesh.vertices),
+                    bytemuck::cast_slice(&mesh.indices),
+                    mesh.indices.len() as u32,
+                    mesh.triangle_count() as u64,
+                    mesh.bytes(),
+                ));
             }
         }
         let main_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -684,8 +786,20 @@ impl TreeGpu {
             multiview_mask: None,
             cache: None,
         });
+        let botanical = BotanicalGpu::new(
+            device,
+            queue,
+            format,
+            depth_format,
+            samples,
+            &main_module,
+            &shadow_module,
+            frame_bgl,
+            cascade_bgl,
+        );
         Self {
             meshes,
+            botanical,
             main: (0..2 * TREE_LODS).map(|_| Bucket::default()).collect(),
             shadow: (0..2 * SHADOW_LODS).map(|_| Bucket::default()).collect(),
             shadow_ranges: [[(0, 0); CASCADES]; 2 * SHADOW_LODS],
@@ -701,9 +815,34 @@ impl TreeGpu {
         self.stats.total = trees.len();
     }
 
+    /// Grows and meshes the botanical trees of `species` (index, morphology) for `tier`.
+    pub(crate) fn init_species(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        species: Vec<(u16, PlantMorphology)>,
+        tier: TreeDetailTier,
+    ) {
+        self.botanical.build(device, queue, species, tier);
+    }
+
+    pub(crate) fn set_tier(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tier: TreeDetailTier,
+    ) {
+        self.botanical.set_tier(device, queue, tier);
+    }
+
+    pub(crate) fn tier(&self) -> TreeDetailTier {
+        self.botanical.tier()
+    }
+
     pub(crate) fn stats(&self) -> TreeStats {
         let mut s = self.stats;
-        s.bytes = self.meshes.iter().map(|m| m.bytes).sum::<u64>()
+        s.bytes = self.botanical.bytes()
+            + self.meshes.iter().map(|m| m.bytes).sum::<u64>()
             + self
                 .main
                 .iter()
@@ -726,6 +865,10 @@ impl TreeGpu {
         let mut main_lists: Vec<Vec<TreeInstGpu>> = vec![Vec::new(); 2 * TREE_LODS];
         let mut shadow_lists: Vec<[Vec<TreeInstGpu>; CASCADES]> =
             (0..2 * SHADOW_LODS).map(|_| Default::default()).collect();
+        let bot_n = self.botanical.bucket_count();
+        let mut bot_main: Vec<Vec<TreeInstGpu>> = vec![Vec::new(); bot_n];
+        let mut bot_shadow: Vec<[Vec<TreeInstGpu>; CASCADES]> =
+            (0..bot_n).map(|_| Default::default()).collect();
         for t in &self.trees {
             let rel = (DVec3::new(
                 f64::from(t.anchor_m[0]),
@@ -738,10 +881,27 @@ impl TreeGpu {
                 continue;
             }
             let lod = usize::from(dist >= LOD1_START_M) + usize::from(dist >= LOD2_START_M);
-            let reach = t.crown_radius_m * 1.15 + 0.6;
+            let slot = self.botanical.slot(t.species_index).filter(|_| lod < 2);
+            let reach = if slot.is_some() {
+                (t.crown_radius_m * 1.3).max(t.height_m * 0.25) + 0.8
+            } else {
+                t.crown_radius_m * 1.15 + 0.6
+            };
             let min = Vec3::new(rel.x - reach, rel.y - 0.6, rel.z - reach);
             let max = Vec3::new(rel.x + reach, rel.y + t.height_m * 1.03, rel.z + reach);
             let inst = TreeInstGpu::new(t, rel);
+            if let Some(slot) = slot {
+                let b = BotanicalGpu::bucket(slot, t.seed, lod);
+                if main.intersects_aabb(min, max) {
+                    bot_main[b].push(inst);
+                }
+                for (c, f) in cascades.iter().enumerate() {
+                    if f.intersects_aabb(min, max) {
+                        bot_shadow[b][c].push(inst);
+                    }
+                }
+                continue;
+            }
             let a = t.archetype().index();
             if main.intersects_aabb(min, max) {
                 main_lists[a * TREE_LODS + lod].push(inst);
@@ -771,10 +931,17 @@ impl TreeGpu {
             }
             self.shadow[i].upload(device, queue, &all);
         }
+        self.botanical.upload(device, queue, &bot_main, &bot_shadow);
+        let bs = self.botanical.stats();
+        stats.triangles += bs.triangles;
+        for (d, n) in stats.drawn.iter_mut().zip(bs.drawn) {
+            *d += n;
+        }
         self.stats = stats;
     }
 
     pub(crate) fn draw_main(&self, pass: &mut wgpu::RenderPass<'_>, frame_bind: &wgpu::BindGroup) {
+        self.botanical.draw_main(pass, frame_bind);
         pass.set_pipeline(&self.main_pipeline);
         pass.set_bind_group(0, frame_bind, &[]);
         for (i, bucket) in self.main.iter().enumerate() {
@@ -788,6 +955,7 @@ impl TreeGpu {
         cascade: usize,
         cascade_bind: &wgpu::BindGroup,
     ) {
+        self.botanical.draw_shadow(pass, cascade, cascade_bind);
         pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, cascade_bind, &[]);
         for (i, bucket) in self.shadow.iter().enumerate() {

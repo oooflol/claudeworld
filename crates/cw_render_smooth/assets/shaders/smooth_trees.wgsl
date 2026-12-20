@@ -38,16 +38,13 @@ fn vs_tree(v: TreeIn) -> TreeVs {
     return out;
 }
 
-@fragment
-fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let dist = length(in.rel);
-    let d = in.rel / max(dist, 1.0e-4);
-    var n = normalize(in.normal);
-    if (!front) {
-        n = -n;
-    }
-    let foliage = in.part >= 0.5;
-    let albedo = in.albedo;
+@group(1) @binding(0) var leaf_tex: texture_2d_array<f32>;
+@group(1) @binding(1) var leaf_samp: sampler;
+
+// Shared lighting of every tree fragment: `n` faces the viewer, `tint` is the ambient shade.
+fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tint: f32) -> vec4<f32> {
+    let dist = length(rel);
+    let d = rel / max(dist, 1.0e-4);
     let view = frame.misc.x;
     if (view == 2u) {
         return finish((n * 0.5 + 0.5) / frame.params.x);
@@ -65,7 +62,7 @@ fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> @location(0) vec4<
     if (diffuse > 0.0 && sun_i > 0.0) {
         // Look the shadow map up on the sun-facing side of the surface.
         let ns = select(-n, n, ndl >= 0.0);
-        vis = sun_visibility(in.rel, ns, dot(in.rel, frame.cam_fwd.xyz), abs(ndl));
+        vis = sun_visibility(rel, ns, dot(rel, frame.cam_fwd.xyz), abs(ndl));
     }
     let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
     let sky_irr = mix(LOOK_SKY_IRR, vec3<f32>(0.50, 0.42, 0.52), sunset * 0.55) * frame.params.z * night_scale();
@@ -73,7 +70,7 @@ fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> @location(0) vec4<
     let sun_horizontal = sun_col * (sun.y * sun_i);
     let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + sky_irr);
     let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * n.y);
-    let shade = clamp(in.tint, 0.0, 1.2);
+    let shade = clamp(tint, 0.0, 1.2);
     var col = albedo * (sun_col * (diffuse * sun_i * vis * mix(1.0, shade, 0.4)) + ambient * shade);
 
     // Back-lit canopy: sunlight scattered through the leaves towards a viewer looking at the sun.
@@ -84,7 +81,7 @@ fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> @location(0) vec4<
     }
 
     // Local point lights (fires, furnaces); foliage wraps the light around its edges.
-    col += point_light_sum(in.rel, n, albedo, select(0.0, 0.35, foliage)) * shade;
+    col += point_light_sum(rel, n, albedo, select(0.0, 0.35, foliage)) * shade;
 
     // Aerial perspective, as for the terrain.
     let cam_y = frame.cam_pos.y;
@@ -96,4 +93,66 @@ fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> @location(0) vec4<
     let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_col * (mie * 0.65);
     col = mix(col, fog_col, fog);
     return finish(col);
+}
+
+@fragment
+fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var n = normalize(in.normal);
+    if (!front) {
+        n = -n;
+    }
+    return tree_shade(in.rel, n, in.albedo, in.part >= 0.5, in.tint);
+}
+
+// ---- Botanical trees: species meshes with bark and alpha-tested leaf-sprig cards ----
+
+struct BotVs {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) bark: vec3<f32>,
+    @location(4) leaf: vec3<f32>,
+    @location(5) @interpolate(flat) kind: vec2<f32>,
+    @location(6) tint: f32,
+}
+
+@vertex
+fn vs_bot(v: BotIn) -> BotVs {
+    let rel = bot_place(v, frame.extra.x);
+    let seed = bitcast<u32>(v.id.w);
+    let bright = 0.82 + 0.36 * tree_hash(seed);
+    let hue = (tree_hash(seed ^ 0x68E31DA4u) - 0.5) * 0.22;
+    var out: BotVs;
+    out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
+    out.rel = rel;
+    out.normal = tree_rotate_y(normalize(v.normal.xyz), v.ia.w);
+    out.uv = v.uv;
+    out.bark = v.ic.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u));
+    out.leaf = v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue);
+    out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 3.0));
+    out.tint = v.extra.z * 1.25;
+    return out;
+}
+
+@fragment
+fn fs_bot(in: BotVs) -> @location(0) vec4<f32> {
+    let t = textureSample(leaf_tex, leaf_samp, in.uv, i32(in.kind.y));
+    let is_leaf = in.kind.x > 0.5;
+    if (is_leaf && t.a < 0.5) {
+        discard;
+    }
+    var albedo: vec3<f32>;
+    if (is_leaf) {
+        // Neutral texels take the foliage colour; brown twig texels take the bark colour.
+        let woody = clamp((t.r - t.b - 0.05) * 8.0, 0.0, 1.0);
+        albedo = mix(in.leaf * t.rgb, in.bark * (t.r * 3.0), woody);
+    } else {
+        // Procedural striations: long ridges, cracks and a slow brightness drift.
+        let a = in.uv.x * 6.2831853;
+        let ridge = 0.5 + 0.5 * sin(a * 5.0 + in.uv.y * 1.7 + sin(in.uv.y * 3.1) * 1.3);
+        let crack = smoothstep(0.82, 1.0, sin(a * 13.0 + sin(in.uv.y * 4.3) * 2.0));
+        albedo = in.bark * (0.72 + 0.28 * ridge) * (1.0 - 0.4 * crack);
+    }
+    return tree_shade(in.rel, normalize(in.normal), albedo, is_leaf, in.tint);
 }

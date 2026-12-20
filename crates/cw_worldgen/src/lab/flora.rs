@@ -65,6 +65,68 @@ const SHOWCASE: [Specimen; 17] = [
     spec("fern", 5.0, 32.0, 0.9, 0.0),
 ];
 
+/// A showcase plant as the smooth renderer draws it (no voxels involved).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabPlantSite {
+    /// Index of the species in the plant registry.
+    pub species_index: u16,
+    /// Ground contact point in world metres.
+    pub anchor_m: [f32; 3],
+    /// Height of the grown plant, m.
+    pub height_m: f32,
+    /// Fraction of the height where the live crown starts.
+    pub crown_start_frac: f32,
+    /// Horizontal reach of the crown, m.
+    pub crown_radius_m: f32,
+    /// Trunk radius at the base, m.
+    pub trunk_radius_m: f32,
+    /// Per-plant seed.
+    pub seed: u32,
+}
+
+/// The sites of the showcase plants, grown exactly like [`plant`] does (same seeds and
+/// environment), so the smooth renderer can stand its botanical meshes where the voxel plants are.
+pub fn showcase_sites(plants: &PlantRegistry) -> Vec<LabPlantSite> {
+    let terrain = LabTerrain::new();
+    let mut out = Vec::new();
+    for (i, s) in SHOWCASE.iter().enumerate() {
+        let Some(id) = plants.id_of(s.species) else {
+            continue;
+        };
+        let Some(morph) = plants.get(id).and_then(|sp| sp.morphology.as_ref()) else {
+            continue;
+        };
+        let (x, z) = s.at_m;
+        let ground = |dx: f32, dz: f32| terrain.ground_m(x + dx, z + dz);
+        let env = EnvFactors {
+            crowding: s.crowding,
+            slope: [
+                ground(0.5, 0.0) - ground(-0.5, 0.0),
+                ground(0.0, 0.5) - ground(0.0, -0.5),
+            ],
+            ..EnvFactors::default()
+        };
+        let seed = derive_seed(0x7EEE, &[i as u64]);
+        let sk = generate_skeleton(morph, seed, s.growth_t, env);
+        let height_m = sk.height_m.max(0.05);
+        let reach = sk
+            .segments
+            .iter()
+            .map(|g| g.end_m.x.hypot(g.end_m.z))
+            .fold(0.1, f32::max);
+        out.push(LabPlantSite {
+            species_index: id.0,
+            anchor_m: [x, ground(0.0, 0.0), z],
+            height_m,
+            crown_start_frac: (sk.crown_base_m / height_m).clamp(0.0, 0.95),
+            crown_radius_m: reach,
+            trunk_radius_m: sk.segments.first().map_or(0.1, |g| g.r0_m),
+            seed: seed as u32,
+        });
+    }
+    out
+}
+
 /// Grows and stamps the botanical showcase (`cw_flora`) onto the terrain.
 pub(super) fn plant(
     world: &mut VoxelWorld,

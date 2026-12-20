@@ -5,8 +5,34 @@ struct TreeCascade {
 }
 
 @group(0) @binding(0) var<uniform> tree_cascade: TreeCascade;
+@group(1) @binding(0) var leaf_tex: texture_2d_array<f32>;
+@group(1) @binding(1) var leaf_samp: sampler;
 
 @vertex
 fn vs_tree_shadow(v: TreeIn) -> @builtin(position) vec4<f32> {
     return tree_cascade.view_proj * vec4<f32>(tree_place(v), 1.0);
+}
+
+struct BotShadowVs {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) leaf_style: vec2<f32>,
+}
+
+@vertex
+fn vs_bot_shadow(v: BotIn) -> BotShadowVs {
+    var out: BotShadowVs;
+    out.pos = tree_cascade.view_proj * vec4<f32>(bot_place(v, 0.0), 1.0);
+    out.uv = v.uv;
+    out.leaf_style = vec2<f32>(v.extra.x, round(v.extra.y * 3.0));
+    return out;
+}
+
+// Alpha-tested leaf cards cast dappled shadows; wood is opaque.
+@fragment
+fn fs_bot_shadow(in: BotShadowVs) {
+    let t = textureSample(leaf_tex, leaf_samp, in.uv, i32(in.leaf_style.y));
+    if (in.leaf_style.x > 0.5 && t.a < 0.5) {
+        discard;
+    }
 }

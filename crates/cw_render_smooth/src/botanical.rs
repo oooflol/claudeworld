@@ -1,0 +1,910 @@
+//! Species-accurate tree meshes grown from `cw_flora` skeletons (Tier B "game" and Tier C "hero").
+//!
+//! For every species with a morphology, two seeded skeletons are grown at [`GROWTH_T`] and
+//! meshed at two levels of detail (LOD 0 under 55 m, LOD 1 to 200 m; farther trees use the
+//! Stage 2B silhouettes of [`crate::trees`]). Meshes are normalised by the skeleton height, so an
+//! instance scales them to its own `height_m`. Wood is tapered tubes; foliage is alpha-tested
+//! leaf-sprig cards (texture layer chosen by [`crate::foliage_tex::leaf_style`]) with canopy
+//! normals blended 60 % outward from the crown centre and inner-crown ambient darkening.
+
+use crate::foliage_tex::leaf_style;
+use crate::trees::TreeDetailTier;
+use cw_core::glam::Vec3;
+use cw_core::rng::Pcg32;
+use cw_data::PlantMorphology;
+use cw_flora::{EnvFactors, PlantSkeleton, generate_skeleton};
+use std::f32::consts::TAU;
+
+/// Growth stage the skeletons are grown at.
+pub const GROWTH_T: f32 = 0.85;
+/// Seeded skeleton variations per species.
+pub const VARIATIONS: usize = 2;
+/// Levels of detail built per variation (the third level is the Stage 2B silhouette).
+pub const BOT_LODS: usize = 2;
+/// How far below the base the trunk root flare reaches, m.
+const ROOT_DEPTH_M: f32 = 0.4;
+/// Triangle budget of the wood at LOD 0 of the game tier.
+const GAME_WOOD_TRIS: usize = 2400;
+/// Card triangles aimed at for LOD 0 of the game tier.
+const GAME_CARD_TRIS: usize = 2600;
+/// Wood triangle budget at LOD 1.
+const LOD1_WOOD_TRIS: usize = 220;
+/// Card count aimed at for LOD 1.
+const LOD1_CARDS: usize = 200;
+/// Ridges of the hero bark displacement around the trunk.
+const BARK_RIDGES: f32 = 5.0;
+
+/// One vertex of a botanical mesh (28 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BotVertex {
+    /// Position in tree space: metres divided by the skeleton height, y up, base at 0.
+    pub pos: [f32; 3],
+    /// Unit normal, snorm8.
+    pub normal: [i8; 4],
+    /// Texture coordinates (cards: sprig texture; wood: around, along in metres).
+    pub uv: [f32; 2],
+    /// unorm8: part (0 wood, 255 leaf card), style layer * 85, ambient tint, wind weight.
+    pub extra: [u8; 4],
+}
+
+/// A botanical tree mesh.
+#[derive(Clone, Debug, Default)]
+pub struct BotMesh {
+    /// Vertices.
+    pub vertices: Vec<BotVertex>,
+    /// Triangle list.
+    pub indices: Vec<u32>,
+}
+
+impl BotMesh {
+    /// Number of triangles.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Bytes of vertex and index data.
+    pub fn bytes(&self) -> u64 {
+        (self.vertices.len() * size_of::<BotVertex>() + self.indices.len() * 4) as u64
+    }
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+struct Mesher {
+    v: Vec<BotVertex>,
+    i: Vec<u32>,
+    inv_h: f32,
+    height_m: f32,
+    crown_base_m: f32,
+    crown_c: Vec3,
+    crown_r: f32,
+    style: u8,
+}
+
+impl Mesher {
+    fn push(&mut self, p: Vec3, n: Vec3, uv: [f32; 2], leaf: bool, tint: f32, wind: f32) -> u32 {
+        let n = n.normalize_or(Vec3::Y);
+        let q = |x: f32| (x.clamp(-1.0, 1.0) * 127.0).round() as i8;
+        let u = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        self.v.push(BotVertex {
+            pos: (p * self.inv_h).to_array(),
+            normal: [q(n.x), q(n.y), q(n.z), 0],
+            uv,
+            extra: [
+                if leaf { 255 } else { 0 },
+                self.style * 85,
+                u(tint / 1.25),
+                u(wind),
+            ],
+        });
+        (self.v.len() - 1) as u32
+    }
+
+    fn crown_tint(&self, p: Vec3) -> f32 {
+        let d = (p - self.crown_c).length() / self.crown_r.max(1.0e-3);
+        (0.42 + 0.58 * smoothstep(0.1, 1.0, d) + 0.08 * (p.y / self.height_m)).min(1.2)
+    }
+
+    fn wind_at(&self, p: Vec3, order: u8, tip: f32) -> f32 {
+        let hn = (p.y / self.height_m).clamp(0.0, 1.0);
+        let base = if order == 0 {
+            0.18 * hn * hn
+        } else {
+            0.12 + 0.35 * hn
+        };
+        (base + tip * 0.4).clamp(0.0, 1.0)
+    }
+
+    /// A tapered tube from `a` to `b`. `ridged` displaces the surface radially (hero bark).
+    #[allow(clippy::too_many_arguments)]
+    fn tube(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, sides: usize, order: u8, ridged: bool) {
+        let dir = (b - a).normalize_or(Vec3::Y);
+        let u = dir.any_orthonormal_vector();
+        let w = dir.cross(u);
+        let mut rows = [Vec::new(), Vec::new()];
+        for (row, (c, r)) in rows.iter_mut().zip([(a, ra), (b, rb)]) {
+            for k in 0..=sides {
+                let ang = k as f32 / sides as f32 * TAU;
+                let radial = u * ang.cos() + w * ang.sin();
+                let (mut rr, mut n) = (r, radial);
+                if ridged {
+                    let ph = ang * BARK_RIDGES + c.y * 2.3;
+                    rr = r * (1.0 + 0.06 * ph.sin());
+                    let tang = -u * ang.sin() + w * ang.cos();
+                    n = radial - tang * (0.06 * BARK_RIDGES * ph.cos());
+                }
+                let p = c + radial * rr;
+                let tint = if order == 0 && p.y < self.crown_base_m {
+                    1.0
+                } else {
+                    self.crown_tint(p).max(0.55)
+                };
+                let wind = self.wind_at(p, order, 0.0);
+                let id = self.push(p, n, [k as f32 / sides as f32, c.y], false, tint, wind);
+                row.push(id);
+            }
+        }
+        for k in 0..sides {
+            let (a0, a1, b0, b1) = (rows[0][k], rows[0][k + 1], rows[1][k], rows[1][k + 1]);
+            self.i.extend([a0, a1, b0, a1, b1, b0]);
+        }
+    }
+
+    /// One leaf-sprig card: base at `base`, pointing along `axis`, `side` across, square `size`.
+    fn card(&mut self, base: Vec3, axis: Vec3, side: Vec3, size: f32) {
+        let centre = base + axis * (size * 0.5);
+        let outward = (centre - self.crown_c).normalize_or(Vec3::Y);
+        let mut face = axis.cross(side).normalize_or(Vec3::Y);
+        if face.dot(outward) < 0.0 {
+            face = -face;
+        }
+        let n = (outward * 0.6 + face * 0.4).normalize_or(Vec3::Y);
+        let hs = side * (size * 0.5);
+        let corners = [
+            (base - hs, [0.0, 1.0], 0.0),
+            (base + hs, [1.0, 1.0], 0.0),
+            (base + axis * size - hs, [0.0, 0.0], 1.0),
+            (base + axis * size + hs, [1.0, 0.0], 1.0),
+        ];
+        let ids: Vec<u32> = corners
+            .iter()
+            .map(|&(p, uv, tip)| {
+                let tint = self.crown_tint(p);
+                let wind = self.wind_at(p, 1, tip);
+                self.push(p, n, uv, true, tint, wind)
+            })
+            .collect();
+        self.i
+            .extend([ids[0], ids[1], ids[2], ids[1], ids[3], ids[2]]);
+    }
+
+    /// `count` crossed, tilted cards around the sprig end `end` growing along `dir`.
+    fn cluster(&mut self, end: Vec3, dir: Vec3, count: usize, size: f32, rng: &mut Pcg32) {
+        let u = dir.any_orthonormal_vector();
+        let w = dir.cross(u);
+        let phase = rng.next_f32() * TAU;
+        for k in 0..count {
+            let az = phase + k as f32 / count as f32 * TAU + (rng.next_f32() - 0.5) * 0.5;
+            let tilt = 0.25 + 0.75 * rng.next_f32();
+            let perp = u * az.cos() + w * az.sin();
+            let axis = (dir * (1.0 - tilt * 0.5) + perp * tilt).normalize_or(dir);
+            let roll = rng.next_f32() * TAU;
+            let s0 = perp - axis * perp.dot(axis);
+            let s0 = s0.normalize_or(axis.any_orthonormal_vector());
+            let s1 = axis.cross(s0);
+            let side = s0 * roll.cos() + s1 * roll.sin();
+            let sz = size * (0.85 + 0.3 * rng.next_f32());
+            self.card(
+                end - dir * (sz * 0.35) + perp * (size * 0.12),
+                axis,
+                side,
+                sz,
+            );
+        }
+    }
+}
+
+/// Builds the mesh of `skeleton` for the tier and level of detail (`lod` 0 or 1).
+pub fn build_botanical_mesh(
+    skeleton: &PlantSkeleton,
+    morph: &PlantMorphology,
+    tier: TreeDetailTier,
+    lod: usize,
+    seed: u32,
+) -> BotMesh {
+    let height_m = skeleton.height_m.max(0.05);
+    let segs = &skeleton.segments;
+    let terminals: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].is_terminal).collect();
+    let centre = if terminals.is_empty() {
+        Vec3::new(0.0, height_m * 0.6, 0.0)
+    } else {
+        terminals.iter().map(|&i| segs[i].end_m).sum::<Vec3>() / terminals.len() as f32
+    };
+    let crown_r = terminals
+        .iter()
+        .map(|&i| (segs[i].end_m - centre).length())
+        .fold(0.3, f32::max);
+    let mut m = Mesher {
+        v: Vec::new(),
+        i: Vec::new(),
+        inv_h: 1.0 / height_m,
+        height_m,
+        crown_base_m: skeleton.crown_base_m,
+        crown_c: centre,
+        crown_r,
+        style: leaf_style(morph) as u8,
+    };
+    let hero = tier == TreeDetailTier::Hero && lod == 0;
+    let mut rng = Pcg32::from_seed(u64::from(seed) ^ 0xC0DE_CAFE);
+    let sides_of = |order: u8| -> usize {
+        match (hero, lod, order) {
+            (true, _, 0) => 12,
+            (true, _, _) => 8,
+            (_, 0, 0) => 8,
+            (_, 0, 1) => 6,
+            (_, 0, _) => 5,
+            _ => 5,
+        }
+    };
+
+    // Wood: indices to draw, with the length factor each tube is stretched by.
+    let mut wood: Vec<(usize, f32)> = Vec::new();
+    if hero {
+        wood.extend((0..segs.len()).map(|i| (i, 1.0)));
+    } else if lod == 0 {
+        let mut idx: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].order <= 3).collect();
+        idx.sort_by(|&a, &b| segs[b].r0_m.total_cmp(&segs[a].r0_m).then(a.cmp(&b)));
+        let mut tris = 0;
+        for i in idx {
+            let t = sides_of(segs[i].order) * 2;
+            if tris + t > GAME_WOOD_TRIS {
+                break;
+            }
+            tris += t;
+            wood.push((i, 1.0));
+        }
+        wood.sort_by_key(|&(i, _)| i);
+    } else {
+        let trunk: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].order == 0).collect();
+        let step = trunk.len().div_ceil(6).max(1);
+        wood.extend(trunk.iter().step_by(step).map(|&i| (i, step as f32)));
+        let limbs: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].order == 1).collect();
+        let budget = (LOD1_WOOD_TRIS / 10).saturating_sub(wood.len());
+        let k = limbs.len().div_ceil(budget.max(1)).max(1);
+        wood.extend(limbs.iter().step_by(k).map(|&i| (i, (k as f32).min(2.5))));
+    }
+    for &(i, stretch) in &wood {
+        let s = &segs[i];
+        let sides = sides_of(s.order);
+        let mut a = s.start_m;
+        let mut b = s.start_m + (s.end_m - s.start_m) * stretch;
+        let (ra, rb) = (s.r0_m, s.r1_m);
+        if lod == 0 && s.order == 0 && s.start_m.y < 0.05 {
+            // Root flare reaches below ground.
+            let down = Vec3::new(a.x, -ROOT_DEPTH_M, a.z);
+            m.tube(down, a, ra, ra, sides, 0, hero);
+        }
+        if hero {
+            let pieces = (((b - a).length() / 0.18).ceil() as usize).clamp(1, 5);
+            let (a0, b0) = (a, b);
+            for p in 0..pieces {
+                let (t0, t1) = (p as f32 / pieces as f32, (p + 1) as f32 / pieces as f32);
+                a = a0.lerp(b0, t0);
+                b = a0.lerp(b0, t1);
+                m.tube(
+                    a,
+                    b,
+                    ra + (rb - ra) * t0,
+                    ra + (rb - ra) * t1,
+                    sides,
+                    s.order,
+                    true,
+                );
+            }
+        } else {
+            m.tube(a, b, ra, rb, sides, s.order, false);
+        }
+    }
+
+    // Foliage cards at terminals (and, for the hero tier, along outer twigs).
+    let cluster_m = morph.foliage_cluster_radius_m.max(0.08);
+    let dir_of = |i: usize| (segs[i].end_m - segs[i].start_m).normalize_or(Vec3::Y);
+    if hero {
+        for &i in &terminals {
+            let count = 12 + (rng.next_u32() % 7) as usize;
+            m.cluster(segs[i].end_m, dir_of(i), count, cluster_m * 1.15, &mut rng);
+        }
+        for (i, s) in segs.iter().enumerate() {
+            if s.order >= 2 && !s.is_terminal {
+                m.cluster(s.end_m, dir_of(i), 2, cluster_m * 0.9, &mut rng);
+            }
+        }
+    } else if lod == 0 {
+        let n = terminals.len().max(1);
+        let per = (GAME_CARD_TRIS / 2 / n).clamp(3, 6);
+        for &i in &terminals {
+            m.cluster(segs[i].end_m, dir_of(i), per, cluster_m * 1.5, &mut rng);
+        }
+    } else {
+        let stride = terminals.len().div_ceil(LOD1_CARDS / 2).max(1);
+        let needles = if m.style == 2 { 1.7 } else { 1.0 };
+        let size = cluster_m * 1.5 * needles * (stride as f32).sqrt().clamp(1.0, 2.4);
+        for &i in terminals.iter().step_by(stride) {
+            m.cluster(segs[i].end_m, dir_of(i), 2, size, &mut rng);
+        }
+    }
+    BotMesh {
+        vertices: m.v,
+        indices: m.i,
+    }
+}
+
+/// The meshes of one species: `[variation][lod]`.
+pub struct SpeciesMeshes {
+    /// Index of the species in the plant registry.
+    pub species_index: u16,
+    /// Leaf style layer.
+    pub style: u32,
+    /// Meshes per variation and level of detail.
+    pub meshes: [[BotMesh; BOT_LODS]; VARIATIONS],
+}
+
+/// Grows [`VARIATIONS`] skeletons of the species and meshes them.
+pub fn build_species(
+    species_index: u16,
+    morph: &PlantMorphology,
+    tier: TreeDetailTier,
+) -> SpeciesMeshes {
+    let meshes = std::array::from_fn(|var| {
+        let seed = 0xB07A_0000u64 ^ (u64::from(species_index) << 8) ^ var as u64;
+        let sk = generate_skeleton(morph, seed, GROWTH_T, EnvFactors::default());
+        std::array::from_fn(|lod| build_botanical_mesh(&sk, morph, tier, lod, seed as u32))
+    });
+    SpeciesMeshes {
+        species_index,
+        style: leaf_style(morph),
+        meshes,
+    }
+}
+
+// ---- GPU ----
+
+use crate::foliage_tex::{GAME_TEX_SIZE, HERO_TEX_SIZE, LeafAtlas, STYLE_COUNT, build_atlas};
+use crate::trees::{Bucket, GpuMesh, TreeInstGpu, upload_mesh};
+use rayon::prelude::*;
+
+const BOT_ATTRS: [wgpu::VertexAttribute; 4] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Snorm8x4,
+        offset: 12,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: 16,
+        shader_location: 2,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Unorm8x4,
+        offset: 24,
+        shader_location: 3,
+    },
+];
+
+fn bot_layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
+    [
+        wgpu::VertexBufferLayout {
+            array_stride: size_of::<BotVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &BOT_ATTRS,
+        },
+        wgpu::VertexBufferLayout {
+            array_stride: size_of::<TreeInstGpu>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &crate::trees::INSTANCE_ATTRS,
+        },
+    ]
+}
+
+/// Buckets per species: variation x level of detail.
+const PER_SPECIES: usize = VARIATIONS * BOT_LODS;
+
+/// What the botanical trees drew in the last prepared frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BotStats {
+    /// Trees drawn per level of detail (0 and 1).
+    pub drawn: [usize; BOT_LODS],
+    /// Triangles drawn.
+    pub triangles: u64,
+}
+
+/// Species meshes, leaf texture, pipelines and the instance buckets of the botanical trees.
+pub(crate) struct BotanicalGpu {
+    /// `species_index` to slot.
+    slots: Vec<Option<usize>>,
+    /// `[slot][variation * BOT_LODS + lod]`.
+    meshes: Vec<Vec<GpuMesh>>,
+    main: Vec<Bucket>,
+    shadow: Vec<Bucket>,
+    shadow_ranges: Vec<[(u32, u32); 3]>,
+    main_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
+    leaf_bgl: wgpu::BindGroupLayout,
+    leaf_bind: wgpu::BindGroup,
+    _leaf_texture: wgpu::Texture,
+    leaf_bytes: u64,
+    sampler: wgpu::Sampler,
+    tier: TreeDetailTier,
+    sources: Vec<(u16, PlantMorphology)>,
+    /// Triangles of the last build, per tier-level mesh (for the benchmark log).
+    pub(crate) build_ms: f32,
+    stats: BotStats,
+}
+
+fn leaf_texture(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &LeafAtlas) -> wgpu::Texture {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("smooth leaf sprigs"),
+        size: wgpu::Extent3d {
+            width: atlas.size,
+            height: atlas.size,
+            depth_or_array_layers: STYLE_COUNT as u32,
+        },
+        mip_level_count: atlas.mips.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for level in 0..atlas.mips.len() {
+        let s = atlas.level_size(level);
+        for style in 0..STYLE_COUNT {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: style as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                atlas.layer(level, style),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * s),
+                    rows_per_image: Some(s),
+                },
+                wgpu::Extent3d {
+                    width: s,
+                    height: s,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    tex
+}
+
+impl BotanicalGpu {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        samples: u32,
+        main_module: &wgpu::ShaderModule,
+        shadow_module: &wgpu::ShaderModule,
+        frame_bgl: &wgpu::BindGroupLayout,
+        cascade_bgl: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let leaf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("smooth leaf bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("smooth leaf sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 4,
+            ..Default::default()
+        });
+        let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("smooth botanical main"),
+            bind_group_layouts: &[Some(frame_bgl), Some(&leaf_bgl)],
+            immediate_size: 0,
+        });
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("smooth botanical shadow"),
+            bind_group_layouts: &[Some(cascade_bgl), Some(&leaf_bgl)],
+            immediate_size: 0,
+        });
+        let color_target = [Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let main_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("smooth botanical"),
+            layout: Some(&main_layout),
+            vertex: wgpu::VertexState {
+                module: main_module,
+                entry_point: Some("vs_bot"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &bot_layouts(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: main_module,
+                entry_point: Some("fs_bot"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("smooth botanical shadow"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: shadow_module,
+                entry_point: Some("vs_bot_shadow"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &bot_layouts(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shadow_module,
+                entry_point: Some("fs_bot_shadow"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let atlas = build_atlas(GAME_TEX_SIZE);
+        let texture = leaf_texture(device, queue, &atlas);
+        let leaf_bind = Self::bind(device, &leaf_bgl, &texture, &sampler);
+        Self {
+            slots: Vec::new(),
+            meshes: Vec::new(),
+            main: Vec::new(),
+            shadow: Vec::new(),
+            shadow_ranges: Vec::new(),
+            main_pipeline,
+            shadow_pipeline,
+            leaf_bgl,
+            leaf_bind,
+            _leaf_texture: texture,
+            leaf_bytes: atlas.bytes(),
+            sampler,
+            tier: TreeDetailTier::Game,
+            sources: Vec::new(),
+            build_ms: 0.0,
+            stats: BotStats::default(),
+        }
+    }
+
+    fn bind(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        texture: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smooth leaf bind"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    pub(crate) fn tier(&self) -> TreeDetailTier {
+        self.tier
+    }
+
+    /// Slot of a species, if it has meshes.
+    pub(crate) fn slot(&self, species_index: u16) -> Option<usize> {
+        self.slots
+            .get(usize::from(species_index))
+            .copied()
+            .flatten()
+    }
+
+    /// Builds the meshes of `species` (index, morphology) for `tier` and the matching texture.
+    pub(crate) fn build(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        species: Vec<(u16, PlantMorphology)>,
+        tier: TreeDetailTier,
+    ) {
+        let started = std::time::Instant::now();
+        let built: Vec<SpeciesMeshes> = species
+            .par_iter()
+            .map(|(i, m)| build_species(*i, m, tier))
+            .collect();
+        self.slots.clear();
+        self.meshes.clear();
+        for (slot, sm) in built.iter().enumerate() {
+            let at = usize::from(sm.species_index);
+            if self.slots.len() <= at {
+                self.slots.resize(at + 1, None);
+            }
+            self.slots[at] = Some(slot);
+            let mut gpu = Vec::with_capacity(PER_SPECIES);
+            for var in 0..VARIATIONS {
+                for lod in 0..BOT_LODS {
+                    let mesh = &sm.meshes[var][lod];
+                    gpu.push(upload_mesh(
+                        device,
+                        bytemuck::cast_slice(&mesh.vertices),
+                        bytemuck::cast_slice(&mesh.indices),
+                        mesh.indices.len() as u32,
+                        mesh.triangle_count() as u64,
+                        mesh.bytes(),
+                    ));
+                }
+            }
+            self.meshes.push(gpu);
+        }
+        let n = built.len() * PER_SPECIES;
+        self.main = (0..n).map(|_| Bucket::default()).collect();
+        self.shadow = (0..n).map(|_| Bucket::default()).collect();
+        self.shadow_ranges = vec![[(0, 0); 3]; n];
+        if tier != self.tier || self.leaf_bytes == 0 {
+            let atlas = build_atlas(match tier {
+                TreeDetailTier::Game => GAME_TEX_SIZE,
+                TreeDetailTier::Hero => HERO_TEX_SIZE,
+            });
+            let tex = leaf_texture(device, queue, &atlas);
+            self.leaf_bind = Self::bind(device, &self.leaf_bgl, &tex, &self.sampler);
+            self._leaf_texture = tex;
+            self.leaf_bytes = atlas.bytes();
+        }
+        self.tier = tier;
+        self.sources = species;
+        self.build_ms = started.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Rebuilds everything for another tier.
+    pub(crate) fn set_tier(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tier: TreeDetailTier,
+    ) {
+        if tier == self.tier && !self.sources.is_empty() {
+            return;
+        }
+        let sources = std::mem::take(&mut self.sources);
+        self.build(device, queue, sources, tier);
+    }
+
+    /// Bucket index of a tree.
+    pub(crate) fn bucket(slot: usize, seed: u32, lod: usize) -> usize {
+        slot * PER_SPECIES + (seed as usize & (VARIATIONS - 1)) * BOT_LODS + lod
+    }
+
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.main.len()
+    }
+
+    /// Uploads the per-frame lists (indexed by [`Self::bucket`]).
+    pub(crate) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        main: &[Vec<TreeInstGpu>],
+        shadow: &[[Vec<TreeInstGpu>; 3]],
+    ) {
+        let mut stats = BotStats::default();
+        for (i, list) in main.iter().enumerate() {
+            self.main[i].upload(device, queue, list);
+            let lod = i % BOT_LODS;
+            stats.drawn[lod] += list.len();
+            let (slot, k) = (i / PER_SPECIES, i % PER_SPECIES);
+            stats.triangles += list.len() as u64 * self.meshes[slot][k].triangles;
+        }
+        for (i, lists) in shadow.iter().enumerate() {
+            let mut all = Vec::new();
+            for (c, l) in lists.iter().enumerate() {
+                self.shadow_ranges[i][c] = (all.len() as u32, (all.len() + l.len()) as u32);
+                all.extend_from_slice(l);
+            }
+            self.shadow[i].upload(device, queue, &all);
+        }
+        self.stats = stats;
+    }
+
+    pub(crate) fn stats(&self) -> BotStats {
+        self.stats
+    }
+
+    /// GPU bytes of meshes, instance buffers and the leaf texture.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.meshes.iter().flatten().map(|m| m.bytes).sum::<u64>()
+            + self
+                .main
+                .iter()
+                .chain(&self.shadow)
+                .map(Bucket::bytes)
+                .sum::<u64>()
+            + self.leaf_bytes
+    }
+
+    pub(crate) fn draw_main(&self, pass: &mut wgpu::RenderPass<'_>, frame_bind: &wgpu::BindGroup) {
+        pass.set_pipeline(&self.main_pipeline);
+        pass.set_bind_group(0, frame_bind, &[]);
+        pass.set_bind_group(1, &self.leaf_bind, &[]);
+        for (i, bucket) in self.main.iter().enumerate() {
+            let mesh = &self.meshes[i / PER_SPECIES][i % PER_SPECIES];
+            crate::trees::draw_instanced(pass, mesh, bucket, 0..bucket.len);
+        }
+    }
+
+    pub(crate) fn draw_shadow(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        cascade: usize,
+        cascade_bind: &wgpu::BindGroup,
+    ) {
+        pass.set_pipeline(&self.shadow_pipeline);
+        pass.set_bind_group(0, cascade_bind, &[]);
+        pass.set_bind_group(1, &self.leaf_bind, &[]);
+        for (i, bucket) in self.shadow.iter().enumerate() {
+            let mesh = &self.meshes[i / PER_SPECIES][i % PER_SPECIES];
+            let (start, end) = self.shadow_ranges[i][cascade];
+            crate::trees::draw_instanced(pass, mesh, bucket, start..end);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cw_data::{MaterialRegistry, PlantRegistry};
+
+    fn plants() -> PlantRegistry {
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        PlantRegistry::load_bundled(&reg).expect("plants")
+    }
+
+    #[test]
+    fn meshes_are_valid_and_tiers_and_lods_order() {
+        let plants = plants();
+        for name in ["oak", "conifer", "willow", "birch"] {
+            let id = plants.id_of(name).expect("species");
+            let morph = plants
+                .get(id)
+                .and_then(|s| s.morphology.as_ref())
+                .expect("morph");
+            let game = build_species(id.0, morph, TreeDetailTier::Game);
+            let hero = build_species(id.0, morph, TreeDetailTier::Hero);
+            let g = |l: usize| game.meshes[0][l].triangle_count();
+            println!(
+                "{name}: game LOD0/1 {}/{} tris, hero LOD0 {} tris",
+                g(0),
+                g(1),
+                hero.meshes[0][0].triangle_count()
+            );
+            assert!(g(0) > g(1) && g(1) > 40, "{name}: {} {}", g(0), g(1));
+            assert!(
+                hero.meshes[0][0].triangle_count() > g(0) * 3 / 2,
+                "{name}: hero {} game {}",
+                hero.meshes[0][0].triangle_count(),
+                g(0)
+            );
+            for mesh in game
+                .meshes
+                .iter()
+                .flatten()
+                .chain(hero.meshes.iter().flatten())
+            {
+                let n = mesh.vertices.len() as u32;
+                assert!(!mesh.indices.is_empty() && mesh.indices.len() % 3 == 0);
+                assert!(mesh.indices.iter().all(|&i| i < n));
+                for v in &mesh.vertices {
+                    assert!(v.pos.iter().all(|c| c.is_finite()));
+                    assert!((-0.1..=1.6).contains(&v.pos[1]), "{name} y {}", v.pos[1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn game_lod0_stays_in_the_triangle_budget() {
+        let plants = plants();
+        let id = plants.id_of("oak").expect("oak");
+        let morph = plants
+            .get(id)
+            .and_then(|s| s.morphology.as_ref())
+            .expect("morph");
+        let s = build_species(id.0, morph, TreeDetailTier::Game);
+        let t0 = s.meshes[0][0].triangle_count();
+        let t1 = s.meshes[0][1].triangle_count();
+        assert!((1500..=6000).contains(&t0), "lod0 {t0}");
+        assert!((200..=800).contains(&t1), "lod1 {t1}");
+    }
+
+    #[test]
+    fn meshing_is_deterministic() {
+        let plants = plants();
+        let id = plants.id_of("birch").expect("birch");
+        let morph = plants
+            .get(id)
+            .and_then(|s| s.morphology.as_ref())
+            .expect("morph");
+        let a = build_species(id.0, morph, TreeDetailTier::Game);
+        let b = build_species(id.0, morph, TreeDetailTier::Game);
+        assert_eq!(a.meshes[1][0].vertices, b.meshes[1][0].vertices);
+        assert_eq!(a.meshes[1][0].indices, b.meshes[1][0].indices);
+    }
+}

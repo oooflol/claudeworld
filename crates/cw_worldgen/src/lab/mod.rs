@@ -3,6 +3,7 @@
 //! simulation iteration. Deterministic: every voxel is a pure function of its position.
 
 mod flora;
+pub use flora::{LabPlantSite, showcase_sites};
 pub mod terrain;
 
 use crate::error::WorldgenError;
