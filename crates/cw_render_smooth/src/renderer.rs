@@ -1215,17 +1215,17 @@ impl SmoothRenderer {
             let c = (pos.0.as_dvec3() + DVec3::new(0.5, 0.5, 0.5)) * chunk_m;
             ((c.x - cam.x).powi(2) + (c.z - cam.z).powi(2)).sqrt() as f32
         };
-        let c = self.centre.0;
-        let mut order: Vec<ChunkPos> = self.dirty.iter().copied().collect();
-        order.sort_by_key(|p| {
-            let (dx, dz) = (i64::from(p.0.x - c.x), i64::from(p.0.z - c.z));
-            (dx * dx + dz * dz, *p)
-        });
-        // New and edited chunks are meshed at their target level right away; behind them come
-        // the chunks whose level changed because the camera moved, nearest first, a few per sync.
-        let mut jobs: Vec<(ChunkPos, u8)> = order
+        // Combine new/edited chunks and camera-driven LOD changes into one queue ordered nearest
+        // to the live camera first, so chunks under the player's feet upgrade (and spawn ground
+        // cover) immediately instead of waiting behind newly-streamed horizon chunks.
+        let mut ranked: Vec<(f32, ChunkPos, u8)> = self
+            .dirty
             .iter()
-            .map(|&p| (p, target_lod(distance_m(p), self.known.get(&p).copied())))
+            .copied()
+            .map(|p| {
+                let d = distance_m(p);
+                (d, p, target_lod(d, self.known.get(&p).copied()))
+            })
             .collect();
         if self.lod_scan_pos != Some(cam) || self.lod_pending > 0 {
             self.lod_scan_pos = Some(cam);
@@ -1241,13 +1241,10 @@ impl SmoothRenderer {
                 .collect();
             self.lod_pending = changes.len();
             changes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            jobs.extend(
-                changes
-                    .into_iter()
-                    .take(MAX_LOD_REMESHES_PER_FRAME)
-                    .map(|(_, p, t)| (p, t)),
-            );
+            ranked.extend(changes.into_iter().take(MAX_LOD_REMESHES_PER_FRAME));
         }
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let jobs: Vec<(ChunkPos, u8)> = ranked.into_iter().map(|(_, p, t)| (p, t)).collect();
         let world: &VoxelWorld = world;
         for batch in jobs.chunks(BATCH) {
             let (table, kind) = (&self.table, self.mesher);
