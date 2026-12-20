@@ -42,6 +42,24 @@ pub(crate) struct DynInstGpu {
 
 /// The unit cube centred on the origin with half extent 1: 24 vertices (four per face, so the
 /// normals stay crisp) and 36 counter-clockwise indices.
+/// Folds the state of a box (position, size, orientation, id) into a running hash. Boxes are
+/// visited in a fixed order, so a plain order-dependent mix is enough.
+fn box_hash(mut h: u64, b: &DynamicBox) -> u64 {
+    let words = [
+        b.center_m.x.to_bits(),
+        b.center_m.y.to_bits(),
+        b.center_m.z.to_bits(),
+        u64::from(b.half_extents_m.x.to_bits()) << 32 | u64::from(b.half_extents_m.y.to_bits()),
+        u64::from(b.half_extents_m.z.to_bits()) << 32 | u64::from(b.id),
+        u64::from(b.rotation.x.to_bits()) << 32 | u64::from(b.rotation.y.to_bits()),
+        u64::from(b.rotation.z.to_bits()) << 32 | u64::from(b.rotation.w.to_bits()),
+    ];
+    for w in words {
+        h = (h ^ w).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
+    }
+    h
+}
+
 pub(crate) fn unit_cube() -> (Vec<CubeVertex>, Vec<u32>) {
     // (normal, u, v) with u x v = normal.
     let faces = [
@@ -125,6 +143,8 @@ pub(crate) struct DynamicGpu {
     /// Instances of the main pass, then of each shadow cascade, back to back.
     main_len: u32,
     shadow_ranges: [(u32, u32); SHADOW_CASCADES],
+    /// Hash of the boxes (state, not camera-relative) each shadow cascade draws.
+    shadow_signatures: [u64; SHADOW_CASCADES],
     main_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
 }
@@ -249,6 +269,7 @@ impl DynamicGpu {
             boxes: Vec::new(),
             main_len: 0,
             shadow_ranges: [(0, 0); SHADOW_CASCADES],
+            shadow_signatures: [0; SHADOW_CASCADES],
             main_pipeline,
             shadow_pipeline,
         }
@@ -259,6 +280,12 @@ impl DynamicGpu {
         self.boxes.clear();
         self.boxes
             .extend_from_slice(&boxes[..boxes.len().min(MAX_DYNAMIC_BOXES)]);
+    }
+
+    /// Hash of the state of the boxes the shadow cascade `cascade` drew in the last prepared
+    /// frame; it changes when a box in the cascade moves, appears or disappears.
+    pub(crate) fn shadow_signature(&self, cascade: usize) -> u64 {
+        self.shadow_signatures[cascade]
     }
 
     /// Boxes handed to the renderer.
@@ -289,6 +316,7 @@ impl DynamicGpu {
         let mut all: Vec<DynInstGpu> = Vec::with_capacity(self.boxes.len());
         let mut lists: [Vec<DynInstGpu>; SHADOW_CASCADES] = Default::default();
         let mut main_list = Vec::new();
+        let mut signatures = [0u64; SHADOW_CASCADES];
         for b in &self.boxes {
             let inst = pack_instance(b, cam, table);
             let c = Vec3::new(
@@ -301,12 +329,14 @@ impl DynamicGpu {
             if main.intersects_aabb(min, max) {
                 main_list.push(inst);
             }
-            for (f, list) in cascades.iter().zip(lists.iter_mut()) {
+            for ((f, list), sig) in cascades.iter().zip(lists.iter_mut()).zip(&mut signatures) {
                 if f.intersects_aabb(min, max) {
                     list.push(inst);
+                    *sig = box_hash(*sig, b);
                 }
             }
         }
+        self.shadow_signatures = signatures;
         self.main_len = main_list.len() as u32;
         all.extend_from_slice(&main_list);
         for (i, l) in lists.iter().enumerate() {

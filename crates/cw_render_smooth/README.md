@@ -45,3 +45,13 @@ hydro grid (`set_water_grid`), drawn vertex-pulled from the simulation's GPU buf
 readback, in a window of at most 512 x 512 patches around the camera. `DynamicBox`es are one
 instanced unit-cube draw (`dynamic.rs`), cast into cascades 0 and 1, and share the terrain's
 lighting (`shade_surface`). Up to 64 point lights add to terrain, trees and boxes.
+
+## Goal Stage 1 (performance)
+
+- Chunk meshes are batched per 4 x 4 x 4 chunk region (CPU meshes stay per chunk; a region is
+  re-merged and re-uploaded when any of its chunks changes), so a frame draws ~100-200 regions.
+- The far terrain is a 4-ring clipmap (`far_mesh`: 4/8/16/32 m cells out to 256/640/1536 m/world
+  edge) in 4 quadrant tiles per ring, rebuilt when the camera moves 32 m; ring borders are stitched.
+- Shadow cascades 1 and 2 are cached (`cascade_cache`): re-rendered when the sun, their slice,
+  trees/boxes or terrain inside change, at most one per frame; cascade 0 is drawn every frame.
+- `CW_SMOOTH_SKIP=far,water,hydro,depthcopy,sky,trees,chunks` leaves passes out for profiling.

@@ -2,6 +2,7 @@
 //! Dual Contouring and draws it with three shadow cascades, the "look B" lighting of the ray
 //! marcher, a smooth far terrain and instanced multi-LOD trees, as a sibling of [`cw_render`] for side-by-side comparison.
 
+mod cascade_cache;
 pub mod dynamic;
 pub mod far_mesh;
 pub mod frustum;
@@ -51,14 +52,24 @@ impl MesherKind {
 pub struct SmoothStats {
     /// The active mesher.
     pub mesher: MesherKind,
-    /// Chunks that currently have a (non-empty) mesh on the GPU.
+    /// Chunks that currently have a (non-empty) terrain mesh.
     pub total_chunks: usize,
-    /// Chunks drawn by the last frame's main pass (inside the view frustum).
+    /// Chunks inside the regions drawn by the last frame's main pass.
     pub drawn_chunks: usize,
+    /// Regions (4 x 4 x 4 chunks) with a terrain or water mesh on the GPU.
+    pub total_regions: usize,
+    /// Regions drawn by the last frame's main pass (inside the view frustum).
+    pub drawn_regions: usize,
     /// Triangles of all chunk meshes.
     pub total_triangles: u64,
     /// Triangles drawn by the last frame's main pass.
     pub drawn_triangles: u64,
+    /// Terrain triangles of the far clipmap (all tiles).
+    pub far_triangles: u64,
+    /// Far clipmap tiles (terrain) and how many the last frame's main pass drew.
+    pub far_tiles: (usize, usize),
+    /// Shadow cascades (of 3) re-rendered by the last frame; the others reused their depth map.
+    pub cascades_rendered: usize,
     /// Chunk meshes per level of detail (10, 20, 40, 80 cm cells).
     pub lod_counts: [usize; 4],
     /// Chunks waiting to be (re-)meshed, including level-of-detail changes.
