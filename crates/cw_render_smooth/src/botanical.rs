@@ -25,14 +25,18 @@ pub const BOT_LODS: usize = 2;
 const ROOT_DEPTH_M: f32 = 0.4;
 /// Triangle budget of the wood at LOD 0 of the game tier.
 const GAME_WOOD_TRIS: usize = 2400;
-/// Card triangles aimed at for LOD 0 of the game tier.
-const GAME_CARD_TRIS: usize = 2600;
+/// Arched frond cards (8 triangles each) aimed at for LOD 0 of the game tier.
+const GAME_CARDS: usize = 410;
 /// Wood triangle budget at LOD 1.
 const LOD1_WOOD_TRIS: usize = 220;
 /// Card count aimed at for LOD 1.
 const LOD1_CARDS: usize = 200;
 /// Ridges of the hero bark displacement around the trunk.
 const BARK_RIDGES: f32 = 5.0;
+/// How far the tip of an arched frond sags below its base, as a share of its size.
+const ARCH_DROOP: f32 = 0.22;
+/// How far the side edges of an arched frond lift off its midline, as a share of its size.
+const ARCH_CUP: f32 = 0.1;
 
 /// One vertex of a botanical mesh (28 bytes).
 #[repr(C)]
@@ -95,6 +99,8 @@ struct Joint {
     sides: usize,
     radius: f32,
     ring: Vec<u32>,
+    /// Bark `v` (metres along the branch) at the end ring.
+    v: f32,
 }
 
 impl Mesher {
@@ -153,7 +159,12 @@ impl Mesher {
         let u1 = u0;
         let w0 = dir.cross(u0);
         let w1 = dir.cross(u1);
-        let ring = |m: &mut Self, c: Vec3, r: f32, u: Vec3, w: Vec3| -> Vec<u32> {
+        // Bark texture coordinates: `u` around the circumference (repeated so the texture keeps
+        // its scale on thick trunks), `v` along the branch in metres, continued across joints.
+        let repeat = if order == 0 { 2.0 } else { 1.0 };
+        let v0 = prev.as_ref().map_or(0.0, |j| j.v);
+        let v1 = v0 + (b - a).length();
+        let ring = |m: &mut Self, c: Vec3, r: f32, u: Vec3, w: Vec3, v: f32| -> Vec<u32> {
             let mut row = Vec::with_capacity(sides + 1);
             for k in 0..=sides {
                 let ang = k as f32 / sides as f32 * TAU;
@@ -172,16 +183,23 @@ impl Mesher {
                     m.crown_tint(p).max(0.55)
                 };
                 let wind = m.wind_at(p, order, 0.0);
-                let id = m.push(p, n, [k as f32 / sides as f32, c.y], false, tint, wind);
+                let id = m.push(
+                    p,
+                    n,
+                    [k as f32 / sides as f32 * repeat, v],
+                    false,
+                    tint,
+                    wind,
+                );
                 row.push(id);
             }
             row
         };
         let start = match prev {
             Some(j) => j.ring.clone(),
-            None => ring(self, a, ra, u0, w0),
+            None => ring(self, a, ra, u0, w0, v0),
         };
-        let end = ring(self, b, rb, u1, w1);
+        let end = ring(self, b, rb, u1, w1, v1);
         for k in 0..sides {
             let (a0, a1, b0, b1) = (start[k], start[k + 1], end[k], end[k + 1]);
             self.i.extend([a0, a1, b0, a1, b1, b0]);
@@ -194,40 +212,86 @@ impl Mesher {
                 sides,
                 radius: rb,
                 ring: end,
+                v: v1,
             },
         );
     }
 
     /// One leaf-sprig card: base at `base`, pointing along `axis`, `side` across, square `size`.
-    fn card(&mut self, base: Vec3, axis: Vec3, side: Vec3, size: f32) {
+    /// `arched` makes a 2 x 2 quad frond (9 vertices, 8 triangles) that droops along its length
+    /// like a weighted branchlet and cups across its width; otherwise a flat quad (LOD 1).
+    fn card(&mut self, base: Vec3, axis: Vec3, side: Vec3, size: f32, arched: bool) {
         let centre = base + axis * (size * 0.5);
         let outward = (centre - self.crown_c).normalize_or(Vec3::Y);
         let mut face = axis.cross(side).normalize_or(Vec3::Y);
         if face.dot(outward) < 0.0 {
             face = -face;
         }
-        let n = (outward * 0.6 + face * 0.4).normalize_or(Vec3::Y);
-        let hs = side * (size * 0.5);
-        let corners = [
-            (base - hs, [0.0, 1.0], 0.0),
-            (base + hs, [1.0, 1.0], 0.0),
-            (base + axis * size - hs, [0.0, 0.0], 1.0),
-            (base + axis * size + hs, [1.0, 0.0], 1.0),
-        ];
-        let ids: Vec<u32> = corners
-            .iter()
-            .map(|&(p, uv, tip)| {
+        if !arched {
+            let n = (outward * 0.6 + face * 0.4).normalize_or(Vec3::Y);
+            let hs = side * (size * 0.5);
+            let corners = [
+                (base - hs, [0.0, 1.0], 0.0),
+                (base + hs, [1.0, 1.0], 0.0),
+                (base + axis * size - hs, [0.0, 0.0], 1.0),
+                (base + axis * size + hs, [1.0, 0.0], 1.0),
+            ];
+            let ids: Vec<u32> = corners
+                .iter()
+                .map(|&(p, uv, tip)| {
+                    let tint = self.crown_tint(p);
+                    let wind = self.wind_at(p, 1, tip);
+                    self.push(p, n, uv, true, tint, wind)
+                })
+                .collect();
+            self.i
+                .extend([ids[0], ids[1], ids[2], ids[1], ids[3], ids[2]]);
+            return;
+        }
+        // Surface over `(u, t)` in `0..1`: `t` along the axis (sags with t^2), `u` across (the
+        // edges lift towards the viewer side, so the card is a shallow trough).
+        let surf = |u: f32, t: f32| -> Vec3 {
+            let x = u * 2.0 - 1.0;
+            base + axis * (size * t) + side * (size * 0.5 * x)
+                - Vec3::Y * (size * ARCH_DROOP * t * t)
+                + face * (size * ARCH_CUP * x * x)
+        };
+        let e = 0.02;
+        let mut ids = [0u32; 9];
+        for (iv, t) in [0.0f32, 0.5, 1.0].into_iter().enumerate() {
+            for (iu, u) in [0.0f32, 0.5, 1.0].into_iter().enumerate() {
+                let p = surf(u, t);
+                let du = surf((u + e).min(1.0), t) - surf((u - e).max(0.0), t);
+                let dt = surf(u, (t + e).min(1.0)) - surf(u, (t - e).max(0.0));
+                let mut fv = du.cross(dt).normalize_or(face);
+                if fv.dot(face) < 0.0 {
+                    fv = -fv;
+                }
+                let n = (outward * 0.6 + fv * 0.4).normalize_or(Vec3::Y);
                 let tint = self.crown_tint(p);
-                let wind = self.wind_at(p, 1, tip);
-                self.push(p, n, uv, true, tint, wind)
-            })
-            .collect();
-        self.i
-            .extend([ids[0], ids[1], ids[2], ids[1], ids[3], ids[2]]);
+                let wind = self.wind_at(p, 1, t);
+                ids[iv * 3 + iu] = self.push(p, n, [u, 1.0 - t], true, tint, wind);
+            }
+        }
+        for iv in 0..2 {
+            for iu in 0..2 {
+                let (a, b) = (ids[iv * 3 + iu], ids[iv * 3 + iu + 1]);
+                let (c, d) = (ids[(iv + 1) * 3 + iu], ids[(iv + 1) * 3 + iu + 1]);
+                self.i.extend([a, b, c, b, d, c]);
+            }
+        }
     }
 
     /// `count` crossed, tilted cards around the sprig end `end` growing along `dir`.
-    fn cluster(&mut self, end: Vec3, dir: Vec3, count: usize, size: f32, rng: &mut Pcg32) {
+    fn cluster(
+        &mut self,
+        end: Vec3,
+        dir: Vec3,
+        count: usize,
+        size: f32,
+        rng: &mut Pcg32,
+        arched: bool,
+    ) {
         let u = dir.any_orthonormal_vector();
         let w = dir.cross(u);
         let phase = rng.next_f32() * TAU;
@@ -247,6 +311,7 @@ impl Mesher {
                 axis,
                 side,
                 sz,
+                arched,
             );
         }
     }
@@ -360,26 +425,41 @@ pub fn build_botanical_mesh(
     let dir_of = |i: usize| (segs[i].end_m - segs[i].start_m).normalize_or(Vec3::Y);
     if hero {
         for &i in &terminals {
-            let count = 12 + (rng.next_u32() % 7) as usize;
-            m.cluster(segs[i].end_m, dir_of(i), count, cluster_m * 1.15, &mut rng);
+            let count = 3 + (rng.next_u32() % 2) as usize;
+            m.cluster(
+                segs[i].end_m,
+                dir_of(i),
+                count,
+                cluster_m * 1.6,
+                &mut rng,
+                true,
+            );
         }
         for (i, s) in segs.iter().enumerate() {
             if s.order >= 2 && !s.is_terminal {
-                m.cluster(s.end_m, dir_of(i), 2, cluster_m * 0.9, &mut rng);
+                m.cluster(s.end_m, dir_of(i), 1, cluster_m * 1.2, &mut rng, true);
             }
         }
     } else if lod == 0 {
         let n = terminals.len().max(1);
-        let per = (GAME_CARD_TRIS / 2 / n).clamp(3, 6);
-        for &i in &terminals {
-            m.cluster(segs[i].end_m, dir_of(i), per, cluster_m * 1.5, &mut rng);
+        let per = (GAME_CARDS / n).clamp(1, 4);
+        let stride = n.div_ceil(GAME_CARDS).max(1);
+        for &i in terminals.iter().step_by(stride) {
+            m.cluster(
+                segs[i].end_m,
+                dir_of(i),
+                per,
+                cluster_m * 2.0,
+                &mut rng,
+                true,
+            );
         }
     } else {
         let stride = terminals.len().div_ceil(LOD1_CARDS / 2).max(1);
         let needles = if m.style == 2 { 1.7 } else { 1.0 };
         let size = cluster_m * 1.5 * needles * (stride as f32).sqrt().clamp(1.0, 2.4);
         for &i in terminals.iter().step_by(stride) {
-            m.cluster(segs[i].end_m, dir_of(i), 2, size, &mut rng);
+            m.cluster(segs[i].end_m, dir_of(i), 2, size, &mut rng, false);
         }
     }
     BotMesh {
@@ -418,7 +498,9 @@ pub fn build_species(
 
 // ---- GPU ----
 
-use crate::foliage_tex::{GAME_TEX_SIZE, HERO_TEX_SIZE, LeafAtlas, STYLE_COUNT, build_atlas};
+use crate::foliage_tex::{
+    BarkTextures, GAME_TEX_SIZE, HERO_TEX_SIZE, LeafAtlas, STYLE_COUNT, build_atlas, build_bark,
+};
 use crate::trees::{Bucket, GpuMesh, TreeInstGpu, upload_mesh};
 use rayon::prelude::*;
 
@@ -485,9 +567,10 @@ pub(crate) struct BotanicalGpu {
     shadow_pipeline: wgpu::RenderPipeline,
     leaf_bgl: wgpu::BindGroupLayout,
     leaf_bind: wgpu::BindGroup,
-    _leaf_texture: wgpu::Texture,
+    _tree_textures: TreeTextures,
     leaf_bytes: u64,
     sampler: wgpu::Sampler,
+    bark_sampler: wgpu::Sampler,
     tier: TreeDetailTier,
     sources: Vec<(u16, PlantMorphology)>,
     /// Triangles of the last build, per tier-level mesh (for the benchmark log).
@@ -495,24 +578,42 @@ pub(crate) struct BotanicalGpu {
     stats: BotStats,
 }
 
-fn leaf_texture(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &LeafAtlas) -> wgpu::Texture {
+/// The textures bound for tree shading: leaf albedo + normal arrays, bark albedo + normal.
+struct TreeTextures {
+    leaf: wgpu::Texture,
+    leaf_normal: wgpu::Texture,
+    bark: wgpu::Texture,
+    bark_normal: wgpu::Texture,
+}
+
+/// Creates an RGBA8 texture with `layers` layers and uploads every mip level; `mips[level]`
+/// holds the layers of that level back to back.
+fn upload_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    size: u32,
+    layers: usize,
+    mips: &[Vec<u8>],
+) -> wgpu::Texture {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("smooth leaf sprigs"),
+        label: Some(label),
         size: wgpu::Extent3d {
-            width: atlas.size,
-            height: atlas.size,
-            depth_or_array_layers: STYLE_COUNT as u32,
+            width: size,
+            height: size,
+            depth_or_array_layers: layers as u32,
         },
-        mip_level_count: atlas.mips.len() as u32,
+        mip_level_count: mips.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    for level in 0..atlas.mips.len() {
-        let s = atlas.level_size(level);
-        for style in 0..STYLE_COUNT {
+    for (level, data) in mips.iter().enumerate() {
+        let s = (size >> level).max(1);
+        let layer_bytes = (s * s * 4) as usize;
+        for layer in 0..layers {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &tex,
@@ -520,11 +621,11 @@ fn leaf_texture(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &LeafAtlas) -
                     origin: wgpu::Origin3d {
                         x: 0,
                         y: 0,
-                        z: style as u32,
+                        z: layer as u32,
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                atlas.layer(level, style),
+                &data[layer * layer_bytes..(layer + 1) * layer_bytes],
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(4 * s),
@@ -539,6 +640,68 @@ fn leaf_texture(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &LeafAtlas) -
         }
     }
     tex
+}
+
+fn tree_textures(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    atlas: &LeafAtlas,
+    bark: &BarkTextures,
+) -> TreeTextures {
+    TreeTextures {
+        leaf: upload_rgba(
+            device,
+            queue,
+            "smooth leaf sprigs",
+            atlas.size,
+            STYLE_COUNT,
+            &atlas.mips,
+        ),
+        leaf_normal: upload_rgba(
+            device,
+            queue,
+            "smooth leaf normals",
+            atlas.size,
+            STYLE_COUNT,
+            &atlas.normal_mips,
+        ),
+        bark: upload_rgba(
+            device,
+            queue,
+            "smooth bark",
+            bark.size,
+            1,
+            &bark.albedo_mips,
+        ),
+        bark_normal: upload_rgba(
+            device,
+            queue,
+            "smooth bark normal",
+            bark.size,
+            1,
+            &bark.normal_mips,
+        ),
+    }
+}
+
+fn view_entry(binding: u32, v: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::TextureView(v),
+    }
+}
+
+fn tex_entry(binding: u32, dim: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: dim,
+            multisampled: false,
+        },
+        count: None,
+    }
 }
 
 impl BotanicalGpu {
@@ -573,6 +736,15 @@ impl BotanicalGpu {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                tex_entry(2, wgpu::TextureViewDimension::D2Array),
+                tex_entry(3, wgpu::TextureViewDimension::D2),
+                tex_entry(4, wgpu::TextureViewDimension::D2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -583,6 +755,16 @@ impl BotanicalGpu {
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             anisotropy_clamp: 4,
+            ..Default::default()
+        });
+        let bark_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("smooth bark sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
             ..Default::default()
         });
         let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -663,8 +845,9 @@ impl BotanicalGpu {
             cache: None,
         });
         let atlas = build_atlas(GAME_TEX_SIZE);
-        let texture = leaf_texture(device, queue, &atlas);
-        let leaf_bind = Self::bind(device, &leaf_bgl, &texture, &sampler);
+        let bark = build_bark(GAME_TEX_SIZE);
+        let textures = tree_textures(device, queue, &atlas, &bark);
+        let leaf_bind = Self::bind(device, &leaf_bgl, &textures, &sampler, &bark_sampler);
         Self {
             slots: Vec::new(),
             meshes: Vec::new(),
@@ -675,9 +858,10 @@ impl BotanicalGpu {
             shadow_pipeline,
             leaf_bgl,
             leaf_bind,
-            _leaf_texture: texture,
-            leaf_bytes: atlas.bytes(),
+            _tree_textures: textures,
+            leaf_bytes: atlas.bytes() + bark.bytes(),
             sampler,
+            bark_sampler,
             tier: TreeDetailTier::Game,
             sources: Vec::new(),
             build_ms: 0.0,
@@ -688,24 +872,43 @@ impl BotanicalGpu {
     fn bind(
         device: &wgpu::Device,
         bgl: &wgpu::BindGroupLayout,
-        texture: &wgpu::Texture,
+        t: &TreeTextures,
         sampler: &wgpu::Sampler,
+        bark_sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
-        let view = texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
+        let array = |tex: &wgpu::Texture| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        };
+        let flat = |tex: &wgpu::Texture| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                ..Default::default()
+            })
+        };
+        let (leaf, leaf_n, bark, bark_n) = (
+            array(&t.leaf),
+            array(&t.leaf_normal),
+            flat(&t.bark),
+            flat(&t.bark_normal),
+        );
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth leaf bind"),
             layout: bgl,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
+                view_entry(0, &leaf),
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                view_entry(2, &leaf_n),
+                view_entry(3, &bark),
+                view_entry(4, &bark_n),
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(bark_sampler),
                 },
             ],
         })
@@ -765,14 +968,22 @@ impl BotanicalGpu {
         self.shadow = (0..n).map(|_| Bucket::default()).collect();
         self.shadow_ranges = vec![[(0, 0); 3]; n];
         if tier != self.tier || self.leaf_bytes == 0 {
-            let atlas = build_atlas(match tier {
+            let size = match tier {
                 TreeDetailTier::Game => GAME_TEX_SIZE,
                 TreeDetailTier::Hero => HERO_TEX_SIZE,
-            });
-            let tex = leaf_texture(device, queue, &atlas);
-            self.leaf_bind = Self::bind(device, &self.leaf_bgl, &tex, &self.sampler);
-            self._leaf_texture = tex;
-            self.leaf_bytes = atlas.bytes();
+            };
+            let atlas = build_atlas(size);
+            let bark = build_bark(size);
+            let tex = tree_textures(device, queue, &atlas, &bark);
+            self.leaf_bind = Self::bind(
+                device,
+                &self.leaf_bgl,
+                &tex,
+                &self.sampler,
+                &self.bark_sampler,
+            );
+            self._tree_textures = tex;
+            self.leaf_bytes = atlas.bytes() + bark.bytes();
         }
         self.tier = tier;
         self.sources = species;
@@ -935,7 +1146,7 @@ mod tests {
         let s = build_species(id.0, morph, TreeDetailTier::Game);
         let t0 = s.meshes[0][0].triangle_count();
         let t1 = s.meshes[0][1].triangle_count();
-        assert!((1500..=6000).contains(&t0), "lod0 {t0}");
+        assert!((3500..=6000).contains(&t0), "lod0 {t0}");
         assert!((200..=800).contains(&t1), "lod1 {t1}");
     }
 
@@ -951,5 +1162,46 @@ mod tests {
         let b = build_species(id.0, morph, TreeDetailTier::Game);
         assert_eq!(a.meshes[1][0].vertices, b.meshes[1][0].vertices);
         assert_eq!(a.meshes[1][0].indices, b.meshes[1][0].indices);
+    }
+
+    #[test]
+    fn lod0_cards_are_arched_9_vertex_fronds_and_lod1_stays_flat() {
+        let plants = plants();
+        let id = plants.id_of("oak").expect("oak");
+        let morph = plants
+            .get(id)
+            .and_then(|s| s.morphology.as_ref())
+            .expect("morph");
+        let s = build_species(id.0, morph, TreeDetailTier::Game);
+        let leaves = |m: &BotMesh| -> Vec<Vec3> {
+            m.vertices
+                .iter()
+                .filter(|v| v.extra[0] == 255)
+                .map(|v| Vec3::from(v.pos))
+                .collect()
+        };
+        let l0 = leaves(&s.meshes[0][0]);
+        assert!(
+            !l0.is_empty() && l0.len() % 9 == 0,
+            "{} leaf verts",
+            l0.len()
+        );
+        let (mut curved, mut total) = (0, 0);
+        for card in l0.chunks_exact(9) {
+            let (a, b, c) = (card[0], card[2], card[6]);
+            let nrm = (b - a).cross(c - a).normalize_or_zero();
+            let width = (b - a).length();
+            let off = card[1..]
+                .iter()
+                .map(|p| (*p - a).dot(nrm).abs())
+                .fold(0.0, f32::max);
+            total += 1;
+            if off > 0.04 * width {
+                curved += 1;
+            }
+        }
+        assert_eq!(curved, total, "every LOD 0 card must be non-planar");
+        let l1 = leaves(&s.meshes[0][1]);
+        assert!(l1.len() % 4 == 0, "LOD 1 keeps flat 4-vertex cards");
     }
 }

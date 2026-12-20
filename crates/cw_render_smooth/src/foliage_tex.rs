@@ -5,6 +5,10 @@
 //! 2 conifer needles (needle fans along a woody shoot) and 3 drooping (long hanging stem with
 //! narrow leaves). The style of a species is chosen from its [`PlantMorphology`] numbers only.
 //!
+//! Each style is a full branching frond (forked woody shoot, alternating lateral twigs, 25-45
+//! individually varied leaves or needle fans) with a companion tangent-space normal map, and
+//! [`build_bark`] paints a tileable bark albedo + normal pair.
+//!
 //! Alpha is the leaf silhouette (`>= 0.5` is solid, the shader discards the rest). RGB is a
 //! neutral light shade for leaves (the per-instance foliage colour tints it) and a brown wood
 //! shade for twigs; the two are told apart by `r - b` (see [`WOOD_RB_MIN`]). Every mip level
@@ -62,6 +66,8 @@ pub struct LeafAtlas {
     pub size: u32,
     /// `mips[level]` holds the [`STYLE_COUNT`] layers of that level back to back (RGBA8).
     pub mips: Vec<Vec<u8>>,
+    /// Tangent-space normal maps (`n * 0.5 + 0.5`), same layout as `mips`.
+    pub normal_mips: Vec<Vec<u8>>,
 }
 
 impl LeafAtlas {
@@ -77,9 +83,20 @@ impl LeafAtlas {
         &self.mips[level][style * bytes..(style + 1) * bytes]
     }
 
-    /// Total bytes of every level and layer.
+    /// RGBA8 normal-map bytes of one layer at one mip level.
+    pub fn normal_layer(&self, level: usize, style: usize) -> &[u8] {
+        let s = self.level_size(level) as usize;
+        let bytes = s * s * 4;
+        &self.normal_mips[level][style * bytes..(style + 1) * bytes]
+    }
+
+    /// Total bytes of every level and layer, albedo and normals.
     pub fn bytes(&self) -> u64 {
-        self.mips.iter().map(|m| m.len() as u64).sum()
+        self.mips
+            .iter()
+            .chain(&self.normal_mips)
+            .map(|m| m.len() as u64)
+            .sum()
     }
 }
 
@@ -92,10 +109,14 @@ fn hash01(a: u32, b: u32) -> f32 {
     (h >> 8) as f32 / (1u32 << 24) as f32
 }
 
-/// A supersampled canvas of colour and coverage the primitives are painted into.
+/// A supersampled canvas of colour, tangent-space normal and coverage the primitives are
+/// painted into. Image space: `x` right (+u), `y` down (+v); normals encode `(+u, +v, out)`.
 struct Canvas {
     n: usize,
+    style: u32,
+    seq: u32,
     rgb: Vec<[f32; 3]>,
+    nrm: Vec<[f32; 3]>,
     a: Vec<f32>,
 }
 
@@ -127,56 +148,114 @@ impl Blade {
     }
 }
 
+/// Unit tangent-space normal from a slope `xy` (clamped so the normal stays well defined).
+fn slope_normal(xy: Vec2) -> [f32; 3] {
+    let xy = if xy.length() > 0.85 {
+        xy.normalize() * 0.85
+    } else {
+        xy
+    };
+    [xy.x, xy.y, (1.0 - xy.length_squared()).max(0.0).sqrt()]
+}
+
 impl Canvas {
-    fn new(size: u32) -> Self {
+    fn new(size: u32, style: u32) -> Self {
         let n = size as usize * SUPER;
         Self {
             n,
+            style,
+            seq: 0,
             rgb: vec![[0.0; 3]; n * n],
+            nrm: vec![[0.0, 0.0, 1.0]; n * n],
             a: vec![0.0; n * n],
         }
     }
 
     /// Writes one sample. `uv` is in `0..1` with `v` growing downwards in the image.
-    fn put(&mut self, x: usize, y: usize, rgb: [f32; 3]) {
+    fn put(&mut self, x: usize, y: usize, rgb: [f32; 3], nrm: [f32; 3]) {
         let i = y * self.n + x;
         self.rgb[i] = rgb;
+        self.nrm[i] = nrm;
         self.a[i] = 1.0;
     }
 
-    /// Paints a tapered line from `a` to `b` (uv units) with half widths `w0` to `w1`.
+    /// Paints a tapered line from `a` to `b` (uv units) with half widths `w0` to `w1`. The
+    /// normal is that of a cylinder: it tilts across the width.
     fn line(&mut self, a: Vec2, b: Vec2, w0: f32, w1: f32, color: impl Fn(f32, f32) -> [f32; 3]) {
         let n = self.n as f32;
         let ab = b - a;
         let len2 = ab.length_squared().max(1.0e-9);
+        let perp = Vec2::new(-ab.y, ab.x).normalize_or_zero();
         let pad = w0.max(w1) + 1.0 / n;
         let lo = (a.min(b) - Vec2::splat(pad)) * n;
         let hi = (a.max(b) + Vec2::splat(pad)) * n;
         let (x0, x1) = (
             lo.x.floor().max(0.0) as usize,
-            (hi.x.ceil() as usize).min(self.n),
+            (hi.x.ceil().max(0.0) as usize).min(self.n),
         );
         let (y0, y1) = (
             lo.y.floor().max(0.0) as usize,
-            (hi.y.ceil() as usize).min(self.n),
+            (hi.y.ceil().max(0.0) as usize).min(self.n),
         );
         for y in y0..y1 {
             for x in x0..x1 {
                 let p = Vec2::new((x as f32 + 0.5) / n, (y as f32 + 0.5) / n);
                 let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
-                let d = (p - (a + ab * t)).length();
+                let off = p - (a + ab * t);
+                let d = off.length();
                 let w = w0 + (w1 - w0) * t;
                 if d <= w {
                     let side = if w > 0.0 { d / w } else { 0.0 };
-                    self.put(x, y, color(t, side));
+                    let signed = if off.dot(perp) < 0.0 { -side } else { side };
+                    let nrm = slope_normal(perp * (signed * 0.85));
+                    self.put(x, y, color(t, side), nrm);
                 }
             }
         }
     }
 
+    /// Paints a curved woody twig through the quadratic Bezier `a`, `ctrl`, `b`.
+    fn twig(&mut self, a: Vec2, ctrl: Vec2, b: Vec2, w0: f32, w1: f32) {
+        let steps = 12;
+        let mut prev = a;
+        for k in 1..=steps {
+            let t = k as f32 / steps as f32;
+            let p = bez(a, ctrl, b, t);
+            let (t0, t1) = ((k - 1) as f32 / steps as f32, t);
+            self.line(
+                prev,
+                p,
+                w0 + (w1 - w0) * t0,
+                w0 + (w1 - w0) * t1,
+                wood_color,
+            );
+            prev = p;
+        }
+    }
+
     /// Paints a leaf blade from `base` along `angle` (radians, image space) with `len` and
-    /// `width` (half width at the widest point) in uv units. `tone` scales the shade.
-    fn leaf(&mut self, base: Vec2, angle: f32, len: f32, width: f32, blade: Blade, tone: f32) {
+    /// `width` (half width at the widest point) in uv units. Every leaf draws its own angle and
+    /// size jitter, shade, warm/olive tint, top or paler underside face, tilt, midrib fold and
+    /// vein relief.
+    fn leaf(&mut self, base: Vec2, angle: f32, len: f32, width: f32, blade: Blade) {
+        let id = self.seq;
+        self.seq += 1;
+        let key = self.style * 8192 + id;
+        let r = |k: u32| hash01(key, 100 + k);
+        let tone = 0.72 + 0.28 * r(0);
+        let under = r(1) < 0.3;
+        let hue = r(2) * 2.0 - 1.0;
+        let tilt = Vec2::new(r(3) - 0.5, r(4) - 0.5) * 0.6;
+        let len = len * (0.88 + 0.24 * r(5));
+        let width = width * (0.88 + 0.24 * r(6));
+        let angle = angle + (r(7) - 0.5) * 0.3;
+        // Sunlit upper faces are darker and glossier, undersides paler.
+        let face_tone = if under {
+            (tone * 1.12 + 0.04).min(1.0)
+        } else {
+            tone * 0.92
+        };
+        let fold_sign = if under { -1.0 } else { 1.0 };
         let n = self.n as f32;
         let dir = Vec2::new(angle.cos(), angle.sin());
         let perp = Vec2::new(-dir.y, dir.x);
@@ -186,11 +265,11 @@ impl Canvas {
         let hi = (base.max(tip) + Vec2::splat(pad)) * n;
         let (x0, x1) = (
             lo.x.floor().max(0.0) as usize,
-            (hi.x.ceil() as usize).min(self.n),
+            (hi.x.ceil().max(0.0) as usize).min(self.n),
         );
         let (y0, y1) = (
             lo.y.floor().max(0.0) as usize,
-            (hi.y.ceil() as usize).min(self.n),
+            (hi.y.ceil().max(0.0) as usize).min(self.n),
         );
         for y in y0..y1 {
             for x in x0..x1 {
@@ -204,30 +283,70 @@ impl Canvas {
                 if t.abs() > hw {
                     continue;
                 }
+                let sgn = if t < 0.0 { -1.0 } else { 1.0 };
+                let across = t.abs() / hw.max(1.0e-3);
                 // Midrib and side veins darken, the blade brightens a little towards its edge.
                 let rib = 1.0 - 0.38 * (1.0 - (t.abs() / 0.07).min(1.0));
                 let vein_phase = (s * 9.0 - t.abs() * 2.2).fract();
-                let vein = 1.0 - 0.14 * (1.0 - (vein_phase - 0.5).abs() * 6.0).clamp(0.0, 1.0);
-                let edge = 0.92 + 0.08 * (t.abs() / hw.max(1.0e-3));
-                let shade = (tone * rib * vein * edge).clamp(0.0, 1.0);
-                self.put(x, y, [shade, shade * 1.02, shade * 0.98]);
+                let groove = (1.0 - (vein_phase - 0.5).abs() * 6.0).clamp(0.0, 1.0);
+                let vein = 1.0 - 0.14 * groove;
+                let edge = 0.92 + 0.08 * across;
+                let shade = (face_tone * rib * vein * edge).clamp(0.0, 1.0);
+                let rgb = [
+                    shade * (1.0 + 0.02 * hue),
+                    shade * (1.0 + 0.012 * hue.abs()),
+                    shade * (1.0 - 0.02 * hue),
+                ];
+                // V-fold along the midrib (ridge on the midrib itself), crisp vein relief.
+                let fold = perp * (sgn * 0.30 * (0.35 + 0.65 * across) * fold_sign);
+                let ridge = perp * ((t / 0.07).clamp(-1.0, 1.0) * 0.45 * (1.0 - across));
+                let grad = dir * (9.0 / len) + perp * (-sgn * 2.2 / width);
+                let vein_n = -grad.normalize_or_zero()
+                    * (if vein_phase < 0.5 { -1.0 } else { 1.0 } * groove * 0.38);
+                let nrm = slope_normal(tilt + fold + ridge * fold_sign + vein_n);
+                self.put(x, y, rgb, nrm);
             }
         }
     }
 
-    /// Box-filters to `size` x `size` RGBA8 (colour weighted by coverage).
-    fn resolve(&self, size: u32) -> Vec<u8> {
+    /// A fan of `count` needles from `base`, centred on `angle` with a total `spread` (radians).
+    fn needle_fan(&mut self, base: Vec2, angle: f32, len: f32, count: usize, spread: f32) {
+        let id = self.seq;
+        self.seq += 1;
+        let key = self.style * 8192 + id;
+        for k in 0..count {
+            let f = if count > 1 {
+                k as f32 / (count - 1) as f32 - 0.5
+            } else {
+                0.0
+            };
+            let ang = angle + f * spread + (hash01(key, 200 + k as u32) - 0.5) * 0.14;
+            let l = len * (0.82 + 0.36 * hash01(key, 220 + k as u32)) * (1.0 - 0.18 * f.abs());
+            let tone = 0.72 + 0.28 * hash01(key, 240 + k as u32);
+            let tip = base + Vec2::new(ang.cos(), ang.sin()) * l;
+            self.line(base, tip, 0.0095, 0.0016, move |t, _| {
+                let s = tone * (0.9 + 0.1 * t);
+                [s, s * 1.02, s * 0.98]
+            });
+        }
+    }
+
+    /// Box-filters to `size` x `size`: RGBA8 albedo (colour weighted by coverage) and RGBA8
+    /// tangent-space normal (`n * 0.5 + 0.5`, alpha 255).
+    fn resolve(&self, size: u32) -> (Vec<u8>, Vec<u8>) {
         let s = size as usize;
         let mut out = vec![0u8; s * s * 4];
+        let mut nout = vec![0u8; s * s * 4];
         for y in 0..s {
             for x in 0..s {
-                let (mut cov, mut c) = (0.0f32, [0.0f32; 3]);
+                let (mut cov, mut c, mut nv) = (0.0f32, [0.0f32; 3], [0.0f32; 3]);
                 for sy in 0..SUPER {
                     for sx in 0..SUPER {
                         let i = (y * SUPER + sy) * self.n + x * SUPER + sx;
                         cov += self.a[i];
-                        for (ck, rk) in c.iter_mut().zip(self.rgb[i]) {
-                            *ck += rk * self.a[i];
+                        for k in 0..3 {
+                            c[k] += self.rgb[i][k] * self.a[i];
+                            nv[k] += self.nrm[i][k] * self.a[i];
                         }
                     }
                 }
@@ -238,10 +357,41 @@ impl Canvas {
                     out[o + k] = ((c[k] / w).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                 }
                 out[o + 3] = ((cov / norm).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let enc = encode_normal(if cov > 0.0 { nv } else { [0.0, 0.0, 1.0] });
+                nout[o..o + 4].copy_from_slice(&enc);
             }
         }
-        out
+        (out, nout)
     }
+}
+
+/// Quadratic Bezier point.
+fn bez(a: Vec2, c: Vec2, b: Vec2, t: f32) -> Vec2 {
+    let u = 1.0 - t;
+    a * (u * u) + c * (2.0 * u * t) + b * (t * t)
+}
+
+/// Quadratic Bezier tangent direction (unit).
+fn bez_dir(a: Vec2, c: Vec2, b: Vec2, t: f32) -> Vec2 {
+    let d = (c - a) * (2.0 * (1.0 - t)) + (b - c) * (2.0 * t);
+    d.normalize_or(Vec2::new(0.0, -1.0))
+}
+
+/// Encodes a (not necessarily unit) normal as RGBA8 `n * 0.5 + 0.5`.
+fn encode_normal(n: [f32; 3]) -> [u8; 4] {
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    let n = if l > 1.0e-6 {
+        [n[0] / l, n[1] / l, n[2] / l]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let e = |x: f32| ((x * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    [e(n[0]), e(n[1]), e(n[2]), 255]
+}
+
+/// Decodes an RGBA8 normal texel to a vector in `-1..1`.
+pub fn decode_normal(p: &[u8]) -> [f32; 3] {
+    [0, 1, 2].map(|k| f32::from(p[k]) / 255.0 * 2.0 - 1.0)
 }
 
 const WOOD: [f32; 3] = [0.34, 0.23, 0.14];
@@ -251,152 +401,203 @@ fn wood_color(t: f32, side: f32) -> [f32; 3] {
     [WOOD[0] * k, WOOD[1] * k, WOOD[2] * k]
 }
 
-fn paint_style(style: u32, size: u32) -> Canvas {
-    let mut c = Canvas::new(size);
-    let hs = |i: u32, j: u32| hash01(style * 1000 + i, j);
-    match style {
-        STYLE_BROADLEAF => {
-            // Central twig, 9 broad leaves alternating along it and one at the tip.
-            c.line(
-                Vec2::new(0.5, 0.98),
-                Vec2::new(0.5, 0.16),
-                0.012,
-                0.005,
-                wood_color,
-            );
-            for i in 0..9u32 {
-                let t = i as f32 / 9.0;
-                let y = 0.86 - t * 0.62;
-                let side = if i % 2 == 0 { 1.0 } else { -1.0 };
-                let ang = -PI / 2.0 + side * (0.95 - 0.35 * t) + (hs(i, 1) - 0.5) * 0.25;
-                let len = 0.26 - 0.07 * t + hs(i, 2) * 0.03;
-                let base = Vec2::new(0.5, y);
-                c.line(
-                    base,
-                    base + Vec2::new(ang.cos(), ang.sin()) * 0.03,
-                    0.006,
-                    0.004,
-                    wood_color,
-                );
-                let b = base + Vec2::new(ang.cos(), ang.sin()) * 0.03;
-                let blade = if i % 3 == 0 {
-                    Blade::Lobed
+/// Layout of one branching frond: a forked woody shoot, alternating lateral twigs and leaves
+/// (or needle fans) along both.
+struct Frond {
+    /// Quadratic Bezier of the primary shoot (start, control, end), uv units.
+    shoot: [Vec2; 3],
+    /// Shoot half width at the start and the end.
+    shoot_w: (f32, f32),
+    /// Attachment of the first lateral and the spacing, along the shoot (`0..1`).
+    lat_t0: f32,
+    lat_dt: f32,
+    lat_count: usize,
+    /// Angle of laterals off the shoot, radians, and their length at the start of the shoot.
+    lat_angle: f32,
+    lat_len: f32,
+    /// Offset added to the lateral end (their curl, e.g. upwards or hanging).
+    curl: Vec2,
+    /// Positions of leaves along a lateral and along the shoot (`0..1`).
+    lat_leaf_t: &'static [f32],
+    shoot_leaf_t: &'static [f32],
+    /// Leaf length, half width and angle off its twig.
+    leaf_len: f32,
+    leaf_w: f32,
+    leaf_angle: f32,
+    /// Blades used alternately.
+    blades: [Blade; 2],
+    /// Needle fans instead of blades.
+    needles: bool,
+}
+
+impl Frond {
+    /// Paints the whole sprig and returns the number of leaves or needle fans.
+    fn paint(&self, c: &mut Canvas, hs: &dyn Fn(u32, u32) -> f32) -> usize {
+        let [a, ctrl, b] = self.shoot;
+        c.twig(a, ctrl, b, self.shoot_w.0, self.shoot_w.1);
+        let mut count = 0usize;
+        let mut leaf_at =
+            |c: &mut Canvas, p: Vec2, twig_ang: f32, side: f32, taper: f32, i: u32| {
+                let ang = twig_ang + side * self.leaf_angle;
+                let blade = self.blades[(i % 2) as usize];
+                let (len, w) = (self.leaf_len * taper, self.leaf_w * taper);
+                if self.needles {
+                    let dir = Vec2::new(ang.cos(), ang.sin());
+                    c.line(p, p + dir * 0.012, 0.004, 0.003, wood_color);
+                    c.needle_fan(p, ang, len, 5, 1.0);
                 } else {
-                    Blade::Oval
-                };
-                c.leaf(
-                    b,
-                    ang,
-                    len,
-                    0.105 - 0.025 * t,
-                    blade,
-                    0.78 + 0.22 * hs(i, 3),
-                );
-            }
-            c.leaf(
-                Vec2::new(0.5, 0.2),
-                -PI / 2.0,
-                0.19,
-                0.085,
-                Blade::Oval,
-                0.95,
-            );
-        }
-        STYLE_SLENDER => {
-            // A graceful twig bending to one side with small pointed leaves, airy gaps.
-            let pts = |t: f32| {
-                Vec2::new(
-                    0.42 + 0.14 * (t * 2.2).sin() * t + 0.08 * t,
-                    0.97 - 0.88 * t,
-                )
-            };
-            let mut prev = pts(0.0);
-            for k in 1..=24 {
-                let p = pts(k as f32 / 24.0);
-                c.line(
-                    prev,
-                    p,
-                    0.008 * (1.0 - 0.6 * k as f32 / 24.0),
-                    0.005,
-                    wood_color,
-                );
-                prev = p;
-            }
-            for i in 0..14u32 {
-                let t = 0.12 + i as f32 / 14.0 * 0.84;
-                let base = pts(t);
-                let side = if i % 2 == 0 { 1.0 } else { -1.0 };
-                let ang = -PI / 2.0 + side * (0.85 + 0.25 * hs(i, 4)) - 0.15 * side * t;
-                let len = 0.17 - 0.04 * t + hs(i, 5) * 0.025;
-                c.leaf(base, ang, len, 0.075, Blade::Serrated, 0.8 + 0.2 * hs(i, 6));
-            }
-            let tip = pts(1.0);
-            c.leaf(tip, -PI / 2.0 - 0.1, 0.16, 0.06, Blade::Serrated, 0.95);
-        }
-        STYLE_NEEDLES => {
-            // Woody shoot with needle fans radiating along both sides.
-            c.line(
-                Vec2::new(0.5, 0.99),
-                Vec2::new(0.5, 0.05),
-                0.014,
-                0.007,
-                wood_color,
-            );
-            let rows = 26u32;
-            for i in 0..rows {
-                let t = i as f32 / rows as f32;
-                let y = 0.93 - t * 0.84;
-                for (k, spread) in [-0.62f32, -0.36, -0.12, 0.12, 0.36, 0.62]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let side = if spread < 0.0 { -1.0 } else { 1.0 };
-                    let ang = -PI / 2.0 + spread * 1.9 + (hs(i, 10 + k as u32) - 0.5) * 0.12;
-                    let len = (0.2 - 0.07 * t)
-                        * (0.85 + 0.3 * hs(i, 20 + k as u32))
-                        * (1.0 - 0.12 * spread.abs());
-                    let base = Vec2::new(0.5 + side * 0.004, y - 0.01 * (k % 3) as f32);
-                    let tip = base + Vec2::new(ang.cos(), ang.sin()) * len;
-                    let tone = 0.74 + 0.26 * hs(i, 30 + k as u32);
-                    c.line(base, tip, 0.0095, 0.0018, move |t, _| {
-                        let s = tone * (0.9 + 0.1 * t);
-                        [s, s * 1.02, s * 0.98]
-                    });
+                    let dir = Vec2::new(ang.cos(), ang.sin());
+                    let stalk = p + dir * 0.014;
+                    c.line(p, stalk, 0.004, 0.003, wood_color);
+                    c.leaf(stalk, ang, len, w, blade);
                 }
-            }
+                count += 1;
+            };
+        // Leaves along the primary shoot.
+        for (k, &t) in self.shoot_leaf_t.iter().enumerate() {
+            let side = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let ang = bez_dir(a, ctrl, b, t);
+            let ang = ang.y.atan2(ang.x);
+            leaf_at(c, bez(a, ctrl, b, t), ang, side, 1.0 - 0.15 * t, k as u32);
         }
-        _ => {
-            // Long hanging stem, narrow leaves draping downward on both sides.
-            c.line(
-                Vec2::new(0.5, 0.0),
-                Vec2::new(0.5, 0.95),
-                0.008,
-                0.004,
-                wood_color,
-            );
-            for i in 0..14u32 {
-                let t = i as f32 / 14.0;
-                let y = 0.04 + t * 0.78;
-                let side = if i % 2 == 0 { 1.0 } else { -1.0 };
-                let ang = PI / 2.0 - side * (0.5 + 0.25 * hs(i, 40)) + (hs(i, 41) - 0.5) * 0.2;
-                let len = 0.22 + 0.06 * hs(i, 42) - 0.05 * t;
-                c.leaf(
-                    Vec2::new(0.5, y),
-                    ang,
-                    len,
-                    0.036,
-                    Blade::Narrow,
-                    0.78 + 0.22 * hs(i, 43),
+        let ang_end = bez_dir(a, ctrl, b, 1.0);
+        let ang_end = ang_end.y.atan2(ang_end.x);
+        leaf_at(c, b, ang_end, 0.0, 1.0, 0);
+        // Alternating lateral twigs, each with its own leaves and a terminal leaf.
+        for l in 0..self.lat_count {
+            let t = self.lat_t0 + l as f32 * self.lat_dt;
+            let side = if l % 2 == 0 { 1.0f32 } else { -1.0 };
+            let base = bez(a, ctrl, b, t);
+            let d = bez_dir(a, ctrl, b, t);
+            let ang = d.y.atan2(d.x) + side * (self.lat_angle + (hs(l as u32, 60) - 0.5) * 0.2);
+            let len = self.lat_len * (1.0 - 0.4 * t) * (0.9 + 0.2 * hs(l as u32, 61));
+            let dl = Vec2::new(ang.cos(), ang.sin());
+            let end = base + dl * len + self.curl * len;
+            let lc = base + dl * (len * 0.55) + self.curl * (len * 0.1);
+            c.twig(base, lc, end, 0.0075, 0.0035);
+            for (k, &s) in self.lat_leaf_t.iter().enumerate() {
+                let p = bez(base, lc, end, s);
+                let td = bez_dir(base, lc, end, s);
+                let lside = if (k + l) % 2 == 0 { 1.0 } else { -1.0 };
+                leaf_at(
+                    c,
+                    p,
+                    td.y.atan2(td.x),
+                    lside,
+                    1.0 - 0.22 * s,
+                    (k + l) as u32,
                 );
             }
-            c.leaf(Vec2::new(0.5, 0.9), PI / 2.0, 0.1, 0.03, Blade::Narrow, 0.9);
+            let td = bez_dir(base, lc, end, 1.0);
+            leaf_at(c, end, td.y.atan2(td.x), 0.0, 0.85, l as u32);
         }
+        count
     }
+}
+
+fn frond_spec(style: u32) -> Frond {
+    match style {
+        STYLE_BROADLEAF => Frond {
+            shoot: [
+                Vec2::new(0.5, 0.98),
+                Vec2::new(0.43, 0.55),
+                Vec2::new(0.53, 0.14),
+            ],
+            shoot_w: (0.011, 0.005),
+            lat_t0: 0.2,
+            lat_dt: 0.17,
+            lat_count: 4,
+            lat_angle: 1.0,
+            lat_len: 0.30,
+            curl: Vec2::new(0.0, -0.18),
+            lat_leaf_t: &[0.3, 0.48, 0.66, 0.82],
+            shoot_leaf_t: &[0.1, 0.28, 0.44, 0.6, 0.78],
+            leaf_len: 0.15,
+            leaf_w: 0.058,
+            leaf_angle: 0.9,
+            blades: [Blade::Oval, Blade::Lobed],
+            needles: false,
+        },
+        STYLE_SLENDER => Frond {
+            shoot: [
+                Vec2::new(0.42, 0.98),
+                Vec2::new(0.62, 0.55),
+                Vec2::new(0.5, 0.1),
+            ],
+            shoot_w: (0.009, 0.004),
+            lat_t0: 0.2,
+            lat_dt: 0.18,
+            lat_count: 4,
+            lat_angle: 0.95,
+            lat_len: 0.30,
+            curl: Vec2::new(0.0, -0.2),
+            lat_leaf_t: &[0.28, 0.46, 0.64, 0.82],
+            shoot_leaf_t: &[0.08, 0.28, 0.46, 0.64, 0.8],
+            leaf_len: 0.115,
+            leaf_w: 0.042,
+            leaf_angle: 0.85,
+            blades: [Blade::Serrated, Blade::Serrated],
+            needles: false,
+        },
+        STYLE_NEEDLES => Frond {
+            shoot: [
+                Vec2::new(0.5, 0.99),
+                Vec2::new(0.47, 0.5),
+                Vec2::new(0.5, 0.06),
+            ],
+            shoot_w: (0.013, 0.006),
+            lat_t0: 0.16,
+            lat_dt: 0.18,
+            lat_count: 4,
+            lat_angle: 0.9,
+            lat_len: 0.30,
+            curl: Vec2::new(0.0, -0.1),
+            lat_leaf_t: &[0.2, 0.38, 0.56, 0.74, 0.9],
+            shoot_leaf_t: &[0.08, 0.2, 0.32, 0.46, 0.6, 0.72, 0.84],
+            leaf_len: 0.16,
+            leaf_w: 0.0,
+            leaf_angle: 0.55,
+            blades: [Blade::Narrow, Blade::Narrow],
+            needles: true,
+        },
+        _ => Frond {
+            shoot: [
+                Vec2::new(0.5, 0.02),
+                Vec2::new(0.56, 0.5),
+                Vec2::new(0.47, 0.95),
+            ],
+            shoot_w: (0.008, 0.004),
+            lat_t0: 0.14,
+            lat_dt: 0.2,
+            lat_count: 4,
+            lat_angle: 0.55,
+            lat_len: 0.3,
+            curl: Vec2::new(0.0, 0.2),
+            lat_leaf_t: &[0.25, 0.42, 0.58, 0.74, 0.9],
+            shoot_leaf_t: &[0.08, 0.26, 0.42, 0.6, 0.78],
+            leaf_len: 0.2,
+            leaf_w: 0.03,
+            leaf_angle: 0.5,
+            blades: [Blade::Narrow, Blade::Narrow],
+            needles: false,
+        },
+    }
+}
+
+fn paint_style(style: u32, size: u32) -> Canvas {
+    let mut c = Canvas::new(size, style);
+    let hs = |i: u32, j: u32| hash01(style * 1000 + i, j);
+    frond_spec(style).paint(&mut c, &hs);
     c
 }
 
 /// Paints one style layer at `size` x `size` (level 0, RGBA8).
 pub fn generate_style(style: u32, size: u32) -> Vec<u8> {
+    generate_style_pair(style, size).0
+}
+
+/// Paints one style layer: `(albedo RGBA8, tangent-space normal RGBA8)` at level 0.
+pub fn generate_style_pair(style: u32, size: u32) -> (Vec<u8>, Vec<u8>) {
     paint_style(style, size).resolve(size)
 }
 
@@ -456,19 +657,57 @@ fn next_mip(src: &[u8], size: usize, coverage: f32) -> Vec<u8> {
     out
 }
 
-/// Paints all styles at `size` and builds the coverage-preserving mip chain down to 1 x 1.
+/// Halves a normal layer: coverage-weighted average of the decoded normals, renormalised.
+/// `alpha_src` is the albedo layer of the same level (its alpha is the weight).
+fn next_mip_normal(src: &[u8], alpha_src: &[u8], size: usize) -> Vec<u8> {
+    let s = (size / 2).max(1);
+    let mut out = vec![0u8; s * s * 4];
+    for y in 0..s {
+        for x in 0..s {
+            let mut acc = [0.0f32; 3];
+            let mut wsum = 0.0f32;
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let (xx, yy) = ((x * 2 + sx).min(size - 1), (y * 2 + sy).min(size - 1));
+                    let i = (yy * size + xx) * 4;
+                    let w = f32::from(alpha_src[i + 3]) / 255.0;
+                    let n = decode_normal(&src[i..i + 4]);
+                    wsum += w;
+                    for k in 0..3 {
+                        acc[k] += n[k] * w;
+                    }
+                }
+            }
+            let o = (y * s + x) * 4;
+            let e = encode_normal(if wsum > 1.0e-4 { acc } else { [0.0, 0.0, 1.0] });
+            out[o..o + 4].copy_from_slice(&e);
+        }
+    }
+    out
+}
+
+/// Paints all styles at `size` and builds the coverage-preserving mip chain down to 1 x 1,
+/// with a renormalised box-filtered chain for the normal maps.
 pub fn build_atlas(size: u32) -> LeafAtlas {
-    let base: Vec<Vec<u8>> = (0..STYLE_COUNT as u32)
-        .map(|s| generate_style(s, size))
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..STYLE_COUNT as u32)
+        .map(|s| generate_style_pair(s, size))
         .collect();
+    let (base, nbase): (Vec<Vec<u8>>, Vec<Vec<u8>>) = pairs.into_iter().unzip();
     let coverage: Vec<f32> = base.iter().map(|l| alpha_coverage(l)).collect();
     let levels = size.max(1).ilog2() as usize + 1;
     let mut mips = Vec::with_capacity(levels);
-    let mut layers = base;
+    let mut normal_mips = Vec::with_capacity(levels);
+    let (mut layers, mut nlayers) = (base, nbase);
     for level in 0..levels {
         mips.push(layers.concat());
+        normal_mips.push(nlayers.concat());
         if level + 1 < levels {
             let s = (size >> level) as usize;
+            nlayers = nlayers
+                .iter()
+                .zip(&layers)
+                .map(|(n, a)| next_mip_normal(n, a, s))
+                .collect();
             layers = layers
                 .iter()
                 .zip(&coverage)
@@ -476,7 +715,191 @@ pub fn build_atlas(size: u32) -> LeafAtlas {
                 .collect();
         }
     }
-    LeafAtlas { size, mips }
+    LeafAtlas {
+        size,
+        mips,
+        normal_mips,
+    }
+}
+
+// ---- Bark ----
+
+/// Number of repeats of the bark texture around a trunk and the metres per repeat along it.
+pub const BARK_TILE_M: f32 = 0.9;
+
+/// A seamlessly tiling bark albedo and tangent-space normal map with mip chains.
+#[derive(Clone, Debug)]
+pub struct BarkTextures {
+    /// Edge of level 0, texels.
+    pub size: u32,
+    /// Albedo RGBA8 per mip level (near-neutral, mean luminance about 0.85).
+    pub albedo_mips: Vec<Vec<u8>>,
+    /// Normal RGBA8 per mip level (`n * 0.5 + 0.5`, +u right, +v down).
+    pub normal_mips: Vec<Vec<u8>>,
+}
+
+impl BarkTextures {
+    /// Edge of mip `level`, texels.
+    pub fn level_size(&self, level: usize) -> u32 {
+        (self.size >> level).max(1)
+    }
+
+    /// Total bytes of both mip chains.
+    pub fn bytes(&self) -> u64 {
+        self.albedo_mips
+            .iter()
+            .chain(&self.normal_mips)
+            .map(|m| m.len() as u64)
+            .sum()
+    }
+}
+
+/// Value noise on a lattice of `fx` x `fy` cells that wraps in both axes.
+fn periodic_noise(u: f32, v: f32, fx: u32, fy: u32, seed: u32) -> f32 {
+    let (x, y) = (u.rem_euclid(1.0) * fx as f32, v.rem_euclid(1.0) * fy as f32);
+    let (ix, iy) = (x.floor() as u32, y.floor() as u32);
+    let (tx, ty) = (x - x.floor(), y - y.floor());
+    let q = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let (tx, ty) = (q(tx), q(ty));
+    let h = |dx: u32, dy: u32| hash01(((ix + dx) % fx) + seed * 977, ((iy + dy) % fy) + 31 * seed);
+    let (a, b) = (
+        h(0, 0) + (h(1, 0) - h(0, 0)) * tx,
+        h(0, 1) + (h(1, 1) - h(0, 1)) * tx,
+    );
+    a + (b - a) * ty
+}
+
+fn smooth01(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Bark height at a periodic `(u, v)`: vertical fibrous ridges, deep vertical fissures and
+/// irregular cross cracks, domain-warped. Returns `(height, darkening, lenticel)`.
+fn bark_height(u: f32, v: f32) -> (f32, f32, f32) {
+    let wu = u + 0.012 * (periodic_noise(u, v, 4, 4, 1) - 0.5);
+    let wv = v + 0.03 * (periodic_noise(u, v, 3, 3, 2) - 0.5);
+    let mut fibers = 0.0;
+    for (k, (fx, fy, w)) in [(12u32, 2u32, 0.5f32), (28, 3, 0.32), (64, 5, 0.18)]
+        .into_iter()
+        .enumerate()
+    {
+        let n = periodic_noise(wu, wv, fx, fy, 10 + k as u32);
+        fibers += w * (1.0 - (2.0 * n - 1.0).abs());
+    }
+    let vertical = 1.0 - smooth01(0.0, 0.05, (periodic_noise(wu, wv, 6, 1, 20) - 0.5).abs());
+    let cross = smooth01(0.86, 0.95, periodic_noise(wu, wv, 10, 32, 21));
+    let height = fibers - 0.3 * vertical - 0.22 * cross;
+    let dark = (0.4 * vertical + 0.35 * cross).clamp(0.0, 1.0);
+    let lent = smooth01(0.88, 0.96, periodic_noise(u, v, 10, 40, 30));
+    (height, dark, lent)
+}
+
+fn next_mip_plain(src: &[u8], size: usize, normal: bool) -> Vec<u8> {
+    let s = (size / 2).max(1);
+    let mut out = vec![0u8; s * s * 4];
+    for y in 0..s {
+        for x in 0..s {
+            let mut acc = [0.0f32; 4];
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let (xx, yy) = ((x * 2 + sx).min(size - 1), (y * 2 + sy).min(size - 1));
+                    let p = &src[(yy * size + xx) * 4..][..4];
+                    for k in 0..4 {
+                        acc[k] += if normal && k < 3 {
+                            f32::from(p[k]) / 255.0 * 2.0 - 1.0
+                        } else {
+                            f32::from(p[k])
+                        };
+                    }
+                }
+            }
+            let o = (y * s + x) * 4;
+            if normal {
+                out[o..o + 4].copy_from_slice(&encode_normal([acc[0], acc[1], acc[2]]));
+            } else {
+                for k in 0..4 {
+                    out[o + k] = (acc[k] / 4.0 + 0.5) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Paints the tileable bark pair at `size` x `size` with full mip chains.
+pub fn build_bark(size: u32) -> BarkTextures {
+    let n = size as usize;
+    let mut h = vec![0.0f32; n * n];
+    let mut dark = vec![0.0f32; n * n];
+    let mut lent = vec![0.0f32; n * n];
+    for y in 0..n {
+        for x in 0..n {
+            let (u, v) = ((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
+            let (hh, d, l) = bark_height(u, v);
+            h[y * n + x] = hh;
+            dark[y * n + x] = d;
+            lent[y * n + x] = l;
+        }
+    }
+    let (lo, hi) = h
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+    let span = (hi - lo).max(1.0e-6);
+    // Shade first, then rescale so the mean luminance is 0.85 (species colour tints from there).
+    let mut shade: Vec<f32> = (0..n * n)
+        .map(|i| {
+            let hn = (h[i] - lo) / span;
+            (0.8 + 0.7 * (hn - 0.5)) * (1.0 - 0.5 * dark[i]) * (1.0 - 0.22 * lent[i])
+        })
+        .collect();
+    let mean = shade.iter().sum::<f32>() / shade.len() as f32;
+    for s in &mut shade {
+        *s *= 0.85 / mean;
+    }
+    let at =
+        |x: i64, y: i64| h[(y.rem_euclid(n as i64) as usize) * n + x.rem_euclid(n as i64) as usize];
+    let strength = size as f32 * 0.012 / span;
+    let mut albedo = vec![0u8; n * n * 4];
+    let mut normal = vec![0u8; n * n * 4];
+    for y in 0..n {
+        for x in 0..n {
+            let i = y * n + x;
+            let s = shade[i];
+            // Subtle warm modulation in the ridges, cooler in the fissures.
+            let warm = 0.5 - dark[i];
+            let c = [s * (1.0 + 0.04 * warm), s, s * (1.0 - 0.05 * warm)];
+            for k in 0..3 {
+                albedo[i * 4 + k] = (c[k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+            albedo[i * 4 + 3] = 255;
+            let (xi, yi) = (x as i64, y as i64);
+            let dx = at(xi + 1, yi) - at(xi - 1, yi);
+            let dy = at(xi, yi + 1) - at(xi, yi - 1);
+            normal[i * 4..i * 4 + 4].copy_from_slice(&encode_normal([
+                -dx * strength,
+                -dy * strength,
+                1.0,
+            ]));
+        }
+    }
+    let levels = size.max(1).ilog2() as usize + 1;
+    let (mut a, mut nm) = (albedo, normal);
+    let (mut albedo_mips, mut normal_mips) = (Vec::new(), Vec::new());
+    for level in 0..levels {
+        albedo_mips.push(a.clone());
+        normal_mips.push(nm.clone());
+        if level + 1 < levels {
+            let s = (size >> level) as usize;
+            a = next_mip_plain(&a, s, false);
+            nm = next_mip_plain(&nm, s, true);
+        }
+    }
+    BarkTextures {
+        size,
+        albedo_mips,
+        normal_mips,
+    }
 }
 
 #[cfg(test)]
@@ -546,5 +969,82 @@ mod tests {
         assert_eq!(style_of("birch"), STYLE_SLENDER);
         assert_eq!(style_of("conifer"), STYLE_NEEDLES);
         assert_eq!(style_of("willow"), STYLE_DROOPING);
+    }
+
+    /// Spatial standard deviation of the xy part of the normals of solid (or all) texels, and
+    /// the largest deviation of a normal's length from 1.
+    fn normal_stats(rgba_n: &[u8], alpha: Option<&[u8]>) -> (f32, f32) {
+        let (mut sum, mut sum2, mut cnt, mut worst) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for (i, p) in rgba_n.chunks_exact(4).enumerate() {
+            if alpha.is_some_and(|a| a[i * 4 + 3] < 200) {
+                continue;
+            }
+            let n = decode_normal(p);
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            worst = worst.max((len - 1.0).abs());
+            sum += n[0] + n[1];
+            sum2 += n[0] * n[0] + n[1] * n[1];
+            cnt += 2.0;
+        }
+        let mean = sum / cnt;
+        (((sum2 / cnt) - mean * mean).max(0.0).sqrt(), worst)
+    }
+
+    #[test]
+    fn foliage_normal_maps_are_unit_and_not_flat() {
+        for style in 0..STYLE_COUNT as u32 {
+            let (a, n) = generate_style_pair(style, GAME_TEX_SIZE);
+            let (sd, worst) = normal_stats(&n, Some(&a));
+            assert!(sd > 0.08, "style {style}: normal std {sd}");
+            assert!(worst < 0.03, "style {style}: non unit normal {worst}");
+            // Every leaf frond has dozens of leaves, so many distinct tilts.
+            assert!(n.chunks_exact(4).all(|p| p[2] >= 128));
+        }
+        let atlas = build_atlas(GAME_TEX_SIZE);
+        assert_eq!(atlas.normal_mips.len(), atlas.mips.len());
+        for level in 1..5 {
+            let (sd, worst) = normal_stats(atlas.normal_layer(level, 0), None);
+            assert!(worst < 0.03 && sd > 0.0, "level {level}: {sd} {worst}");
+        }
+    }
+
+    #[test]
+    fn fronds_hold_dozens_of_leaves() {
+        for style in 0..STYLE_COUNT as u32 {
+            let mut c = Canvas::new(GAME_TEX_SIZE, style);
+            let hs = |i: u32, j: u32| hash01(style * 1000 + i, j);
+            let n = frond_spec(style).paint(&mut c, &hs);
+            assert!((25..=45).contains(&n), "style {style}: {n} leaves");
+        }
+    }
+
+    #[test]
+    fn bark_is_a_tileable_unit_normal_pair() {
+        for size in [GAME_TEX_SIZE, HERO_TEX_SIZE] {
+            let b = build_bark(size);
+            let n = size as usize;
+            let a = &b.albedo_mips[0];
+            let lum = |x: usize, y: usize| f32::from(a[(y * n + x) * 4 + 1]);
+            let mean = (0..n * n).map(|i| f32::from(a[i * 4 + 1])).sum::<f32>() / (n * n) as f32;
+            assert!((mean / 255.0 - 0.85).abs() < 0.04, "mean {mean}");
+            // Seam differences are no larger than ordinary neighbour differences.
+            let (mut seam_u, mut in_u, mut seam_v, mut in_v) = (0.0, 0.0, 0.0, 0.0);
+            for k in 0..n {
+                seam_u += (lum(0, k) - lum(n - 1, k)).abs();
+                seam_v += (lum(k, 0) - lum(k, n - 1)).abs();
+                for m in 1..n {
+                    in_u += (lum(m, k) - lum(m - 1, k)).abs() / (n - 1) as f32;
+                    in_v += (lum(k, m) - lum(k, m - 1)).abs() / (n - 1) as f32;
+                }
+            }
+            assert!(seam_u <= in_u * 2.0 + n as f32, "u seam {seam_u} vs {in_u}");
+            assert!(seam_v <= in_v * 2.0 + n as f32, "v seam {seam_v} vs {in_v}");
+            let (sd, worst) = normal_stats(&b.normal_mips[0], None);
+            assert!(sd > 0.05, "bark normal std {sd}");
+            assert!(worst < 0.03, "bark normal length {worst}");
+            assert_eq!(b.normal_mips.len(), b.albedo_mips.len());
+            let (sd1, worst1) = normal_stats(&b.normal_mips[2], None);
+            assert!(sd1 > 0.0 && worst1 < 0.03);
+        }
     }
 }
