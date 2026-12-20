@@ -160,6 +160,12 @@ fn grain(wp: vec3<f32>) -> f32 {
     return vnoise3(wp * 17.0) * 0.6 + vnoise3(wp * 41.0 + vec3<f32>(3.1, 7.7, 1.3)) * 0.4 - 0.5;
 }
 
+// Rock crag field: a ridged 3 m octave (crease lines) plus a finer 12 cm octave, in [0, 1].
+fn crag(wp: vec3<f32>) -> f32 {
+    let r = 1.0 - abs(vnoise3(wp * 3.1) * 2.0 - 1.0);
+    return r * 0.65 + vnoise3(wp * 8.3 + vec3<f32>(2.7, 9.1, 4.4)) * 0.35;
+}
+
 // ---- terrain pass ----
 
 struct VsOut {
@@ -169,6 +175,7 @@ struct VsOut {
     @location(2) color: vec3<f32>,
     @location(3) rough: f32,
     @location(4) far_flag: f32,
+    @location(5) ao: f32,
 }
 
 fn column_loaded(abs_xz: vec2<f32>) -> bool {
@@ -187,6 +194,7 @@ fn vs_main(
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
     @location(3) rough: f32,
+    @location(4) ao: f32,
     @builtin(instance_index) instance: u32,
 ) -> VsOut {
     let o = offsets[instance];
@@ -201,6 +209,7 @@ fn vs_main(
     out.color = color;
     out.rough = rough;
     out.far_flag = o.w;
+    out.ao = ao;
     return out;
 }
 
@@ -254,7 +263,8 @@ fn point_light_sum(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, wrap: f32) -
 // Lit colour of an opaque surface point: sun + cascaded shadows, hemisphere ambient, ground
 // bounce, GGX highlight, point lights and aerial perspective. `ng` is the geometric normal for
 // the shadow offset.
-fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>, rough: f32) -> vec3<f32> {
+// `ao` (1 = open) scales the ambient light and the specular in cavities.
+fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>, rough: f32, ao: f32) -> vec3<f32> {
     let dist = length(rel);
     let d = rel / max(dist, 1.0e-4);
     let sun = frame.sun.xyz;
@@ -270,7 +280,7 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     let sun_horizontal = sun_col * (sun.y * sun_i);
     let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + sky_irr);
     let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * n.y);
-    var col = albedo * (sun_col * (max(ndl, 0.0) * sun_i * vis) + ambient);
+    var col = albedo * (sun_col * (max(ndl, 0.0) * sun_i * vis) + ambient * ao);
 
     // GGX specular + Fresnel rim, roughness from the material data.
     let a2 = pow(rough, 4.0);
@@ -281,9 +291,9 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     let dd = ndh * ndh * (a2 - 1.0) + 1.0;
     let D = a2 / (3.14159 * dd * dd);
     let fres_h = 0.04 + 0.96 * pow(1.0 - max(dot(hv, vdir), 0.0), 5.0);
-    let spec = min(D * fres_h * 0.25, 4.0) * max(ndl, 0.0) * sun_i * vis;
+    let spec = min(D * fres_h * 0.25, 4.0) * max(ndl, 0.0) * sun_i * vis * mix(0.4, 1.0, ao);
     let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough * 0.5);
-    col += sun_col * spec + sky_irr * rim * max(n.y * 0.5 + 0.5, 0.0);
+    col += sun_col * spec + sky_irr * rim * max(n.y * 0.5 + 0.5, 0.0) * ao;
     col += point_light_sum(rel, n, albedo, 0.0);
 
     // Aerial perspective: height-attenuated optical depth plus sun-aligned Mie forward scatter.
@@ -305,18 +315,51 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var n = normalize(in.normal);
     var albedo = in.color * macro_variation(wp);
     var rough = in.rough;
-    // Micro-grain modulates albedo, roughness and (close up) the normal a little.
-    let near = 1.0 - smoothstep(12.0, 45.0, dist);
-    if (near > 0.0 && in.far_flag < 0.5) {
-        let g = grain(wp);
-        albedo *= 1.0 + g * 0.30 * near;
-        rough = clamp(rough + g * 0.12 * near, 0.05, 1.0);
-        let e = 0.02;
-        let gx = grain(wp + vec3<f32>(e, 0.0, 0.0)) - g;
-        let gy = grain(wp + vec3<f32>(0.0, e, 0.0)) - g;
-        let gz = grain(wp + vec3<f32>(0.0, 0.0, e)) - g;
-        let grad = vec3<f32>(gx, gy, gz) / e;
-        n = normalize(n - (grad - n * dot(grad, n)) * (0.012 * near));
+    // Distance-faded 3D detail: strata and fracture micro-normals on cliffs, grain on ground.
+    let detail = 1.0 - smoothstep(40.0, 180.0, dist);
+    let steep = smoothstep(0.25, 0.72, 1.0 - abs(n.y));
+    let gentle = 1.0 - steep;
+    // Bright chalk would blow out under ACES: pull very bright albedo down a little.
+    let lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+    albedo *= 1.0 - 0.30 * smoothstep(0.40, 0.80, lum);
+    if (detail > 0.0) {
+        if (steep > 0.0) {
+            // Sedimentary layers: world height warped by low-frequency noise so they undulate.
+            let warp = (vnoise3(wp * vec3<f32>(0.04, 0.08, 0.04)) - 0.5) * 14.0
+                + (vnoise3(wp * 0.23 + vec3<f32>(5.2, 1.7, 8.3)) - 0.5) * 1.6;
+            let ly = wp.y + warp;
+            let band = sin(ly * 4.2) * 0.6 + sin(ly * 11.0 + 1.3) * 0.4;
+            let layer = hash3(vec3<i32>(0, i32(floor(ly * 1.6)), 3)) - 0.5;
+            let tint = vec3<f32>(1.0 + 0.07 * layer, 1.0 + 0.01 * layer, 1.0 - 0.08 * layer);
+            let k = steep * detail;
+            albedo *= mix(vec3<f32>(1.0), tint * (1.0 + 0.14 * band), k);
+            // Fracture micro-normal from the gradient of two noise octaves (ridged: creases).
+            let c0 = crag(wp);
+            let e = 0.03;
+            let grad = vec3<f32>(crag(wp + vec3<f32>(e, 0.0, 0.0)) - c0,
+                crag(wp + vec3<f32>(0.0, e, 0.0)) - c0,
+                crag(wp + vec3<f32>(0.0, 0.0, e)) - c0) / e;
+            n = normalize(n - (grad - n * dot(grad, n)) * (0.13 * k));
+            rough = clamp(rough + (0.5 - c0) * 0.25 * k - band * 0.03 * k, 0.05, 1.0);
+        }
+        if (gentle > 0.0) {
+            // Soil / grass / sand grain: a mid octave everywhere, fine octaves close up.
+            let mid = vnoise3(wp * 2.3 + vec3<f32>(11.0, 2.0, 4.0)) - 0.5;
+            albedo *= 1.0 + mid * 0.08 * gentle * detail;
+            let near = 1.0 - smoothstep(12.0, 45.0, dist);
+            if (near > 0.0 && in.far_flag < 0.5) {
+                let g = grain(wp);
+                let w = gentle * near;
+                albedo *= 1.0 + g * 0.12 * w;
+                rough = clamp(rough + g * 0.12 * w, 0.05, 1.0);
+                let e = 0.02;
+                let gx = grain(wp + vec3<f32>(e, 0.0, 0.0)) - g;
+                let gy = grain(wp + vec3<f32>(0.0, e, 0.0)) - g;
+                let gz = grain(wp + vec3<f32>(0.0, 0.0, e)) - g;
+                let gr = vec3<f32>(gx, gy, gz) / e;
+                n = normalize(n - (gr - n * dot(gr, n)) * (0.012 * w));
+            }
+        }
     }
     let view = frame.misc.x;
     if (view == 2u) {
@@ -326,5 +369,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return finish(albedo / frame.params.x);
     }
 
-    return finish(shade_surface(in.rel, n, normalize(in.normal), albedo, rough));
+    return finish(shade_surface(in.rel, n, normalize(in.normal), albedo, rough, in.ao));
 }

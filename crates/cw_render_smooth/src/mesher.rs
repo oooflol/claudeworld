@@ -24,7 +24,7 @@ use cw_voxel::{ChunkSlot, Voxel, VoxelBounds, VoxelWorld};
 /// Voxels per chunk edge.
 const N: i32 = CHUNK_SIZE;
 /// Halo of the sampled window on each side of the chunk, in cells.
-const HALO: i32 = 2;
+const HALO: i32 = 3;
 /// Finest levels that blur the density (coarser levels keep the box average, which is smooth
 /// enough and does not erode thin ridges).
 const BLUR_MAX_LOD: u8 = 1;
@@ -55,7 +55,7 @@ const EDGES: [(usize, usize); 12] = [
 
 /// One mesh vertex, uploaded as is.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
     /// Position in metres relative to the chunk's minimum corner.
     pub pos: [f32; 3],
@@ -65,6 +65,21 @@ pub struct Vertex {
     pub color: [f32; 3],
     /// Microfacet roughness in `[0.05, 1]`.
     pub roughness: f32,
+    /// Baked ambient occlusion in `[0, 1]`: 1 on open ground, lower in cavities and under
+    /// overhangs.
+    pub ao: f32,
+}
+
+impl Default for Vertex {
+    fn default() -> Self {
+        Self {
+            pos: [0.0; 3],
+            normal: [0.0; 3],
+            color: [0.0; 3],
+            roughness: 0.0,
+            ao: 1.0,
+        }
+    }
 }
 
 /// The triangle mesh of one chunk.
@@ -438,6 +453,38 @@ fn cell_normal(d: &[f32; 8], p: Vec3) -> Vec3 {
     }
     let n = (-g).normalize_or_zero();
     if n == Vec3::ZERO { Vec3::Y } else { n }
+}
+
+/// Baked ambient occlusion of a surface vertex at padded-grid position `p` (cell units) with
+/// outward normal `n`: the openness of the raw density around `p + 0.75 n`, probed along `n`,
+/// straight up (sky) and four grazing tangent directions. Every probe reaches at most about
+/// 2.25 cells from the vertex's cell, inside the 3-cell halo, so both chunks sharing a seam
+/// vertex read the same samples and bake the same value. Returns `[0.25, 1]`; 1 on open ground.
+fn vertex_ao(density: &[f32], g: usize, p: Vec3, n: Vec3) -> f32 {
+    let helper = if n.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+    let t1 = n.cross(helper).normalize_or_zero();
+    let t2 = n.cross(t1);
+    let base = p + n * 0.75;
+    let open = |q: Vec3| -> f32 {
+        let c = |v: f32| (v + 0.5).floor().clamp(0.0, (g - 1) as f32) as usize;
+        let d = density[c(q.x) + g * (c(q.y) + g * c(q.z))];
+        1.0 - ((d + 1.0) * 0.5).clamp(0.0, 1.0)
+    };
+    let mut sum = 0.0;
+    let mut weight = 0.0;
+    let mut probe = |dir: Vec3, dists: [f32; 2], w: f32| {
+        let o = 0.5 * (open(base + dir * dists[0]) + open(base + dir * dists[1]));
+        sum += w * o;
+        weight += w;
+    };
+    probe(n, [1.0, 1.5], 1.5);
+    probe(Vec3::Y, [1.0, 1.4], 1.5);
+    for t in [t1, -t1, t2, -t2] {
+        probe((t + n * 0.35).normalize_or_zero(), [1.0, 2.0], 1.0);
+    }
+    let f = sum / weight;
+    let s = ((f - 0.65) / 0.35).clamp(0.0, 1.0);
+    0.25 + 0.75 * s * s * (3.0 - 2.0 * s)
 }
 
 /// Solves `(A^T A + lambda I) y = A^T b` for the Dual Contouring vertex, relative to `mass`.
@@ -833,6 +880,12 @@ fn mesh_window(w: &Window, kind: MesherKind, lod: u8) -> ChunkMesh {
                     normal: normal.to_array(),
                     color: color.to_array(),
                     roughness,
+                    ao: vertex_ao(
+                        &w.density,
+                        g,
+                        Vec3::new(px as f32, py as f32, pz as f32) + pc,
+                        normal,
+                    ),
                 });
             }
         }
@@ -994,6 +1047,14 @@ mod tests {
         );
     }
 
+    fn fill_air(w: &mut VoxelWorld, lo: [i32; 3], hi: [i32; 3]) {
+        w.fill_box(
+            VoxelPos::new(lo[0], lo[1], lo[2]),
+            VoxelPos::new(hi[0], hi[1], hi[2]),
+            Voxel::from_material(MaterialId(0)),
+        );
+    }
+
     const KINDS: [MesherKind; 2] = [MesherKind::SurfaceNets, MesherKind::DualContouring];
 
     /// The bare surface (no skirts) at full resolution: the tests below look at the surface.
@@ -1016,6 +1077,57 @@ mod tests {
             }
         }
         w
+    }
+
+    #[test]
+    fn open_plane_is_bright_and_cavities_are_dark() {
+        let t = table();
+        for kind in KINDS {
+            let mut w = empty_world();
+            fill(&mut w, [0, 0, 0], [96, 40, 96]);
+            let plane = mesh_chunk(&w, &t, ChunkPos::new(1, 1, 1), kind);
+            assert!(!plane.vertices.is_empty());
+            assert!(plane.vertices.iter().all(|v| v.ao > 0.85), "{kind:?}");
+
+            // A narrow slot (2 voxels wide, 8 deep) cut into the plane.
+            fill_air(&mut w, [47, 28, 40], [49, 40, 60]);
+            let slot = mesh_chunk(&w, &t, ChunkPos::new(1, 1, 1), kind);
+            let min = slot.vertices.iter().map(|v| v.ao).fold(1.0, f32::min);
+            assert!(min < 0.65, "{kind:?}: darkest slot vertex {min}");
+        }
+    }
+
+    #[test]
+    fn ao_matches_across_chunk_seams() {
+        let t = table();
+        let mut w = wavy_world();
+        fill_air(&mut w, [28, 30, 40], [36, 60, 44]);
+        for kind in KINDS {
+            for lod in 0..=MAX_LOD {
+                let a = mesh_chunk_lod_no_skirts(&w, &t, ChunkPos::new(0, 1, 1), kind, lod);
+                let b = mesh_chunk_lod_no_skirts(&w, &t, ChunkPos::new(1, 1, 1), kind, lod);
+                let edge = 3.2 - 0.04 * (1 << lod) as f32;
+                let mut checked = 0;
+                for va in a.vertices.iter().filter(|v| v.pos[0] > edge) {
+                    let x = va.pos[0] - 3.2;
+                    let vb = b.vertices.iter().find(|vb| {
+                        (vb.pos[0] - x).abs() < 1.0e-5
+                            && (vb.pos[1] - va.pos[1]).abs() < 1.0e-5
+                            && (vb.pos[2] - va.pos[2]).abs() < 1.0e-5
+                    });
+                    if let Some(vb) = vb {
+                        assert!(
+                            (va.ao - vb.ao).abs() < 1.0e-5,
+                            "{kind:?} lod {lod}: {} vs {}",
+                            va.ao,
+                            vb.ao
+                        );
+                        checked += 1;
+                    }
+                }
+                assert!(checked > 0, "{kind:?} lod {lod}");
+            }
+        }
     }
 
     #[test]
