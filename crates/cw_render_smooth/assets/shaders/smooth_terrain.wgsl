@@ -41,7 +41,7 @@ const SKY_ZENITH: vec3<f32> = vec3<f32>(0.10, 0.26, 0.64);
 const SKY_DISPLAY_SCALE: f32 = 0.62;
 const NIGHT_FLOOR: f32 = 0.1;
 const LOOK_SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.93, 0.82);
-const LOOK_SKY_IRR: vec3<f32> = vec3<f32>(0.38, 0.58, 0.92);
+const LOOK_SKY_IRR: vec3<f32> = vec3<f32>(0.34, 0.57, 0.97);
 const LOOK_GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.32, 0.23, 0.14);
 const CHUNK_M: f32 = 3.2;
 // Far terrain over a loaded column is pushed down by this much (no z-fighting with the voxels).
@@ -206,8 +206,35 @@ fn apply_underwater(col: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     return mix(col, uw_col, uw);
 }
 
-fn aces(x: vec3<f32>) -> vec3<f32> {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+// AgX filmic tone mapper (inset matrix, log2 encoding, 6th-order sigmoid, outset matrix, punchy
+// contrast). Rolls highlights off smoothly instead of clipping bright chalk and sand to white.
+fn agx_sigmoid(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+fn agx(x: vec3<f32>) -> vec3<f32> {
+    let inset = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104));
+    let outset = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116));
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    var v = inset * max(x, vec3<f32>(1.0e-10));
+    v = clamp((log2(v) - min_ev) / (max_ev - min_ev), vec3<f32>(0.0), vec3<f32>(1.0));
+    v = agx_sigmoid(v);
+    // Punchy look: slight saturation boost (the contrast power is folded into the final pow).
+    let l = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
+    v = l + (v - l) * 1.12;
+    v = outset * v;
+    // The sigmoid output is display-encoded (~gamma 2.2); one pow linearises it for srgb_encode
+    // and applies the punchy contrast (exponent 1.08 on top).
+    return clamp(pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.376)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
@@ -215,7 +242,9 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn finish(linear_col: vec3<f32>) -> vec4<f32> {
-    var c = aces(linear_col * frame.params.x);
+    // Balanced exposure: pull high-sun midday down a little, keep golden hour and dusk at full.
+    let exposure = frame.params.x * mix(1.0, 0.80, smoothstep(0.30, 0.55, frame.sun.y));
+    var c = agx(linear_col * exposure);
     if (frame.misc.y == 0u) {
         c = srgb_encode(c);
     }
@@ -342,6 +371,25 @@ fn vs_main(
     return out;
 }
 
+
+// 6-tap Vogel-disk PCF (radius ~1.75 shadow texels), rotated per pixel.
+fn shadow_pcf(uv: vec2<f32>, ci: i32, depth_ref: f32, wp: vec3<f32>) -> f32 {
+    let texel = 1.0 / SHADOW_TEXELS;
+    // Rotation from a world-position hash (about 2 cm cells): stable under camera stillness.
+    let rot = hash3(vec3<i32>(floor(wp * 48.0))) * 6.2831853;
+    let cs = cos(rot);
+    let sn = sin(rot);
+    var lit = 0.0;
+    for (var i = 0; i < 6; i++) {
+        let r = sqrt((f32(i) + 0.5) / 6.0) * 1.75 * texel;
+        let a = f32(i) * 2.3999632;
+        let o = vec2<f32>(cos(a), sin(a)) * r;
+        let ro = vec2<f32>(o.x * cs - o.y * sn, o.x * sn + o.y * cs);
+        lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + ro, ci, depth_ref);
+    }
+    return lit * (1.0 / 6.0);
+}
+
 // Fraction of sun light reaching `rel` (camera-relative metres) on a surface with normal `n`.
 fn sun_visibility(rel: vec3<f32>, n: vec3<f32>, view_depth: f32, ndl: f32) -> f32 {
     var ci = 0;
@@ -356,13 +404,28 @@ fn sun_visibility(rel: vec3<f32>, n: vec3<f32>, view_depth: f32, ndl: f32) -> f3
         return 1.0;
     }
     let depth_ref = c.z - 0.5 * info.y / info.z;
-    let t = 0.5 / SHADOW_TEXELS;
-    var lit = 0.0;
-    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-t, -t), ci, depth_ref);
-    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(t, -t), ci, depth_ref);
-    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(-t, t), ci, depth_ref);
-    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2<f32>(t, t), ci, depth_ref);
-    return lit * 0.25;
+    let wp = frame.cam_pos.xyz + rel;
+    var vis = shadow_pcf(uv, ci, depth_ref, wp);
+    // Cross-fade into the next cascade over the last 15% of cascades 0 and 1.
+    if (ci < 2) {
+        let far = info.x;
+        var near = 0.0;
+        if (ci > 0) { near = frame.cascade[ci - 1].x; }
+        let start = far - 0.15 * (far - near);
+        let w = smoothstep(start, far, view_depth);
+        if (w > 0.0) {
+            let info2 = frame.cascade[ci + 1];
+            let off2 = info2.y * (1.5 + 2.5 * (1.0 - clamp(ndl, 0.0, 1.0)));
+            let c2 = frame.shadow_vp[ci + 1] * vec4<f32>(rel + n * off2, 1.0);
+            let uv2 = vec2<f32>(c2.x * 0.5 + 0.5, 0.5 - c2.y * 0.5);
+            var vis2 = 1.0;
+            if (all(uv2 >= vec2<f32>(0.0)) && all(uv2 <= vec2<f32>(1.0)) && c2.z <= 1.0) {
+                vis2 = shadow_pcf(uv2, ci + 1, c2.z - 0.5 * info2.y / info2.z, wp);
+            }
+            vis = mix(vis, vis2, w);
+        }
+    }
+    return vis;
 }
 
 // Sum of the local point lights (fires, hot furnaces) on a surface point `rel` (camera-relative
@@ -432,7 +495,8 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     let fog = 1.0 - exp(-dist * frame.params.y * 1.25 * height_density);
     let sd = max(dot(d, sun), 0.0);
     let mie = pow(sd, 6.0) * (0.20 + 0.45 * sunset) * night_scale();
-    let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_col * (mie * 0.65);
+    let fog_tint = mix(vec3<f32>(0.93, 0.98, 1.08), vec3<f32>(0.85, 0.94, 1.10), smoothstep(0.3, 0.7, sun.y));
+    let fog_col = sky_base(d) * fog_tint + sun_col * (mie * 0.65);
     return apply_underwater(mix(col, fog_col, fog), rel);
 }
 
@@ -451,11 +515,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var rough = in.rough;
     // Distance-faded 3D detail: strata and fracture micro-normals on cliffs, grain on ground.
     let detail = 1.0 - smoothstep(40.0, 180.0, dist);
-    let steep = smoothstep(0.25, 0.72, 1.0 - abs(n.y));
+    let steep = smoothstep(0.10, 0.48, 1.0 - abs(n.y));
     let gentle = 1.0 - steep;
-    // Bright chalk would blow out under ACES: pull very bright albedo down a little.
-    let lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
-    albedo *= 1.0 - 0.30 * smoothstep(0.40, 0.80, lum);
     if (detail > 0.0) {
         if (steep > 0.0) {
             // Sedimentary layers: world height warped by low-frequency noise so they undulate.
@@ -466,14 +527,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let layer = hash3(vec3<i32>(0, i32(floor(ly * 1.6)), 3)) - 0.5;
             let tint = vec3<f32>(1.0 + 0.07 * layer, 1.0 + 0.01 * layer, 1.0 - 0.08 * layer);
             let k = steep * detail;
-            albedo *= mix(vec3<f32>(1.0), tint * (1.0 + 0.14 * band), k);
+            albedo *= mix(vec3<f32>(1.0), tint * (1.0 + 0.20 * band), k);
             // Fracture micro-normal from the gradient of two noise octaves (ridged: creases).
             let c0 = crag(wp);
             let e = 0.03;
             let grad = vec3<f32>(crag(wp + vec3<f32>(e, 0.0, 0.0)) - c0,
                 crag(wp + vec3<f32>(0.0, e, 0.0)) - c0,
                 crag(wp + vec3<f32>(0.0, 0.0, e)) - c0) / e;
-            n = normalize(n - (grad - n * dot(grad, n)) * (0.13 * k));
+            n = normalize(n - (grad - n * dot(grad, n)) * (0.20 * k));
             rough = clamp(rough + (0.5 - c0) * 0.25 * k - band * 0.03 * k, 0.05, 1.0);
         }
         if (gentle > 0.0) {
