@@ -438,9 +438,14 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let wp = frame.cam_pos.xyz + in.rel;
+    if (in.far_flag > 0.5 && column_loaded(wp.xz)) {
+        // Far terrain yields to loaded voxel columns so carved riverbanks, caves and dug holes
+        // never show the coarse far-terrain mesh poking through.
+        discard;
+    }
     let dist = length(in.rel);
     let d = in.rel / max(dist, 1.0e-4);
-    let wp = frame.cam_pos.xyz + in.rel;
     var n = normalize(in.normal);
     var albedo = in.color * macro_variation(wp);
     var rough = in.rough;
