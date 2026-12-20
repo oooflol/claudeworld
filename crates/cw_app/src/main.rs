@@ -36,7 +36,7 @@ mod world;
 use anyhow::{Context, Result, anyhow, bail};
 use app::{Options, StartCamera};
 use cw_render::ViewMode;
-use cw_render_smooth::MesherKind;
+use cw_render_smooth::{MesherKind, TreeDetailTier};
 use render_backend::RendererKind;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -69,6 +69,7 @@ claudeworld [options]
   --view MODE                lit | albedo | normals | ao | steps
   --renderer voxel|smooth    voxel (default): the GPU ray marcher; smooth: triangle meshes of the terrain
                              with shadow cascades (no water, smoke, dynamic boxes or lights yet)
+  --tree-tier TIER           smooth renderer botanical trees: game (default, ~2-5k tris) | hero (~25-50k tris)
   --mesher KIND              smooth renderer vertex placement: surface_nets (default) | dual_contouring
                              (switchable live in the Debug panel)
   --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5)
@@ -197,6 +198,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                     anyhow!("--mesher: expected surface_nets or dual_contouring, got `{name}`")
                 })?;
             }
+            "--tree-tier" => {
+                let name = value("--tree-tier")?;
+                opts.tree_tier = TreeDetailTier::parse(&name)
+                    .ok_or_else(|| anyhow!("--tree-tier: expected game or hero, got `{name}`"))?;
+            }
             "--render-scale" => {
                 let [scale] = parse_floats::<1>("--render-scale", &value("--render-scale")?)?;
                 opts.render_scale = Some((scale as f32).clamp(0.25, 1.0));
@@ -318,6 +324,10 @@ mod tests {
         assert_eq!(o.mesher, MesherKind::DualContouring);
         assert!(parse(&["--renderer", "nope"]).is_err());
         assert!(parse(&["--mesher", "nope"]).is_err());
+        assert_eq!(parse(&[]).expect("valid").tree_tier, TreeDetailTier::Game);
+        let o = parse(&["--tree-tier", "hero"]).expect("valid");
+        assert_eq!(o.tree_tier, TreeDetailTier::Hero);
+        assert!(parse(&["--tree-tier", "nope"]).is_err());
     }
 
     #[test]

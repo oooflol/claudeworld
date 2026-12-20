@@ -29,10 +29,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use cw_core::consts::{CHUNK_SIZE, TICK_RATE_HZ, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::DVec3;
-use cw_data::MaterialRegistry;
+use cw_data::{MaterialRegistry, PlantRegistry};
 use cw_gpu::{Frame, GpuConfig, GpuContext};
 use cw_render::{DynamicBox, RenderSettings, Renderer, SyncStats, ViewMode, WindowConfig};
-use cw_render_smooth::MesherKind;
+use cw_render_smooth::{MesherKind, TreeDetailTier};
 use cw_sim::{SimEvent, VoxelBox};
 use cw_stream::{StreamConfig, Streamer};
 use cw_voxel::{UnloadedPolicy, VoxelBounds, VoxelWorld};
@@ -154,6 +154,8 @@ pub struct Options {
     pub renderer: RendererKind,
     /// Mesher of the smooth renderer (`--mesher`).
     pub mesher: MesherKind,
+    /// Botanical tree detail of the smooth renderer (`--tree-tier`).
+    pub tree_tier: cw_render_smooth::TreeDetailTier,
 }
 
 /// Everything that exists only while a window is open.
@@ -814,6 +816,14 @@ impl Game {
         // The instanced trees draw every tree of the world, so the terrain meshes leave them out.
         if let Some(smooth) = renderer.smooth_mut() {
             smooth.set_exclude_trees(&registry, true);
+            let plants = PlantRegistry::load_bundled(&registry).context("cannot load plants")?;
+            crate::smooth_trees::init_botanical(
+                smooth,
+                &gpu.queue,
+                &plants,
+                &registry,
+                opts.tree_tier,
+            );
         }
         renderer
             .set_far_terrain(&gpu.device, &gpu.queue, &world::far_terrain(&setup))
@@ -1114,7 +1124,7 @@ impl Game {
         let internal =
             Renderer::internal_size((gpu.config.width, gpu.config.height), settings.render_scale);
         let upload_start = Instant::now();
-        let renderer = RenderBackend::new_scene(
+        let mut renderer = RenderBackend::new_scene(
             opts.renderer,
             opts.mesher,
             gpu,
@@ -1123,6 +1133,29 @@ impl Game {
             internal,
         )?;
         let upload_s = upload_start.elapsed().as_secs_f64();
+        // Botanical trees: the smooth renderer draws the plants of the lab (and their species
+        // meshes in a test scene) as `cw_flora` skeleton meshes instead of voxel blobs.
+        let mut resync = false;
+        if let Some(smooth) = renderer.smooth_mut() {
+            let plants = PlantRegistry::load_bundled(&registry).context("cannot load plants")?;
+            crate::smooth_trees::init_botanical(
+                smooth,
+                &gpu.queue,
+                &plants,
+                &registry,
+                opts.tree_tier,
+            );
+            if opts.lab {
+                smooth.set_exclude_trees(&registry, true);
+                let instances = crate::smooth_trees::lab_instances(&plants, &registry, &tree_table);
+                smooth.set_trees(&instances);
+                resync = true;
+            }
+        }
+        if resync {
+            // Dropping the tree voxels from the terrain meshes re-queued every chunk.
+            renderer.sync_world(&gpu.queue, &mut world);
+        }
 
         let bounds = world.bounds();
         let size_m = (bounds.max.0 - bounds.min.0).as_dvec3() * f64::from(VOXEL_SIZE_M);
@@ -2158,6 +2191,8 @@ impl App {
         let input = gfx.egui_state.take_egui_input(&gfx.window);
         let is_smooth = matches!(game.renderer, RenderBackend::Smooth(_));
         let mut mesher_choice: Option<MesherKind> = None;
+        let mut tier = game.renderer.smooth_mut().map(|s| s.tree_tier());
+        let tier_before = tier;
         let output = gfx.egui_ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             draw_crosshair(&ctx);
@@ -2170,6 +2205,7 @@ impl App {
                     game.plants.as_mut(),
                     game.animals.as_mut(),
                     game.industry.as_mut(),
+                    tier.as_mut(),
                 );
             }
             let max_panel_h = (ctx.content_rect().height() - 48.0).max(240.0);
@@ -2362,6 +2398,14 @@ impl App {
                             if kind != st.mesher {
                                 mesher_choice = Some(kind);
                             }
+                            if let Some(tier) = tier.as_mut() {
+                                ui.horizontal(|ui| {
+                                    ui.label("Botanical trees:");
+                                    for t in [TreeDetailTier::Game, TreeDetailTier::Hero] {
+                                        ui.selectable_value(tier, t, t.label());
+                                    }
+                                });
+                            }
                             ui.label(format!(
                                 "Smooth meshes: {} / {} chunks drawn, {:.2} / {:.2} M triangles, {} queued",
                                 st.drawn_chunks,
@@ -2371,8 +2415,9 @@ impl App {
                                 st.pending_chunks
                             ));
                             ui.label(format!(
-                                "MSAA: {}x   smooth trees: {} ({} / {} / {} drawn at LOD 0/1/2), {:.2} M tris, {:.1} MiB, scan {:.1} ms",
+                                "MSAA: {}x   smooth trees [{}]: {} ({} / {} / {} drawn at LOD 0/1/2), {:.2} M tris, {:.1} MiB, scan {:.1} ms",
                                 st.msaa_samples,
+                                st.tree_tier.label(),
                                 st.tree_count,
                                 st.trees_drawn[0],
                                 st.trees_drawn[1],
@@ -2380,6 +2425,14 @@ impl App {
                                 st.tree_triangles as f64 / 1.0e6,
                                 mib(st.tree_vram_bytes),
                                 game.smooth_trees.last_scan_ms
+                            ));
+                            ui.label(format!(
+                                "Ground cover: {} grass / {} flowers / {} ferns, {:.1} k tris, {:.1} MiB",
+                                st.cover_instances[0],
+                                st.cover_instances[1],
+                                st.cover_instances[2],
+                                st.cover_triangles as f64 / 1.0e3,
+                                mib(st.cover_vram_bytes)
                             ));
                             ui.label(format!(
                                 "Water: {} chunk meshes, {:.1} k tris drawn ({} hydro patches)   boxes: {} ({} drawn)   lights: {}",
@@ -2415,6 +2468,11 @@ impl App {
         });
         if let (Some(kind), Some(smooth)) = (mesher_choice, game.renderer.smooth_mut()) {
             smooth.set_mesher(kind);
+        }
+        if let (Some(t), true, Some(smooth)) =
+            (tier, tier != tier_before, game.renderer.smooth_mut())
+        {
+            smooth.set_tree_tier(&gfx.gpu.queue, t);
         }
         gfx.egui_state
             .handle_platform_output(&gfx.window, output.platform_output);
@@ -2639,6 +2697,10 @@ impl App {
                     tree_triangles = st.tree_triangles,
                     tree_mib = st.tree_vram_bytes as f64 / (1024.0 * 1024.0),
                     tree_scan_ms = game.smooth_trees.last_scan_ms,
+                    tree_tier = st.tree_tier.label(),
+                    cover_instances = ?st.cover_instances,
+                    cover_triangles = st.cover_triangles,
+                    cover_mib = st.cover_vram_bytes as f64 / 1_048_576.0,
                     water_chunks = st.water_chunks,
                     water_triangles = st.water_triangles,
                     hydro_patches = st.hydro_patches,

@@ -10,7 +10,8 @@
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::DVec3;
-use cw_render_smooth::{MaterialTable, SmoothRenderer, SmoothTreeInstance};
+use cw_data::{MaterialRegistry, PlantRegistry};
+use cw_render_smooth::{MaterialTable, SmoothRenderer, SmoothTreeInstance, TreeDetailTier};
 use cw_voxel::VoxelWorld;
 use cw_worldgen::{PlanChunkSource, TreeProxy};
 use std::time::{Duration, Instant};
@@ -157,8 +158,55 @@ impl SmoothTreeFeed {
             foliage_color: self.table.entry(p.foliage_material.index()).color,
             conical: p.conical,
             seed: p.seed,
+            species_index: p.species_index,
         }
     }
+}
+
+/// Grows the botanical species meshes of `plants` in the renderer at `tier`.
+pub fn init_botanical(
+    renderer: &mut SmoothRenderer,
+    queue: &wgpu::Queue,
+    plants: &PlantRegistry,
+    materials: &MaterialRegistry,
+    tier: TreeDetailTier,
+) {
+    renderer.set_tree_tier(queue, tier);
+    renderer.init_species(queue, plants, materials);
+}
+
+/// The Lab's showcase plants as smooth tree instances, coloured from their species materials.
+pub fn lab_instances(
+    plants: &PlantRegistry,
+    materials: &MaterialRegistry,
+    table: &MaterialTable,
+) -> Vec<SmoothTreeInstance> {
+    let colour = |name: &str| {
+        materials
+            .id_of(name)
+            .map_or([0.4; 3], |id| table.entry(id.index()).color)
+    };
+    cw_worldgen::showcase_sites(plants)
+        .into_iter()
+        .filter_map(|site| {
+            let sp = plants.get(cw_data::SpeciesId(site.species_index))?;
+            let morph = sp.morphology.as_ref()?;
+            let foliage = colour(&sp.foliage_material);
+            Some(SmoothTreeInstance {
+                anchor_m: site.anchor_m,
+                yaw: unit(site.seed) * std::f32::consts::TAU,
+                height_m: site.height_m,
+                crown_start_frac: site.crown_start_frac,
+                crown_radius_m: site.crown_radius_m,
+                trunk_radius_m: site.trunk_radius_m,
+                trunk_color: sp.trunk_material.as_deref().map_or(foliage, colour),
+                foliage_color: foliage,
+                conical: morph.apical_dominance >= 0.6,
+                seed: site.seed,
+                species_index: site.species_index,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -178,6 +226,7 @@ mod tests {
             conical: false,
             trunk_material: MaterialId(0),
             foliage_material: MaterialId(0),
+            species_index: 0,
             seed: 7,
         }
     }

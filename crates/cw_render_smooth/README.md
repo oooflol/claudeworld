@@ -6,11 +6,11 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
 - **Responsibility:** mesh `VoxelWorld` chunks (Surface Nets or Dual Contouring on one shared dual
   grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, a
   main pass without MSAA, sky, aerial perspective and ACES.
-- **Public API:** `SmoothRenderer` (`new`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
+- **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
   `set_dynamic_boxes`, `set_water_grid`, `set_water_state`, `set_point_lights`, `render`,
-  `end_frame`, `read_lit_image_srgb8`, `stats`), `MesherKind`, `SmoothStats`,
+  `end_frame`, `read_lit_image_srgb8`, `stats`), `MesherKind`, `SmoothStats`, `TreeDetailTier`,
   `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`.
-- **Dependencies:** `cw_core`, `cw_data`, `cw_voxel`, `cw_render` (camera, settings, far terrain
+- **Dependencies:** `cw_core`, `cw_data`, `cw_flora`, `cw_voxel`, `cw_render` (camera, settings, far terrain
   and timing types only), `wgpu`, `rayon`.
 - **Not yet drawn:** smoke.
 
@@ -55,3 +55,47 @@ lighting (`shade_surface`). Up to 64 point lights add to terrain, trees and boxe
 - Shadow cascades 1 and 2 are cached (`cascade_cache`): re-rendered when the sun, their slice,
   trees/boxes or terrain inside change, at most one per frame; cascade 0 is drawn every frame.
 - `CW_SMOOTH_SKIP=far,water,hydro,depthcopy,sky,trees,chunks` leaves passes out for profiling.
+
+## Goal Stage 3 (botanical trees and ground cover)
+
+- **Botanical trees (`botanical.rs`, `foliage_tex.rs`):** `init_species(&PlantRegistry, &MaterialRegistry)`
+  grows two seeded `cw_flora` skeletons per species with a morphology (growth 0.85, normalised by
+  the skeleton height) and meshes them at LOD 0 (under 55 m) and LOD 1 (to 200 m); LOD 2 (to 900 m)
+  keeps the Stage 2B silhouettes. Wood is tapered tubes (8/6/5 sides by order, root flare 0.4 m
+  below ground); foliage is alpha-tested leaf-sprig cards at terminal shoots with canopy normals
+  (60 % outward) and inner-crown darkening. Four procedural sprig styles (broadleaf, slender,
+  needles, drooping) are painted once on the CPU (256 x 256, 512 x 512 for hero, coverage-preserving
+  mips) and picked from `PlantMorphology` numbers only (`foliage_tex::leaf_style`). Wind sways
+  branches and flutters leaf tips; cards cast alpha-tested cascade shadows (LOD 0 and 1).
+- **Tiers:** `TreeDetailTier::Game` (Tier B, default) and `Hero` (Tier C: 12/8-sided wood with bark
+  ridges, 12 to 18 cards per cluster, 512 px sprigs). `--tree-tier game|hero`, live in the Debug
+  and Lab panels (`set_tree_tier` rebuilds meshes and texture). `botanical.rs` holds the mesh
+  builder and its GPU buckets next to `trees.rs`, which keeps the instance and LOD routing.
+- **Ground cover (`ground_cover.rs`, `smooth_cover.wgsl`):** while a chunk at LOD 0 or 1 is meshed,
+  `collect_cover` keeps one spawn point per 0.4 m cell on grass, flower and frond voxels standing on
+  solid ground. Three procedural meshes (grass 18, flower 20, fern 24 triangles), one instanced draw
+  each, at most 40 000 instances, wind sway, scale fade 38 to 55 m. The set is rebuilt when the
+  camera moved 6 m.
+- Lab mode (`--lab --renderer smooth`) now draws the showcase plants (`cw_worldgen::showcase_sites`)
+  as botanical trees and leaves the voxel trees out of the terrain mesh. Plants the Lab's plant
+  simulation grows at runtime are not drawn by the smooth renderer.
+
+### Benchmark (M1 Pro, 3200 x 1800 offscreen, release, mean GPU ms of 60 frames)
+
+Trees drawn by LOD 0/1/2; "tree tris" are drawn tree triangles; cover is grass / flower / fern.
+
+| Scene | Tier | trees (LOD 0/1/2) | tree tris | tree VRAM | cover instances | cover tris | GPU ms |
+|---|---|---|---|---|---|---|---|
+| Lab close-up (preset 1) | B game | 11 / 0 / 0 | 22.8 k | 6.6 MiB | 5145 / 3530 / 7 | 170 k | 6.18 |
+| Lab close-up (preset 1) | C hero | 11 / 0 / 0 | 141.5 k | 26.5 MiB | 5145 / 3530 / 7 | 170 k | 6.55 |
+| Lab overview (preset 3) | B game | 16 / 1 / 0 | 28.5 k | 6.6 MiB | 4686 / 3184 / 7 | 155 k | 5.75 |
+| Lab overview (preset 3) | C hero | 16 / 1 / 0 | 158.4 k | 26.5 MiB | 4686 / 3184 / 7 | 155 k | 6.34 |
+| World vista (seed 1) | B game | 8 / 70 / 881 | 103.9 k | 6.8 MiB | 20260 / 10537 / 2048 | 646 k | 9.56 |
+| World vista (seed 1) | C hero | 8 / 70 / 881 | 249.1 k | 26.6 MiB | 20214 / 10503 / 2048 | 644 k | 9.48 |
+| World river (seed 1) | B game | 1 / 48 / 646 | 55.2 k | 6.8 MiB | 20446 / 7193 / 6628 | 685 k | 8.13 |
+| World river (seed 1) | C hero | 1 / 48 / 646 | 68.5 k | 26.6 MiB | 20443 / 7192 / 6628 | 685 k | 8.30 |
+
+Single-run means, not interleaved A/B pairs, so differences under about 0.5 ms are noise. Triangles
+per tree at LOD 0 (unit test output): oak game 4.7 k / hero 36 k, conifer 4.5 k / 37 k, willow
+4.1 k / 22 k, birch 2.9 k / 9 k; LOD 1 is 0.4 to 0.6 k. Smaller species (shrubs, ferns) stay below the
+25 k hero target because their skeletons have few segments.

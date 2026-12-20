@@ -1,0 +1,606 @@
+//! Instanced, wind-swaying ground cover: grass tufts, wildflowers and ferns.
+//!
+//! While a chunk within reach is meshed, [`collect_cover`] looks for herbaceous cover voxels
+//! (`MicroShape::Grass`, `Flower`, `Frond`) standing on solid ground and keeps one deterministic
+//! spawn point per 0.4 m cell. Three tiny procedural meshes (18, 20 and 24 triangles) are drawn
+//! with one instanced draw call each. The vertex shader sways them with the animation time and
+//! scales them down between [`FADE_START_M`] and [`FADE_END_M`], so nothing pops.
+
+use crate::mesher::MaterialTable;
+use crate::trees::{Bucket, GpuMesh, draw_instanced, upload_mesh};
+use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
+use cw_core::coords::{ChunkPos, VoxelPos};
+use cw_core::glam::{DVec3, Vec3};
+use cw_voxel::{Brick, ChunkSlot, VoxelWorld};
+use std::collections::BTreeMap;
+
+const COVER_WGSL: &str = include_str!("../assets/shaders/smooth_cover.wgsl");
+
+/// Cover scales down from this distance, m.
+pub const FADE_START_M: f32 = 38.0;
+/// Cover is gone beyond this distance, m.
+pub const FADE_END_M: f32 = 55.0;
+/// Most tufts alive at once.
+pub const MAX_COVER_INSTANCES: usize = 40_000;
+/// Edge of the spawn cell in voxels (0.4 m).
+const CELL_VOXELS: i32 = 4;
+/// The instance set is rebuilt when the camera moved this far, m.
+const REBUILD_MOVE_M: f64 = 6.0;
+/// Instances are gathered this far out so the set stays valid between rebuilds, m.
+const GATHER_M: f64 = FADE_END_M as f64 + REBUILD_MOVE_M + 1.0;
+
+/// The three kinds of ground cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverKind {
+    /// Grass tuft.
+    Grass = 0,
+    /// Wildflower.
+    Flower = 1,
+    /// Fern.
+    Fern = 2,
+}
+
+/// Kinds of cover.
+pub const COVER_KINDS: usize = 3;
+
+/// One spawn point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoverPoint {
+    /// Base of the plant in world metres.
+    pub pos_m: [f32; 3],
+    /// Size factor (1 is a 0.35 m tuft).
+    pub scale: f32,
+    /// Rotation about the vertical axis, radians.
+    pub yaw: f32,
+    /// Linear RGB of the material, lightly varied.
+    pub color: [f32; 3],
+    /// Which mesh.
+    pub kind: CoverKind,
+}
+
+fn hash(x: i32, y: i32, z: i32, salt: u32) -> u32 {
+    let mut h = (x as u32).wrapping_mul(0x9E37_79B1)
+        ^ (y as u32).wrapping_mul(0x85EB_CA6B)
+        ^ (z as u32).wrapping_mul(0xC2B2_AE35)
+        ^ salt.wrapping_mul(0x27D4_EB2F);
+    h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+    h = (h ^ (h >> 12)).wrapping_mul(0x297A_2D39);
+    h ^ (h >> 15)
+}
+
+fn unit(h: u32) -> f32 {
+    (h >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// Spawn points of the cover voxels of chunk `pos`: one per 0.4 m cell, deterministic.
+pub fn collect_cover(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos) -> Vec<CoverPoint> {
+    let Some(ChunkSlot::Mixed(chunk)) = world.slot(pos) else {
+        return Vec::new();
+    };
+    let is_cover = |v: cw_voxel::Voxel| table.cover_kind(v.material().index()).is_some();
+    let mut best: BTreeMap<(i32, i32), (u32, CoverPoint)> = BTreeMap::new();
+    for (bi, brick) in chunk.bricks() {
+        let any = match brick {
+            Brick::Uniform(v) => is_cover(*v),
+            Brick::Palette(p) => p.entries().iter().any(|&v| is_cover(v)),
+            Brick::Dense(_) => true,
+        };
+        if !any {
+            continue;
+        }
+        let bo = cw_core::coords::chunk_brick_coords(bi).as_ivec3() * 8;
+        for (local, v) in brick.iter() {
+            let Some(kind) = table.cover_kind(v.material().index()) else {
+                continue;
+            };
+            let p = pos.0 * CHUNK_SIZE + bo + local.as_ivec3();
+            let below = world.get(VoxelPos::new(p.x, p.y - 1, p.z));
+            if !table.entry(below.material().index()).solid {
+                continue;
+            }
+            let above_same = world.get(VoxelPos::new(p.x, p.y + 1, p.z)).material() == v.material();
+            let h = hash(p.x, p.y, p.z, 7);
+            // Flowers and ferns win their cell more often than grass.
+            let rank = if kind == CoverKind::Grass { h } else { h / 3 };
+            let cell = (p.x.div_euclid(CELL_VOXELS), p.z.div_euclid(CELL_VOXELS));
+            if best.get(&cell).is_some_and(|(r, _)| *r <= rank) {
+                continue;
+            }
+            let c = table.entry(v.material().index()).color;
+            let var = 0.88 + 0.24 * unit(hash(p.x, p.y, p.z, 11));
+            let jitter = |salt| (unit(hash(p.x, p.y, p.z, salt)) - 0.5) * 0.28;
+            let size =
+                (0.8 + 0.5 * unit(hash(p.x, p.y, p.z, 13))) * if above_same { 1.5 } else { 1.0 };
+            best.insert(
+                cell,
+                (
+                    rank,
+                    CoverPoint {
+                        pos_m: [
+                            (p.x as f32 + 0.5) * VOXEL_SIZE_M + jitter(17),
+                            p.y as f32 * VOXEL_SIZE_M,
+                            (p.z as f32 + 0.5) * VOXEL_SIZE_M + jitter(19),
+                        ],
+                        scale: size,
+                        yaw: unit(hash(p.x, p.y, p.z, 23)) * std::f32::consts::TAU,
+                        color: [c[0] * var, c[1] * var, c[2] * var],
+                        kind,
+                    },
+                ),
+            );
+        }
+    }
+    best.into_values().map(|(_, p)| p).collect()
+}
+
+/// One vertex of a cover mesh.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CoverVertex {
+    /// Position, metres, base at the origin, y up.
+    pub pos: [f32; 3],
+    /// Unit normal.
+    pub normal: [f32; 3],
+    /// x: height fraction (0 base, 1 tip), y: part (0 blade or stem, 1 blossom).
+    pub data: [f32; 2],
+}
+
+/// A cover mesh.
+#[derive(Clone, Debug, Default)]
+pub struct CoverMesh {
+    /// Vertices.
+    pub vertices: Vec<CoverVertex>,
+    /// Triangle list.
+    pub indices: Vec<u32>,
+}
+
+impl CoverMesh {
+    /// Number of triangles.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    fn vert(&mut self, p: Vec3, n: Vec3, h: f32, part: f32) -> u32 {
+        self.vertices.push(CoverVertex {
+            pos: p.to_array(),
+            normal: n.normalize_or(Vec3::Y).to_array(),
+            data: [h, part],
+        });
+        (self.vertices.len() - 1) as u32
+    }
+
+    /// A strip along `path` (points, half widths) in the plane spanned by `side`.
+    fn strip(&mut self, path: &[(Vec3, f32)], side: Vec3, part: f32, top: f32) {
+        let n = side.cross(Vec3::Y).normalize_or(Vec3::X);
+        let last = path.len() - 1;
+        let mut prev: Option<(u32, u32)> = None;
+        for (k, &(p, w)) in path.iter().enumerate() {
+            let h = k as f32 / last as f32 * top;
+            let l = self.vert(p - side * w, n, h, part);
+            let r = self.vert(p + side * w, n, h, part);
+            if let Some((pl, pr)) = prev {
+                self.indices.extend([pl, pr, l, pr, r, l]);
+            }
+            prev = Some((l, r));
+        }
+    }
+}
+
+/// A grass tuft: three crossed, tapered, curved blades (18 triangles).
+pub fn grass_mesh() -> CoverMesh {
+    let mut m = CoverMesh::default();
+    for (k, (height, lean)) in [(0.30f32, 0.10f32), (0.38, 0.14), (0.24, 0.08)]
+        .into_iter()
+        .enumerate()
+    {
+        let a = k as f32 * std::f32::consts::PI / 3.0;
+        let (dir, side) = (
+            Vec3::new(a.cos(), 0.0, a.sin()),
+            Vec3::new(-a.sin(), 0.0, a.cos()),
+        );
+        let path: Vec<(Vec3, f32)> = (0..4)
+            .map(|i| {
+                let t = i as f32 / 3.0;
+                (
+                    dir * (lean * t * t) + Vec3::Y * (height * t),
+                    0.016 * (1.0 - 0.85 * t * t) + 0.002,
+                )
+            })
+            .collect();
+        m.strip(&path, side, 0.0, 1.0);
+    }
+    m
+}
+
+/// A wildflower: stem, two leaves and an eight-petal blossom head (20 triangles).
+pub fn flower_mesh() -> CoverMesh {
+    let mut m = CoverMesh::default();
+    let stem: Vec<(Vec3, f32)> = (0..4)
+        .map(|i| {
+            let t = i as f32 / 3.0;
+            (Vec3::new(0.02 * t * t, 0.34 * t, 0.0), 0.006)
+        })
+        .collect();
+    m.strip(&stem, Vec3::Z, 0.0, 0.9);
+    for (a, h) in [(0.0f32, 0.09f32), (std::f32::consts::PI, 0.15)] {
+        let dir = Vec3::new(a.cos(), 0.0, a.sin());
+        let side = Vec3::new(-a.sin(), 0.0, a.cos());
+        let path = [
+            (Vec3::new(0.0, h, 0.0), 0.004),
+            (dir * 0.05 + Vec3::Y * (h + 0.04), 0.016),
+            (dir * 0.10 + Vec3::Y * (h + 0.05), 0.002),
+        ];
+        m.strip(&path, side, 0.0, 0.4);
+    }
+    // Blossom: a flat eight-sided fan facing up and slightly outward.
+    let c = Vec3::new(0.02, 0.35, 0.0);
+    let hub = m.vert(c + Vec3::Y * 0.01, Vec3::Y, 1.0, 1.0);
+    let ring: Vec<u32> = (0..8)
+        .map(|k| {
+            let a = k as f32 / 8.0 * std::f32::consts::TAU;
+            m.vert(
+                c + Vec3::new(a.cos() * 0.045, 0.0, a.sin() * 0.045),
+                Vec3::Y,
+                1.0,
+                1.0,
+            )
+        })
+        .collect();
+    for k in 0..8 {
+        m.indices.extend([hub, ring[k], ring[(k + 1) % 8]]);
+    }
+    m
+}
+
+/// A fern: four arched, radiating fronds (24 triangles).
+pub fn fern_mesh() -> CoverMesh {
+    let mut m = CoverMesh::default();
+    for k in 0..4 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_2 + 0.4;
+        let (dir, side) = (
+            Vec3::new(a.cos(), 0.0, a.sin()),
+            Vec3::new(-a.sin(), 0.0, a.cos()),
+        );
+        let path: Vec<(Vec3, f32)> = (0..4)
+            .map(|i| {
+                let t = i as f32 / 3.0;
+                let arch = (std::f32::consts::PI * 0.62 * t).sin();
+                (
+                    dir * (0.30 * t) + Vec3::Y * (0.06 + 0.26 * arch - 0.08 * t * t * t),
+                    0.012 + 0.05 * (std::f32::consts::PI * t.powf(0.8)).sin(),
+                )
+            })
+            .collect();
+        m.strip(&path, side, 0.0, 1.0);
+    }
+    m
+}
+
+/// Per-instance data: position and scale, colour and yaw.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CoverInstGpu {
+    pos_scale: [f32; 4],
+    color_yaw: [f32; 4],
+}
+
+const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+const INSTANCE_ATTRS: [wgpu::VertexAttribute; 2] =
+    wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4];
+
+/// What the last prepared frame holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CoverStats {
+    /// Instances alive per kind.
+    pub instances: [usize; COVER_KINDS],
+    /// Triangles of all instances.
+    pub triangles: u64,
+    /// GPU bytes.
+    pub bytes: u64,
+}
+
+/// The ground cover renderer.
+pub(crate) struct CoverGpu {
+    meshes: Vec<GpuMesh>,
+    tri_counts: [u64; COVER_KINDS],
+    buckets: [Bucket; COVER_KINDS],
+    pipeline: wgpu::RenderPipeline,
+    points: BTreeMap<ChunkPos, Vec<CoverPoint>>,
+    dirty: bool,
+    built_at: Option<DVec3>,
+    stats: CoverStats,
+}
+
+/// WGSL of the cover pass: the terrain and tree helpers plus the cover entry points.
+pub(crate) fn cover_wgsl(trees_main: &str) -> String {
+    format!("{trees_main}\n{COVER_WGSL}")
+}
+
+impl CoverGpu {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        samples: u32,
+        trees_main_wgsl: &str,
+        frame_bgl: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("smooth cover"),
+            source: wgpu::ShaderSource::Wgsl(cover_wgsl(trees_main_wgsl).into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("smooth cover"),
+            bind_group_layouts: &[Some(frame_bgl)],
+            immediate_size: 0,
+        });
+        let layouts = [
+            wgpu::VertexBufferLayout {
+                array_stride: size_of::<CoverVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VERTEX_ATTRS,
+            },
+            wgpu::VertexBufferLayout {
+                array_stride: size_of::<CoverInstGpu>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &INSTANCE_ATTRS,
+            },
+        ];
+        let color_target = [Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("smooth cover"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_cover"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &layouts,
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_cover"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let built = [grass_mesh(), flower_mesh(), fern_mesh()];
+        let tri_counts = [0, 1, 2].map(|i| built[i].triangle_count() as u64);
+        let meshes = built
+            .iter()
+            .map(|m| {
+                upload_mesh(
+                    device,
+                    bytemuck::cast_slice(&m.vertices),
+                    bytemuck::cast_slice(&m.indices),
+                    m.indices.len() as u32,
+                    m.triangle_count() as u64,
+                    (m.vertices.len() * size_of::<CoverVertex>() + m.indices.len() * 4) as u64,
+                )
+            })
+            .collect();
+        Self {
+            meshes,
+            tri_counts,
+            buckets: Default::default(),
+            pipeline,
+            points: BTreeMap::new(),
+            dirty: false,
+            built_at: None,
+            stats: CoverStats::default(),
+        }
+    }
+
+    /// Sets the spawn points of a chunk (empty removes it).
+    pub(crate) fn set_chunk(&mut self, pos: ChunkPos, points: Vec<CoverPoint>) {
+        if points.is_empty() {
+            self.dirty |= self.points.remove(&pos).is_some();
+        } else {
+            self.points.insert(pos, points);
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if !self.points.is_empty() {
+            self.points.clear();
+            self.dirty = true;
+        }
+    }
+
+    /// Rebuilds the instance buffers when the points changed or the camera moved far enough.
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: DVec3) {
+        let moved = self
+            .built_at
+            .is_none_or(|at| (at - cam).length() > REBUILD_MOVE_M);
+        if !self.dirty && !moved {
+            return;
+        }
+        self.dirty = false;
+        self.built_at = Some(cam);
+        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+        let mut found: Vec<(f32, CoverPoint)> = Vec::new();
+        for (pos, points) in &self.points {
+            let c = (pos.0.as_dvec3() + DVec3::splat(0.5)) * chunk_m;
+            if (c - cam).length() > GATHER_M + chunk_m {
+                continue;
+            }
+            for p in points {
+                let d = (DVec3::new(
+                    f64::from(p.pos_m[0]),
+                    f64::from(p.pos_m[1]),
+                    f64::from(p.pos_m[2]),
+                ) - cam)
+                    .length();
+                if d <= GATHER_M {
+                    found.push((d as f32, *p));
+                }
+            }
+        }
+        if found.len() > MAX_COVER_INSTANCES {
+            found.select_nth_unstable_by(MAX_COVER_INSTANCES, |a, b| a.0.total_cmp(&b.0));
+            found.truncate(MAX_COVER_INSTANCES);
+        }
+        // Sort for a deterministic order (the select above is not stable).
+        found.sort_by(|a, b| {
+            a.1.pos_m
+                .partial_cmp(&b.1.pos_m)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut lists: [Vec<CoverInstGpu>; COVER_KINDS] = Default::default();
+        for (_, p) in &found {
+            lists[p.kind as usize].push(CoverInstGpu {
+                pos_scale: [p.pos_m[0], p.pos_m[1], p.pos_m[2], p.scale],
+                color_yaw: [p.color[0], p.color[1], p.color[2], p.yaw],
+            });
+        }
+        let mut stats = CoverStats::default();
+        for (k, list) in lists.iter().enumerate() {
+            self.upload(device, queue, k, list);
+            stats.instances[k] = list.len();
+            stats.triangles += list.len() as u64 * self.tri_counts[k];
+        }
+        stats.bytes = self.meshes.iter().map(|m| m.bytes).sum::<u64>()
+            + self.buckets.iter().map(Bucket::bytes).sum::<u64>();
+        self.stats = stats;
+    }
+
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        k: usize,
+        list: &[CoverInstGpu],
+    ) {
+        let bucket = &mut self.buckets[k];
+        bucket.upload_bytes(
+            device,
+            queue,
+            bytemuck::cast_slice(list),
+            list.len(),
+            size_of::<CoverInstGpu>(),
+        );
+    }
+
+    pub(crate) fn stats(&self) -> CoverStats {
+        self.stats
+    }
+
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frame_bind: &wgpu::BindGroup) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, frame_bind, &[]);
+        for (k, bucket) in self.buckets.iter().enumerate() {
+            draw_instanced(pass, &self.meshes[k], bucket, 0..bucket.len);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cw_data::MaterialRegistry;
+    use cw_voxel::{Voxel, VoxelBounds};
+
+    #[test]
+    fn mesh_budgets_and_validity() {
+        for (m, lo, hi) in [
+            (grass_mesh(), 16, 20),
+            (flower_mesh(), 18, 24),
+            (fern_mesh(), 20, 26),
+        ] {
+            let t = m.triangle_count();
+            assert!((lo..=hi).contains(&t), "{t}");
+            let n = m.vertices.len() as u32;
+            assert!(m.indices.iter().all(|&i| i < n));
+            assert!(
+                m.vertices
+                    .iter()
+                    .all(|v| v.pos.iter().all(|c| c.is_finite()))
+            );
+        }
+    }
+
+    #[test]
+    fn cover_voxels_on_ground_spawn_one_tuft_per_cell() {
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        let table = MaterialTable::from_registry(&reg);
+        let find = |shape| {
+            reg.iter()
+                .find(|(_, m)| m.detail.micro_shape == shape)
+                .map(|(id, _)| id)
+                .expect("material")
+        };
+        let grass = find(cw_data::MicroShape::Grass);
+        let rock = reg
+            .iter()
+            .find(|(_, m)| {
+                matches!(m.phase, cw_data::Phase::Solid)
+                    && m.detail.micro_shape == cw_data::MicroShape::None
+            })
+            .map(|(id, _)| id)
+            .expect("rock");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(64, 64, 64),
+        ));
+        world.mark_loaded_air(ChunkPos::new(0, 0, 0));
+        // Rock floor at y = 9, grass on every voxel of an 8 x 8 patch above it.
+        for x in 0..32 {
+            for z in 0..32 {
+                world.set(VoxelPos::new(x, 9, z), Voxel::from_material(rock));
+            }
+        }
+        for x in 0..8 {
+            for z in 0..8 {
+                world.set(VoxelPos::new(x, 10, z), Voxel::from_material(grass));
+            }
+        }
+        let points = collect_cover(&world, &table, ChunkPos::new(0, 0, 0));
+        // 8 x 8 voxels = 2 x 2 cells of 4 x 4 voxels.
+        assert_eq!(points.len(), 4, "{points:?}");
+        assert!(points.iter().all(|p| (p.pos_m[1] - 1.0).abs() < 1.0e-4));
+        assert_eq!(
+            points,
+            collect_cover(&world, &table, ChunkPos::new(0, 0, 0))
+        );
+        // Grass floating over air spawns nothing.
+        world.set(VoxelPos::new(0, 9, 0), Voxel::AIR);
+        world.set(VoxelPos::new(1, 9, 0), Voxel::AIR);
+        world.set(VoxelPos::new(0, 9, 1), Voxel::AIR);
+        world.set(VoxelPos::new(1, 9, 1), Voxel::AIR);
+        let fewer = collect_cover(&world, &table, ChunkPos::new(0, 0, 0));
+        assert!(fewer.len() <= 4);
+    }
+
+    #[test]
+    fn the_cover_shader_validates() {
+        let terrain = include_str!("../assets/shaders/smooth_terrain.wgsl");
+        let src = cover_wgsl(&crate::trees::main_wgsl(terrain));
+        let module = naga::front::wgsl::parse_str(&src).expect("parse");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("validate");
+    }
+}

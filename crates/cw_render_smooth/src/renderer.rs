@@ -6,6 +6,7 @@ use crate::cascade_cache::{self, CachedCascade};
 use crate::dynamic::{self, DynamicGpu};
 use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
 use crate::frustum::Frustum;
+use crate::ground_cover::{CoverGpu, CoverPoint, collect_cover};
 use crate::mesher::{
     ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh, mesh_chunk_lod, mesh_chunk_water_lod,
 };
@@ -15,7 +16,7 @@ use crate::{MesherKind, SmoothError, SmoothStats};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
 use cw_core::glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
-use cw_data::MaterialRegistry;
+use cw_data::{MaterialRegistry, PlantRegistry};
 use cw_render::timing::GpuTimer;
 use cw_render::{
     CameraView, DynamicBox, FarTerrainData, GpuTimings, MAX_POINT_LIGHTS, PointLight,
@@ -80,7 +81,11 @@ fn target_lod(distance_m: f32, current: Option<u8>) -> u8 {
 
 /// Result of one meshing job: position, level of detail, and the terrain and water meshes with
 /// the time in ms.
-type MeshJob = (ChunkPos, u8, Option<(ChunkMesh, WaterMesh, f32)>);
+type MeshJob = (
+    ChunkPos,
+    u8,
+    Option<(ChunkMesh, WaterMesh, f32, Vec<CoverPoint>)>,
+);
 
 /// Position of a region of [`REGION_CHUNKS`]^3 chunks.
 type RegionPos = (i32, i32, i32);
@@ -283,6 +288,7 @@ pub struct SmoothRenderer {
     table: MaterialTable,
     exclude_trees: bool,
     trees: TreeGpu,
+    cover: CoverGpu,
     mesher: MesherKind,
     // Chunk cache: CPU meshes per chunk, GPU meshes per region.
     cpu: BTreeMap<ChunkPos, CpuChunk>,
@@ -639,12 +645,21 @@ impl SmoothRenderer {
 
         let trees = TreeGpu::new(
             device,
+            queue,
             format,
             DEPTH_FORMAT,
             SAMPLES,
             TERRAIN_WGSL,
             &frame_bgl,
             &cascade_bgl,
+        );
+        let cover = CoverGpu::new(
+            device,
+            format,
+            DEPTH_FORMAT,
+            SAMPLES,
+            &crate::trees::main_wgsl(TERRAIN_WGSL),
+            &frame_bgl,
         );
         let dynamic = DynamicGpu::new(
             device,
@@ -673,6 +688,7 @@ impl SmoothRenderer {
             table: MaterialTable::from_registry(registry),
             exclude_trees: false,
             trees,
+            cover,
             mesher,
             cpu: BTreeMap::new(),
             regions: BTreeMap::new(),
@@ -860,7 +876,7 @@ impl SmoothRenderer {
         }
         self.mesher = kind;
         self.drop_all_meshes();
-        self.dirty = self.known.keys().copied().collect();
+        self.dirty.extend(self.known.keys().copied());
         self.jobs = 0;
         self.job_ms_sum = 0.0;
         self.last_batch_ms = 0.0;
@@ -881,7 +897,7 @@ impl SmoothRenderer {
         self.exclude_trees = exclude;
         self.table = MaterialTable::from_registry_opts(registry, exclude);
         self.drop_all_meshes();
-        self.dirty = self.known.keys().copied().collect();
+        self.dirty.extend(self.known.keys().copied());
     }
 
     /// The material table the renderer meshes with (colours for tree instances).
@@ -889,8 +905,44 @@ impl SmoothRenderer {
         &self.table
     }
 
+    /// Grows and meshes the botanical trees of every species of `plants` that has a morphology
+    /// and resolvable materials (`cw_flora` skeletons, two seeded variations each).
+    pub fn init_species(
+        &mut self,
+        queue: &wgpu::Queue,
+        plants: &PlantRegistry,
+        materials: &MaterialRegistry,
+    ) {
+        let species: Vec<(u16, cw_data::PlantMorphology)> = plants
+            .iter()
+            .filter(|(_, s)| {
+                s.morphology.is_some()
+                    && materials.id_of(&s.foliage_material).is_some()
+                    && s.trunk_material
+                        .as_ref()
+                        .is_none_or(|t| materials.id_of(t).is_some())
+            })
+            .filter_map(|(id, s)| s.morphology.clone().map(|m| (id.0, m)))
+            .collect();
+        let tier = self.trees.tier();
+        self.trees.init_species(&self.device, queue, species, tier);
+        self.tree_revision += 1;
+    }
+
+    /// Switches between the game (Tier B) and hero (Tier C) botanical trees; rebuilds their meshes
+    /// and the leaf texture.
+    pub fn set_tree_tier(&mut self, queue: &wgpu::Queue, tier: crate::TreeDetailTier) {
+        self.trees.set_tier(&self.device, queue, tier);
+        self.tree_revision += 1;
+    }
+
+    /// The active botanical tree tier.
+    pub fn tree_tier(&self) -> crate::TreeDetailTier {
+        self.trees.tier()
+    }
+
     /// Replaces the instanced trees. They are frustum culled and bucketed by distance every frame
-    /// (level of detail 0 under 90 m, 1 under 300 m, 2 out to 900 m); levels 0 and 1 cast shadows.
+    /// (level of detail 0 under 55 m, 1 under 200 m, 2 out to 900 m); levels 0 and 1 cast shadows.
     pub fn set_trees(&mut self, trees: &[SmoothTreeInstance]) {
         self.trees.set_trees(trees);
         self.tree_revision += 1;
@@ -930,6 +982,7 @@ impl SmoothRenderer {
     /// Statistics for the debug panel.
     pub fn stats(&self) -> SmoothStats {
         let tree = self.trees.stats();
+        let cover = self.cover.stats();
         SmoothStats {
             mesher: self.mesher,
             total_chunks: self.terrain_chunks,
@@ -956,6 +1009,10 @@ impl SmoothRenderer {
             trees_drawn: tree.drawn,
             tree_triangles: tree.triangles,
             tree_vram_bytes: tree.bytes,
+            tree_tier: self.trees.tier(),
+            cover_instances: cover.instances,
+            cover_triangles: cover.triangles,
+            cover_vram_bytes: cover.bytes,
             water_chunks: self.cpu.values().filter(|c| !c.water.is_empty()).count(),
             water_triangles: self.water_triangles_drawn,
             hydro_patches: u64::from(self.water.patches()),
@@ -1193,11 +1250,14 @@ impl SmoothRenderer {
                     let t = Instant::now();
                     let mesh = mesh_chunk_lod(world, table, pos, kind, lod);
                     let water = mesh_chunk_water_lod(world, table, pos, lod);
-                    (
-                        pos,
-                        lod,
-                        Some((mesh, water, t.elapsed().as_secs_f32() * 1000.0)),
-                    )
+                    let ms = t.elapsed().as_secs_f32() * 1000.0;
+                    // Ground cover only exists within reach of the fade distance.
+                    let cover = if lod <= 1 {
+                        collect_cover(world, table, pos)
+                    } else {
+                        Vec::new()
+                    };
+                    (pos, lod, Some((mesh, water, ms, cover)))
                 })
                 .collect();
             let mut batch_ms = 0.0;
@@ -1207,10 +1267,12 @@ impl SmoothRenderer {
                 stats.chunks_examined += 1;
                 match result {
                     None => {
+                        self.cover.set_chunk(pos, Vec::new());
                         self.known.remove(&pos);
                         self.drop_chunk(pos);
                     }
-                    Some((mesh, water, ms)) => {
+                    Some((mesh, water, ms, cover)) => {
+                        self.cover.set_chunk(pos, cover);
                         self.known.insert(pos, lod);
                         self.jobs += 1;
                         self.job_ms_sum += f64::from(ms);
@@ -1392,6 +1454,7 @@ impl SmoothRenderer {
 
     /// Drops every chunk mesh (terrain and water).
     fn drop_all_meshes(&mut self) {
+        self.cover.clear();
         let positions: Vec<ChunkPos> = self.cpu.keys().copied().collect();
         for pos in positions {
             self.drop_chunk(pos);
@@ -1527,6 +1590,7 @@ impl SmoothRenderer {
                 .sum::<u64>()
             + self.dynamic.bytes()
             + self.trees.stats().bytes
+            + self.cover.stats().bytes
             + shadow
             + pixels * u64::from(SAMPLES) * 4
             + pixels * 4
@@ -1677,6 +1741,7 @@ impl SmoothRenderer {
         let live_frustums = live.map(|c| Frustum::from_view_proj(c.view_proj));
         self.trees
             .prepare(&self.device, queue, cam, &main_frustum, &live_frustums);
+        self.cover.prepare(&self.device, queue, cam);
         self.dynamic.prepare(
             &self.device,
             queue,
@@ -2015,6 +2080,9 @@ impl SmoothRenderer {
         }
         if !self.skip("trees") {
             self.trees.draw_main(&mut pass, &self.frame_bind);
+        }
+        if !self.skip("cover") {
+            self.cover.draw(&mut pass, &self.frame_bind);
         }
         self.dynamic.draw_main(&mut pass, &self.frame_bind);
         drop(pass);

@@ -2,10 +2,13 @@
 //! Dual Contouring and draws it with three shadow cascades, the "look B" lighting of the ray
 //! marcher, a smooth far terrain and instanced multi-LOD trees, as a sibling of [`cw_render`] for side-by-side comparison.
 
+pub mod botanical;
 mod cascade_cache;
 pub mod dynamic;
 pub mod far_mesh;
+pub mod foliage_tex;
 pub mod frustum;
+pub mod ground_cover;
 pub mod mesher;
 pub mod renderer;
 pub mod trees;
@@ -16,7 +19,9 @@ pub use mesher::{
     mesh_chunk_lod, mesh_chunk_water_lod,
 };
 pub use renderer::SmoothRenderer;
-pub use trees::{SmoothTreeInstance, TreeArchetype, TreeMesh, TreeVertex, build_tree_mesh};
+pub use trees::{
+    SmoothTreeInstance, TreeArchetype, TreeDetailTier, TreeMesh, TreeVertex, build_tree_mesh,
+};
 
 /// Which dual mesher places the vertices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -93,6 +98,14 @@ pub struct SmoothStats {
     pub tree_triangles: u64,
     /// GPU bytes of the tree meshes and instance buffers.
     pub tree_vram_bytes: u64,
+    /// Botanical tree tier in use.
+    pub tree_tier: TreeDetailTier,
+    /// Ground-cover instances alive (grass, flower, fern).
+    pub cover_instances: [usize; 3],
+    /// Triangles of all ground-cover instances.
+    pub cover_triangles: u64,
+    /// GPU bytes of the ground-cover meshes and instance buffers.
+    pub cover_vram_bytes: u64,
     /// Chunks that currently have a water surface mesh.
     pub water_chunks: usize,
     /// Water triangles drawn by the last frame (chunk water, far water, hydro patches).

@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 cw_core.workspace = true
 cw_data.workspace = true
+cw_flora.workspace = true
 cw_render.workspace = true
 cw_voxel.workspace = true
 wgpu.workspace = true

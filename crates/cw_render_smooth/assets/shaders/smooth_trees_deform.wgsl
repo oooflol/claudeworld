@@ -62,3 +62,35 @@ fn tree_normal(v: TreeIn) -> vec3<f32> {
     }
     return tree_rotate_y(n, v.ia.w);
 }
+
+// ---- Botanical (species mesh) trees ----
+// Mesh space: metres divided by the skeleton height (y up, base at 0), scaled by the instance
+// height. `extra` = (part: 0 wood / 1 leaf card, style layer / 3, ambient tint / 1.25, wind weight).
+
+struct BotIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) extra: vec4<f32>,
+    @location(4) ia: vec4<f32>,
+    @location(5) ib: vec4<f32>,
+    @location(6) ic: vec4<f32>,
+    @location(7) id: vec4<f32>,
+}
+
+// Camera-relative position of a botanical vertex; `time_s` drives the wind (0 for shadows).
+fn bot_place(v: BotIn, time_s: f32) -> vec3<f32> {
+    let height = v.ib.x;
+    let local = v.pos * height;
+    var p = v.ia.xyz + tree_rotate_y(local, v.ia.w);
+    let w = v.extra.w;
+    if (w > 0.0 && time_s != 0.0) {
+        let phase = bitcast<u32>(v.id.w) & 0xFFFFu;
+        let ph = f32(phase) * 0.0007;
+        let amp = 0.045 * sqrt(height) * w;
+        let gust = sin(time_s * 1.1 + ph) + 0.5 * sin(time_s * 2.3 + ph * 1.7 + p.x * 0.05);
+        let flutter = sin(time_s * 7.0 + local.x * 9.0 + local.z * 7.0 + ph) * w * w;
+        p += vec3<f32>(gust * amp + flutter * 0.03, flutter * 0.015, gust * amp * 0.4);
+    }
+    return p;
+}

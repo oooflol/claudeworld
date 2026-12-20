@@ -144,6 +144,8 @@ pub struct MaterialTable {
     entries: Vec<MaterialEntry>,
     /// Per material index: wood, foliage or berries (what the instanced trees draw).
     tree: Vec<bool>,
+    /// Per material index: the kind of ground cover it draws (0 none, 1 grass, 2 flower, 3 fern).
+    cover: Vec<u8>,
 }
 
 /// Material tags that mark tree parts (the registry has no separate category field).
@@ -161,7 +163,12 @@ impl MaterialTable {
     /// Builds the table from explicit entries (index = material id).
     pub fn new(entries: Vec<MaterialEntry>) -> Self {
         let tree = vec![false; entries.len()];
-        Self { entries, tree }
+        let cover = vec![0; entries.len()];
+        Self {
+            entries,
+            tree,
+            cover,
+        }
     }
 
     /// Reads the table from the registry. Solid and granular materials are terrain, except
@@ -175,6 +182,7 @@ impl MaterialTable {
     /// colours stay in the table.
     pub fn from_registry_opts(registry: &MaterialRegistry, exclude_trees: bool) -> Self {
         let mut tree = vec![false; registry.len()];
+        let mut cover = vec![0u8; registry.len()];
         let mut entries = vec![
             MaterialEntry {
                 solid: false,
@@ -193,6 +201,12 @@ impl MaterialTable {
                 matches!(m.detail.micro_shape, MicroShape::Grass | MicroShape::Flower);
             let is_tree = m.tags.iter().any(|t| TREE_TAGS.contains(&t.as_str()));
             tree[id.index()] = is_tree;
+            cover[id.index()] = match m.detail.micro_shape {
+                MicroShape::Grass => 1,
+                MicroShape::Flower => 2,
+                MicroShape::Frond => 3,
+                _ => 0,
+            };
             let lin = |c: u8| srgb_to_linear(f32::from(c) / 255.0);
             *slot = MaterialEntry {
                 solid: matches!(m.phase, Phase::Solid | Phase::Granular)
@@ -208,7 +222,22 @@ impl MaterialTable {
                 liquid: m.phase == Phase::Liquid,
             };
         }
-        Self { entries, tree }
+        Self {
+            entries,
+            tree,
+            cover,
+        }
+    }
+
+    /// The ground cover a material draws (grass, flower or fern), if any.
+    pub fn cover_kind(&self, material_index: usize) -> Option<crate::ground_cover::CoverKind> {
+        use crate::ground_cover::CoverKind;
+        match self.cover.get(material_index).copied().unwrap_or(0) {
+            1 => Some(CoverKind::Grass),
+            2 => Some(CoverKind::Flower),
+            3 => Some(CoverKind::Fern),
+            _ => None,
+        }
     }
 
     /// Whether the material is a tree part (tagged `wood`, `foliage` or `berries`).

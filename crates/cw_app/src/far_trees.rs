@@ -246,6 +246,7 @@ mod tests {
             conical,
             trunk_material: MaterialId(9),
             foliage_material: MaterialId(8),
+            species_index: 0,
             seed,
         }
     }
