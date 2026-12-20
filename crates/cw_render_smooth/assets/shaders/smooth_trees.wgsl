@@ -40,6 +40,25 @@ fn vs_tree(v: TreeIn) -> TreeVs {
 
 @group(1) @binding(0) var leaf_tex: texture_2d_array<f32>;
 @group(1) @binding(1) var leaf_samp: sampler;
+@group(1) @binding(2) var foliage_normal: texture_2d_array<f32>;
+@group(1) @binding(3) var bark_albedo: texture_2d<f32>;
+@group(1) @binding(4) var bark_normal: texture_2d<f32>;
+@group(1) @binding(5) var bark_samp: sampler;
+
+// Metres of branch per repeat of the bark texture along `v`.
+const BARK_TILE_M: f32 = 0.9;
+
+// Perturbs `n` by the tangent-space normal `nm` (+u, +v, out) with a screen-space cotangent
+// frame (no tangent vertex attribute): `dp1`/`dp2` are the screen derivatives of the position
+// and `duv1`/`duv2` those of the texture coordinates.
+fn perturb_normal(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>, nm: vec3<f32>) -> vec3<f32> {
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let invmax = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1.0e-20));
+    return normalize(t * invmax * nm.x + b * invmax * nm.y + n * nm.z);
+}
 
 // Shared lighting of every tree fragment: `n` faces the viewer, `tint` is the ambient shade.
 fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tint: f32) -> vec4<f32> {
@@ -137,22 +156,40 @@ fn vs_bot(v: BotIn) -> BotVs {
 
 @fragment
 fn fs_bot(in: BotVs) -> @location(0) vec4<f32> {
+    // Derivatives first: they need uniform control flow.
+    let dp1 = dpdx(in.rel);
+    let dp2 = dpdy(in.rel);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
     let t = textureSample(leaf_tex, leaf_samp, in.uv, i32(in.kind.y));
     let is_leaf = in.kind.x > 0.5;
     if (is_leaf && t.a < 0.5) {
         discard;
     }
+    let dist = length(in.rel);
+    let n0 = normalize(in.normal);
+    var n = n0;
     var albedo: vec3<f32>;
     if (is_leaf) {
         // Neutral texels take the foliage colour; brown twig texels take the bark colour.
         let woody = clamp((t.r - t.b - 0.05) * 8.0, 0.0, 1.0);
         albedo = mix(in.leaf * t.rgb, in.bark * (t.r * 3.0), woody);
+        // Per-leaf tilt, midrib fold and veins, blended softly into the cohesive crown normal.
+        let nm = textureSampleGrad(foliage_normal, leaf_samp, in.uv, i32(in.kind.y), duv1, duv2).xyz * 2.0 - 1.0;
+        let detail = perturb_normal(n0, dp1, dp2, duv1, duv2, normalize(nm));
+        let k = 0.4 * (1.0 - smoothstep(50.0, 110.0, dist));
+        n = normalize(mix(n0, detail, k));
     } else {
-        // Procedural striations: long ridges, cracks and a slow brightness drift.
-        let a = in.uv.x * 6.2831853;
-        let ridge = 0.5 + 0.5 * sin(a * 5.0 + in.uv.y * 1.7 + sin(in.uv.y * 3.1) * 1.3);
-        let crack = smoothstep(0.82, 1.0, sin(a * 13.0 + sin(in.uv.y * 4.3) * 2.0));
-        albedo = in.bark * (0.72 + 0.28 * ridge) * (1.0 - 0.4 * crack);
+        // Tileable bark: `u` repeats around the trunk, `v` is metres along the branch.
+        let buv = vec2<f32>(in.uv.x, in.uv.y / BARK_TILE_M);
+        let g1 = vec2<f32>(duv1.x, duv1.y / BARK_TILE_M);
+        let g2 = vec2<f32>(duv2.x, duv2.y / BARK_TILE_M);
+        let b = textureSampleGrad(bark_albedo, bark_samp, buv, g1, g2).rgb;
+        let nm = textureSampleGrad(bark_normal, bark_samp, buv, g1, g2).xyz * 2.0 - 1.0;
+        albedo = in.bark * (b * (1.0 / 0.85));
+        let k = 1.0 - smoothstep(35.0, 80.0, dist);
+        let detail = perturb_normal(n0, dp1, dp2, g1, g2, normalize(vec3<f32>(nm.xy * k, nm.z)));
+        n = detail;
     }
-    return tree_shade(in.rel, normalize(in.normal), albedo, is_leaf, in.tint);
+    return tree_shade(in.rel, n, albedo, is_leaf, in.tint);
 }
