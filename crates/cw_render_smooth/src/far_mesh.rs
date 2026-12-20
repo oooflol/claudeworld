@@ -221,6 +221,13 @@ pub fn build_clipmap(
     FarClipmap { centre_m, tiles }
 }
 
+/// Gentle concavity AO of the far terrain from the mean neighbour rise per cell width
+/// (`(avg_neighbours - centre) / step`): `1` on flat ground and ridges, down to `0.72` in
+/// pronounced valleys.
+fn far_ao(rise: f32) -> f32 {
+    1.0 - 0.28 * (rise / 0.2).clamp(0.0, 1.0)
+}
+
 fn build_tile(
     data: &FarTerrainData,
     table: &MaterialTable,
@@ -266,11 +273,19 @@ fn build_tile(
         let dz = height_at(x, z + step) - height_at(x, z - step);
         let normal = Vec3::new(-dx / (2.0 * step), 1.0, -dz / (2.0 * step)).normalize();
         let (color, roughness) = ground_colour(data, table, x, z);
+        // Concavity AO: a vertex below the mean of its four neighbours sits in a valley.
+        let avg = 0.25
+            * (height_at(x + step, z)
+                + height_at(x - step, z)
+                + height_at(x, z + step)
+                + height_at(x, z - step));
+        let ao = far_ao((avg - height_at(x, z)) / step);
         Vertex {
             pos: [x, y, z],
             normal: normal.to_array(),
             color,
             roughness,
+            ao,
         }
     };
 

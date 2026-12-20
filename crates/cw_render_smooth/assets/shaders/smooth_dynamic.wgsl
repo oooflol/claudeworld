@@ -45,5 +45,5 @@ fn fs_dyn(in: DynVs) -> @location(0) vec4<f32> {
     if (view == 1u) {
         return finish(in.color / frame.params.x);
     }
-    return finish(shade_surface(in.rel, n, n, in.color, in.rough));
+    return finish(shade_surface(in.rel, n, n, in.color, in.rough, 1.0));
 }
