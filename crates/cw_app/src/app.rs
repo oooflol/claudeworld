@@ -2371,6 +2371,15 @@ impl App {
                                 game.smooth_trees.last_scan_ms
                             ));
                             ui.label(format!(
+                                "Water: {} chunk meshes, {:.1} k tris drawn ({} hydro patches)   boxes: {} ({} drawn)   lights: {}",
+                                st.water_chunks,
+                                st.water_triangles as f64 / 1.0e3,
+                                st.hydro_patches,
+                                st.dynamic_boxes,
+                                st.dynamic_drawn,
+                                st.point_lights
+                            ));
+                            ui.label(format!(
                                 "LOD chunks (10/20/40/80 cm): {} / {} / {} / {}",
                                 st.lod_counts[0],
                                 st.lod_counts[1],
@@ -2613,6 +2622,12 @@ impl App {
                     tree_triangles = st.tree_triangles,
                     tree_mib = st.tree_vram_bytes as f64 / (1024.0 * 1024.0),
                     tree_scan_ms = game.smooth_trees.last_scan_ms,
+                    water_chunks = st.water_chunks,
+                    water_triangles = st.water_triangles,
+                    hydro_patches = st.hydro_patches,
+                    dynamic_boxes = st.dynamic_boxes,
+                    dynamic_drawn = st.dynamic_drawn,
+                    point_lights = st.point_lights,
                     "smooth mesher stats at screenshot"
                 );
             }

@@ -2,14 +2,17 @@
 //! Dual Contouring and draws it with three shadow cascades, the "look B" lighting of the ray
 //! marcher, a smooth far terrain and instanced multi-LOD trees, as a sibling of [`cw_render`] for side-by-side comparison.
 
+pub mod dynamic;
 pub mod far_mesh;
 pub mod frustum;
 pub mod mesher;
 pub mod renderer;
 pub mod trees;
+pub mod water;
 
 pub use mesher::{
-    ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, mesh_chunk, mesh_chunk_lod,
+    ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, WaterMesh, WaterVertex, mesh_chunk,
+    mesh_chunk_lod, mesh_chunk_water_lod,
 };
 pub use renderer::SmoothRenderer;
 pub use trees::{SmoothTreeInstance, TreeArchetype, TreeMesh, TreeVertex, build_tree_mesh};
@@ -79,6 +82,18 @@ pub struct SmoothStats {
     pub tree_triangles: u64,
     /// GPU bytes of the tree meshes and instance buffers.
     pub tree_vram_bytes: u64,
+    /// Chunks that currently have a water surface mesh.
+    pub water_chunks: usize,
+    /// Water triangles drawn by the last frame (chunk water, far water, hydro patches).
+    pub water_triangles: u64,
+    /// Hydro grid patches drawn by the last frame (two triangles each, dry ones collapse).
+    pub hydro_patches: u64,
+    /// Dynamic boxes handed to the renderer.
+    pub dynamic_boxes: usize,
+    /// Dynamic boxes drawn by the last frame's main pass (inside the view frustum).
+    pub dynamic_drawn: usize,
+    /// Point lights in use.
+    pub point_lights: usize,
 }
 
 /// Errors of the smooth renderer.

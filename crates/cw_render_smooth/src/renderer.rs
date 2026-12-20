@@ -1,17 +1,24 @@
 //! wgpu side of the smooth renderer: chunk mesh cache, three shadow cascades, the main pass
 //! (sky, terrain chunks, far terrain, instanced trees; no MSAA) and the offscreen read-back.
 
+use crate::dynamic::{self, DynamicGpu};
 use crate::far_mesh::build_far_mesh;
 use crate::frustum::Frustum;
-use crate::mesher::{ChunkMesh, MAX_LOD, MaterialTable, Vertex, mesh_chunk_lod};
+use crate::mesher::{
+    ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh, mesh_chunk_lod, mesh_chunk_water_lod,
+};
 use crate::trees::{SmoothTreeInstance, TreeGpu};
+use crate::water::WaterGpu;
 use crate::{MesherKind, SmoothError, SmoothStats};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
 use cw_core::glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
 use cw_data::MaterialRegistry;
 use cw_render::timing::GpuTimer;
-use cw_render::{CameraView, FarTerrainData, GpuTimings, RenderSettings, SyncStats, ViewMode};
+use cw_render::{
+    CameraView, DynamicBox, FarTerrainData, GpuTimings, MAX_POINT_LIGHTS, PointLight,
+    RenderSettings, SyncStats, ViewMode, WaterGrid, WaterState,
+};
 use cw_voxel::{ChunkDelta, ChunkSlot, VoxelWorld};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,8 +82,9 @@ fn chunk_margin_m(lod: u8) -> f32 {
     (0.17 * (1u32 << lod) as f32).max(0.4)
 }
 
-/// Result of one meshing job: position, level of detail, and the mesh with its time in ms.
-type MeshJob = (ChunkPos, u8, Option<(ChunkMesh, f32)>);
+/// Result of one meshing job: position, level of detail, and the terrain and water meshes with
+/// the time in ms.
+type MeshJob = (ChunkPos, u8, Option<(ChunkMesh, WaterMesh, f32)>);
 
 /// One chunk mesh on the GPU.
 struct GpuChunk {
@@ -102,6 +110,16 @@ struct FarGpu {
     bytes: u64,
 }
 
+/// The water surface of one chunk on the GPU (drawn by the transparent water pass).
+struct GpuWater {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    index_count: u32,
+    bytes: u64,
+    /// Offset slot (shared pool with the terrain meshes).
+    slot: u32,
+}
+
 /// Frame uniform, mirrors `Frame` in `smooth_terrain.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -116,6 +134,12 @@ struct FrameUniform {
     cam_up: [f32; 4],
     params: [f32; 4],
     misc: [u32; 4],
+    /// x: animation time (s), y: rain.
+    extra: [f32; 4],
+    /// x: number of point lights.
+    lights_info: [u32; 4],
+    /// Per light: camera-relative position and radius, then colour times intensity and flicker.
+    lights: [[f32; 4]; 2 * MAX_POINT_LIGHTS],
 }
 
 /// One shadow cascade: its matrix (also what the CPU culls casters with) and uniform values.
@@ -131,11 +155,15 @@ struct Cascade {
 struct FrameDraw {
     main: Vec<ChunkPos>,
     shadow: [Vec<ChunkPos>; CASCADES],
+    water: Vec<ChunkPos>,
 }
 
 struct Targets {
     size: (u32, u32),
+    depth_texture: wgpu::Texture,
     depth: wgpu::TextureView,
+    /// Readable copy of the opaque depth, for the water pass.
+    depth_copy: wgpu::Texture,
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -190,6 +218,16 @@ pub struct SmoothRenderer {
     column_counts: Vec<u16>,
     mask_dirty: bool,
     far: Option<FarGpu>,
+    far_water: Option<FarGpu>,
+    // Water meshes of chunks, dynamic boxes, water grid and point lights.
+    waters: BTreeMap<ChunkPos, GpuWater>,
+    water_bytes: u64,
+    water: WaterGpu,
+    dynamic: DynamicGpu,
+    point_lights: Vec<PointLight>,
+    /// The last prepared frame has water to draw (opaque depth is copied and the water drawn).
+    water_active: bool,
+    water_triangles_drawn: u64,
     // GPU objects.
     frame_buffer: wgpu::Buffer,
     offsets_buffer: wgpu::Buffer,
@@ -325,7 +363,8 @@ impl SmoothRenderer {
                     count: None,
                 },
                 storage_entry(1, wgpu::ShaderStages::VERTEX),
-                storage_entry(2, wgpu::ShaderStages::VERTEX),
+                // The loaded-column mask is read by the far water's fragment shader as well.
+                storage_entry(2, both),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -504,11 +543,27 @@ impl SmoothRenderer {
             &frame_bgl,
             &cascade_bgl,
         );
+        let dynamic = DynamicGpu::new(
+            device,
+            format,
+            DEPTH_FORMAT,
+            SAMPLES,
+            TERRAIN_WGSL,
+            &frame_bgl,
+            &cascade_bgl,
+        );
+        let mut water = WaterGpu::new(device, format, DEPTH_FORMAT, SAMPLES, &frame_bgl);
         let timer = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| GpuTimer::new(device, queue));
         let targets = Self::create_targets(device, output_size);
+        water.bind_depth(
+            device,
+            &targets
+                .depth_copy
+                .create_view(&wgpu::TextureViewDescriptor::default()),
+        );
         let mut renderer = Self {
             device: device.clone(),
             format,
@@ -528,6 +583,14 @@ impl SmoothRenderer {
             column_counts: vec![0; (cols.0 * cols.1) as usize],
             mask_dirty: false,
             far: None,
+            far_water: None,
+            waters: BTreeMap::new(),
+            water_bytes: 0,
+            water,
+            dynamic,
+            point_lights: Vec::new(),
+            water_active: false,
+            water_triangles_drawn: 0,
             frame_buffer,
             offsets_buffer,
             mask_buffer,
@@ -635,19 +698,33 @@ impl SmoothRenderer {
             height: size.1,
             depth_or_array_layers: 1,
         };
-        let depth = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("smooth depth"),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: SAMPLES,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        Targets { size, depth }
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("smooth depth"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_copy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("smooth depth copy"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Targets {
+            size,
+            depth_texture,
+            depth,
+            depth_copy,
+        }
     }
 
     // ---- configuration ----
@@ -664,10 +741,7 @@ impl SmoothRenderer {
             return;
         }
         self.mesher = kind;
-        let positions: Vec<ChunkPos> = self.chunks.keys().copied().collect();
-        for pos in positions {
-            self.drop_chunk(pos);
-        }
+        self.drop_all_meshes();
         self.dirty = self.known.keys().copied().collect();
         self.jobs = 0;
         self.job_ms_sum = 0.0;
@@ -688,10 +762,7 @@ impl SmoothRenderer {
         }
         self.exclude_trees = exclude;
         self.table = MaterialTable::from_registry_opts(registry, exclude);
-        let positions: Vec<ChunkPos> = self.chunks.keys().copied().collect();
-        for pos in positions {
-            self.drop_chunk(pos);
-        }
+        self.drop_all_meshes();
         self.dirty = self.known.keys().copied().collect();
     }
 
@@ -704,6 +775,32 @@ impl SmoothRenderer {
     /// (level of detail 0 under 90 m, 1 under 300 m, 2 out to 900 m); levels 0 and 1 cast shadows.
     pub fn set_trees(&mut self, trees: &[SmoothTreeInstance]) {
         self.trees.set_trees(trees);
+    }
+
+    /// Replaces the dynamic boxes (animals, machines, debris) drawn this frame: one instanced
+    /// draw, frustum culled, shaded like the terrain and cast into the two nearest shadow
+    /// cascades. `_dt_s` is accepted for parity with the ray marcher (TAA motion; unused here).
+    pub fn set_dynamic_boxes(&mut self, _device: &wgpu::Device, boxes: &[DynamicBox], _dt_s: f32) {
+        self.dynamic.set_boxes(boxes);
+    }
+
+    /// Binds (or unbinds with `None`) the hydro shallow-water grid. The simulation's GPU buffers
+    /// are read directly by the water pass; nothing is copied.
+    pub fn set_water_grid(&mut self, device: &wgpu::Device, grid: Option<WaterGrid>) {
+        self.water.set_grid(device, grid);
+    }
+
+    /// Sets the water animation state (ripple and foam time, rain).
+    pub fn set_water_state(&mut self, state: WaterState) {
+        self.water.set_state(state);
+    }
+
+    /// Sets the local point lights (fires, hot furnaces); at most [`MAX_POINT_LIGHTS`] are used.
+    /// They light the terrain, the trees and the dynamic boxes.
+    pub fn set_point_lights(&mut self, lights: &[PointLight]) {
+        self.point_lights.clear();
+        self.point_lights
+            .extend_from_slice(&lights[..lights.len().min(MAX_POINT_LIGHTS)]);
     }
 
     /// Time the last sync took, in milliseconds.
@@ -735,6 +832,12 @@ impl SmoothRenderer {
             trees_drawn: tree.drawn,
             tree_triangles: tree.triangles,
             tree_vram_bytes: tree.bytes,
+            water_chunks: self.waters.len(),
+            water_triangles: self.water_triangles_drawn,
+            hydro_patches: u64::from(self.water.patches()),
+            dynamic_boxes: self.dynamic.total(),
+            dynamic_drawn: self.dynamic.drawn(),
+            point_lights: self.point_lights.len(),
         }
     }
 
@@ -746,6 +849,13 @@ impl SmoothRenderer {
         let size = (size.0.max(1), size.1.max(1));
         if size != self.targets.size {
             self.targets = Self::create_targets(device, size);
+            self.water.bind_depth(
+                device,
+                &self
+                    .targets
+                    .depth_copy
+                    .create_view(&wgpu::TextureViewDescriptor::default()),
+            );
         }
     }
 
@@ -772,14 +882,25 @@ impl SmoothRenderer {
                 "the height field needs at least 2 x 2 cells and matching maps".to_owned(),
             ));
         }
-        let mesh = build_far_mesh(data, &self.table);
-        let (vertex, index) = Self::upload_mesh(device, &mesh, "smooth far");
+        let far = build_far_mesh(data, &self.table);
+        let (vertex, index) = Self::upload_mesh(device, &far.terrain, "smooth far");
         self.far = Some(FarGpu {
             vertex,
             index,
-            index_count: mesh.indices.len() as u32,
-            bytes: Self::mesh_bytes(&mesh),
+            index_count: far.terrain.indices.len() as u32,
+            bytes: Self::mesh_bytes(&far.terrain),
         });
+        self.far_water = if far.water.is_empty() {
+            None
+        } else {
+            let (vertex, index) = Self::upload_water(device, &far.water, "smooth far water");
+            Some(FarGpu {
+                vertex,
+                index,
+                index_count: far.water.indices.len() as u32,
+                bytes: Self::water_mesh_bytes(&far.water),
+            })
+        };
         Ok(())
     }
 
@@ -787,9 +908,41 @@ impl SmoothRenderer {
         (mesh.vertices.len() * size_of::<Vertex>() + mesh.indices.len() * 4) as u64
     }
 
+    fn water_mesh_bytes(mesh: &WaterMesh) -> u64 {
+        (mesh.vertices.len() * size_of::<crate::mesher::WaterVertex>() + mesh.indices.len() * 4)
+            as u64
+    }
+
+    fn upload_water(
+        device: &wgpu::Device,
+        mesh: &WaterMesh,
+        label: &str,
+    ) -> (wgpu::Buffer, wgpu::Buffer) {
+        Self::upload_bytes(
+            device,
+            bytemuck::cast_slice(&mesh.vertices),
+            bytemuck::cast_slice(&mesh.indices),
+            label,
+        )
+    }
+
     fn upload_mesh(
         device: &wgpu::Device,
         mesh: &ChunkMesh,
+        label: &str,
+    ) -> (wgpu::Buffer, wgpu::Buffer) {
+        Self::upload_bytes(
+            device,
+            bytemuck::cast_slice(&mesh.vertices),
+            bytemuck::cast_slice(&mesh.indices),
+            label,
+        )
+    }
+
+    fn upload_bytes(
+        device: &wgpu::Device,
+        vertices: &[u8],
+        indices: &[u8],
         label: &str,
     ) -> (wgpu::Buffer, wgpu::Buffer) {
         let make = |bytes: &[u8], usage| {
@@ -807,14 +960,8 @@ impl SmoothRenderer {
             buffer
         };
         (
-            make(
-                bytemuck::cast_slice(&mesh.vertices),
-                wgpu::BufferUsages::VERTEX,
-            ),
-            make(
-                bytemuck::cast_slice(&mesh.indices),
-                wgpu::BufferUsages::INDEX,
-            ),
+            make(vertices, wgpu::BufferUsages::VERTEX),
+            make(indices, wgpu::BufferUsages::INDEX),
         )
     }
 
@@ -896,7 +1043,12 @@ impl SmoothRenderer {
                     }
                     let t = Instant::now();
                     let mesh = mesh_chunk_lod(world, table, pos, kind, lod);
-                    (pos, lod, Some((mesh, t.elapsed().as_secs_f32() * 1000.0)))
+                    let water = mesh_chunk_water_lod(world, table, pos, lod);
+                    (
+                        pos,
+                        lod,
+                        Some((mesh, water, t.elapsed().as_secs_f32() * 1000.0)),
+                    )
                 })
                 .collect();
             let mut batch_ms = 0.0;
@@ -909,13 +1061,14 @@ impl SmoothRenderer {
                         self.known.remove(&pos);
                         self.drop_chunk(pos);
                     }
-                    Some((mesh, ms)) => {
+                    Some((mesh, water, ms)) => {
                         self.known.insert(pos, lod);
                         self.jobs += 1;
                         self.job_ms_sum += f64::from(ms);
                         batch_ms += ms;
                         meshed += 1;
                         self.store_chunk(queue, pos, &mesh, lod);
+                        self.store_water(pos, &water);
                     }
                 }
             }
@@ -939,10 +1092,20 @@ impl SmoothRenderer {
         })
     }
 
-    /// Solidity of a chunk stored as one value (`None` for mixed chunks).
-    fn uniform_solid(&self, slot: &ChunkSlot) -> Option<bool> {
+    /// Class of a chunk stored as one value: 0 gas, 1 solid, 2 liquid (`None` for mixed chunks).
+    /// A surface (terrain or water) can only lie between chunks of different classes.
+    fn uniform_class(&self, slot: &ChunkSlot) -> Option<u8> {
         match slot {
-            ChunkSlot::Uniform(v) => Some(self.table.entry(v.material().index()).solid),
+            ChunkSlot::Uniform(v) => {
+                let e = self.table.entry(v.material().index());
+                Some(if e.solid {
+                    1
+                } else if e.liquid {
+                    2
+                } else {
+                    0
+                })
+            }
             ChunkSlot::Mixed(_) => None,
         }
     }
@@ -952,7 +1115,7 @@ impl SmoothRenderer {
     fn same_uniform(&self, world: &VoxelWorld, pos: ChunkPos, other: ChunkPos) -> bool {
         match (world.slot(pos), world.slot(other)) {
             (Some(a), Some(b)) => {
-                self.uniform_solid(a).is_some() && self.uniform_solid(a) == self.uniform_solid(b)
+                self.uniform_class(a).is_some() && self.uniform_class(a) == self.uniform_class(b)
             }
             _ => false,
         }
@@ -963,7 +1126,7 @@ impl SmoothRenderer {
         let Some(slot) = world.slot(pos) else {
             return false;
         };
-        let Some(solid) = self.uniform_solid(slot) else {
+        let Some(solid) = self.uniform_class(slot) else {
             return false;
         };
         (-1..=1).all(|dz| {
@@ -972,7 +1135,7 @@ impl SmoothRenderer {
                     let n = ChunkPos(pos.0 + IVec3::new(dx, dy, dz));
                     world
                         .slot(n)
-                        .is_none_or(|ns| self.uniform_solid(ns) == Some(solid))
+                        .is_none_or(|ns| self.uniform_class(ns) == Some(solid))
                 })
             })
         })
@@ -1055,8 +1218,63 @@ impl SmoothRenderer {
         }
     }
 
-    /// Frees a chunk's buffers and slot.
+    /// Frees the terrain and water meshes of a chunk.
     fn drop_chunk(&mut self, pos: ChunkPos) {
+        self.drop_terrain(pos);
+        self.drop_water(pos);
+    }
+
+    /// Drops every chunk mesh (terrain and water).
+    fn drop_all_meshes(&mut self) {
+        let positions: Vec<ChunkPos> = self
+            .chunks
+            .keys()
+            .chain(self.waters.keys())
+            .copied()
+            .collect();
+        for pos in positions {
+            self.drop_chunk(pos);
+        }
+    }
+
+    fn drop_water(&mut self, pos: ChunkPos) {
+        if let Some(old) = self.waters.remove(&pos) {
+            self.water_bytes -= old.bytes;
+            self.free_slots.push(old.slot);
+            self.bump_column(pos, false);
+        }
+    }
+
+    /// Replaces the water surface mesh of a chunk (an empty mesh removes it).
+    fn store_water(&mut self, pos: ChunkPos, mesh: &WaterMesh) {
+        self.drop_water(pos);
+        if mesh.is_empty() {
+            return;
+        }
+        let slot = self.free_slots.pop().unwrap_or_else(|| {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            s
+        });
+        self.ensure_slot_capacity(slot as usize);
+        let (vertex, index) = Self::upload_water(&self.device, mesh, "smooth chunk water");
+        let bytes = Self::water_mesh_bytes(mesh);
+        self.water_bytes += bytes;
+        self.waters.insert(
+            pos,
+            GpuWater {
+                vertex,
+                index,
+                index_count: mesh.indices.len() as u32,
+                bytes,
+                slot,
+            },
+        );
+        self.bump_column(pos, true);
+    }
+
+    /// Frees a chunk's terrain buffers and slot.
+    fn drop_terrain(&mut self, pos: ChunkPos) {
         if let Some(old) = self.chunks.remove(&pos) {
             self.triangles -= u64::from(old.index_count / 3);
             self.mesh_bytes -= old.bytes();
@@ -1067,7 +1285,7 @@ impl SmoothRenderer {
     }
 
     fn store_chunk(&mut self, _queue: &wgpu::Queue, pos: ChunkPos, mesh: &ChunkMesh, lod: u8) {
-        self.drop_chunk(pos);
+        self.drop_terrain(pos);
         if mesh.is_empty() {
             return;
         }
@@ -1125,10 +1343,14 @@ impl SmoothRenderer {
         let pixels = u64::from(self.targets.size.0) * u64::from(self.targets.size.1);
         let shadow = u64::from(SHADOW_SIZE) * u64::from(SHADOW_SIZE) * 4 * CASCADES as u64;
         self.mesh_bytes
+            + self.water_bytes
             + self.far.as_ref().map_or(0, |f| f.bytes)
+            + self.far_water.as_ref().map_or(0, |f| f.bytes)
+            + self.dynamic.bytes()
             + self.trees.stats().bytes
             + shadow
             + pixels * u64::from(SAMPLES) * 4
+            + pixels * 4
     }
 
     /// Latest completed GPU timings (`total_ms` is the whole frame; the other fields are the
@@ -1262,6 +1484,12 @@ impl SmoothRenderer {
             self.offsets[chunk.slot as usize] = [o.x, o.y, o.z, 0.0];
             rel_min.push((*pos, o, chunk.lod));
         }
+        let mut water_rel: Vec<(ChunkPos, Vec3)> = Vec::with_capacity(self.waters.len());
+        for (pos, w) in &self.waters {
+            let o = (pos.0.as_dvec3() * chunk_m - cam).as_vec3();
+            self.offsets[w.slot as usize] = [o.x, o.y, o.z, 0.0];
+            water_rel.push((*pos, o));
+        }
         queue.write_buffer(&self.offsets_buffer, 0, bytemuck::cast_slice(&self.offsets));
 
         // Cull every chunk box against the camera frustum and each cascade's ortho box.
@@ -1285,11 +1513,39 @@ impl SmoothRenderer {
                 }
             }
         }
+        // Chunk water surfaces: the main frustum only (water casts no shadow).
+        let mut water_triangles = 0u64;
+        for &(pos, o) in &water_rel {
+            let (min, max) = (o - Vec3::splat(0.1), o + Vec3::splat(chunk_m as f32 + 0.1));
+            if main_frustum.intersects_aabb(min, max) {
+                draw.water.push(pos);
+                if let Some(w) = self.waters.get(&pos) {
+                    water_triangles += u64::from(w.index_count / 3);
+                }
+            }
+        }
         self.drawn_chunks = drawn_chunks;
         self.drawn_triangles = drawn_triangles;
         self.draw = draw;
         self.trees
             .prepare(&self.device, queue, cam, &main_frustum, &cascade_frustums);
+        self.dynamic.prepare(
+            &self.device,
+            queue,
+            cam,
+            &self.table,
+            &main_frustum,
+            &cascade_frustums[..dynamic::SHADOW_CASCADES],
+        );
+        self.water.prepare(queue, cam);
+        if let Some(f) = &self.far_water {
+            water_triangles += u64::from(f.index_count / 3);
+        }
+        water_triangles += 2 * u64::from(self.water.patches());
+        self.water_triangles_drawn = water_triangles;
+        self.water_active = !self.draw.water.is_empty()
+            || self.far_water.is_some()
+            || (self.water.has_grid() && self.water.patches() > 0);
 
         let mut shadow_vp = [[[0.0f32; 4]; 4]; CASCADES];
         let mut cascade_info = [[0.0f32; 4]; CASCADES];
@@ -1309,6 +1565,17 @@ impl SmoothRenderer {
             ViewMode::AoOnly => 3,
             ViewMode::Steps => 4,
         };
+        let mut lights = [[0.0f32; 4]; 2 * MAX_POINT_LIGHTS];
+        for (i, l) in self.point_lights.iter().enumerate() {
+            let rel = (DVec3::from_array(l.position_m) - cam).as_vec3();
+            lights[2 * i] = [rel.x, rel.y, rel.z, l.radius_m];
+            lights[2 * i + 1] = [
+                l.color[0] * l.intensity,
+                l.color[1] * l.intensity,
+                l.color[2] * l.intensity,
+                l.flicker.clamp(0.0, 1.0),
+            ];
+        }
         let uniform = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             shadow_vp,
@@ -1335,6 +1602,9 @@ impl SmoothRenderer {
                 self.mask_cols.0,
                 self.mask_cols.1,
             ],
+            extra: [self.water.state().time_s, self.water.state().rain, 0.0, 0.0],
+            lights_info: [self.point_lights.len() as u32, 0, 0, 0],
+            lights,
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
         self.last_view = Some((*camera, *settings));
@@ -1404,6 +1674,8 @@ impl SmoothRenderer {
                 }
             }
             self.trees.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
+            self.dynamic
+                .draw_shadow(&mut pass, i, &self.cascade_binds[i]);
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("smooth main"),
@@ -1420,7 +1692,12 @@ impl SmoothRenderer {
                 view: &self.targets.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.0),
-                    store: wgpu::StoreOp::Discard,
+                    // Kept only when the water pass reads it back.
+                    store: if self.water_active {
+                        wgpu::StoreOp::Store
+                    } else {
+                        wgpu::StoreOp::Discard
+                    },
                 }),
                 stencil_ops: None,
             }),
@@ -1445,6 +1722,64 @@ impl SmoothRenderer {
             }
         }
         self.trees.draw_main(&mut pass, &self.frame_bind);
+        self.dynamic.draw_main(&mut pass, &self.frame_bind);
+        drop(pass);
+        if self.water_active {
+            self.encode_water(encoder, target);
+        }
+    }
+
+    /// The transparent water pass: copies the opaque depth so the shader can measure the water
+    /// column, then draws far water, chunk water and the hydro grid over the finished frame.
+    fn encode_water(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let (w, h) = self.targets.size;
+        encoder.copy_texture_to_texture(
+            self.targets.depth_texture.as_image_copy(),
+            self.targets.depth_copy.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("smooth water"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.water.begin_meshes(&mut pass, &self.frame_bind);
+        // The far water is instance 0 of the offsets (camera relative, flag 1).
+        if let Some(far) = &self.far_water {
+            pass.set_vertex_buffer(0, far.vertex.slice(..));
+            pass.set_index_buffer(far.index.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..far.index_count, 0, 0..1);
+        }
+        for pos in &self.draw.water {
+            if let Some(wt) = self.waters.get(pos) {
+                pass.set_vertex_buffer(0, wt.vertex.slice(..));
+                pass.set_index_buffer(wt.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..wt.index_count, 0, wt.slot..wt.slot + 1);
+            }
+        }
+        self.water.draw_hydro(&mut pass, &self.frame_bind);
     }
 
     /// Re-renders the last frame offscreen and returns it as tightly packed RGBA8 with sRGB
@@ -1556,7 +1891,12 @@ mod tests {
 
     #[test]
     fn shaders_validate() {
-        for (name, src) in [("terrain", TERRAIN_WGSL), ("shadow", SHADOW_WGSL)] {
+        for (name, src) in [
+            ("terrain", TERRAIN_WGSL),
+            ("shadow", SHADOW_WGSL),
+            ("trees", crate::trees::main_wgsl(TERRAIN_WGSL).as_str()),
+            ("water", crate::water::water_wgsl().as_str()),
+        ] {
             let module =
                 naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {e}"));
             naga::valid::Validator::new(
@@ -1664,6 +2004,161 @@ mod tests {
         assert!(
             ground.iter().sum::<i32>() > 30,
             "the ground is lit: {ground:?}"
+        );
+    }
+
+    /// Renders a rock slab with a pool, a box and a point light and checks that every Stage 3A
+    /// feature changes the picture where it should (skipped without a GPU).
+    #[test]
+    fn renders_water_boxes_and_lights_offscreen() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let phase = |p: cw_data::Phase| {
+            registry
+                .iter()
+                .find(|(_, m)| {
+                    m.phase == p
+                        && (p != cw_data::Phase::Solid
+                            || m.detail.micro_shape == cw_data::MicroShape::None)
+                })
+                .map(|(id, _)| id)
+                .expect("a material of the phase")
+        };
+        let (rock, water) = (phase(cw_data::Phase::Solid), phase(cw_data::Phase::Liquid));
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(160, 96, 160),
+        ));
+        for z in 0..5 {
+            for y in 0..3 {
+                for x in 0..5 {
+                    world.mark_loaded_air(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+        world.fill_box(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(160, 40, 160),
+            Voxel::from_material(rock),
+        );
+        // A 5 m deep pool in the middle of the slab.
+        world.fill_box(
+            VoxelPos::new(40, 0, 40),
+            VoxelPos::new(120, 40, 120),
+            Voxel::from_material(water),
+        );
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let size = (320, 200);
+        let mut renderer = SmoothRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            format,
+            &mut world,
+            &registry,
+            size,
+            MesherKind::SurfaceNets,
+        );
+        renderer.set_output_size(&gpu.device, size);
+        renderer.sync_world(&gpu.queue, &mut world);
+        assert!(renderer.stats().water_chunks > 0, "{:?}", renderer.stats());
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test target"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let camera = CameraView {
+            position_m: DVec3::new(8.0, 9.0, 2.0),
+            forward: Vec3::new(0.0, -0.45, 1.0).normalize(),
+        };
+        let frame = |renderer: &mut SmoothRenderer| {
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            renderer.render(
+                &gpu.queue,
+                &mut encoder,
+                &view,
+                &camera,
+                &RenderSettings::default(),
+            );
+            gpu.queue.submit(Some(encoder.finish()));
+            renderer.end_frame(&gpu.device);
+            renderer.read_lit_image_srgb8(&gpu.device, &gpu.queue).2
+        };
+        let px = |rgba: &[u8], x: u32, y: u32| {
+            let i = ((y * size.0 + x) * 4) as usize;
+            [
+                i32::from(rgba[i]),
+                i32::from(rgba[i + 1]),
+                i32::from(rgba[i + 2]),
+            ]
+        };
+        let diff = |a: [i32; 3], b: [i32; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).sum::<i32>();
+        let base = frame(&mut renderer);
+        let stats = renderer.stats();
+        assert!(stats.water_triangles > 0, "{stats:?}");
+        // The pool is water: bluer than the dry rock slab beside it, and not opaque rock.
+        let pool = px(&base, size.0 / 2, size.1 - 40);
+        assert!(pool[2] > pool[0], "water looks blue-ish: {pool:?}");
+
+        // A box standing on the slab.
+        renderer.set_dynamic_boxes(
+            &gpu.device,
+            &[DynamicBox::new(
+                DVec3::new(8.0, 8.3, 8.0),
+                Vec3::splat(0.6),
+                cw_core::glam::Quat::IDENTITY,
+                rock,
+                7,
+            )],
+            0.016,
+        );
+        let boxed = frame(&mut renderer);
+        let stats = renderer.stats();
+        assert_eq!(
+            (stats.dynamic_boxes, stats.dynamic_drawn),
+            (1, 1),
+            "{stats:?}"
+        );
+        let changed = (0..size.0)
+            .flat_map(|x| (0..size.1).map(move |y| (x, y)))
+            .filter(|&(x, y)| diff(px(&base, x, y), px(&boxed, x, y)) > 12)
+            .count();
+        assert!(changed > 50, "the box is visible: {changed} pixels changed");
+
+        // A fire next to it lights the slab.
+        renderer.set_point_lights(&[PointLight {
+            position_m: [8.0, 8.5, 6.0],
+            radius_m: 6.0,
+            color: [1.0, 0.45, 0.10],
+            intensity: 4.0,
+            flicker: 0.0,
+        }]);
+        let lit = frame(&mut renderer);
+        assert_eq!(renderer.stats().point_lights, 1);
+        let brighter = (0..size.0)
+            .flat_map(|x| (0..size.1).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let (a, b) = (px(&boxed, x, y), px(&lit, x, y));
+                b[0] > a[0] + 10 && b[0] - a[0] > b[2] - a[2]
+            })
+            .count();
+        assert!(
+            brighter > 50,
+            "the fire lights the ground: {brighter} pixels"
         );
     }
 }

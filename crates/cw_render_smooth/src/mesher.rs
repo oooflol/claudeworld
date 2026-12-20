@@ -19,7 +19,7 @@ use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Mat3, UVec3, Vec3};
 use cw_data::{MaterialRegistry, MicroShape, Phase};
-use cw_voxel::{ChunkSlot, VoxelBounds, VoxelWorld};
+use cw_voxel::{ChunkSlot, Voxel, VoxelBounds, VoxelWorld};
 
 /// Voxels per chunk edge.
 const N: i32 = CHUNK_SIZE;
@@ -119,6 +119,8 @@ pub struct MaterialEntry {
     pub roughness: f32,
     /// Herbaceous ground cover: not meshed, but it tints the ground it grows on.
     pub cover: bool,
+    /// Whether the material is a liquid (drawn as a water surface by [`mesh_chunk_water_lod`]).
+    pub liquid: bool,
 }
 
 /// Per-material properties by material index, read from the registry (never by name).
@@ -164,6 +166,7 @@ impl MaterialTable {
                 color: [0.5; 3],
                 roughness: 0.85,
                 cover: false,
+                liquid: false,
             };
             registry.len()
         ];
@@ -187,6 +190,7 @@ impl MaterialTable {
                 ],
                 roughness: m.detail.roughness.clamp(0.05, 1.0),
                 cover: ground_cover,
+                liquid: m.phase == Phase::Liquid,
             };
         }
         Self { entries, tree }
@@ -203,6 +207,7 @@ impl MaterialTable {
             color: [0.5; 3],
             roughness: 0.85,
             cover: false,
+            liquid: false,
         })
     }
 
@@ -268,10 +273,10 @@ impl<'a> Sampler<'a> {
         }
     }
 
-    /// Material index of the voxel at chunk-local voxel coordinates `l` (which may lie up to one
-    /// chunk outside). Outside the world is air (`None`; the world's edge gets walls); a chunk
-    /// that is merely not loaded yet repeats the nearest voxel of the chunk being meshed.
-    fn material(&self, l: IVec3) -> Option<usize> {
+    /// The voxel at chunk-local voxel coordinates `l` (which may lie up to one chunk outside).
+    /// Outside the world is air (`None`; the world's edge gets walls); a chunk that is merely not
+    /// loaded yet repeats the nearest voxel of the chunk being meshed.
+    fn voxel(&self, l: IVec3) -> Option<Voxel> {
         let c = IVec3::new(l.x.div_euclid(N), l.y.div_euclid(N), l.z.div_euclid(N));
         let si = ((c.x + 1) + 3 * ((c.y + 1) + 3 * (c.z + 1))) as usize;
         let (slot, r) = match self.slots[si] {
@@ -283,12 +288,14 @@ impl<'a> Sampler<'a> {
             None => (self.slots[13]?, l.clamp(IVec3::ZERO, IVec3::splat(N - 1))),
         };
         Some(match slot {
-            ChunkSlot::Uniform(v) => v.material().index(),
-            ChunkSlot::Mixed(chunk) => chunk
-                .get(UVec3::new(r.x as u32, r.y as u32, r.z as u32))
-                .material()
-                .index(),
+            ChunkSlot::Uniform(v) => *v,
+            ChunkSlot::Mixed(chunk) => chunk.get(UVec3::new(r.x as u32, r.y as u32, r.z as u32)),
         })
+    }
+
+    /// Material index of the voxel at `l` (see [`Sampler::voxel`]).
+    fn material(&self, l: IVec3) -> Option<usize> {
+        self.voxel(l).map(|v| v.material().index())
     }
 }
 
@@ -444,6 +451,148 @@ fn solve_qef(planes: &[(Vec3, Vec3)], mass: Vec3) -> Vec3 {
     }
     ata += Mat3::from_diagonal(Vec3::splat(QEF_LAMBDA));
     mass + ata.inverse() * atb
+}
+
+/// One vertex of a water surface mesh.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct WaterVertex {
+    /// Position in metres relative to the chunk's minimum corner (absolute for the far water).
+    pub pos: [f32; 3],
+}
+
+/// The water surface of one chunk (or of the far plan): flat-shaded up-facing triangles, drawn
+/// by the transparent water pass.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WaterMesh {
+    /// Vertices.
+    pub vertices: Vec<WaterVertex>,
+    /// Triangle list, counter-clockwise seen from above.
+    pub indices: Vec<u32>,
+}
+
+impl WaterMesh {
+    /// Number of triangles.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Whether the mesh has no triangles.
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+}
+
+/// Fill of a liquid voxel in `(0, 1]`: `aux` 0 (generated and placed water) and 240 or more are
+/// full, else the same eighth-less quantisation the ray marcher uses (`aux / 16`, at least 1).
+fn liquid_fill(v: Voxel) -> f32 {
+    let aux = v.aux();
+    if aux == 0 || aux >= 240 {
+        1.0
+    } else {
+        (f32::from((aux >> 4).max(1)) * 16.0 + 8.0) / 256.0
+    }
+}
+
+/// Extracts the exposed water surface of a chunk at level of detail `lod`: for every cell of
+/// `2^lod x 2^lod` voxel columns the highest liquid voxel with no liquid and no solid above it
+/// gives the surface height (`y + fill` voxels). A vertex grid at the cell corners takes the
+/// mean height of the wet cells around it, so a sloping surface is continuous inside the chunk.
+/// A chunk without an exposed liquid top yields an empty mesh.
+pub fn mesh_chunk_water_lod(
+    world: &VoxelWorld,
+    table: &MaterialTable,
+    pos: ChunkPos,
+    lod: u8,
+) -> WaterMesh {
+    let sampler = Sampler::new(world, pos);
+    let stride = 1i32 << lod.min(MAX_LOD);
+    let n = (N / stride) as usize;
+    let liquid_at = |l: IVec3| {
+        sampler
+            .voxel(l)
+            .filter(|v| table.get(v.material().index()).liquid)
+    };
+    let solid_at = |l: IVec3| sampler.material(l).is_some_and(|m| table.get(m).solid);
+    // Surface height in voxels per cell (NaN = no exposed water).
+    let mut height = vec![f32::NAN; n * n];
+    let mut any = false;
+    for cz in 0..n {
+        for cx in 0..n {
+            let mut best = f32::NAN;
+            for dz in 0..stride {
+                for dx in 0..stride {
+                    let (x, z) = (cx as i32 * stride + dx, cz as i32 * stride + dz);
+                    for y in (0..N).rev() {
+                        let Some(v) = liquid_at(IVec3::new(x, y, z)) else {
+                            continue;
+                        };
+                        let above = IVec3::new(x, y + 1, z);
+                        if liquid_at(above).is_some() || solid_at(above) {
+                            // Submerged (or roofed over): the exposed top lies higher or nowhere.
+                            break;
+                        }
+                        let h = y as f32 + liquid_fill(v);
+                        if best.is_nan() || h > best {
+                            best = h;
+                        }
+                        break;
+                    }
+                }
+            }
+            if !best.is_nan() {
+                height[cz * n + cx] = best;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return WaterMesh::default();
+    }
+    let g = n + 1;
+    let mut index_of = vec![u32::MAX; g * g];
+    let mut mesh = WaterMesh::default();
+    let at = |i: usize, j: usize| height[j * n + i];
+    for cz in 0..n {
+        for cx in 0..n {
+            if at(cx, cz).is_nan() {
+                continue;
+            }
+            let mut quad = [0u32; 4];
+            for (k, (ox, oz)) in [(0, 0), (1, 0), (1, 1), (0, 1)].into_iter().enumerate() {
+                let (vx, vz) = (cx + ox, cz + oz);
+                let slot = &mut index_of[vz * g + vx];
+                if *slot == u32::MAX {
+                    // Mean of the wet cells that share this corner.
+                    let (mut sum, mut count) = (0.0f32, 0u32);
+                    for (nx, nz) in [
+                        (vx.wrapping_sub(1), vz.wrapping_sub(1)),
+                        (vx, vz.wrapping_sub(1)),
+                        (vx.wrapping_sub(1), vz),
+                        (vx, vz),
+                    ] {
+                        if nx < n && nz < n && !at(nx, nz).is_nan() {
+                            sum += at(nx, nz);
+                            count += 1;
+                        }
+                    }
+                    *slot = mesh.vertices.len() as u32;
+                    mesh.vertices.push(WaterVertex {
+                        pos: [
+                            (vx as i32 * stride) as f32 * VOXEL_SIZE_M,
+                            sum / count.max(1) as f32 * VOXEL_SIZE_M,
+                            (vz as i32 * stride) as f32 * VOXEL_SIZE_M,
+                        ],
+                    });
+                }
+                quad[k] = *slot;
+            }
+            // Counter-clockwise seen from above (+y), like the far terrain.
+            mesh.indices
+                .extend_from_slice(&[quad[0], quad[3], quad[2], quad[0], quad[2], quad[1]]);
+        }
+    }
+    mesh
 }
 
 /// Meshes one chunk at full resolution (10 cm cells) with the chosen vertex placement.
@@ -791,20 +940,30 @@ mod tests {
             color: [0.0; 3],
             roughness: 0.5,
             cover: false,
+            liquid: false,
         };
         let rock = MaterialEntry {
             solid: true,
             color: [0.4, 0.3, 0.2],
             roughness: 0.8,
             cover: false,
+            liquid: false,
         };
         let sand = MaterialEntry {
             solid: true,
             color: [0.8, 0.7, 0.4],
             roughness: 0.9,
             cover: false,
+            liquid: false,
         };
-        MaterialTable::new(vec![air, rock, sand])
+        let water = MaterialEntry {
+            solid: false,
+            color: [0.1, 0.3, 0.4],
+            roughness: 0.05,
+            cover: false,
+            liquid: true,
+        };
+        MaterialTable::new(vec![air, rock, sand, water])
     }
 
     /// A 96^3 voxel world (3^3 chunks), all chunks loaded as air.
@@ -1143,5 +1302,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn water_surface_is_extracted_from_exposed_liquid_tops() {
+        let table = table();
+        let mut w = empty_world();
+        // Dry world: no water vertices anywhere.
+        for z in 0..3 {
+            for y in 0..3 {
+                for x in 0..3 {
+                    assert!(mesh_chunk_water_lod(&w, &table, ChunkPos::new(x, y, z), 0).is_empty());
+                }
+            }
+        }
+        // A pool of water: rock floor up to y = 10, water up to y = 20 over a 40 x 40 area.
+        fill(&mut w, [0, 0, 0], [96, 10, 96]);
+        let water = Voxel::from_material(MaterialId(3));
+        w.fill_box(VoxelPos::new(20, 10, 20), VoxelPos::new(60, 20, 60), water);
+        // Chunk (0, 0, 0) holds the floor and the pool's lower corner: the water top (y = 20) is in
+        // chunk y = 0 (voxels 0..32).
+        let m = mesh_chunk_water_lod(&w, &table, ChunkPos::new(0, 0, 0), 0);
+        assert!(!m.is_empty());
+        for v in &m.vertices {
+            assert!(
+                (v.pos[1] - 2.0).abs() < 1.0e-4,
+                "flat surface at 2 m: {v:?}"
+            );
+        }
+        // Every triangle faces up.
+        for t in m.indices.chunks_exact(3) {
+            let p = |i: u32| Vec3::from(m.vertices[i as usize].pos);
+            assert!((p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0])).y > 0.0);
+        }
+        // The chunk above sees no exposed top; neither does a chunk without water.
+        assert!(mesh_chunk_water_lod(&w, &table, ChunkPos::new(0, 1, 0), 0).is_empty());
+        assert!(mesh_chunk_water_lod(&w, &table, ChunkPos::new(2, 0, 2), 0).is_empty());
+        // Coarser levels keep the surface and shrink the mesh.
+        let coarse = mesh_chunk_water_lod(&w, &table, ChunkPos::new(0, 0, 0), 2);
+        assert!(!coarse.is_empty() && coarse.triangle_count() < m.triangle_count());
+        // A partially filled voxel lowers the top.
+        w.fill_box(
+            VoxelPos::new(20, 20, 20),
+            VoxelPos::new(60, 21, 60),
+            water.with_aux(128),
+        );
+        let half = mesh_chunk_water_lod(&w, &table, ChunkPos::new(0, 0, 0), 0);
+        assert!(
+            half.vertices
+                .iter()
+                .all(|v| v.pos[1] > 2.04 && v.pos[1] < 2.1)
+        );
     }
 }

@@ -20,6 +20,13 @@ struct Frame {
     params: vec4<f32>,
     // view mode, 1 when the target is sRGB (hardware encodes), loaded-mask columns x and z
     misc: vec4<u32>,
+    // x = animation time (s), y = rain 0..1
+    extra: vec4<f32>,
+    // x = number of point lights
+    lights_info: vec4<u32>,
+    // Per light i: [2i] = camera-relative position (m) and radius (m), [2i + 1] = linear colour
+    // times intensity and flicker amplitude.
+    lights: array<vec4<f32>, 128>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -220,6 +227,76 @@ fn sun_visibility(rel: vec3<f32>, n: vec3<f32>, view_depth: f32, ndl: f32) -> f3
     return lit * 0.25;
 }
 
+// Sum of the local point lights (fires, hot furnaces) on a surface point `rel` (camera-relative
+// metres) with unit normal `n`. Smooth falloff to zero at the light's radius times an inverse
+// square law, with a lively flicker; `wrap` softens the terminator (foliage).
+fn point_light_sum(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, wrap: f32) -> vec3<f32> {
+    var acc = vec3<f32>(0.0);
+    let count = min(frame.lights_info.x, 64u);
+    let t = frame.extra.x;
+    for (var li = 0u; li < count; li++) {
+        let pr = frame.lights[2u * li];
+        let ci = frame.lights[2u * li + 1u];
+        let to_l = pr.xyz - rel;
+        let dist = length(to_l);
+        if (dist < pr.w) {
+            let ldir = to_l / max(dist, 1.0e-3);
+            let falloff = clamp(1.0 - dist / pr.w, 0.0, 1.0);
+            let att = (falloff * falloff) / (1.0 + 0.35 * dist * dist);
+            let flk = 1.0 + ci.w * 0.14 * sin(t * 11.0 + f32(li) * 3.7) * sin(t * 19.3 + f32(li) * 1.9);
+            let diff = max((dot(n, ldir) + wrap) / (1.0 + wrap), 0.0);
+            acc += albedo * ci.rgb * (att * diff * flk);
+        }
+    }
+    return acc;
+}
+
+// Lit colour of an opaque surface point: sun + cascaded shadows, hemisphere ambient, ground
+// bounce, GGX highlight, point lights and aerial perspective. `ng` is the geometric normal for
+// the shadow offset.
+fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>, rough: f32) -> vec3<f32> {
+    let dist = length(rel);
+    let d = rel / max(dist, 1.0e-4);
+    let sun = frame.sun.xyz;
+    let sun_i = frame.sun.w;
+    let ndl = dot(n, sun);
+    var vis = 0.0;
+    if (ndl > 0.0) {
+        vis = sun_visibility(rel, ng, dot(rel, frame.cam_fwd.xyz), ndl);
+    }
+    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
+    let sky_irr = mix(LOOK_SKY_IRR, vec3<f32>(0.50, 0.42, 0.52), sunset * 0.55) * frame.params.z * night_scale();
+    let sun_col = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.60, 0.30), sunset * 0.72);
+    let sun_horizontal = sun_col * (sun.y * sun_i);
+    let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + sky_irr);
+    let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * n.y);
+    var col = albedo * (sun_col * (max(ndl, 0.0) * sun_i * vis) + ambient);
+
+    // GGX specular + Fresnel rim, roughness from the material data.
+    let a2 = pow(rough, 4.0);
+    let vdir = -d;
+    let hv = normalize(sun + vdir);
+    let ndh = max(dot(n, hv), 0.0);
+    let ndv = max(dot(n, vdir), 1.0e-3);
+    let dd = ndh * ndh * (a2 - 1.0) + 1.0;
+    let D = a2 / (3.14159 * dd * dd);
+    let fres_h = 0.04 + 0.96 * pow(1.0 - max(dot(hv, vdir), 0.0), 5.0);
+    let spec = min(D * fres_h * 0.25, 4.0) * max(ndl, 0.0) * sun_i * vis;
+    let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough * 0.5);
+    col += sun_col * spec + sky_irr * rim * max(n.y * 0.5 + 0.5, 0.0);
+    col += point_light_sum(rel, n, albedo, 0.0);
+
+    // Aerial perspective: height-attenuated optical depth plus sun-aligned Mie forward scatter.
+    let cam_y = frame.cam_pos.y;
+    let avg_y = cam_y + 0.5 * d.y * dist;
+    let height_density = mix(0.65, 1.35, exp(-max(avg_y, 0.0) * 0.0045));
+    let fog = 1.0 - exp(-dist * frame.params.y * 1.25 * height_density);
+    let sd = max(dot(d, sun), 0.0);
+    let mie = pow(sd, 6.0) * (0.20 + 0.45 * sunset) * night_scale();
+    let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_col * (mie * 0.65);
+    return mix(col, fog_col, fog);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dist = length(in.rel);
@@ -249,42 +326,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return finish(albedo / frame.params.x);
     }
 
-    let sun = frame.sun.xyz;
-    let sun_i = frame.sun.w;
-    let ndl = dot(n, sun);
-    var vis = 0.0;
-    if (ndl > 0.0) {
-        vis = sun_visibility(in.rel, normalize(in.normal), dot(in.rel, frame.cam_fwd.xyz), ndl);
-    }
-    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
-    let sky_irr = mix(LOOK_SKY_IRR, vec3<f32>(0.50, 0.42, 0.52), sunset * 0.55) * frame.params.z * night_scale();
-    let sun_col = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.60, 0.30), sunset * 0.72);
-    let sun_horizontal = sun_col * (sun.y * sun_i);
-    let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + sky_irr);
-    let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * n.y);
-    var col = albedo * (sun_col * (max(ndl, 0.0) * sun_i * vis) + ambient);
-
-    // GGX specular + Fresnel rim, roughness from the material data.
-    let a2 = pow(rough, 4.0);
-    let vdir = -d;
-    let hv = normalize(sun + vdir);
-    let ndh = max(dot(n, hv), 0.0);
-    let ndv = max(dot(n, vdir), 1.0e-3);
-    let dd = ndh * ndh * (a2 - 1.0) + 1.0;
-    let D = a2 / (3.14159 * dd * dd);
-    let fres_h = 0.04 + 0.96 * pow(1.0 - max(dot(hv, vdir), 0.0), 5.0);
-    let spec = min(D * fres_h * 0.25, 4.0) * max(ndl, 0.0) * sun_i * vis;
-    let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough * 0.5);
-    col += sun_col * spec + sky_irr * rim * max(n.y * 0.5 + 0.5, 0.0);
-
-    // Aerial perspective: height-attenuated optical depth plus sun-aligned Mie forward scatter.
-    let cam_y = frame.cam_pos.y;
-    let avg_y = cam_y + 0.5 * d.y * dist;
-    let height_density = mix(0.65, 1.35, exp(-max(avg_y, 0.0) * 0.0045));
-    let fog = 1.0 - exp(-dist * frame.params.y * 1.25 * height_density);
-    let sd = max(dot(d, sun), 0.0);
-    let mie = pow(sd, 6.0) * (0.20 + 0.45 * sunset) * night_scale();
-    let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_col * (mie * 0.65);
-    col = mix(col, fog_col, fog);
-    return finish(col);
+    return finish(shade_surface(in.rel, n, normalize(in.normal), albedo, rough));
 }
