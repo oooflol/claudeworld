@@ -201,6 +201,8 @@ struct Game {
     dyn_boxes: Vec<DynamicBox>,
     /// Proxies of the trees beyond the loaded chunks (persistent worlds only).
     far_trees: crate::far_trees::FarTrees,
+    /// Instanced trees of the smooth renderer (world mode with `--renderer smooth`).
+    smooth_trees: crate::smooth_trees::SmoothTreeFeed,
     /// `--set collapse_demo=N`: the scripted cliff collapse.
     collapse_demo: Option<CollapseDemo>,
     /// `--set trench_at=N`: the scripted trench of the diversion demo.
@@ -736,6 +738,7 @@ impl Game {
     fn new_world(gpu: &GpuContext, opts: &Options) -> Result<Self> {
         let started = Instant::now();
         let registry = Arc::new(MaterialRegistry::load_bundled().context("cannot load materials")?);
+        let tree_table = cw_render_smooth::MaterialTable::from_registry(&registry);
         let dir = opts
             .world_dir
             .clone()
@@ -797,6 +800,10 @@ impl Game {
                 &stream_cfg,
             ),
         )?;
+        // The instanced trees draw every tree of the world, so the terrain meshes leave them out.
+        if let Some(smooth) = renderer.smooth_mut() {
+            smooth.set_exclude_trees(&registry, true);
+        }
         renderer
             .set_far_terrain(&gpu.device, &gpu.queue, &world::far_terrain(&setup))
             .context("cannot upload the far terrain")?;
@@ -1067,6 +1074,7 @@ impl Game {
                     .is_none_or(|(_, v)| *v >= 0.5);
                 f
             },
+            smooth_trees: crate::smooth_trees::SmoothTreeFeed::new(tree_table),
             lab: None,
             session: Some(Session {
                 streamer,
@@ -1081,6 +1089,7 @@ impl Game {
     /// Loads materials, generates the test scene and uploads it to the GPU.
     fn new_scene(gpu: &GpuContext, opts: &Options) -> Result<Self> {
         let registry = Arc::new(MaterialRegistry::load_bundled().context("cannot load materials")?);
+        let tree_table = cw_render_smooth::MaterialTable::from_registry(&registry);
         let gen_start = Instant::now();
         let mut world = if opts.lab {
             cw_worldgen::generate_lab(&registry).context("cannot generate the lab scene")?
@@ -1263,6 +1272,7 @@ impl Game {
             dyn_demo_time_s: 0.0,
             dyn_boxes: Vec::new(),
             far_trees: crate::far_trees::FarTrees::new(),
+            smooth_trees: crate::smooth_trees::SmoothTreeFeed::new(tree_table),
             session: None,
             lab,
         })
@@ -1918,15 +1928,26 @@ impl App {
         if game.lab.is_none()
             && let Some(session) = game.session.as_ref()
         {
-            if let Some(lease) = lease.as_mut() {
-                game.far_trees.update(
-                    game.camera.position_m,
-                    &session.setup.source,
-                    &session.setup.plan,
-                    lease.world(),
-                );
+            if let Some(smooth) = game.renderer.smooth_mut() {
+                if let Some(lease) = lease.as_mut() {
+                    game.smooth_trees.update(
+                        game.camera.position_m,
+                        &session.setup.source,
+                        lease.world(),
+                        smooth,
+                    );
+                }
+            } else {
+                if let Some(lease) = lease.as_mut() {
+                    game.far_trees.update(
+                        game.camera.position_m,
+                        &session.setup.source,
+                        &session.setup.plan,
+                        lease.world(),
+                    );
+                }
+                game.far_trees.append_boxes(&mut game.dyn_boxes);
             }
-            game.far_trees.append_boxes(&mut game.dyn_boxes);
         }
         if let Some(animals) = game.animals.as_ref() {
             animals.append_boxes(game.camera.position_m, &mut game.dyn_boxes);
@@ -2148,7 +2169,7 @@ impl App {
                 .max_height(max_panel_h)
                 .show(&ctx, |ui| {
                     ui.label(format!("FPS: {fps:.0}   frame {frame_ms:.2} ms"));
-                    if game.lab.is_none() && game.session.is_some() {
+                    if game.lab.is_none() && game.session.is_some() && !is_smooth {
                         let (trees, boxes) = game.far_trees.counts();
                         ui.checkbox(
                             &mut game.far_trees.enabled,
@@ -2157,7 +2178,7 @@ impl App {
                     }
                     match gpu_timings {
                         Some(t) if is_smooth => ui.label(format!(
-                            "GPU: {:.2} ms (3 shadow cascades + main pass, MSAA 4x)",
+                            "GPU: {:.2} ms (3 shadow cascades + main pass)",
                             t.total_ms
                         )),
                         Some(t) => ui.label(format!(
@@ -2337,6 +2358,17 @@ impl App {
                                 st.drawn_triangles as f64 / 1.0e6,
                                 st.total_triangles as f64 / 1.0e6,
                                 st.pending_chunks
+                            ));
+                            ui.label(format!(
+                                "MSAA: {}x   smooth trees: {} ({} / {} / {} drawn at LOD 0/1/2), {:.2} M tris, {:.1} MiB, scan {:.1} ms",
+                                st.msaa_samples,
+                                st.tree_count,
+                                st.trees_drawn[0],
+                                st.trees_drawn[1],
+                                st.trees_drawn[2],
+                                st.tree_triangles as f64 / 1.0e6,
+                                mib(st.tree_vram_bytes),
+                                game.smooth_trees.last_scan_ms
                             ));
                             ui.label(format!(
                                 "LOD chunks (10/20/40/80 cm): {} / {} / {} / {}",
@@ -2575,6 +2607,12 @@ impl App {
                     avg_ms_per_chunk = st.avg_ms_per_chunk,
                     last_ms_per_chunk = st.last_ms_per_chunk,
                     mesh_mib = st.mesh_vram_bytes as f64 / (1024.0 * 1024.0),
+                    msaa_samples = st.msaa_samples,
+                    tree_count = st.tree_count,
+                    trees_drawn = ?st.trees_drawn,
+                    tree_triangles = st.tree_triangles,
+                    tree_mib = st.tree_vram_bytes as f64 / (1024.0 * 1024.0),
+                    tree_scan_ms = game.smooth_trees.last_scan_ms,
                     "smooth mesher stats at screenshot"
                 );
             }
@@ -2815,14 +2853,19 @@ impl App {
         );
         if let BackendInfo::Smooth(st) = game.renderer.info() {
             println!(
-                "smooth ({}): {} chunk meshes, {} triangles, {:.3} ms/chunk avg ({} jobs), mesh GPU {:.0} MiB, LODs {:?}",
+                "smooth ({}): {} chunk meshes, {} triangles, {:.3} ms/chunk avg ({} jobs), mesh GPU {:.0} MiB, LODs {:?}, MSAA {}x, trees {} (drawn per LOD {:?}, {} triangles, {:.1} MiB)",
                 st.mesher.label(),
                 st.total_chunks,
                 st.total_triangles,
                 st.avg_ms_per_chunk,
                 st.mesh_jobs,
                 st.mesh_vram_bytes as f64 / (1024.0 * 1024.0),
-                st.lod_counts
+                st.lod_counts,
+                st.msaa_samples,
+                st.tree_count,
+                st.trees_drawn,
+                st.tree_triangles,
+                st.tree_vram_bytes as f64 / (1024.0 * 1024.0)
             );
         }
         if let Some(session) = game.session.as_ref() {

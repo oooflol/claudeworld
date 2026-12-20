@@ -125,7 +125,12 @@ pub struct MaterialEntry {
 #[derive(Clone, Debug)]
 pub struct MaterialTable {
     entries: Vec<MaterialEntry>,
+    /// Per material index: wood, foliage or berries (what the instanced trees draw).
+    tree: Vec<bool>,
 }
+
+/// Material tags that mark tree parts (the registry has no separate category field).
+const TREE_TAGS: [&str; 3] = ["wood", "foliage", "berries"];
 
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -138,12 +143,21 @@ fn srgb_to_linear(c: f32) -> f32 {
 impl MaterialTable {
     /// Builds the table from explicit entries (index = material id).
     pub fn new(entries: Vec<MaterialEntry>) -> Self {
-        Self { entries }
+        let tree = vec![false; entries.len()];
+        Self { entries, tree }
     }
 
     /// Reads the table from the registry. Solid and granular materials are terrain, except
     /// herbaceous ground cover (grass, flowers), which stays out of the smooth surface.
     pub fn from_registry(registry: &MaterialRegistry) -> Self {
+        Self::from_registry_opts(registry, false)
+    }
+
+    /// Like [`MaterialTable::from_registry`]; with `exclude_trees` the materials tagged `wood`,
+    /// `foliage` or `berries` are not terrain either (instanced trees draw them instead). Their
+    /// colours stay in the table.
+    pub fn from_registry_opts(registry: &MaterialRegistry, exclude_trees: bool) -> Self {
+        let mut tree = vec![false; registry.len()];
         let mut entries = vec![
             MaterialEntry {
                 solid: false,
@@ -159,9 +173,13 @@ impl MaterialTable {
             };
             let ground_cover =
                 matches!(m.detail.micro_shape, MicroShape::Grass | MicroShape::Flower);
+            let is_tree = m.tags.iter().any(|t| TREE_TAGS.contains(&t.as_str()));
+            tree[id.index()] = is_tree;
             let lin = |c: u8| srgb_to_linear(f32::from(c) / 255.0);
             *slot = MaterialEntry {
-                solid: matches!(m.phase, Phase::Solid | Phase::Granular) && !ground_cover,
+                solid: matches!(m.phase, Phase::Solid | Phase::Granular)
+                    && !ground_cover
+                    && !(exclude_trees && is_tree),
                 color: [
                     lin(m.color_srgb.0),
                     lin(m.color_srgb.1),
@@ -171,7 +189,12 @@ impl MaterialTable {
                 cover: ground_cover,
             };
         }
-        Self { entries }
+        Self { entries, tree }
+    }
+
+    /// Whether the material is a tree part (tagged `wood`, `foliage` or `berries`).
+    pub fn is_tree_material(&self, material_index: usize) -> bool {
+        self.tree.get(material_index).copied().unwrap_or(false)
     }
 
     fn get(&self, index: usize) -> MaterialEntry {
@@ -725,6 +748,42 @@ mod tests {
     use cw_core::coords::VoxelPos;
     use cw_core::ids::MaterialId;
     use cw_voxel::{Voxel, VoxelBounds};
+
+    #[test]
+    fn exclude_trees_drops_wood_and_foliage_only() {
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        let with = MaterialTable::from_registry(&reg);
+        let without = MaterialTable::from_registry_opts(&reg, true);
+        let (mut trees, mut kept) = (0, 0);
+        for (id, m) in reg.iter() {
+            let i = id.index();
+            let tagged = m
+                .tags
+                .iter()
+                .any(|t| ["wood", "foliage", "berries"].contains(&t.as_str()));
+            assert_eq!(without.is_tree_material(i), tagged, "{}", m.name);
+            if tagged {
+                trees += 1;
+                assert!(!without.entry(i).solid, "{} is excluded", m.name);
+                assert_eq!(without.entry(i).color, with.entry(i).color);
+            } else {
+                assert_eq!(without.entry(i).solid, with.entry(i).solid, "{}", m.name);
+                kept += usize::from(with.entry(i).solid);
+            }
+        }
+        assert!(trees >= 8 && kept > 5);
+        for name in ["birch_wood", "conifer_wood", "conifer_needles"] {
+            let i = reg.id_of(name).expect("material").index();
+            assert!(with.entry(i).solid && !without.entry(i).solid, "{name}");
+        }
+        for tag in ["stone", "soil", "clay"] {
+            let solid = reg
+                .iter()
+                .filter(|(_, m)| m.tags.iter().any(|t| t == tag))
+                .all(|(id, _)| without.entry(id.index()).solid);
+            assert!(solid, "{tag} stays solid");
+        }
+    }
 
     fn table() -> MaterialTable {
         let air = MaterialEntry {

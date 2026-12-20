@@ -4,8 +4,8 @@ Stage 1 of the smooth renderer: a sibling of `cw_render` that draws the voxel te
 mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_contouring`).
 
 - **Responsibility:** mesh `VoxelWorld` chunks (Surface Nets or Dual Contouring on one shared dual
-  grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, an
-  MSAA main pass, sky, aerial perspective and ACES.
+  grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, a
+  main pass without MSAA, sky, aerial perspective and ACES.
 - **Public API:** `SmoothRenderer` (`new`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
   `render`, `end_frame`, `read_lit_image_srgb8`, `stats`), `MesherKind`, `SmoothStats`,
   `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`.
@@ -24,3 +24,12 @@ picks the level from the horizontal camera distance (36 / 76 / 132 m, +-8 m hyst
 at most 64 chunks per sync when the camera moves, and hides cracks between levels with boundary
 skirts (`append_boundary_skirts`, `0.65 * stride` voxels deep). The main pass and the three shadow
 cascades cull chunk boxes against `Frustum` planes (Gribb-Hartmann).
+
+**Instanced trees (Stage 2B):** `SmoothRenderer::set_trees(&[SmoothTreeInstance])` draws trees from
+0 to 900 m. Two archetypes (broadleaf, conifer) times three levels (under 90 m, 90 to 300 m, 300
+to 900 m) are built procedurally at startup (`trees::build_tree_mesh`) and drawn instanced: at most
+6 draw calls in the main pass, 4 per shadow cascade (levels 0 and 1 cast shadows). The vertex
+shader deforms the unit mesh per instance; `smooth_trees.wgsl` is appended to the terrain shader so
+trees share its lighting. In world mode `set_exclude_trees(registry, true)` leaves wood, foliage and
+berry voxels (by material tag) out of the terrain meshes. The main pass no longer uses MSAA
+(measured: about 1.3 ms of the main pass, not the 16 ms assumed).

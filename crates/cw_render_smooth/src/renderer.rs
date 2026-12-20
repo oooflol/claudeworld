@@ -1,9 +1,10 @@
-//! wgpu side of the smooth renderer: chunk mesh cache, three shadow cascades, MSAA main pass
-//! (sky, terrain chunks, far terrain) and the offscreen read-back.
+//! wgpu side of the smooth renderer: chunk mesh cache, three shadow cascades, the main pass
+//! (sky, terrain chunks, far terrain, instanced trees; no MSAA) and the offscreen read-back.
 
 use crate::far_mesh::build_far_mesh;
 use crate::frustum::Frustum;
 use crate::mesher::{ChunkMesh, MAX_LOD, MaterialTable, Vertex, mesh_chunk_lod};
+use crate::trees::{SmoothTreeInstance, TreeGpu};
 use crate::{MesherKind, SmoothError, SmoothStats};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
@@ -29,8 +30,9 @@ const SPLITS_M: [f32; CASCADES] = [35.0, 140.0, 450.0];
 const NEAR_M: f32 = 0.1;
 /// How far towards the sun a shadow caster can sit and still be drawn, in metres.
 const CASTER_REACH_M: f32 = 600.0;
-/// MSAA sample count of the main pass.
-const SAMPLES: u32 = 4;
+/// Samples per pixel of the main pass. 1 (no MSAA): at native resolution 4x MSAA cost ~16 ms
+/// of a 26 ms frame in bandwidth and resolve, for edges the dense meshes barely show.
+const SAMPLES: u32 = 1;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Chunks meshed per rayon batch; the time budget is checked between batches.
 const BATCH: usize = 128;
@@ -133,7 +135,6 @@ struct FrameDraw {
 
 struct Targets {
     size: (u32, u32),
-    msaa: wgpu::TextureView,
     depth: wgpu::TextureView,
 }
 
@@ -171,6 +172,8 @@ pub struct SmoothRenderer {
     device: wgpu::Device,
     format: wgpu::TextureFormat,
     table: MaterialTable,
+    exclude_trees: bool,
+    trees: TreeGpu,
     mesher: MesherKind,
     // Chunk cache.
     chunks: BTreeMap<ChunkPos, GpuChunk>,
@@ -492,15 +495,26 @@ impl SmoothRenderer {
             cache: None,
         });
 
+        let trees = TreeGpu::new(
+            device,
+            format,
+            DEPTH_FORMAT,
+            SAMPLES,
+            TERRAIN_WGSL,
+            &frame_bgl,
+            &cascade_bgl,
+        );
         let timer = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| GpuTimer::new(device, queue));
-        let targets = Self::create_targets(device, format, output_size);
+        let targets = Self::create_targets(device, output_size);
         let mut renderer = Self {
             device: device.clone(),
             format,
             table: MaterialTable::from_registry(registry),
+            exclude_trees: false,
+            trees,
             mesher,
             chunks: BTreeMap::new(),
             known: BTreeMap::new(),
@@ -614,36 +628,26 @@ impl SmoothRenderer {
         })
     }
 
-    fn create_targets(
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        size: (u32, u32),
-    ) -> Targets {
+    fn create_targets(device: &wgpu::Device, size: (u32, u32)) -> Targets {
         let size = (size.0.max(1), size.1.max(1));
         let extent = wgpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         };
-        let make = |label: &str, format| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: extent,
-                    mip_level_count: 1,
-                    sample_count: SAMPLES,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                })
-                .create_view(&wgpu::TextureViewDescriptor::default())
-        };
-        Targets {
-            size,
-            msaa: make("smooth msaa color", format),
-            depth: make("smooth msaa depth", DEPTH_FORMAT),
-        }
+        let depth = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("smooth depth"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: SAMPLES,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        Targets { size, depth }
     }
 
     // ---- configuration ----
@@ -670,6 +674,38 @@ impl SmoothRenderer {
         self.last_batch_ms = 0.0;
     }
 
+    /// Whether wood, foliage and berry voxels are left out of the terrain meshes (the instanced
+    /// trees of [`SmoothRenderer::set_trees`] draw them instead).
+    pub fn exclude_trees(&self) -> bool {
+        self.exclude_trees
+    }
+
+    /// Switches whether tree voxels are meshed as terrain. Drops every chunk mesh and queues all
+    /// loaded chunks for re-meshing, like [`SmoothRenderer::set_mesher`].
+    pub fn set_exclude_trees(&mut self, registry: &MaterialRegistry, exclude: bool) {
+        if exclude == self.exclude_trees {
+            return;
+        }
+        self.exclude_trees = exclude;
+        self.table = MaterialTable::from_registry_opts(registry, exclude);
+        let positions: Vec<ChunkPos> = self.chunks.keys().copied().collect();
+        for pos in positions {
+            self.drop_chunk(pos);
+        }
+        self.dirty = self.known.keys().copied().collect();
+    }
+
+    /// The material table the renderer meshes with (colours for tree instances).
+    pub fn material_table(&self) -> &MaterialTable {
+        &self.table
+    }
+
+    /// Replaces the instanced trees. They are frustum culled and bucketed by distance every frame
+    /// (level of detail 0 under 90 m, 1 under 300 m, 2 out to 900 m); levels 0 and 1 cast shadows.
+    pub fn set_trees(&mut self, trees: &[SmoothTreeInstance]) {
+        self.trees.set_trees(trees);
+    }
+
     /// Time the last sync took, in milliseconds.
     pub fn last_sync_ms(&self) -> f64 {
         self.last_sync.as_secs_f64() * 1000.0
@@ -677,6 +713,7 @@ impl SmoothRenderer {
 
     /// Statistics for the debug panel.
     pub fn stats(&self) -> SmoothStats {
+        let tree = self.trees.stats();
         SmoothStats {
             mesher: self.mesher,
             total_chunks: self.chunks.len(),
@@ -693,17 +730,22 @@ impl SmoothRenderer {
                 (self.job_ms_sum / self.jobs as f64) as f32
             },
             mesh_vram_bytes: self.mesh_bytes,
+            msaa_samples: SAMPLES,
+            tree_count: tree.total,
+            trees_drawn: tree.drawn,
+            tree_triangles: tree.triangles,
+            tree_vram_bytes: tree.bytes,
         }
     }
 
     /// The renderer draws at the output size; the internal ray-march size is not used.
     pub fn resize(&mut self, _device: &wgpu::Device, _internal_size: (u32, u32)) {}
 
-    /// Sets the size of the surface (re-creates the MSAA and depth targets when it changed).
+    /// Sets the size of the surface (re-creates the depth target when it changed).
     pub fn set_output_size(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         let size = (size.0.max(1), size.1.max(1));
         if size != self.targets.size {
-            self.targets = Self::create_targets(device, self.format, size);
+            self.targets = Self::create_targets(device, size);
         }
     }
 
@@ -1084,8 +1126,9 @@ impl SmoothRenderer {
         let shadow = u64::from(SHADOW_SIZE) * u64::from(SHADOW_SIZE) * 4 * CASCADES as u64;
         self.mesh_bytes
             + self.far.as_ref().map_or(0, |f| f.bytes)
+            + self.trees.stats().bytes
             + shadow
-            + pixels * u64::from(SAMPLES) * 8
+            + pixels * u64::from(SAMPLES) * 4
     }
 
     /// Latest completed GPU timings (`total_ms` is the whole frame; the other fields are the
@@ -1245,6 +1288,8 @@ impl SmoothRenderer {
         self.drawn_chunks = drawn_chunks;
         self.drawn_triangles = drawn_triangles;
         self.draw = draw;
+        self.trees
+            .prepare(&self.device, queue, cam, &main_frustum, &cascade_frustums);
 
         let mut shadow_vp = [[[0.0f32; 4]; 4]; CASCADES];
         let mut cascade_info = [[0.0f32; 4]; CASCADES];
@@ -1358,16 +1403,17 @@ impl SmoothRenderer {
                     pass.draw_indexed(0..c.index_count, 0, c.slot..c.slot + 1);
                 }
             }
+            self.trees.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("smooth main"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.targets.msaa,
+                view: target,
                 depth_slice: None,
-                resolve_target: Some(target),
+                resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Discard,
+                    store: wgpu::StoreOp::Store,
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -1398,6 +1444,7 @@ impl SmoothRenderer {
                 pass.draw_indexed(0..c.index_count, 0, c.slot..c.slot + 1);
             }
         }
+        self.trees.draw_main(&mut pass, &self.frame_bind);
     }
 
     /// Re-renders the last frame offscreen and returns it as tightly packed RGBA8 with sRGB

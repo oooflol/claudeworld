@@ -1,0 +1,64 @@
+// Shared by the tree main and shadow passes: deforms the unit tree mesh per instance.
+//
+// Mesh `part`: 0 trunk (pos = (0, y, 0) along the trunk), 0.25 limb (pos on the limb axis in crown
+// space), 1 foliage (pos in crown space). In crown space x and z are crown radii and y runs from
+// the crown start (0) to the tree top (1). `offset` is a ring offset in trunk radii.
+
+struct TreeIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) offset: vec3<f32>,
+    // x = part, y = ambient shade weight
+    @location(3) shade: vec2<f32>,
+    // camera-relative anchor, yaw
+    @location(4) ia: vec4<f32>,
+    // height, crown start fraction, crown radius, trunk radius
+    @location(5) ib: vec4<f32>,
+    // trunk colour, share of the height the trunk reaches
+    @location(6) ic: vec4<f32>,
+    // foliage colour, seed bits
+    @location(7) id: vec4<f32>,
+}
+
+// Trunks reach this far below the anchor so slopes never show a floating trunk.
+const TREE_BELOW_M: f32 = 0.5;
+// Trunks never get thinner than this fraction of the distance (capped), so they stay visible far out.
+const TRUNK_MIN_PER_M: f32 = 0.0005;
+const TRUNK_MIN_CAP_M: f32 = 0.45;
+
+fn tree_rotate_y(v: vec3<f32>, yaw: f32) -> vec3<f32> {
+    let c = cos(yaw);
+    let s = sin(yaw);
+    return vec3<f32>(c * v.x + s * v.z, v.y, -s * v.x + c * v.z);
+}
+
+// Camera-relative position of a vertex.
+fn tree_place(v: TreeIn) -> vec3<f32> {
+    let height = v.ib.x;
+    let crown_start = v.ib.y;
+    let crown_r = v.ib.z;
+    let trunk_r = max(v.ib.w, min(length(v.ia.xyz) * TRUNK_MIN_PER_M, TRUNK_MIN_CAP_M));
+    let part = v.shade.x;
+    var local: vec3<f32>;
+    if (part < 0.1) {
+        let y = v.pos.y * v.ic.w * height - TREE_BELOW_M * (1.0 - v.pos.y);
+        local = vec3<f32>(0.0, y, 0.0) + v.offset * trunk_r;
+    } else {
+        let y = mix(crown_start, 1.0, v.pos.y) * height;
+        local = vec3<f32>(v.pos.x * crown_r, y, v.pos.z * crown_r);
+        if (part < 0.5) {
+            local += v.offset * trunk_r;
+        }
+    }
+    return v.ia.xyz + tree_rotate_y(local, v.ia.w);
+}
+
+fn tree_normal(v: TreeIn) -> vec3<f32> {
+    var n = v.normal;
+    if (v.shade.x >= 0.5) {
+        // Crown space is stretched by the radius and half the crown height.
+        let crown_h = max(0.5 * (1.0 - v.ib.y) * v.ib.x, 0.05);
+        n = normalize(n / vec3<f32>(max(v.ib.z, 0.05), crown_h, max(v.ib.z, 0.05)));
+    }
+    return tree_rotate_y(n, v.ia.w);
+}
