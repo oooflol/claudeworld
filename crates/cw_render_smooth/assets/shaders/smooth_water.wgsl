@@ -24,6 +24,10 @@ struct WaterDraw {
 }
 
 @group(1) @binding(1) var<uniform> wd: WaterDraw;
+// Copy of the finished opaque HDR frame (before the water): the refracted bed and the screen-space
+// reflections are read from it.
+@group(1) @binding(2) var hdr_copy: texture_2d<f32>;
+@group(1) @binding(3) var hdr_samp: sampler;
 
 const NEAR_M: f32 = 0.1;
 // Absorption of liquid water in 1/m for red, green and blue (Pope and Fry 1997, raised towards
@@ -43,6 +47,11 @@ const W_RIPPLE_DETAIL_M: f32 = 60.0;
 const W_WIND_DRIFT: vec2<f32> = vec2<f32>(0.10, 0.06);
 // Width of the shore foam band; shallow streams of 15 to 20 cm stay clear water.
 const W_SHORE_FOAM_M: f32 = 0.05;
+// Water thinner than this (m) is a wet film: no Fresnel sheen, no body, it fades to the ground.
+const W_THIN_FILM_M: f32 = 0.03;
+const SSR_STEPS: i32 = 20;
+const SSR_START_M: f32 = 0.6;
+const SSR_MAX_M: f32 = 250.0;
 
 // ---- procedural ripples and foam (value noise advected by the flow, two cross-faded phases) ----
 
@@ -102,6 +111,63 @@ fn wv_foam_pattern(p: vec2<f32>, v: vec2<f32>, t: f32) -> f32 {
             + wv_noise(q * 5.1 + vec2<f32>(4.4, 8.8)) * 0.15);
     }
     return acc;
+}
+
+// ---- screen-space reflections (water only) ----
+
+// Marches `dir` from the camera-relative point `rel` through the opaque depth copy. Returns the
+// reflected scene radiance in rgb and the hit weight (edge faded) in a.
+fn water_ssr(rel: vec3<f32>, dir: vec3<f32>, size: vec2<f32>, jitter: f32, origin_depth: f32) -> vec4<f32> {
+    let growth = pow(SSR_MAX_M / SSR_START_M, 1.0 / f32(SSR_STEPS));
+    var t_prev = 0.0;
+    var t = SSR_START_M * pow(growth, jitter);
+    for (var i = 0; i < SSR_STEPS; i++) {
+        let p = rel + dir * t;
+        let clip = frame.view_proj * vec4<f32>(p, 1.0);
+        if (clip.w <= 0.05) {
+            break;
+        }
+        let uv = vec2<f32>(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+            break;
+        }
+        let sd = textureLoad(depth_copy, vec2<i32>(uv * size), 0);
+        if (sd > 0.0) {
+            let scene_m = NEAR_M / sd;
+            let ray_m = dot(p, frame.cam_fwd.xyz);
+            let behind = ray_m - scene_m;
+            // Adaptive thickness: thicker far away, where one pixel spans more metres.
+            let thick = 0.35 + 0.08 * t;
+            // Hits closer to the camera than the water point itself are foreground occluders.
+            if (behind > 0.0 && behind < thick && scene_m > origin_depth - 0.5) {
+                // Refine between the last miss and this hit.
+                var lo = t_prev;
+                var hi = t;
+                for (var k = 0; k < 4; k++) {
+                    let mid = 0.5 * (lo + hi);
+                    let pm = rel + dir * mid;
+                    let cm = frame.view_proj * vec4<f32>(pm, 1.0);
+                    let um = vec2<f32>(cm.x / cm.w * 0.5 + 0.5, 0.5 - cm.y / cm.w * 0.5);
+                    let dm = textureLoad(depth_copy, vec2<i32>(clamp(um, vec2<f32>(0.0), vec2<f32>(0.999)) * size), 0);
+                    if (dm > 0.0 && dot(pm, frame.cam_fwd.xyz) > NEAR_M / dm) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let ph = rel + dir * hi;
+                let ch = frame.view_proj * vec4<f32>(ph, 1.0);
+                let uvh = clamp(vec2<f32>(ch.x / ch.w * 0.5 + 0.5, 0.5 - ch.y / ch.w * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+                let e = min(min(uvh.x, 1.0 - uvh.x), min(uvh.y, 1.0 - uvh.y));
+                let edge_fade = smoothstep(0.0, 0.12, e) * (1.0 - smoothstep(0.6, 1.0, t / SSR_MAX_M));
+                let col = textureSampleLevel(hdr_copy, hdr_samp, uvh, 0.0).rgb;
+                return vec4<f32>(min(col, vec3<f32>(64.0)), edge_fade);
+            }
+        }
+        t_prev = t;
+        t *= growth;
+    }
+    return vec4<f32>(0.0);
 }
 
 // ---- vertex stage ----
@@ -208,6 +274,8 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
 
     // Path to the opaque bed behind the surface, from the copy of the depth buffer.
     var raw_path = W_MAX_PATH_M;
+    let tex_size = vec2<f32>(textureDimensions(depth_copy));
+    let uv0 = in.pos.xy / tex_size;
     let od = textureLoad(depth_copy, vec2<i32>(in.pos.xy), 0);
     if (od > 0.0) {
         let bed_view = NEAR_M / od;
@@ -257,7 +325,8 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     let sun_i = frame.sun.w;
     var vis = 0.0;
     if (sun.y > 0.0) {
-        vis = sun_visibility(in.rel, vec3<f32>(0.0, 1.0, 0.0), dot(in.rel, frame.cam_fwd.xyz), sun.y);
+        vis = sun_visibility(in.rel, vec3<f32>(0.0, 1.0, 0.0), dot(in.rel, frame.cam_fwd.xyz), sun.y)
+            * cloud_sun_shadow(in.rel);
     }
     let sun_c = sun_color();
     let sky_irr = sky_irr_up();
@@ -268,37 +337,70 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     let down_light = sun_c * (max(sun.y, 0.0) * sun_i * vis) + sky_irr;
     let body = mix(W_BODY, W_SILT_BODY, turb) * down_light * (vec3<f32>(1.0) - trans);
 
-    // Schlick Fresnel sky reflection and the crisp sun glint.
+    // Wet film: where the column is thinner than a few centimetres the water has no sheen of its
+    // own, so riverbanks never show blue sky paint.
+    let thin = smoothstep(0.0, W_THIN_FILM_M, depth_m);
+
+    // Schlick Fresnel reflection: screen-space scene reflection falling back to the sky.
     let cosv = clamp(dot(-d, n), 0.0, 1.0);
-    let fres = W_F0 + (1.0 - W_F0) * pow(1.0 - cosv, 5.0);
+    let fres = (W_F0 + (1.0 - W_F0) * pow(1.0 - cosv, 5.0)) * thin;
     var r = reflect(d, n);
     r.y = max(r.y, 0.02);
     r = normalize(r);
     let sd = max(dot(r, sun), 0.0);
     let glint_gate = clamp(sun_i, 0.0, 1.0);
-    // The full sky (clouds, sun disk and halo) reflects; only a sharp sparkle of the rippled
-    // sun is added on top, shadowed like the surface.
-    let refl = sky(r) + sun_c * (vis * glint_gate) * (pow(sd, 800.0) * 4.0);
+    let sun_glint = sun_c * (vis * glint_gate);
+    // Sparkling glitter: a crisp lobe on a high-frequency ripple normal; the lobe broadens with
+    // distance where the ripples are sub-pixel (Toksvig: variance widens the lobe).
+    var glitter = 0.0;
+    if (dist < W_RIPPLE_FAR_M && sun.y > 0.0) {
+        let hs = wv_ripple_slope(abs_xz + vec2<f32>(11.7, 4.1), drift * 1.7, t, 16.0)
+            * (0.020 + 0.5 * amp) * fade;
+        let nh = normalize(vec3<f32>(-hs.x, 1.0, -hs.y));
+        var rh = reflect(d, nh);
+        rh.y = max(rh.y, 0.0);
+        let variance = dot(hs, hs) * 0.5 + dist * 2.0e-5;
+        let power = 6000.0 / (1.0 + 6000.0 * variance);
+        let norm = (power + 2.0) * 0.15915494;
+        glitter = pow(max(dot(normalize(rh), sun), 0.0), power) * norm * 0.05;
+    }
+    let sky_refl = sky(r) + sun_glint * (pow(sd, 800.0) * 4.0 + glitter);
+    var refl = sky_refl;
+    if (fres > 0.002 && dist < 800.0) {
+        let ssr = water_ssr(in.rel, r, tex_size, ign(in.pos.xy), dot(in.rel, frame.cam_fwd.xyz));
+        refl = mix(sky_refl, ssr.rgb + sun_glint * glitter, ssr.a);
+    }
 
-    var lit = body * (1.0 - fres) + refl * fres;
-    // Transmittance as one number: the framebuffer behind the water keeps this share of itself.
+    // Refracted bed: the hdr copy behind the surface, nudged by the ripple normal while the sample
+    // stays underwater (a closer opaque pixel there would smear the bank over the water).
+    var uv_r = uv0;
+    let uv_try = uv0 + n.xz * (min(depth_m, 1.0) * 0.035);
+    if (all(uv_try > vec2<f32>(0.0)) && all(uv_try < vec2<f32>(1.0))) {
+        let rd = textureLoad(depth_copy, vec2<i32>(uv_try * tex_size), 0);
+        if (rd <= in.pos.z) {
+            uv_r = uv_try;
+        }
+    }
+    let bed = textureSampleLevel(hdr_copy, hdr_samp, uv_r, 0.0).rgb;
+
+    var own = body * (1.0 - fres) + refl * fres;
+    var through = bed * trans * (1.0 - fres);
+    // Transmittance as one number: how much of the haze in front belongs to the water.
     let trans_s = dot(trans, vec3<f32>(0.4, 0.4, 0.2));
-    var alpha = 1.0 - trans_s * (1.0 - fres);
+    var a_own = 1.0 - trans_s * (1.0 - fres);
     // The wet rim thins out to nothing instead of ending in a hard edge.
-    let edge = smoothstep(0.0, 0.03, select(raw_path, min(raw_path, in.depth_h * 4.0), hydro));
+    let edge = smoothstep(0.0, 0.03, select(raw_path, min(raw_path, in.depth_h * 4.0), hydro)) * thin;
     if (foam > 0.0) {
         let foam_lit = W_FOAM_ALBEDO * (sun_c * (max(n.y * sun.y, 0.0) * sun_i * vis) + sky_irr);
         let k = foam * 0.9;
-        lit = mix(lit, foam_lit, k);
-        alpha = mix(alpha, 1.0, k);
+        own = mix(own, foam_lit, k);
+        through *= 1.0 - k;
+        a_own = mix(a_own, 1.0, k);
     }
-    lit *= edge;
-    alpha *= edge;
 
     // Aerial perspective: the water takes the haze with distance; the bed behind is hazed
-    // already (lit is premultiplied by alpha).
+    // already (the copy holds the composited frame).
     let ap = aerial(in.rel);
-    lit = lit * ap.a + ap.rgb * alpha;
-    lit = apply_underwater(lit, in.rel);
-    return vec4<f32>(finish(lit).rgb, alpha);
+    let lit = (own * ap.a + ap.rgb * a_own + through) * edge;
+    return vec4<f32>(finish(apply_underwater(lit, in.rel)).rgb, edge);
 }

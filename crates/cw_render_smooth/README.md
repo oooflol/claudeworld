@@ -122,3 +122,10 @@ mips) in a compute pass (`smooth_terrain_bake.wgsl`) and builds the GPU material
 (`MaterialGpu`) from the registry's `DetailPattern` / `MicroShape`. `smooth_terrain.wgsl` blends
 the materials by height with triplanar sampling. Ground cover draws petal-card flowers and
 rounded, root-darkened blades; leaves get thin-surface transmission and dithered alpha.
+
+### Sprint 3B: water SSR, bloom, sun shafts, cloud shadows
+
+- Water (`smooth_water.wgsl`): reads `hdr_copy` (copy of the opaque HDR frame) for refraction and 20-step screen-space reflections against the depth copy (sky LUT fallback), thin-film suppression below 3 cm, Toksvig-style glitter lobe.
+- `post.rs` / `smooth_post.wgsl`: Dual-Kawase bloom (5 down, 4 up mips, soft knee 1.2 on exposed colour) and quarter-resolution radial sun shafts; `smooth_resolve.wgsl` adds `bloom * 0.045` and `shafts * 0.35` before AgX (display path only, never the TAA history). Not timed separately (counted in `total`).
+- Cloud shadows: `cloud_sun_shadow` in `smooth_terrain.wgsl` (terrain, trees, water).
+- Cascade 2 re-renders at most every 4th frame on drift (`cascade_cache::amortize_last`).

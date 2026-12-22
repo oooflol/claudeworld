@@ -13,6 +13,7 @@ use crate::gtao::{AO_FORMAT, GtaoInputs, GtaoPass, half_size};
 use crate::mesher::{
     ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh, mesh_chunk_lod, mesh_chunk_water_lod,
 };
+use crate::post::PostPass;
 use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform, jitter_px};
 use crate::terrain_tex::{MATERIAL_SLOTS, MaterialGpu, TerrainTextures, material_gpu_table};
 use crate::trees::{SmoothTreeInstance, TreeGpu};
@@ -313,6 +314,9 @@ struct Targets {
     depth: wgpu::TextureView,
     /// Readable copy of the opaque depth, for the water pass.
     depth_copy: wgpu::Texture,
+    /// Copy of the opaque HDR frame for the water pass (refraction, screen-space reflections).
+    hdr_copy_texture: wgpu::Texture,
+    hdr_copy: wgpu::TextureView,
     /// Linear HDR scene colour: the composite pass's output, everything after it works on this.
     _hdr_texture: wgpu::Texture,
     hdr: wgpu::TextureView,
@@ -454,6 +458,8 @@ pub struct SmoothRenderer {
     /// A cascade must be redrawn although its slice did not move (terrain or far clipmap changed
     /// inside it) but staggering has not reached it yet.
     cascade_forced: [bool; CASCADES],
+    /// Frames since each cascade was last re-rendered (saturating).
+    cascade_age: [u32; CASCADES],
     skip_list: Vec<String>,
     /// Bumped whenever the trees change (their shadows are cached with the cascades).
     tree_revision: u64,
@@ -477,6 +483,8 @@ pub struct SmoothRenderer {
     /// The GPU material table (`MaterialGpu` per material index).
     material_buffer: wgpu::Buffer,
     exposure: ExposureGpu,
+    /// Dual-Kawase bloom and radial sun shafts.
+    post: PostPass,
     /// Wall clock of the last prepared frame (the exposure adapts in real time).
     last_frame_at: Option<Instant>,
     resolve: ResolvePass,
@@ -729,6 +737,7 @@ impl SmoothRenderer {
         });
         let atmos = AtmosGpu::new(device);
         let exposure = ExposureGpu::new(device);
+        let post = PostPass::new(device, hdr_format, &frame_bgl);
         let terrain_tex = TerrainTextures::bake(device, queue);
         let material_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smooth material table"),
@@ -931,13 +940,15 @@ impl SmoothRenderer {
         let targets = Self::create_targets(device, hdr_format, internal_size, output_size);
         let mut resolve = ResolvePass::new(device, format);
         let mut exposure = exposure;
-        Self::bind_resolve(device, &mut resolve, &mut exposure, &targets);
+        let mut post = post;
+        Self::bind_resolve(device, &mut resolve, &mut exposure, &mut post, &targets);
         let mut gtao = gtao;
         Self::bind_gtao(device, &mut gtao, &targets);
         let depth_view = targets
             .depth_copy
             .create_view(&wgpu::TextureViewDescriptor::default());
-        water.bind_depth(device, &depth_view);
+        let hdr_copy_view = targets.hdr_copy.clone();
+        water.bind_depth(device, &depth_view, &hdr_copy_view);
         smoke.bind_depth(device, &depth_view);
         let mut renderer = Self {
             device: device.clone(),
@@ -983,6 +994,7 @@ impl SmoothRenderer {
             cascade_binds,
             cascade_cache: [None; CASCADES],
             cascade_forced: [false; CASCADES],
+            cascade_age: [u32::MAX; CASCADES],
             skip_list: std::env::var("CW_SMOOTH_SKIP")
                 .map(|v| v.split(',').map(str::to_owned).collect())
                 .unwrap_or_default(),
@@ -1005,6 +1017,7 @@ impl SmoothRenderer {
             terrain_tex,
             material_buffer,
             exposure,
+            post,
             last_frame_at: None,
             resolve,
             temporal: TemporalState {
@@ -1190,6 +1203,13 @@ impl SmoothRenderer {
             attach_sample | wgpu::TextureUsages::COPY_SRC,
         );
         let hdr = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr_copy_texture = texture(
+            "smooth hdr copy",
+            size,
+            hdr_format,
+            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let hdr_copy = hdr_copy_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let direct_texture = texture("smooth direct light", size, hdr_format, attach_sample);
         let direct = direct_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let ambient_texture = texture("smooth ambient light", size, hdr_format, attach_sample);
@@ -1214,6 +1234,8 @@ impl SmoothRenderer {
             depth_texture,
             depth,
             depth_copy,
+            hdr_copy_texture,
+            hdr_copy,
             _hdr_texture: hdr_texture,
             hdr,
             _direct_texture: direct_texture,
@@ -1250,30 +1272,48 @@ impl SmoothRenderer {
         device: &wgpu::Device,
         resolve: &mut ResolvePass,
         exposure: &mut ExposureGpu,
+        post: &mut PostPass,
         targets: &Targets,
     ) {
-        resolve.bind(
+        post.bind(
             device,
+            targets.size,
             &targets.hdr,
-            &targets.velocity,
             &targets.depth,
-            [&targets.history[0], &targets.history[1]],
-            &targets.display,
             exposure.state(),
         );
+        if let (Some(bloom), Some(shafts)) = (post.bloom_view(), post.shafts_view()) {
+            resolve.bind(
+                device,
+                &targets.hdr,
+                &targets.velocity,
+                &targets.depth,
+                [&targets.history[0], &targets.history[1]],
+                &targets.display,
+                exposure.state(),
+                bloom,
+                shafts,
+            );
+        }
         exposure.bind(device, &targets.hdr, targets.size);
     }
 
     /// Re-creates the render targets at the given sizes and rebinds everything that reads them.
     fn rebuild_targets(&mut self, device: &wgpu::Device, internal: (u32, u32), output: (u32, u32)) {
         self.targets = Self::create_targets(device, self.hdr_format, internal, output);
-        Self::bind_resolve(device, &mut self.resolve, &mut self.exposure, &self.targets);
+        Self::bind_resolve(
+            device,
+            &mut self.resolve,
+            &mut self.exposure,
+            &mut self.post,
+            &self.targets,
+        );
         Self::bind_gtao(device, &mut self.gtao, &self.targets);
         let view = self
             .targets
             .depth_copy
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.water.bind_depth(device, &view);
+        self.water.bind_depth(device, &view, &self.targets.hdr_copy);
         self.smoke.bind_depth(device, &view);
         self.temporal.valid = false;
     }
@@ -2327,7 +2367,10 @@ impl SmoothRenderer {
                 stale[i] = f32::INFINITY;
             }
         }
-        let picked = cascade_cache::pick_staggered([stale[1], stale[2]]);
+        let picked = cascade_cache::pick_staggered(cascade_cache::amortize_last(
+            [stale[1], stale[2]],
+            self.cascade_age[CASCADES - 1],
+        ));
         let mut render_cascade = [true, picked[0], picked[1]];
         for (render, cache) in render_cascade.iter_mut().zip(&self.cascade_cache).skip(1) {
             // Never rendered: nothing to reuse.
@@ -2335,6 +2378,11 @@ impl SmoothRenderer {
         }
         let mut cascades = live;
         for i in 0..CASCADES {
+            self.cascade_age[i] = if render_cascade[i] {
+                0
+            } else {
+                self.cascade_age[i].saturating_add(1)
+            };
             if render_cascade[i] {
                 self.cascade_forced[i] = false;
                 if i > 0 {
@@ -2737,6 +2785,9 @@ impl SmoothRenderer {
         if water_pass || smoke_pass {
             self.copy_depth(encoder);
         }
+        if water_pass {
+            self.copy_hdr(encoder);
+        }
         let hdr = &self.targets.hdr;
         if water_pass {
             self.encode_water(
@@ -2751,6 +2802,10 @@ impl SmoothRenderer {
                 hdr,
                 stamps(Some(smooth_slots::SMOKE), Some(smooth_slots::SMOKE + 1)),
             );
+        }
+        // Bloom and sun shafts of the finished frame (the resolve pass adds them).
+        if !self.skip("post") {
+            self.post.encode(encoder, &self.frame_bind);
         }
         // Exposure from the finished HDR frame, then temporal upscale into the history, tone map
         // and sharpen into the target.
@@ -2785,6 +2840,20 @@ impl SmoothRenderer {
                 },
             );
         }
+    }
+
+    /// Copies the opaque HDR frame so the water shader can refract and reflect it.
+    fn copy_hdr(&self, encoder: &mut wgpu::CommandEncoder) {
+        let (w, h) = self.targets.size;
+        encoder.copy_texture_to_texture(
+            self.targets._hdr_texture.as_image_copy(),
+            self.targets.hdr_copy_texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     /// The smoke pass: marches the atmosphere window over the finished frame.
@@ -3095,6 +3164,11 @@ mod tests {
             ("atmosphere", crate::atmos::ATMOS_WGSL),
             ("exposure", crate::exposure::EXPOSURE_WGSL),
             ("gtao", crate::gtao::gtao_wgsl(TERRAIN_WGSL).as_str()),
+            ("post", crate::post::post_wgsl().as_str()),
+            (
+                "resolve",
+                include_str!("../assets/shaders/smooth_resolve.wgsl"),
+            ),
         ] {
             let module =
                 naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {e}"));

@@ -84,7 +84,7 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
     if ((diffuse > 0.0 || foliage) && sun_i > 0.0) {
         // Look the shadow map up on the sun-facing side of the surface.
         let ns = select(-n, n, ndl >= 0.0);
-        vis = sun_visibility(rel, ns, dot(rel, frame.cam_fwd.xyz), abs(ndl));
+        vis = sun_visibility(rel, ns, dot(rel, frame.cam_fwd.xyz), abs(ndl)) * cloud_sun_shadow(rel);
     }
     let sun_col = sun_color();
     let ambient = ambient_light(n);

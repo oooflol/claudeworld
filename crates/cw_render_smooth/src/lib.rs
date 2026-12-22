@@ -14,6 +14,7 @@ pub mod ground_cover;
 mod gtao;
 pub mod impostors;
 pub mod mesher;
+mod post;
 pub mod renderer;
 mod resolve;
 mod smoke;
