@@ -102,13 +102,6 @@ const NO_SCAN: u32 = 0xffffffffu;
 // Patched to `false` by the renderer when no photoscan set loaded: the scan code then never reaches
 // the GPU compiler (it costs registers even where no material uses it).
 const SCAN_ENABLED: bool = true;
-// One hex per tile; sharpen barycentrics (Mikkelsen 2022, "Practical Real-Time Hex-Tiling"); taps
-// below HEX_MIN_W are skipped, so the interior of a hex costs 1 fetch, its border 2-3.
-const HEX_GRID: f32 = 3.4641016;
-const HEX_SHARP: f32 = 7.0;
-const HEX_MIN_W: f32 = 0.02;
-// Only the dominant slot is hex-tiled, and only this close (the mips hide repetition beyond).
-const HEX_MAX_DIST_M: f32 = 40.0;
 
 const LOOK_GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.32, 0.23, 0.14);
 // Planet radius (km) and the far end (m) of the aerial perspective froxels: keep in sync with
@@ -580,112 +573,12 @@ fn tri_normal_delta(layer: u32, inv_scale: f32, wp: vec3<f32>, dx: vec3<f32>, dy
     return d;
 }
 
-// ---- photoscan sets (Heitz-Neyret stochastic hex tiling, Mikkelsen 2022 formulation) ----
+// ---- photoscan sets (1-tap triplanar; keeps register pressure low on Apple GPUs) ----
 
-// ah: rgb albedo, a height; nr: xy tilt along (u, v) of the sampling space, z roughness, w AO.
-struct ScanTap {
-    ah: vec4<f32>,
-    nr: vec4<f32>,
-}
-
-// One hash of a hex lattice vertex: 16 bits of rotation, 16 bits of tile offset.
-fn hex_hash(v: vec2<i32>) -> u32 {
-    var x = bitcast<u32>(v.x) * 0x8da6b343u ^ bitcast<u32>(v.y) * 0xd8163841u;
-    x = (x ^ (x >> 16u)) * 0x7feb352du;
-    x = (x ^ (x >> 15u)) * 0x846ca68bu;
-    return x ^ (x >> 16u);
-}
-
-// Samples the set at `uv` through the rotated, offset copy belonging to lattice vertex `v`.
-// `rot_max` = 0 means plain tiling (no rotation, no offset). `want_nr` skips the normal map fetch.
-fn scan_one(layer: u32, uv: vec2<f32>, du: vec2<f32>, dv: vec2<f32>, v: vec2<i32>, rot_max: f32,
-    want_nr: bool) -> ScanTap {
-    var t: ScanTap;
-    if (rot_max == 0.0) {
-        t.ah = textureSampleGrad(scan_albedo_h, terrain_sampler, uv, layer, du, dv);
-        if (want_nr) {
-            let nr = textureSampleGrad(scan_nrm, terrain_sampler, uv, layer, du, dv);
-            t.nr = vec4<f32>(nr.x * 2.0 - 1.0, 1.0 - nr.y * 2.0, nr.z, nr.w);
-        }
-        return t;
-    }
-    let hh = hex_hash(v);
-    let a = (f32(hh & 0xffffu) * (2.0 / 65535.0) - 1.0) * rot_max;
-    let off = vec2<f32>(f32(hh >> 16u), f32((hh >> 8u) & 0xffffu)) * (7.31 / 65535.0);
-    let c = cos(a);
-    let s = sin(a);
-    let r = mat2x2<f32>(vec2<f32>(c, s), vec2<f32>(-s, c));
-    let uvk = r * uv + off;
-    t.ah = textureSampleGrad(scan_albedo_h, terrain_sampler, uvk, layer, r * du, r * dv);
-    if (want_nr) {
-        let nr = textureSampleGrad(scan_nrm, terrain_sampler, uvk, layer, r * du, r * dv);
-        // The map is OpenGL (+Y up the image); sampling v grows down the image, so the tilt along v
-        // is -G. Back to the unrotated frame afterwards.
-        t.nr = vec4<f32>(transpose(r) * vec2<f32>(nr.x * 2.0 - 1.0, 1.0 - nr.y * 2.0), nr.z, nr.w);
-    }
-    return t;
-}
-
-fn scan_sample(layer: u32, uv: vec2<f32>, du: vec2<f32>, dv: vec2<f32>, hex: bool, want_nr: bool) -> ScanTap {
-    let rot_max = scan_sets[layer].y;
-    var o: ScanTap;
-    if (!hex) {
-        return scan_one(layer, uv, du, dv, vec2<i32>(0), 0.0, want_nr);
-    }
-    let st = uv * HEX_GRID;
-    let sk = vec2<f32>(st.x, -0.57735027 * st.x + 1.15470054 * st.y);
-    let b = vec2<i32>(floor(sk));
-    let f = fract(sk);
-    let z = 1.0 - f.x - f.y;
-    var v0 = b;
-    var v1 = b + vec2<i32>(0, 1);
-    var v2 = b + vec2<i32>(1, 0);
-    var w = vec3<f32>(z, f.y, f.x);
-    if (z <= 0.0) {
-        v0 = b + vec2<i32>(1, 1);
-        v1 = b + vec2<i32>(1, 0);
-        v2 = b + vec2<i32>(0, 1);
-        w = vec3<f32>(-z, 1.0 - f.y, 1.0 - f.x);
-    }
-    // w^7 by multiplication; hexes below HEX_MIN_W of the total are skipped.
-    let w2 = w * w;
-    let w4 = w2 * w2;
-    w = w4 * w2 * w;
-    w = select(w, vec3<f32>(0.0), w < vec3<f32>(HEX_MIN_W * (w.x + w.y + w.z)));
-    w = w / max(w.x + w.y + w.z, 1.0e-6);
-    // Plain scans (rotation range 0) only need the offset: still three decorrelated taps.
-    let rm = max(rot_max, 1.0e-4);
-    if (w.x > 0.0) {
-        let t = scan_one(layer, uv, du, dv, v0, rm, want_nr);
-        o.ah += w.x * t.ah;
-        o.nr += w.x * t.nr;
-    }
-    if (w.y > 0.0) {
-        let t = scan_one(layer, uv, du, dv, v1, rm, want_nr);
-        o.ah += w.y * t.ah;
-        o.nr += w.y * t.nr;
-    }
-    if (w.z > 0.0) {
-        let t = scan_one(layer, uv, du, dv, v2, rm, want_nr);
-        o.ah += w.z * t.ah;
-        o.nr += w.z * t.nr;
-    }
-    return o;
-}
-
-struct ScanOut {
-    albedo: vec3<f32>,
-    height: f32,
-    rough: f32,
-    ao: f32,
-    tilt: vec3<f32>,
-}
-
-// Photoscan of material `m` at `wp`, blended over the active projections like `tri_pbr` /
-// `tri_normal_delta` (top: uv xz, x faces: uv zy, z faces: uv xy). The albedo is the scan divided by
-// its set mean times the material colour, so far terrain and mips agree with `color_srgb`.
-fn tri_scan(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>, hex: bool, want_nr: bool) -> ScanOut {
-    var o: ScanOut;
+// Photoscan albedo+height (1 fetch per active projection) for the first height-blend pass.
+fn tri_scan_ah(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>) -> vec4<f32> {
+    var rgb = vec3<f32>(0.0);
+    var h = 0.0;
     for (var p = 0u; p < 3u; p++) {
         let w = select(select(tw.z, tw.x, p == 1u), tw.y, p == 0u);
         if (w <= 0.0) {
@@ -697,13 +590,40 @@ fn tri_scan(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>, 
         let uv = select(select(wp.xy, wp.zy, p == 1u), wp.xz, top);
         let du = select(select(dx.xy, dx.zy, p == 1u), dx.xz, top);
         let dv = select(select(dy.xy, dy.zy, p == 1u), dy.xz, top);
-        let t = scan_sample(layer, uv * k, du * k, dv * k, hex && top, want_nr);
-        o.albedo += w * t.ah.rgb * select(m.scan_tint, m.scan_top_tint, top);
-        o.height += w * t.ah.a;
-        o.rough += w * t.nr.z;
-        o.ao += w * t.nr.w;
-        o.tilt += w * select(select(vec3<f32>(t.nr.x, t.nr.y, 0.0), vec3<f32>(0.0, t.nr.y, t.nr.x), p == 1u),
-            vec3<f32>(t.nr.x, 0.0, t.nr.y), top);
+        let ah = textureSampleGrad(scan_albedo_h, terrain_sampler, uv * k, layer, du * k, dv * k);
+        rgb += w * ah.rgb * select(m.scan_tint, m.scan_top_tint, top);
+        h += w * ah.a;
+    }
+    return vec4<f32>(rgb, h);
+}
+
+struct ScanNr {
+    tilt: vec3<f32>,
+    rough: f32,
+    ao: f32,
+}
+
+// Photoscan normal+rough+ao (only for surviving height-blend slots within detail range).
+fn tri_scan_nr(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>) -> ScanNr {
+    var o: ScanNr;
+    for (var p = 0u; p < 3u; p++) {
+        let w = select(select(tw.z, tw.x, p == 1u), tw.y, p == 0u);
+        if (w <= 0.0) {
+            continue;
+        }
+        let top = p == 0u;
+        let layer = select(m.scan_layer, m.scan_top_layer, top);
+        let k = scan_sets[layer].x;
+        let uv = select(select(wp.xy, wp.zy, p == 1u), wp.xz, top);
+        let du = select(select(dx.xy, dx.zy, p == 1u), dx.xz, top);
+        let dv = select(select(dy.xy, dy.zy, p == 1u), dy.xz, top);
+        let nr = textureSampleGrad(scan_nrm, terrain_sampler, uv * k, layer, du * k, dv * k);
+        let tx = nr.x * 2.0 - 1.0;
+        let ty = 1.0 - nr.y * 2.0;
+        o.rough += w * nr.z;
+        o.ao += w * nr.w;
+        o.tilt += w * select(select(vec3<f32>(tx, ty, 0.0), vec3<f32>(0.0, ty, tx), p == 1u),
+            vec3<f32>(tx, 0.0, ty), top);
     }
     return o;
 }
@@ -1178,8 +1098,6 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
         macro_p = far_retile(md.pattern_layer, md.scale_m, wp, dwx, dwy, dist);
     }
     var pat: array<vec4<f32>, 4>;
-    var scan_rgb: array<vec3<f32>, 4>;
-    var scan_tilt: array<vec3<f32>, 4>;
     var hs = vec4<f32>(0.0);
     var max_h = 0.0;
     for (var i = 0u; i < 4u; i++) {
@@ -1187,24 +1105,21 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
             continue;
         }
         let m = materials[(mat_ids >> (8u * i)) & 255u];
+        var h_val = 0.5;
         if (SCAN_ENABLED && m.scan_layer != NO_SCAN && in.far_flag < 0.5) {
-            // Height feeds the height blend; the other pattern channels are neutral.
-            // Normal, roughness and AO fade to the material's own roughness where the detail has faded
-            // (then the normal map is not fetched at all).
-            let near = df > 0.01;
-            let sc = tri_scan(m, wp, dwx, dwy, tw, i == dom && dist < HEX_MAX_DIST_M, near);
-            pat[i] = vec4<f32>(sc.height, 0.5, select(1.0, mix(1.0, sc.ao, df), near),
-                select(m.roughness, mix(m.roughness, sc.rough, df), near));
-            scan_rgb[i] = sc.albedo;
-            scan_tilt[i] = sc.tilt;
+            let ah = tri_scan_ah(m, wp, dwx, dwy, tw);
+            pat[i] = ah;
+            h_val = ah.a;
         } else {
-            pat[i] = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+            let p = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+            pat[i] = p;
+            h_val = p.x;
         }
         // The hill-scale height pushes neighbouring slots in opposite directions: material borders
         // break up into patches instead of following the coarse vertices. Steep bedded faces keep
         // their straight contacts (bands), so the push fades out with the slope.
         let side = select(-1.0, 1.0, ((mat_ids >> (8u * i)) & 1u) == 0u);
-        hs[i] = w4[i] * max(0.25 + pat[i].x + side * (macro_p.x - 0.5) * 0.9 * far_mix * (1.0 - steep), 0.02);
+        hs[i] = w4[i] * max(0.25 + h_val + side * (macro_p.x - 0.5) * 0.9 * far_mix * (1.0 - steep), 0.02);
         max_h = max(max_h, hs[i]);
     }
     // Height-blend sharpness: crisp near the camera, soft on the coarse far clipmap triangles
@@ -1227,12 +1142,20 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
         }
         let m = materials[(mat_ids >> (8u * i)) & 255u];
         let p = pat[i];
-        let cavity = mix(0.45, 1.0, p.z) * mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
         if (SCAN_ENABLED && m.scan_layer != NO_SCAN && in.far_flag < 0.5) {
-            albedo += hw[i] * scan_rgb[i] * cavity;
-            rough += hw[i] * clamp(p.w, 0.05, 1.0);
-            tilt += (hw[i] * df) * scan_tilt[i];
+            var scan_ao = 1.0;
+            var scan_r = m.roughness;
+            if (df > 0.01) {
+                let nr = tri_scan_nr(m, wp, dwx, dwy, tw);
+                scan_ao = mix(1.0, nr.ao, df);
+                scan_r = mix(m.roughness, nr.rough, df);
+                tilt += (hw[i] * df) * nr.tilt;
+            }
+            let cavity = mix(0.45, 1.0, scan_ao) * mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
+            albedo += hw[i] * p.rgb * cavity;
+            rough += hw[i] * clamp(scan_r, 0.05, 1.0);
         } else {
+            let cavity = mix(0.45, 1.0, p.z) * mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
             let contrast = 0.9 + 2.5 * m.contrast;
             let shade = (1.0 + (p.y - 0.5) * contrast) * (1.0 + (macro_p.y - 0.5) * contrast * 0.9 * far_mix);
             albedo += hw[i] * m.albedo * (shade * cavity);
