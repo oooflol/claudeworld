@@ -14,6 +14,7 @@ use crate::mesher::{
     ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh, mesh_chunk_lod, mesh_chunk_water_lod,
 };
 use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform, jitter_px};
+use crate::terrain_tex::{MATERIAL_SLOTS, MaterialGpu, TerrainTextures, material_gpu_table};
 use crate::trees::{SmoothTreeInstance, TreeGpu};
 use crate::water::WaterGpu;
 use crate::{MesherKind, SmoothError, SmoothStats};
@@ -358,7 +359,7 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 }
 
 const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32, 4 => Float32
+    0 => Float32x3, 1 => Float32x3, 2 => Uint32, 3 => Unorm8x4, 4 => Float32
 ];
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -471,6 +472,10 @@ pub struct SmoothRenderer {
     gtao: GtaoPass,
     hdr_format: wgpu::TextureFormat,
     atmos: AtmosGpu,
+    /// The baked terrain pattern layers (kept alive for the frame bind group).
+    terrain_tex: TerrainTextures,
+    /// The GPU material table (`MaterialGpu` per material index).
+    material_buffer: wgpu::Buffer,
     exposure: ExposureGpu,
     /// Wall clock of the last prepared frame (the exposure adapts in real time).
     last_frame_at: Option<Instant>,
@@ -665,6 +670,34 @@ impl SmoothRenderer {
                     },
                     count: None,
                 },
+                // Terrain materials: the GPU material table and the baked pattern layers.
+                storage_entry(10, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let offsets_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -696,6 +729,18 @@ impl SmoothRenderer {
         });
         let atmos = AtmosGpu::new(device);
         let exposure = ExposureGpu::new(device);
+        let terrain_tex = TerrainTextures::bake(device, queue);
+        let material_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smooth material table"),
+            size: (MATERIAL_SLOTS * size_of::<MaterialGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &material_buffer,
+            0,
+            bytemuck::cast_slice(&material_gpu_table(registry)),
+        );
         let frame_bind = Self::make_frame_bind(
             device,
             &frame_bgl,
@@ -705,6 +750,8 @@ impl SmoothRenderer {
             &shadow_array_view,
             &shadow_sampler,
             &atmos,
+            &terrain_tex,
+            &material_buffer,
         );
         let offsets_bind = Self::make_offsets_bind(device, &offsets_bgl, &offsets_buffer);
 
@@ -955,6 +1002,8 @@ impl SmoothRenderer {
             gtao,
             hdr_format,
             atmos,
+            terrain_tex,
+            material_buffer,
             exposure,
             last_frame_at: None,
             resolve,
@@ -1009,6 +1058,8 @@ impl SmoothRenderer {
         shadow: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         atmos: &AtmosGpu,
+        terrain: &TerrainTextures,
+        materials: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth frame bind"),
@@ -1053,6 +1104,22 @@ impl SmoothRenderer {
                 wgpu::BindGroupEntry {
                     binding: 9,
                     resource: wgpu::BindingResource::TextureView(atmos.sky_clear()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: materials.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(&terrain.pbr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&terrain.norm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::Sampler(&terrain.sampler),
                 },
             ],
         })
@@ -1435,7 +1502,7 @@ impl SmoothRenderer {
         let Some(data) = &self.far_data else {
             return;
         };
-        let map: FarClipmap = build_clipmap(data, &self.table, clipmap_centre(cam.x, cam.z));
+        let map: FarClipmap = build_clipmap(data, clipmap_centre(cam.x, cam.z));
         self.far_triangles = map.terrain_triangles() as u64;
         self.far_water_triangles = map.water_triangles() as u64;
         self.far_tiles = map
@@ -1940,6 +2007,8 @@ impl SmoothRenderer {
             &self.shadow_array_view,
             &self.shadow_sampler,
             &self.atmos,
+            &self.terrain_tex,
+            &self.material_buffer,
         );
         self.offsets_bind =
             Self::make_offsets_bind(&self.device, &self.offsets_bgl, &self.offsets_buffer);
@@ -3007,6 +3076,7 @@ mod tests {
     fn shaders_validate() {
         for (name, src) in [
             ("terrain", TERRAIN_WGSL),
+            ("terrain bake", crate::terrain_tex::bake_wgsl()),
             ("shadow", SHADOW_WGSL),
             ("trees", crate::trees::main_wgsl(TERRAIN_WGSL).as_str()),
             ("water", crate::water::water_wgsl().as_str()),

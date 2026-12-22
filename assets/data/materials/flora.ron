@@ -47,12 +47,12 @@
         ),
         (
             // Resinous softwood (Norway spruce, Scots pine, fir): medium-light conifer timber
-            // with scaly reddish-brown bark and higher resin extractives.
+            // with scaly, dark grey-brown bark and higher resin extractives.
             name: "conifer_wood",
             display_name: "Conifer wood",
             phase: Solid,
             density_kg_m3: 480.0, // air-dry spruce/pine 430-520 kg/m^3 (Wood Handbook, FPL-GTR-190)
-            color_srgb: (118, 76, 52),
+            color_srgb: (94, 70, 56),
             hardness_mohs: 1.6,
             hydraulic: (hydraulic_conductivity_m_s: 1.0e-12, porosity: 0.68),
             // Strength along grain, air-dry spruce/pine: crushing ~35 MPa, tension ~60 MPa (Wood Handbook).

@@ -141,8 +141,10 @@ pub struct CoverVertex {
     pub pos: [f32; 3],
     /// Unit normal.
     pub normal: [f32; 3],
-    /// x: height fraction (0 base, 1 tip), y: part (0 blade or stem, 1 blossom).
-    pub data: [f32; 2],
+    /// x: height fraction (0 base, 1 tip), y: part (0 blade or stem, 1 blossom card), z: position
+    /// across the blade width (-1 left edge .. 1 right edge), w: unused for blades; for blossom
+    /// cards z and w are the card coordinates in `[-1, 1]`.
+    pub data: [f32; 4],
 }
 
 /// A cover mesh.
@@ -160,11 +162,11 @@ impl CoverMesh {
         self.indices.len() / 3
     }
 
-    fn vert(&mut self, p: Vec3, n: Vec3, h: f32, part: f32) -> u32 {
+    fn vert(&mut self, p: Vec3, n: Vec3, h: f32, part: f32, uv: [f32; 2]) -> u32 {
         self.vertices.push(CoverVertex {
             pos: p.to_array(),
             normal: n.normalize_or(Vec3::Y).to_array(),
-            data: [h, part],
+            data: [h, part, uv[0], uv[1]],
         });
         (self.vertices.len() - 1) as u32
     }
@@ -176,8 +178,8 @@ impl CoverMesh {
         let mut prev: Option<(u32, u32)> = None;
         for (k, &(p, w)) in path.iter().enumerate() {
             let h = k as f32 / last as f32 * top;
-            let l = self.vert(p - side * w, n, h, part);
-            let r = self.vert(p + side * w, n, h, part);
+            let l = self.vert(p - side * w, n, h, part, [-1.0, 0.0]);
+            let r = self.vert(p + side * w, n, h, part, [1.0, 0.0]);
             if let Some((pl, pr)) = prev {
                 self.indices.extend([pl, pr, l, pr, r, l]);
             }
@@ -212,7 +214,7 @@ pub fn grass_mesh() -> CoverMesh {
     m
 }
 
-/// A wildflower: stem, two leaves and an eight-petal blossom head (20 triangles).
+/// A wildflower: stem, two leaves and a petal-card blossom (14 triangles).
 pub fn flower_mesh() -> CoverMesh {
     let mut m = CoverMesh::default();
     let stem: Vec<(Vec3, f32)> = (0..4)
@@ -232,23 +234,30 @@ pub fn flower_mesh() -> CoverMesh {
         ];
         m.strip(&path, side, 0.0, 0.4);
     }
-    // Blossom: a flat eight-sided fan facing up and slightly outward.
+    // Blossom: an alpha-tested petal card (the shader cuts 5 to 8 radial petals and a pollen
+    // centre out of it), tilted outward on top of the stem.
     let c = Vec3::new(0.02, 0.35, 0.0);
-    let hub = m.vert(c + Vec3::Y * 0.01, Vec3::Y, 1.0, 1.0);
-    let ring: Vec<u32> = (0..8)
-        .map(|k| {
-            let a = k as f32 / 8.0 * std::f32::consts::TAU;
+    let tilt = 0.55f32;
+    let right = Vec3::Z;
+    let up = Vec3::new(tilt.sin(), tilt.cos(), 0.0).normalize();
+    // Card plane spanned by `right` and the tilted forward axis.
+    let fwd = right.cross(up).normalize();
+    let normal = up;
+    let r = 0.062;
+    let quad: Vec<u32> = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .into_iter()
+        .map(|(u, v)| {
             m.vert(
-                c + Vec3::new(a.cos() * 0.045, 0.0, a.sin() * 0.045),
-                Vec3::Y,
+                c + right * (u * r) + fwd * (v * r) + up * 0.01,
+                normal,
                 1.0,
                 1.0,
+                [u, v],
             )
         })
         .collect();
-    for k in 0..8 {
-        m.indices.extend([hub, ring[k], ring[(k + 1) % 8]]);
-    }
+    m.indices
+        .extend([quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
     m
 }
 
@@ -285,7 +294,7 @@ struct CoverInstGpu {
 }
 
 const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
 const INSTANCE_ATTRS: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4];
 
@@ -520,7 +529,7 @@ mod tests {
     fn mesh_budgets_and_validity() {
         for (m, lo, hi) in [
             (grass_mesh(), 16, 20),
-            (flower_mesh(), 18, 24),
+            (flower_mesh(), 12, 16),
             (fern_mesh(), 20, 26),
         ] {
             let t = m.triangle_count();

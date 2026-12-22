@@ -5,8 +5,9 @@
 struct CoverIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    // x = height fraction, y = part (0 blade or stem, 1 blossom)
-    @location(2) data: vec2<f32>,
+    // x = height fraction, y = part (0 blade or stem, 1 blossom card), z = position across the
+    // blade (-1..1) or card u, w = card v
+    @location(2) data: vec4<f32>,
     // world position of the base, scale
     @location(3) ip: vec4<f32>,
     // linear colour, yaw
@@ -17,7 +18,7 @@ struct CoverVs {
     @builtin(position) pos: vec4<f32>,
     @location(0) rel: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) data: vec2<f32>,
+    @location(2) data: vec4<f32>,
     @location(3) color: vec3<f32>,
     @location(4) @interpolate(flat) id: u32,
     @location(5) prev_clip: vec4<f32>,
@@ -58,28 +59,64 @@ fn vs_cover(v: CoverIn) -> CoverVs {
     return out;
 }
 
+// Flower card coverage at card coordinates `c` in [-1, 1]^2: 5 to 8 radial petals (the count
+// comes from the plant) around a round centre. Returns x = alpha, y = 0 petal .. 1 pollen centre.
+fn flower_card(c: vec2<f32>, petals: f32) -> vec2<f32> {
+    let r = length(c);
+    let a = atan2(c.y, c.x);
+    let lobe = 0.5 + 0.5 * cos(a * petals);
+    // Petal outline: wide rounded lobes narrowing towards the centre.
+    let edge = mix(0.50, 0.98, pow(lobe, 0.7));
+    let alpha = 1.0 - smoothstep(edge - 0.03, edge, r);
+    let centre = 1.0 - smoothstep(0.17, 0.22, r);
+    return vec2<f32>(max(alpha, centre), centre);
+}
+
 @fragment
 fn fs_cover(in: CoverVs) -> Opaque {
     g_frag_xy = in.pos.xy;
+    let h = in.data.x;
+    let seed = in.id;
     var n = normalize(in.normal);
     if (dot(n, in.rel) > 0.0) {
         n = -n;
     }
-    // Lean the normal upwards so blades light like the ground they grow from.
-    n = normalize(n + vec3<f32>(0.0, 0.9, 0.0));
-    let h = in.data.x;
-    var albedo = in.color * mix(0.55, 1.10, h);
-    // Backlit tips: a little sun translucency when looking towards the sun.
-    let back = pow(max(dot(normalize(in.rel), frame.sun.xyz), 0.0), 3.0);
-    albedo += in.color * vec3<f32>(0.9, 0.8, 0.2) * (0.18 * back * h * h * step(0.0, frame.sun.y));
+    var albedo: vec3<f32>;
+    var tint = 1.0;
     if (in.data.y > 0.5) {
-        // Blossom heads: a few bright hues picked per plant.
-        let k = in.id % 4u;
+        // Blossom card: alpha-tested petals with a warm pollen centre.
+        let petals = 5.0 + f32((seed >> 3u) % 4u);
+        let fc = flower_card(vec2<f32>(in.data.z, in.data.w), petals);
+        if (fc.x < 0.5 + 0.12 * (ign(in.pos.xy) - 0.5)) {
+            discard;
+        }
+        let k = seed % 4u;
         var petal = vec3<f32>(0.95, 0.92, 0.85);
         if (k == 1u) { petal = vec3<f32>(0.95, 0.75, 0.10); }
         if (k == 2u) { petal = vec3<f32>(0.62, 0.35, 0.80); }
         if (k == 3u) { petal = vec3<f32>(0.90, 0.30, 0.38); }
-        albedo = mix(petal, in.color, 0.25);
+        // Petals fade towards a paler base and carry faint veins; the centre is pollen yellow.
+        let rr = length(vec2<f32>(in.data.z, in.data.w));
+        let vein = 0.93 + 0.07 * cos(atan2(in.data.w, in.data.z) * petals * 3.0);
+        petal = mix(petal * 1.1, petal * 0.8, smoothstep(0.2, 0.9, rr)) * vein;
+        albedo = mix(petal, vec3<f32>(0.95, 0.62, 0.06), fc.y);
+        n = normalize(n + vec3<f32>(0.0, 0.6, 0.0));
+    } else {
+        // Blades: the normal bends across the blade width so each catches a curved highlight.
+        let side = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), n) + vec3<f32>(1.0e-4, 0.0, 0.0));
+        n = normalize(n + side * (in.data.z * 0.55));
+        n = normalize(n + vec3<f32>(0.0, 0.7, 0.0));
+        // Dark at the root (the GTAO adds the contact shadow), bright at the tip.
+        albedo = in.color * mix(0.25, 1.08, pow(h, 0.8));
+        // Per-blade colour jitter: some dry golden tips, a few straw coloured dead blades.
+        let j = tree_hash(seed * 7919u);
+        let lum = dot(albedo, vec3<f32>(0.3, 0.6, 0.1));
+        if (j < 0.08) {
+            albedo = mix(albedo, vec3<f32>(0.62, 0.50, 0.14) * (lum * 2.4 + 0.02), smoothstep(0.45, 0.95, h) * 0.8);
+        } else if (j < 0.11) {
+            albedo = mix(albedo, vec3<f32>(0.50, 0.40, 0.17) * (lum * 2.2 + 0.03), 0.85);
+        }
+        tint = mix(0.6, 1.0, h);
     }
-    return tree_out(in.rel, n, albedo, true, mix(0.6, 1.0, h), motion_vector(in.pos, in.prev_clip));
+    return tree_out(in.rel, n, albedo, true, tint, motion_vector(in.pos, in.prev_clip));
 }
