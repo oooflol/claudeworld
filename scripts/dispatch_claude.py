@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -17,7 +18,48 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORKTREES_DIR = ROOT / ".claude" / "worktrees"
 RUNS_DIR = ROOT / "target" / "claude_runs"
+LIVE_LOG = RUNS_DIR / "LIVE.log"
 ALLOWED_TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
+AUDIT_TOOLS = "Bash,Read,Write,Glob,Grep"
+
+
+def _fmt_tool(name: str, inp: dict) -> str:
+    if name == "Bash":
+        cmd = " ".join(str(inp.get("command", "")).split())
+        return f"Bash: {cmd[:110]}" + ("..." if len(cmd) > 110 else "")
+    if name in ("Read", "Edit", "Write"):
+        p = str(inp.get("file_path", inp.get("path", "")))
+        try:
+            p = str(Path(p).relative_to(ROOT))
+        except ValueError:
+            pass
+        return f"{name} {p}"
+    if name in ("Grep", "Glob"):
+        pat = inp.get("pattern", "")
+        path = inp.get("path", "")
+        return f"{name} {pat!r}" + (f" in {path}" if path else "")
+    return name
+
+
+def _extract_progress(ev: dict, turn: int) -> list[str]:
+    if ev.get("type") != "assistant":
+        return []
+    msg = ev.get("message") or {}
+    content = msg.get("content") or []
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    lines: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "tool_use":
+            summary = _fmt_tool(block.get("name", "?"), block.get("input") or {})
+            lines.append(f"[{ts} | t{turn:02d}] {summary}")
+        elif btype == "text":
+            txt = " ".join(str(block.get("text", "")).split())
+            if txt:
+                lines.append(f"[{ts} | t{turn:02d}] {txt[:120]}" + ("..." if len(txt) > 120 else ""))
+    return lines
 
 
 def safe_name(branch: str) -> str:
@@ -58,6 +100,7 @@ def run_claude(
     model: str,
     effort: str,
     resume_id: str | None = None,
+    allowed_tools: str = ALLOWED_TOOLS,
 ) -> int:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     tag = safe_name(branch)
@@ -69,7 +112,7 @@ def run_claude(
         "--output-format", "stream-json",
         "--verbose",
         "--permission-mode", "acceptEdits",
-        "--allowedTools", ALLOWED_TOOLS,
+        "--allowedTools", allowed_tools,
         "--strict-mcp-config",
         "--mcp-config", '{"mcpServers":{}}',
     ]
@@ -84,7 +127,8 @@ def run_claude(
     env = os.environ.copy()
     env.pop("CARGO_TARGET_DIR", None)  # Each worktree keeps its own target/
 
-    print(f"[dispatch] branch={branch} worktree={worktree} model={model} resume={resume_id or 'new'}", flush=True)
+    header = f"[dispatch] branch={branch} worktree={worktree} model={model} effort={effort} resume={resume_id or 'new'}"
+    print(header, flush=True)
     proc = subprocess.Popen(
         cmd,
         cwd=worktree,
@@ -102,8 +146,11 @@ def run_claude(
     result_text = ""
     num_turns = None
     cost_usd = None
+    turn = 0
 
-    with log_path.open("a") as log_f:
+    with log_path.open("a") as log_f, LIVE_LOG.open("w") as live_f:
+        live_f.write(header + "\n")
+        live_f.flush()
         for line in proc.stdout:
             log_f.write(line)
             log_f.flush()
@@ -113,13 +160,25 @@ def run_claude(
                 continue
             if ev.get("session_id") and not session_id:
                 session_id = ev["session_id"]
-                print(f"[dispatch] session_id={session_id}", flush=True)
+                sline = f"[dispatch] session_id={session_id}"
+                print(sline, flush=True)
+                live_f.write(sline + "\n")
+                live_f.flush()
+            if ev.get("type") == "assistant":
+                turn += 1
+                for pline in _extract_progress(ev, turn):
+                    print(pline, flush=True)
+                    live_f.write(pline + "\n")
+                    live_f.flush()
             if ev.get("type") == "result":
                 result_text = ev.get("result", "")
                 num_turns = ev.get("num_turns")
                 cost_usd = ev.get("total_cost_usd")
+        done_line = f"[dispatch] done rc={proc.wait()} turns={num_turns} cost=${cost_usd} session_id={session_id}"
+        live_f.write(done_line + "\n")
+        live_f.flush()
 
-    rc = proc.wait()
+    rc = proc.returncode if proc.returncode is not None else 1
     meta = {
         "branch": branch,
         "worktree": str(worktree),
@@ -132,7 +191,7 @@ def run_claude(
         "log": str(log_path),
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"[dispatch] done rc={rc} turns={num_turns} cost=${cost_usd} session_id={session_id}", flush=True)
+    print(done_line, flush=True)
     if result_text:
         print("\n--- Worker Summary ---\n" + result_text, flush=True)
     return rc
@@ -174,6 +233,17 @@ def cmd_status(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit(args: argparse.Namespace) -> int:
+    return run_claude(
+        worktree=ROOT,
+        branch=args.name,
+        prompt=read_prompt(args),
+        model=args.model,
+        effort=args.effort,
+        allowed_tools=AUDIT_TOOLS,
+    )
+
+
 def cmd_clean(args: argparse.Namespace) -> int:
     wt = WORKTREES_DIR / f"cw-{safe_name(args.branch)}"
     if wt.exists():
@@ -205,6 +275,14 @@ def main() -> int:
 
     p_st = sub.add_parser("status", help="List recorded Claude worker runs")
     p_st.set_defaults(func=cmd_status)
+
+    p_au = sub.add_parser("audit", help="Run a read-only Claude audit in the main workspace with live progress")
+    p_au.add_argument("--name", required=True)
+    p_au.add_argument("--model", default="opus")
+    p_au.add_argument("--effort", default="high")
+    p_au.add_argument("--spec", help="Path to prompt/spec file")
+    p_au.add_argument("--prompt", help="Inline prompt text")
+    p_au.set_defaults(func=cmd_audit)
 
     p_cl = sub.add_parser("clean", help="Remove a worker's git worktree")
     p_cl.add_argument("--branch", required=True)
