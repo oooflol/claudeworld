@@ -758,39 +758,57 @@ fn scan_nonambient(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let g = cell_of_slot(slot);
     let level = local_y(g.y) + 1u;
+    // Air between the coolest and the warmest ambient of the recent past is ambient too (the air
+    // of the window lags the daily cycle): tables 1 and 2 follow the current one.
+    let table = (prm.dims.y + 2u) * 4u;
     let e0 = amb[level * 4u];
-    let e1 = amb[level * 4u + 1u];
-    let e2 = amb[level * 4u + 2u];
     let vol = f32(vox) * 1.0e-3;
-    var cvt = 0.0;
+    var cvt = array<f32, 3>(0.0, 0.0, 0.0);
     var differs = false;
     let tol = prm.d.z;
     for (var i = 0u; i < 8u; i++) {
-        var c = e1.x;
-        if (i == 1u) {
-            c = e1.y;
-        } else if (i == 2u) {
-            c = e1.z;
-        } else if (i == 3u) {
-            c = e1.w;
-        } else if (i == 4u) {
-            c = e2.x;
-        } else if (i == 5u) {
-            c = e2.y;
-        } else if (i == 6u) {
-            c = e2.z;
-        } else if (i == 7u) {
-            c = e2.w;
+        var lo = 3.4e38;
+        var hi = -3.4e38;
+        for (var k = 0u; k < 3u; k++) {
+            let e1 = amb[k * table + level * 4u + 1u];
+            let e2 = amb[k * table + level * 4u + 2u];
+            var c = e1.x;
+            if (i == 1u) {
+                c = e1.y;
+            } else if (i == 2u) {
+                c = e1.z;
+            } else if (i == 3u) {
+                c = e1.w;
+            } else if (i == 4u) {
+                c = e2.x;
+            } else if (i == 5u) {
+                c = e2.y;
+            } else if (i == 6u) {
+                c = e2.z;
+            } else if (i == 7u) {
+                c = e2.w;
+            }
+            let want = c * vol;
+            cvt[k] += want * cv_of(i);
+            lo = min(lo, want);
+            hi = max(hi, want);
         }
-        let want = c * vol;
-        cvt += want * cv_of(i);
         let have = f32(mget(slot, i));
-        if (abs(have - want) > tol * e0.w * vol) {
+        let slack = tol * e0.w * vol;
+        if (have < lo - slack || have > hi + slack) {
             differs = true;
         }
     }
-    let want_u = cvt * e0.y * 1.0e-3;
-    if (abs(f32(energy[slot]) - want_u) > tol * want_u) {
+    var lo_u = 3.4e38;
+    var hi_u = -3.4e38;
+    for (var k = 0u; k < 3u; k++) {
+        let want_u = cvt[k] * amb[k * table + level * 4u].y * 1.0e-3;
+        lo_u = min(lo_u, want_u);
+        hi_u = max(hi_u, want_u);
+    }
+    let want_now = cvt[0] * e0.y * 1.0e-3;
+    let have_u = f32(energy[slot]);
+    if (have_u < lo_u - tol * want_now || have_u > hi_u + tol * want_now) {
         differs = true;
     }
     if (differs) {
