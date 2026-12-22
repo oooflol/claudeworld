@@ -423,12 +423,14 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// samples contain cliffs). Existing saves regenerate different terrain under their chunk diffs.
 /// Re-recorded for Round-3 #4 strata (per-boundary lenses and local flexure): bed contacts and
 /// the rock at depth moved in every sedimentary column.
+/// Re-recorded for Round-4 #5 cliff polish (`face_shift_m` 1.1 -> 0.65, `step_jitter` 0.30 ->
+/// 0.22): cliff faces are blockier and less jagged (both samples contain cliffs).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0xd3a8_d4a7_505a_5694, 0x810b_9fed_67f8_3bf0];
+    let expected: [u64; 2] = [0x3e6232f83b45936f, 0xba0979ec0868690d];
     assert_eq!(got, expected);
 }
 
