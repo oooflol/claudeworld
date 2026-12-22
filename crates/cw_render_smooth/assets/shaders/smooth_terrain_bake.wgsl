@@ -116,31 +116,26 @@ fn layer_none(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(h * 0.85 + g * 0.15, 0.0, 1.0), a, 1.0 - cav * 0.6, 0.5 + (g - 0.5) * 0.7);
 }
 
-// 1: natural fractured rock and riverbed stone: Voronoi plates whose coordinates are domain
-// warped (2-octave FBM) so the cells are irregular and jagged, plus multi-scale ridged fracture
-// lines and smoothly varying crack darkness, with crystal speckles.
+// 1: natural granular stone and riverbed: multi-octave mineral grain, soft mottled roughness and
+// sparse, thin ridged fracture veins. No domain warp and no cell patterns, so nothing swirls or
+// reads as paving.
 fn layer_grain(uv: vec2<f32>) -> vec4<f32> {
-    let wx = fbm(uv, vec2<i32>(4), 2, 61u) - 0.5;
-    let wy = fbm(uv + vec2<f32>(0.31, 0.17), vec2<i32>(4), 2, 63u) - 0.5;
-    let wuv = uv + vec2<f32>(wx, wy) * 0.30;
-    let w = worley(wuv, vec2<i32>(5), 11u);
-    let edge = w.y - w.x;
-    // Ridged fracture noise at two scales: thin jagged lines crossing the plates.
-    let r1 = 1.0 - abs(2.0 * fbm(wuv, vec2<i32>(11), 3, 67u) - 1.0);
-    let r2 = 1.0 - abs(2.0 * fbm(wuv, vec2<i32>(29), 2, 69u) - 1.0);
-    let ridge = max(0.9 * smoothstep(0.92, 0.985, r1), 0.7 * smoothstep(0.93, 0.99, r2));
-    let wide = fbm(uv, vec2<i32>(3), 3, 71u);
-    let crack_w = mix(0.04, 0.11, wide);
-    let crack = max(1.0 - smoothstep(0.0, crack_w, edge), ridge);
-    let plate = smoothstep(0.0, 0.20, edge) * (1.0 - 0.6 * ridge);
-    let tilt = hash1(vec2<i32>(i32(w.z * 997.0), 5), 3u);
-    let fine = fbm(uv, vec2<i32>(40), 4, 5u);
-    let h = clamp(plate * (0.50 + 0.30 * w.z + 0.15 * tilt) + (fine - 0.5) * 0.30 + (wide - 0.5) * 0.18 + 0.12, 0.0, 1.0);
+    let mottle = fbm(uv, vec2<i32>(6), 4, 61u);
+    let mid = fbm(uv, vec2<i32>(24), 4, 63u);
+    let grain = vn(uv * 256.0, vec2<i32>(256), 5u);
+    let grain2 = vn(uv * 96.0, vec2<i32>(96), 7u);
+    // Thin fracture veins: narrow bands around the zero crossing of two low-frequency noises,
+    // faded in only where a third noise is high, so they are sparse and non-repeating.
+    let v1 = abs(fbm(uv, vec2<i32>(7), 3, 67u) - 0.5);
+    let v2 = abs(fbm(uv, vec2<i32>(13), 3, 69u) - 0.5);
+    let mask = smoothstep(0.50, 0.68, fbm(uv, vec2<i32>(3), 3, 71u));
+    let vein = max(1.0 - smoothstep(0.0, 0.018, v1), 0.7 * (1.0 - smoothstep(0.0, 0.012, v2))) * mask;
     let sp = vn(uv * 192.0, vec2<i32>(192), 9u);
-    let crystal = step(0.90, sp) * 0.6 - step(sp, 0.07) * 0.4;
-    let a = clamp(0.30 + 0.45 * w.z + (fine - 0.5) * 0.35 + (wide - 0.5) * 0.25 + crystal - crack * (0.20 + 0.25 * wide), 0.0, 1.0);
-    let cav = clamp(1.0 - crack * 0.85 - (1.0 - fine) * 0.15, 0.0, 1.0);
-    let r = clamp(0.42 + crack * 0.45 + (fine - 0.5) * 0.35 - crystal * 0.5, 0.0, 1.0);
+    let crystal = step(0.93, sp) * 0.35 - step(sp, 0.05) * 0.25;
+    let h = clamp(0.45 + (mottle - 0.5) * 0.35 + (mid - 0.5) * 0.30 + (grain - 0.5) * 0.22 - vein * 0.25, 0.0, 1.0);
+    let a = clamp(0.48 + (mottle - 0.5) * 0.45 + (mid - 0.5) * 0.25 + (grain2 - 0.5) * 0.25 + crystal - vein * 0.22, 0.0, 1.0);
+    let cav = clamp(1.0 - vein * 0.7 - (1.0 - mid) * 0.12, 0.0, 1.0);
+    let r = clamp(0.58 + (grain - 0.5) * 0.30 + (mottle - 0.5) * 0.20 + vein * 0.15 - crystal * 0.4, 0.0, 1.0);
     return vec4<f32>(h, a, cav, r);
 }
 
@@ -209,7 +204,8 @@ fn layer_grass(uv: vec2<f32>) -> vec4<f32> {
     let moss = fbm(uv, vec2<i32>(20), 4, 57u);
     let gaps = smoothstep(0.62, 0.30, blades * 0.7 + moss * 0.3);
     let h = clamp(0.25 + 0.55 * blades + 0.2 * moss, 0.0, 1.0);
-    let a = clamp(0.5 + (blades - 0.5) * 0.45 + (moss - 0.5) * 0.4 - gaps * 0.3, 0.0, 1.0);
+    // Dark brown-olive thatch: the instanced blades carry the green.
+    let a = clamp(0.30 + (blades - 0.5) * 0.40 + (moss - 0.5) * 0.25 - gaps * 0.14, 0.0, 1.0);
     let cav = clamp(1.0 - gaps * 0.8, 0.0, 1.0);
     let r = clamp(0.55 + (0.5 - blades) * 0.3 + gaps * 0.2, 0.0, 1.0);
     return vec4<f32>(h, a, cav, r);

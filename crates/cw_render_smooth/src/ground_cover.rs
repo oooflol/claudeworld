@@ -200,24 +200,35 @@ impl CoverMesh {
     }
 }
 
-/// A grass tuft: three crossed, tapered, curved blades (18 triangles).
+/// A grass tuft: eight slender, curved blades in three height tiers (short dense base blades,
+/// mid blades, two tall arching blades), 32 triangles.
 pub fn grass_mesh() -> CoverMesh {
     let mut m = CoverMesh::default();
-    for (k, (height, lean)) in [(0.30f32, 0.10f32), (0.38, 0.14), (0.24, 0.08)]
-        .into_iter()
-        .enumerate()
-    {
-        let a = k as f32 * std::f32::consts::PI / 3.0;
+    // (height, lean) per blade; the yaw spreads the blades with the golden angle.
+    const BLADES: [(f32, f32); 8] = [
+        (0.13, 0.04),
+        (0.16, 0.05),
+        (0.12, 0.04),
+        (0.25, 0.09),
+        (0.29, 0.11),
+        (0.27, 0.10),
+        (0.40, 0.17),
+        (0.46, 0.20),
+    ];
+    for (k, &(height, lean)) in BLADES.iter().enumerate() {
+        let a = k as f32 * 2.399_963;
         let (dir, side) = (
             Vec3::new(a.cos(), 0.0, a.sin()),
             Vec3::new(-a.sin(), 0.0, a.cos()),
         );
-        let path: Vec<(Vec3, f32)> = (0..4)
+        // A little base offset so the blades do not all start from one point.
+        let base = dir * (0.012 * (k % 3) as f32);
+        let path: Vec<(Vec3, f32)> = (0..3)
             .map(|i| {
-                let t = i as f32 / 3.0;
+                let t = i as f32 / 2.0;
                 (
-                    dir * (lean * t * t) + Vec3::Y * (height * t),
-                    0.016 * (1.0 - 0.85 * t * t) + 0.002,
+                    base + dir * (lean * t * t) + Vec3::Y * (height * t),
+                    0.0065 * (1.0 - 0.85 * t * t) + 0.0007,
                 )
             })
             .collect();
@@ -542,7 +553,7 @@ mod tests {
     #[test]
     fn mesh_budgets_and_validity() {
         for (m, lo, hi) in [
-            (grass_mesh(), 16, 20),
+            (grass_mesh(), 30, 40),
             (flower_mesh(), 12, 16),
             (fern_mesh(), 20, 26),
         ] {

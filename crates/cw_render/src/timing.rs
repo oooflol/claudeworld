@@ -34,7 +34,7 @@ pub mod smooth_slots {
     /// Contact shadow, ambient occlusion and aerial perspective composite pass begin.
     pub const COMPOSITE: u32 = 20;
 }
-const RING: usize = 4;
+const RING: usize = 8;
 const IDLE: u8 = 0;
 const RECORDED: u8 = 1;
 const MAPPING: u8 = 2;

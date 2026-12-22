@@ -34,7 +34,7 @@ const NEAR_M: f32 = 0.1;
 // the blue for dissolved organic matter and silt, Kirk 1994).
 const W_ABSORB: vec3<f32> = vec3<f32>(0.48, 0.22, 0.18);
 // Reflectance of the water body (light scattered back out of the volume) per channel.
-const W_BODY: vec3<f32> = vec3<f32>(0.020, 0.075, 0.085);
+const W_BODY: vec3<f32> = vec3<f32>(0.025, 0.055, 0.048);
 const W_SILT_ABSORB: vec3<f32> = vec3<f32>(0.60, 1.00, 1.80);
 const W_SILT_BODY: vec3<f32> = vec3<f32>(0.11, 0.080, 0.045);
 const W_F0: f32 = 0.02;
@@ -313,7 +313,8 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     let froude = speed / sqrt(9.81 * h_flow);
     let a_flow = smoothstep(0.8, 1.5, froude) * smoothstep(1.5, 3.0, speed);
     let a_shallow = smoothstep(0.30, 0.05, h_flow) * smoothstep(1.5, 3.5, speed) * 0.6;
-    let a_shore = (1.0 - smoothstep(0.02, W_SHORE_FOAM_M, depth_m)) * 0.30;
+    let a_shore = (1.0 - smoothstep(0.02, W_SHORE_FOAM_M, depth_m)) * 0.30
+        * (1.0 - smoothstep(50.0, 180.0, dist));
     let amount = clamp(max(max(a_flow, a_shallow), a_shore), 0.0, 1.0);
     var foam = 0.0;
     if (amount > 0.01) {

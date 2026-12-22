@@ -170,7 +170,7 @@
         display_name: "Grass",
         phase: Solid,
         density_kg_m3: 80.0,
-        color_srgb: (78, 128, 44),
+        color_srgb: (72, 96, 50),
         hardness_mohs: 0.5, // nominal, soft
         // Intact-solid bound for the soil water model, like foliage: a block water runs off.
         hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.8),

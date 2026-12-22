@@ -22,7 +22,9 @@ pub const VARIATIONS: usize = 2;
 /// Levels of detail built per variation (the third level is the Stage 2B silhouette).
 pub const BOT_LODS: usize = 2;
 /// How far below the base the trunk root flare reaches, m.
-const ROOT_DEPTH_M: f32 = 0.4;
+const ROOT_DEPTH_M: f32 = 0.65;
+/// Tint multiplier at the buried end of the root flare (ambient-occlusion look).
+const ROOT_BASE_TINT: f32 = 0.72;
 /// Triangle budget of the wood at LOD 0 of the game tier.
 const GAME_WOOD_TRIS: usize = 2400;
 /// Arched frond cards (8 triangles each) aimed at for LOD 0 of the game tier.
@@ -394,9 +396,16 @@ pub fn build_botanical_mesh(
         let mut b = s.start_m + (s.end_m - s.start_m) * stretch;
         let (ra, rb) = (s.r0_m, s.r1_m);
         if lod == 0 && s.order == 0 && s.start_m.y < 0.05 {
-            // Root flare reaches below ground.
-            let down = Vec3::new(a.x, -ROOT_DEPTH_M, a.z);
-            m.tube(down, a, ra, ra, sides, 0, hero);
+            // Root flare continues the trunk axis below ground (biased towards -Y so it enters
+            // the soil cleanly on slopes), widening and darkening towards its buried end.
+            let axis = (s.end_m - s.start_m).normalize_or(Vec3::Y);
+            let dir = (-axis - Vec3::Y * 0.5).normalize_or(-Vec3::Y);
+            let down = a + dir * (ROOT_DEPTH_M / dir.y.abs().max(0.3));
+            let first = m.v.len();
+            m.tube(down, a, ra * 1.25, ra, sides, 0, hero);
+            for v in &mut m.v[first..first + sides + 1] {
+                v.extra[2] = (f32::from(v.extra[2]) * ROOT_BASE_TINT).round() as u8;
+            }
         }
         if hero {
             let pieces = (((b - a).length() / 0.18).ceil() as usize).clamp(1, 5);
