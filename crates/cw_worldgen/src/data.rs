@@ -435,6 +435,44 @@ pub struct BiomesData {
     /// Stability limit applied to every generated soil column.
     #[serde(default)]
     pub stability: StabilityData,
+    /// Regolith mantle: a minimum soil cover on gentle slopes.
+    #[serde(default)]
+    pub regolith: RegolithData,
+}
+
+/// The regolith mantle. Weathered rock and soil blanket every slope gentler than `max_slope`, so
+/// bedrock strata outcrop only on steep faces, cliffs and channel cuts instead of striping gentle
+/// hills. The mantle is a *floor* under the biome's own soil: a column keeps at least
+/// `thickness` metres of the biome's soil layers (never more than the biome's full soil depth),
+/// fading to nothing between `max_slope - transition` and `max_slope`. The thickness shrinks with
+/// the slope and grows in hollows (positive plan curvature) and shrinks on ridges. Near chunks and
+/// the far surface map both read it through the same column function, so they agree.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RegolithData {
+    /// Slope (rise over run; 0.70 is about 35 degrees) at which the mantle has faded out.
+    pub max_slope: f32,
+    /// Width of the fade in slope units, below `max_slope`.
+    pub transition: f32,
+    /// Mantle thickness on flat ground, metres.
+    pub flat_thickness_m: f32,
+    /// Mantle thickness at `max_slope`, metres.
+    pub steep_thickness_m: f32,
+    /// Relative thickness gain per unit of plan curvature (mean neighbour rise per metre; positive
+    /// in hollows, negative on ridges). The factor is limited to 0.5 .. 1.5.
+    pub curvature_gain: f32,
+}
+
+impl Default for RegolithData {
+    fn default() -> Self {
+        Self {
+            max_slope: 0.70,
+            transition: 0.15,
+            flat_thickness_m: 0.8,
+            steep_thickness_m: 0.3,
+            curvature_gain: 3.0,
+        }
+    }
 }
 
 /// Stability of generated soils. The soil of a column is thinned (or removed, exposing rock)
@@ -787,6 +825,17 @@ impl BiomesData {
         }
         for (_, m) in &self.alluvium.by_slope {
             check_material(F, registry, m)?;
+        }
+        let r = &self.regolith;
+        check_positive(F, "regolith.max_slope", r.max_slope)?;
+        check_positive(F, "regolith.transition", r.transition)?;
+        check_positive(F, "regolith.flat_thickness_m", r.flat_thickness_m)?;
+        check_positive(F, "regolith.steep_thickness_m", r.steep_thickness_m)?;
+        if !r.curvature_gain.is_finite() || r.transition > r.max_slope {
+            return Err(invalid(
+                F,
+                "regolith: curvature_gain must be finite and transition at most max_slope",
+            ));
         }
         check_positive(
             F,

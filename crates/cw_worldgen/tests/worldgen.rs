@@ -416,13 +416,14 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// flora catalog: every vegetated biome gets a literature-grounded species mix (surface sample
 /// only; the underground sample keeps its value). Re-recorded for biome `ground_cover`: vegetated
 /// biomes carpet dry snow-free soil with noise-patched grass, wildflowers and ferns (surface
-/// sample only; the underground sample keeps its value).
+/// sample only; the underground sample keeps its value). Re-recorded for the regolith mantle: gentle
+/// slopes (including terraced cut banks) keep a soil floor, so bedrock outcrops only on steep faces.
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x9cc9_2c71_daa4_eb4b, 0xac7f_4c13_dfef_ab6d];
+    let expected: [u64; 2] = [0x5db6_2729_af89_015a, 0xf841_4a31_9e0e_e6a5];
     assert_eq!(got, expected);
 }
 
@@ -489,6 +490,40 @@ fn soil_patches_give_biomes_several_surface_materials() {
     }
     let rich = per_biome.iter().filter(|s| s.len() >= 3).count();
     assert!(rich >= 2, "biome surface materials: {per_biome:?}");
+}
+
+/// The regolith mantle: on slopes below 0.45 (about 24 degrees, well under the 35 degree mantle
+/// limit) bedrock almost never shows in the far surface map, which reads the same column
+/// generator as the near chunks. Terraced cut banks used to expose strata there.
+#[test]
+fn gentle_slopes_are_mantled_in_the_surface_map() {
+    let f = fixture();
+    let (surface, _) = f.source.far_surface_grids();
+    let rock: Vec<bool> = f
+        .registry
+        .iter()
+        .map(|(_, m)| m.tags.iter().any(|t| t == "rock"))
+        .collect();
+    let (w, h) = f.plan.cells();
+    let slopes = f.plan.slope_grid();
+    let (mut gentle, mut bare) = (0usize, 0usize);
+    for j in 0..h {
+        for i in 0..w {
+            let slope = slopes.at(i, j);
+            if (0.1..0.45).contains(&slope) && f.plan.water_grid().at(i, j).is_nan() {
+                gentle += 1;
+                bare += usize::from(rock[usize::from(surface[j * w + i])]);
+            }
+        }
+    }
+    assert!(
+        gentle > 1000,
+        "the sample must hold gentle slopes: {gentle}"
+    );
+    assert!(
+        bare * 100 <= gentle,
+        "{bare} of {gentle} gentle cells show bedrock"
+    );
 }
 
 /// The far canopy heights: positive somewhere in the forests, zero on water, consistent with

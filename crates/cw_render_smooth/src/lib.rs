@@ -8,6 +8,7 @@ mod cascade_cache;
 pub mod dynamic;
 mod exposure;
 pub mod far_mesh;
+pub mod far_surface;
 pub mod foliage_tex;
 pub mod frustum;
 pub mod ground_cover;

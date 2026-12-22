@@ -412,7 +412,7 @@ impl PlanChunkSource {
         };
         let cliff_clear = 1.0 - smoothstep(0.02, 0.25, sf.ter.mask);
         // Soil thins out on steep ground until the rock shows: no tree roots in bare rock.
-        let soil = (1.0 - sf.slope / sf.max_soil_slope).clamp(0.0, 1.0) * cliff_clear;
+        let soil = self.soil_fraction(&sf, cliff_clear);
         let snowy = sf
             .biome
             .snow_below_temp_k

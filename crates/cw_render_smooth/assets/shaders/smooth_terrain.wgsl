@@ -80,6 +80,13 @@ struct Mat {
 @group(0) @binding(11) var terrain_pbr: texture_2d_array<f32>;
 @group(0) @binding(12) var terrain_norm: texture_2d_array<f32>;
 @group(0) @binding(13) var terrain_sampler: sampler;
+// Far clipmap surface baked per ring on the CPU (far_surface.rs): r,g = world normal x and z,
+// b = forest canopy density, a = share of the second material; the material texture holds the two strongest
+// material ids and the weight of the second. `far_rings[r]`: xy = world position of the lower
+// corner of ring r's texture, z = 1 / size (m), w = texel size (m); all zero until baked.
+@group(0) @binding(14) var far_normal_tex: texture_2d_array<f32>;
+@group(0) @binding(15) var far_material_tex: texture_2d_array<u32>;
+@group(0) @binding(16) var<uniform> far_rings: array<vec4<f32>, 4>;
 
 const LOOK_GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.32, 0.23, 0.14);
 // Planet radius (km) and the far end (m) of the aerial perspective froxels: keep in sync with
@@ -91,6 +98,15 @@ const CHUNK_M: f32 = 3.2;
 // Far terrain over a loaded column is pushed down by this much (no z-fighting with the voxels).
 const FAR_DIP_M: f32 = 0.45;
 const SHADOW_TEXELS: f32 = 2048.0;
+// Material slots lighter than this share of the pixel are not evaluated (the pattern samples are
+// the cost of a terrain pixel; a few percent of a second material is invisible).
+const MIN_SLOT_W: f32 = 0.08;
+// Far terrain dissolves into the voxel terrain over this band inside the loaded columns, metres.
+const SEAM_BAND_M: f32 = 7.0;
+// Edge of the far ring textures, texels (keep in sync with far_surface.rs).
+const FAR_TEXELS: f32 = 256.0;
+// Forest canopy shading fades in between these distances (m): the tree impostors fade out at 900.
+const CANOPY_FADE_M: vec2<f32> = vec2<f32>(450.0, 900.0);
 
 // Pixel position of the fragment being shaded (set by every fragment entry point), for the
 // screen-space shadow filter rotation.
@@ -556,6 +572,9 @@ struct VsOut {
     @location(6) prev_clip: vec4<f32>,
     // Sine of the far terrain's horizon towards the sun (0..1), -2 where it is not baked.
     @location(7) horizon: f32,
+    // Far terrain only: 1 = opaque, 0 = fully hidden by the voxel terrain over the loaded columns,
+    // dithered in between (the seam band, see `far_seam_fade`).
+    @location(8) far_keep: f32,
 }
 
 fn column_loaded(abs_xz: vec2<f32>) -> bool {
@@ -568,6 +587,21 @@ fn column_loaded(abs_xz: vec2<f32>) -> bool {
     return ((loaded_mask[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
 }
 
+// How deep a far vertex sits inside the loaded voxel columns: 0 outside and in the first
+// `SEAM_BAND_M` metres of the loaded area, up to 1 well inside. Taps the four diagonals.
+fn far_seam_fade(abs_xz: vec2<f32>) -> f32 {
+    if (!column_loaded(abs_xz)) {
+        return 0.0;
+    }
+    let d = SEAM_BAND_M * 0.70710678;
+    var loaded = 0.0;
+    loaded += select(0.0, 1.0, column_loaded(abs_xz + vec2<f32>(d, d)));
+    loaded += select(0.0, 1.0, column_loaded(abs_xz + vec2<f32>(d, -d)));
+    loaded += select(0.0, 1.0, column_loaded(abs_xz + vec2<f32>(-d, d)));
+    loaded += select(0.0, 1.0, column_loaded(abs_xz + vec2<f32>(-d, -d)));
+    return smoothstep(0.55, 1.0, loaded * 0.25);
+}
+
 fn place_vertex(
     pos: vec3<f32>,
     normal: vec3<f32>,
@@ -578,8 +612,12 @@ fn place_vertex(
 ) -> VsOut {
     let o = offsets[instance];
     var rel = pos + o.xyz;
-    if (o.w > 0.5 && column_loaded(pos.xz)) {
-        rel.y -= FAR_DIP_M;
+    var keep = 1.0;
+    if (o.w > 0.5) {
+        // Far terrain sinks under the voxels and dissolves out over the loaded columns.
+        let fade = far_seam_fade(pos.xz);
+        rel.y -= FAR_DIP_M * fade;
+        keep = 1.0 - fade;
     }
     var out: VsOut;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
@@ -591,6 +629,7 @@ fn place_vertex(
     out.ao = ao;
     out.prev_clip = frame.prev_view_proj * vec4<f32>(rel, 1.0);
     out.horizon = -2.0;
+    out.far_keep = keep;
     return out;
 }
 
@@ -772,21 +811,124 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
 // hidden-surface removal for the (huge) near-chunk triangle load.
 @fragment
 fn fs_chunk(in: VsOut) -> Opaque {
-    return shade_terrain(in);
+    return shade_ground(in, normalize(in.normal), in.mat_ids, in.mat_w, 0.0);
 }
 
-// Far clipmap: yields to loaded voxel columns so carved riverbanks, caves and dug holes never
-// show the coarse far-terrain mesh poking through.
+// Far clipmap: dissolves into the voxel terrain over the seam band inside the loaded columns
+// (dithered by `far_keep`, interleaved gradient noise) so carved riverbanks, caves and dug holes
+// never show the coarse far mesh poking through, and no hard rectangle marks the chunk border.
+// Columns that are not loaded always show the far terrain. The normal, the material pair and the
+// forest canopy come from the baked ring textures instead of the coarse vertices.
 @fragment
 fn fs_far(in: VsOut) -> Opaque {
-    if (column_loaded((frame.cam_pos.xyz + in.rel).xz)) {
+    let abs_xz = (frame.cam_pos.xyz + in.rel).xz;
+    if (column_loaded(abs_xz) && in.far_keep <= ign(in.pos.xy)) {
         discard;
     }
-    return shade_terrain(in);
+    let s = far_surface(in, abs_xz);
+    return shade_ground(in, s.n, s.mat_ids, s.mat_w, s.canopy);
 }
 
-// Shared terrain shading body of `fs_chunk` and `fs_far`.
-fn shade_terrain(in: VsOut) -> Opaque {
+// What the baked far ring textures say about a point of the far terrain.
+struct FarSurf {
+    n: vec3<f32>,
+    // Forest canopy density 0..1.
+    canopy: f32,
+    mat_ids: u32,
+    mat_w: vec4<f32>,
+}
+
+// Texture coordinate of `xz` in ring `ring`'s texture.
+fn far_ring_uv(ring: u32, xz: vec2<f32>) -> vec2<f32> {
+    return (xz - far_rings[ring].xy) * far_rings[ring].z;
+}
+
+// Normal x/z, canopy and material share of ring `ring` at texture coordinate `uv`.
+fn far_ring_sample(ring: u32, uv: vec2<f32>) -> vec4<f32> {
+    let h = 0.5 / FAR_TEXELS;
+    return textureSampleLevel(far_normal_tex, atmos_sampler, clamp(uv, vec2<f32>(h), vec2<f32>(1.0 - h)), ring, 0.0);
+}
+
+// The baked surface at `xz`: the finest ring whose texture holds the point (two texels in from its
+// border), cross-faded to the next coarser ring over its outer 14 texels. Falls back to the
+// vertex data of `in` where nothing is baked.
+fn far_surface(in: VsOut, xz: vec2<f32>) -> FarSurf {
+    var s: FarSurf;
+    s.n = normalize(in.normal);
+    s.canopy = 0.0;
+    s.mat_ids = in.mat_ids;
+    s.mat_w = in.mat_w;
+    if (far_rings[3].z <= 0.0) {
+        return s;
+    }
+    var ring = 3u;
+    var inner = 1.0;
+    for (var r = 0u; r < 3u; r++) {
+        let uv = far_ring_uv(r, xz);
+        let texels = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)) * FAR_TEXELS;
+        if (texels > 2.0) {
+            ring = r;
+            inner = clamp((texels - 2.0) / 14.0, 0.0, 1.0);
+            break;
+        }
+    }
+    let uv = far_ring_uv(ring, xz);
+    var t = far_ring_sample(ring, uv);
+    if (inner < 1.0) {
+        t = mix(far_ring_sample(ring + 1u, far_ring_uv(ring + 1u, xz)), t, inner);
+    }
+    let nxz = t.xy * 2.0 - 1.0;
+    s.n = normalize(vec3<f32>(nxz.x, sqrt(max(1.0 - dot(nxz, nxz), 1.0e-3)), nxz.y));
+    s.canopy = t.z;
+    // The material pair of the nearest texel, weighted by the bilinearly filtered share of the
+    // second one (alpha of the normal texture): material borders are smooth, not stair-stepped.
+    let texel = vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(0.9999)) * FAR_TEXELS);
+    let m = textureLoad(far_material_tex, texel, ring, 0);
+    let single = m.x == m.y;
+    s.mat_ids = m.x | (m.y << 8u);
+    s.mat_w = vec4<f32>(select(1.0 - t.w, 1.0, single), select(t.w, 0.0, single), 0.0, 0.0);
+    return s;
+}
+
+// Hill-scale re-tiling of one pattern layer for ground beyond the reach of its own tile: the layer
+// at 8 and 64 times its scale (13 to 26 m and 100 to 200 m wavelengths), blended by
+// log2(distance) from the 8x octave at 160 m to the 64x octave at about 900 m. Top-down
+// projection only (one sample per octave): at hill scale the stretch on steep faces is invisible.
+fn far_retile(layer: u32, scale_m: f32, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, dist: f32) -> vec4<f32> {
+    // Cross-fade only in the middle of the range: one sample almost everywhere.
+    let t = smoothstep(0.35, 0.65, clamp(log2(max(dist, 1.0) / 160.0) / 2.5, 0.0, 1.0));
+    let l = top_layer(layer);
+    var p = vec4<f32>(0.0);
+    if (t < 1.0) {
+        let k = 1.0 / (scale_m * 8.0);
+        p = (1.0 - t) * textureSampleGrad(terrain_pbr, terrain_sampler, wp.xz * k, l, dx.xz * k, dy.xz * k);
+    }
+    if (t > 0.0) {
+        let k = 1.0 / (scale_m * 64.0);
+        p += t * textureSampleGrad(terrain_pbr, terrain_sampler, wp.xz * k, l, dx.xz * k, dy.xz * k);
+    }
+    return p;
+}
+
+// Forest canopy on the far terrain, where the tree impostors fade out: darker, rougher, with a
+// soft lumpy bump of the crowns. `canopy` is the baked density, `fade` the distance fade-in.
+fn far_canopy(canopy: f32, fade: f32, wp: vec3<f32>, albedo: ptr<function, vec3<f32>>,
+    rough: ptr<function, f32>, n: ptr<function, vec3<f32>>) {
+    let k = canopy * fade;
+    let q = wp.xz;
+    let crowns = vnoise2(q / 14.0) * 0.6 + vnoise2(q / 5.5) * 0.4;
+    let bump = vec2<f32>(vnoise2((q + vec2<f32>(3.1, 0.0)) / 14.0) - vnoise2((q - vec2<f32>(3.1, 0.0)) / 14.0),
+        vnoise2((q + vec2<f32>(0.0, 3.1)) / 14.0) - vnoise2((q - vec2<f32>(0.0, 3.1)) / 14.0));
+    *albedo = *albedo * mix(1.0, 0.62 + 0.7 * crowns, 0.8 * k);
+    *rough = mix(*rough, 0.92, 0.7 * k);
+    let tilt = vec3<f32>(bump.x, 0.0, bump.y) * (0.5 * k);
+    *n = normalize(*n + tilt);
+}
+
+// Shared terrain shading body of `fs_chunk` and `fs_far`: `n_in` is the smooth surface normal,
+// `mat_ids` / `mat_w` the (up to four) materials and their weights, `canopy` the baked forest
+// density (far terrain only).
+fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, canopy: f32) -> Opaque {
     g_frag_xy = in.pos.xy;
     if (in.horizon > -1.0) {
         g_far_vis = smoothstep(in.horizon - 0.04, in.horizon + 0.04, frame.sun.y);
@@ -794,29 +936,46 @@ fn shade_terrain(in: VsOut) -> Opaque {
     let wp = frame.cam_pos.xyz + in.rel;
     let dist = length(in.rel);
     let d = in.rel / max(dist, 1.0e-4);
-    var n = normalize(in.normal);
-    let slope = 1.0 - abs(n.y);
+    let n_geom = n_in;
+    var n = n_geom;
+    // Projections and weathering follow the smooth mesh normal: the baked erosion detail of the far
+    // normal would push gentle ground into the (three times dearer) triplanar blend.
+    let n_mesh = normalize(in.normal);
+    let slope = 1.0 - abs(n_mesh.y);
     let steep = smoothstep(0.10, 0.48, slope);
-    // Pattern detail fades to its neutral mean with distance (the mips do the same smoothly).
+    // The micro normals and streaks fade with distance (the mips do the same smoothly). The
+    // pattern's albedo and height do not: they stay, and past 40 m the hill-scale octaves of
+    // `far_retile` take over from the tile scale.
     let df = 1.0 - smoothstep(60.0, 220.0, dist);
+    let far_mix = smoothstep(40.0, 220.0, dist);
     let dwx = dpdx(in.rel);
     let dwy = dpdy(in.rel);
-    let tw = projection_weights(n);
+    let tw = projection_weights(n_mesh);
 
     // Up to four materials: sample each one's pattern, then blend by height.
-    var w4 = in.mat_w;
+    var w4 = mat_w;
     w4 = w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4);
+    // Hill-scale pattern of the dominant material (shared by all slots).
+    var macro_p = vec4<f32>(0.5, 0.5, 1.0, 0.5);
+    if (far_mix > 0.0 && in.far_flag > 0.5) {
+        // Far terrain carries at most two material slots.
+        let dom = select(0u, 1u, w4.y > w4.x);
+        let md = materials[(mat_ids >> (8u * dom)) & 255u];
+        macro_p = far_retile(md.pattern_layer, md.scale_m, wp, dwx, dwy, dist);
+    }
     var pat: array<vec4<f32>, 4>;
     var hs = vec4<f32>(0.0);
     var max_h = 0.0;
     for (var i = 0u; i < 4u; i++) {
-        if (w4[i] < 0.004) {
+        if (w4[i] < MIN_SLOT_W) {
             continue;
         }
-        let m = materials[(in.mat_ids >> (8u * i)) & 255u];
-        let p = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
-        pat[i] = mix(vec4<f32>(0.5, 0.5, 1.0, 0.5), p, df);
-        hs[i] = w4[i] * (0.25 + pat[i].x);
+        let m = materials[(mat_ids >> (8u * i)) & 255u];
+        pat[i] = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+        // The hill-scale height pushes neighbouring slots in opposite directions: material borders
+        // break up into patches instead of following the coarse vertices.
+        let side = select(-1.0, 1.0, ((mat_ids >> (8u * i)) & 1u) == 0u);
+        hs[i] = w4[i] * max(0.25 + pat[i].x + side * (macro_p.x - 0.5) * 0.9 * far_mix, 0.02);
         max_h = max(max_h, hs[i]);
     }
     // Height-blend sharpness: crisp near the camera, soft on the coarse far clipmap triangles
@@ -824,7 +983,7 @@ fn shade_terrain(in: VsOut) -> Opaque {
     let blend_sharp = mix(0.18, 0.55, max(smoothstep(70.0, 160.0, dist), select(0.0, 1.0, in.far_flag > 0.5)));
     var hw = vec4<f32>(0.0);
     for (var i = 0u; i < 4u; i++) {
-        if (w4[i] >= 0.004) {
+        if (w4[i] >= MIN_SLOT_W) {
             hw[i] = max(hs[i] - (max_h - blend_sharp), 0.001);
         }
     }
@@ -837,11 +996,13 @@ fn shade_terrain(in: VsOut) -> Opaque {
         if (hw[i] < 0.02) {
             continue;
         }
-        let m = materials[(in.mat_ids >> (8u * i)) & 255u];
+        let m = materials[(mat_ids >> (8u * i)) & 255u];
         let p = pat[i];
-        let shade = 1.0 + (p.y - 0.5) * (0.9 + 2.5 * m.contrast);
-        albedo += hw[i] * m.albedo * (shade * mix(0.45, 1.0, p.z));
-        rough += hw[i] * clamp(m.roughness + (p.w - 0.5) * 0.5, 0.05, 1.0);
+        let contrast = 0.9 + 2.5 * m.contrast;
+        let shade = (1.0 + (p.y - 0.5) * contrast) * (1.0 + (macro_p.y - 0.5) * contrast * 0.9 * far_mix);
+        let cavity = mix(0.45, 1.0, p.z) * mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
+        albedo += hw[i] * m.albedo * (shade * cavity);
+        rough += hw[i] * clamp(m.roughness + (p.w - 0.5) * 0.5 + (macro_p.w - 0.5) * 0.3 * far_mix, 0.05, 1.0);
         if (df > 0.01) {
             tilt += (hw[i] * df * clamp(0.6 + 2.5 * m.contrast, 0.6, 1.4))
                 * tri_normal_delta(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
@@ -881,6 +1042,11 @@ fn shade_terrain(in: VsOut) -> Opaque {
         albedo *= 1.0 - 0.28 * carpet * pow(1.0 - ndv_c, 2.0) - 0.14 * carpet * (1.0 - turf.z);
         rough = mix(rough, max(rough, 0.82), 0.6 * carpet);
     }
+    // Far terrain: the forest canopy where the impostors have faded.
+    let canopy_fade = smoothstep(CANOPY_FADE_M.x, CANOPY_FADE_M.y, dist);
+    if (canopy > 0.02 && canopy_fade > 0.0) {
+        far_canopy(canopy, canopy_fade, wp, &albedo, &rough, &n);
+    }
     let vel = motion_vector(in.pos, in.prev_clip);
     let view = frame.misc.x;
     if (view == 2u) {
@@ -891,8 +1057,8 @@ fn shade_terrain(in: VsOut) -> Opaque {
     }
 
     // The smooth geometric normal feeds the GTAO: the grain and crag micro-normals would only add noise.
-    var lit = shade_surface(in.rel, n, normalize(in.normal), albedo, rough, in.ao);
+    var lit = shade_surface(in.rel, n, n_geom, albedo, rough, in.ao);
     // Ashikhmin/Charlie-style grazing sheen of the grass carpet, lit by the sky.
     lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao);
-    return make_opaque(lit, normalize(in.normal), vel);
+    return make_opaque(lit, n_geom, vel);
 }

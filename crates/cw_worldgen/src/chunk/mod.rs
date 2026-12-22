@@ -21,7 +21,7 @@ pub use ores::{OreBody, OreTonnage};
 pub use stability::{Layer, SoilProps, factor_of_safety, stable_stack};
 pub use trees::TreeProxy;
 
-use crate::data::{BiomeData, PatchConditions, WorldgenData};
+use crate::data::{BiomeData, PatchConditions, RegolithData, WorldgenData};
 use crate::error::WorldgenError;
 use crate::noise::{Fractal, simplex, smoothstep, stream};
 use crate::plan::{FLAG_LAKE, FLAG_OCEAN, WorldPlan};
@@ -205,6 +205,8 @@ pub struct PlanChunkSource {
     soil_props: Vec<Option<SoilProps>>,
     /// Smallest dry factor of safety of generated soils.
     fs_min: f32,
+    /// The regolith mantle floor under the biome soils.
+    regolith: RegolithData,
     /// Whether each material (by index) is granular (no overhang may be carved into it).
     granular: Vec<bool>,
     chunks_xz: (i32, i32),
@@ -433,6 +435,7 @@ impl PlanChunkSource {
             cliffs,
             soil_props,
             fs_min: data.biomes.stability.min_factor_of_safety,
+            regolith: data.biomes.regolith,
             granular,
             chunks_xz: (
                 (cfg.size_m.0 / (CHUNK_SIZE as f32 * VOXEL_SIZE_M)).floor() as i32,
@@ -655,6 +658,39 @@ impl PlanChunkSource {
         }
     }
 
+    /// Fraction of the biome's soil depth a dry column keeps: the biome's own linear thinning with
+    /// slope and zero on terraced cliff and cut-bank faces (`cliff_clear` 0), floored by the
+    /// regolith mantle (see [`RegolithData`]) which depends on the plan slope alone: the treads of
+    /// bank and cliff terraces on gentle ground stay soil-covered. Shared by the column generator and the tree placement.
+    fn soil_fraction(&self, sf: &Surface<'_>, cliff_clear: f32) -> f32 {
+        let thin = (1.0 - sf.slope / sf.max_soil_slope).clamp(0.0, 1.0);
+        let total_m = sf.soil.last().map_or(0.0, |l| l.0);
+        let mantle = if total_m > 0.0 {
+            (self.regolith_thickness_m(sf.slope, sf.xs, sf.zs) / total_m).min(1.0)
+        } else {
+            0.0
+        };
+        (thin * cliff_clear).max(mantle)
+    }
+
+    /// Thickness in metres of the regolith mantle on ground of plan `slope` at `(x_m, z_m)`: 0
+    /// on slopes past `max_slope`, otherwise thinner with slope and thicker in hollows.
+    fn regolith_thickness_m(&self, slope: f32, x_m: f32, z_m: f32) -> f32 {
+        let r = &self.regolith;
+        let present = 1.0 - smoothstep(r.max_slope - r.transition, r.max_slope, slope);
+        if present <= 0.0 {
+            return 0.0;
+        }
+        let cell = self.plan.config().plan_cell_m;
+        let h = |dx: f32, dz: f32| self.plan.height_m(x_m + dx, z_m + dz);
+        let hollow = (0.25 * (h(cell, 0.0) + h(-cell, 0.0) + h(0.0, cell) + h(0.0, -cell))
+            - h(0.0, 0.0))
+            / cell;
+        let base = r.flat_thickness_m
+            + (r.steep_thickness_m - r.flat_thickness_m) * (slope / r.max_slope).clamp(0.0, 1.0);
+        present * base * (1.0f32 + r.curvature_gain * hollow).clamp(0.5, 1.5)
+    }
+
     /// Conservative test for chunks that are entirely air, using only plan cells.
     fn certainly_air(&self, pos: ChunkPos) -> bool {
         let cell = self.plan.config().plan_cell_m;
@@ -746,7 +782,7 @@ impl PlanChunkSource {
                 push(&mut layers, &mut n, depth, v);
             }
         } else {
-            let (biome, soil, max_soil_slope) = (sf.biome, sf.soil, sf.max_soil_slope);
+            let (biome, soil) = (sf.biome, sf.soil);
             let mut depth = 0.0f32;
             if let Some(limit) = biome.snow_below_temp_k {
                 let t = self.plan.temperature_k(xm, zm);
@@ -764,7 +800,7 @@ impl PlanChunkSource {
                     }
                 }
             }
-            let thin = (1.0 - slope / max_soil_slope).clamp(0.0, 1.0) * cliff_clear;
+            let thin = self.soil_fraction(&sf, cliff_clear);
             let mut prev = 0.0f32;
             for &(end, v) in soil {
                 let d = (end - prev) * thin;
