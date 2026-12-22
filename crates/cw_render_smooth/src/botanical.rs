@@ -12,7 +12,7 @@ use crate::trees::TreeDetailTier;
 use cw_core::glam::Vec3;
 use cw_core::rng::Pcg32;
 use cw_data::PlantMorphology;
-use cw_flora::{EnvFactors, PlantSkeleton, generate_skeleton};
+use cw_flora::{BranchSegment, EnvFactors, PlantSkeleton, generate_skeleton};
 use std::f32::consts::TAU;
 
 /// Growth stage the skeletons are grown at.
@@ -319,6 +319,18 @@ impl Mesher {
     }
 }
 
+/// The last segment of `list[p..p + n]` that continues the chain started by `list[p]` (each segment
+/// beginning where the previous one ends): the end of a decimated tube that stands in for them all.
+fn covered_end(segs: &[BranchSegment], list: &[usize], p: usize, n: usize) -> usize {
+    let mut j = p;
+    while j + 1 < (p + n).min(list.len())
+        && (segs[list[j + 1]].start_m - segs[list[j]].end_m).length() < 1.0e-3
+    {
+        j += 1;
+    }
+    list[j]
+}
+
 /// Builds the mesh of `skeleton` for the tier and level of detail (`lod` 0 or 1).
 pub fn build_botanical_mesh(
     skeleton: &PlantSkeleton,
@@ -363,10 +375,13 @@ pub fn build_botanical_mesh(
         }
     };
 
-    // Wood: indices to draw, with the length factor each tube is stretched by.
-    let mut wood: Vec<(usize, f32)> = Vec::new();
+    // Wood: segments to draw, each with the last segment its tube covers (itself unless decimated).
+    let mut wood: Vec<(usize, usize)> = Vec::new();
+    // Decimated LODs keep every `n`-th segment of `list` and end its tube at the last *covered* segment
+    // of the same chain, so radii keep tapering monotonically instead of telescoping.
+    let covered_end = |list: &[usize], p: usize, n: usize| covered_end(segs, list, p, n);
     if hero {
-        wood.extend((0..segs.len()).map(|i| (i, 1.0)));
+        wood.extend((0..segs.len()).map(|i| (i, i)));
     } else if lod == 0 {
         let mut idx: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].order <= 3).collect();
         idx.sort_by(|&a, &b| segs[b].r0_m.total_cmp(&segs[a].r0_m).then(a.cmp(&b)));
@@ -377,24 +392,33 @@ pub fn build_botanical_mesh(
                 break;
             }
             tris += t;
-            wood.push((i, 1.0));
+            wood.push((i, i));
         }
         wood.sort_by_key(|&(i, _)| i);
     } else {
         let trunk: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].order == 0).collect();
         let step = trunk.len().div_ceil(6).max(1);
-        wood.extend(trunk.iter().step_by(step).map(|&i| (i, step as f32)));
+        wood.extend(
+            (0..trunk.len())
+                .step_by(step)
+                .map(|p| (trunk[p], covered_end(&trunk, p, step))),
+        );
         let limbs: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].order == 1).collect();
         let budget = (LOD1_WOOD_TRIS / 10).saturating_sub(wood.len());
         let k = limbs.len().div_ceil(budget.max(1)).max(1);
-        wood.extend(limbs.iter().step_by(k).map(|&i| (i, (k as f32).min(2.5))));
+        let reach = k.min(2);
+        wood.extend(
+            (0..limbs.len())
+                .step_by(k)
+                .map(|p| (limbs[p], covered_end(&limbs, p, reach))),
+        );
     }
-    for &(i, stretch) in &wood {
+    for &(i, last) in &wood {
         let s = &segs[i];
         let sides = sides_of(s.order);
         let mut a = s.start_m;
-        let mut b = s.start_m + (s.end_m - s.start_m) * stretch;
-        let (ra, rb) = (s.r0_m, s.r1_m);
+        let mut b = segs[last].end_m;
+        let (ra, rb) = (s.r0_m, segs[last].r1_m);
         if lod == 0 && s.order == 0 && s.start_m.y < 0.05 {
             // Root flare continues the trunk axis below ground (biased towards -Y so it enters
             // the soil cleanly on slopes), widening and darkening towards its buried end.
@@ -1185,6 +1209,44 @@ mod tests {
                 for v in &mesh.vertices {
                     assert!(v.pos.iter().all(|c| c.is_finite()));
                     assert!((-0.1..=1.6).contains(&v.pos[1]), "{name} y {}", v.pos[1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lod1_trunk_tubes_chain_without_telescoping() {
+        let plants = plants();
+        for name in ["oak", "conifer", "willow", "birch"] {
+            let id = plants.id_of(name).expect("species");
+            let morph = plants
+                .get(id)
+                .and_then(|s| s.morphology.as_ref())
+                .expect("morph");
+            for var in 0..4u64 {
+                let seed = 0xB07A_0000u64 ^ (u64::from(id.0) << 8) ^ var;
+                let sk = generate_skeleton(morph, seed, GROWTH_T, EnvFactors::default());
+                let segs = &sk.segments;
+                let trunk: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].order == 0).collect();
+                let step = trunk.len().div_ceil(6).max(1);
+                let runs: Vec<(usize, usize)> = (0..trunk.len())
+                    .step_by(step)
+                    .map(|p| (trunk[p], covered_end(segs, &trunk, p, step)))
+                    .collect();
+                for &(i, last) in &runs {
+                    // A tube never widens, and ends where its covered segments end.
+                    assert!(
+                        segs[last].r1_m <= segs[i].r0_m + 1.0e-5,
+                        "{name}: widening tube"
+                    );
+                }
+                for w in runs.windows(2) {
+                    let (ra, rb) = (segs[w[0].1].r1_m, segs[w[1].0].r0_m);
+                    // Consecutive tubes never grow up the trunk (a joint keeps the skeleton's own step, no flat rim).
+                    assert!(
+                        rb <= ra * 1.001 + 1.0e-5,
+                        "{name}: radius grows up the trunk {ra} -> {rb}"
+                    );
                 }
             }
         }

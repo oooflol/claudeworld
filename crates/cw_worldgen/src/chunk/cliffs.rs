@@ -23,10 +23,10 @@
 use crate::data::{CliffsData, GeologyData, Range};
 use crate::error::WorldgenError;
 use crate::grid::Grid;
-use crate::noise::{Fractal, simplex, smoothstep, stream};
+use crate::noise::{Fractal, cellular, simplex, smoothstep, stream};
 use crate::plan::{FLAG_RIVER, WorldPlan};
 use cw_data::MaterialRegistry;
-use fastnoise_lite::FastNoiseLite;
+use fastnoise_lite::{CellularReturnType, FastNoiseLite};
 
 use super::stability::GRAVITY_M_S2;
 
@@ -35,6 +35,9 @@ const FAR_M: f32 = 1.0e4;
 
 /// A mask above which notches are carved and soil is gone.
 const NOTCH_MASK: f32 = 0.85;
+
+/// No notch is carved this close (metres) to a joint line between blocks.
+const NOTCH_JOINT_CLEARANCE_M: f32 = 0.8;
 
 /// Cliff parameters of one province, resolved.
 struct ProvinceCliff {
@@ -53,6 +56,11 @@ pub struct Cliffs {
     step: FastNoiseLite,
     notch: FastNoiseLite,
     patch: FastNoiseLite,
+    /// 3D noise of the per-step jitter (the y axis carries the step index).
+    step_jitter: FastNoiseLite,
+    /// Cellular joint blocks (value per block) and their edge distance.
+    joints: FastNoiseLite,
+    cracks: FastNoiseLite,
     /// Distance to the nearest wet river cell in metres.
     river_dist: Grid<f32>,
     /// Water surface height of that cell.
@@ -85,11 +93,32 @@ impl Terraced {
 }
 
 /// `k + S(frac)`: a staircase of unit steps with risers around the half step.
+#[cfg(test)]
 #[inline]
 fn stair(u: f32, half_width: f32) -> (f32, f32) {
     let k = u.floor();
     let f = u - k;
     (k + smoothstep(0.5 - half_width, 0.5 + half_width, f), f)
+}
+
+/// `k + J(k) + S_c(frac) (1 + J(k+1) - J(k))`: continuous at integer u (both sides equal
+/// k + J(k)), monotone while |J| < 0.5, riser centred at `c` instead of 1/2. Returns the stair
+/// value and the fractional part of `u`.
+#[inline]
+fn stair_irregular(u: f32, half_width: f32, jk: f32, jk1: f32, c: f32) -> (f32, f32) {
+    let k = u.floor();
+    let f = u - k;
+    (
+        k + jk + smoothstep(c - half_width, c + half_width, f) * (1.0 + jk1 - jk),
+        f,
+    )
+}
+
+/// The irregular stair of one step index: jitters and riser centre.
+struct StepShape {
+    jk: f32,
+    jk1: f32,
+    centre: f32,
 }
 
 /// Cantilever limit in metres, `sqrt(sigma_t h / (3 rho g))`.
@@ -115,7 +144,9 @@ impl Cliffs {
                 .map_or(cfg.default, |p| p.params());
             // Weakest tensile strength / lowest density among the province's rocks.
             let mut limit = f32::MAX;
-            let roof_m = (params.step_m.0 - cfg.notch_height_m.1).max(cfg.min_roof_m);
+            // The thinnest step of the irregular staircase is `1 - 2 step_jitter` of the nominal one.
+            let thin = 1.0 - 2.0 * cfg.step_jitter;
+            let roof_m = (params.step_m.0 * thin - cfg.notch_height_m.1).max(cfg.min_roof_m);
             for (name, _) in prov.top.iter().chain(&prov.cycle) {
                 limit = limit.min(Self::rock_limit(registry, name, roof_m));
             }
@@ -127,7 +158,8 @@ impl Cliffs {
             });
         }
         // Banks are cut into whatever rock the valley wall holds: use the weakest of all.
-        let roof_m = (cfg.banks.step_m.0 - cfg.notch_height_m.1).max(cfg.min_roof_m);
+        let roof_m = (cfg.banks.step_m.0 * (1.0 - 2.0 * cfg.step_jitter) - cfg.notch_height_m.1)
+            .max(cfg.min_roof_m);
         let bank_notch_cap_m = cfg.overhang_safety
             * geology
                 .provinces
@@ -163,6 +195,27 @@ impl Cliffs {
                 Fractal::Fbm,
                 2,
             ),
+            step_jitter: simplex(
+                seed,
+                stream::CLIFF_STEP_JITTER,
+                cfg.step_jitter_frequency_per_m,
+                Fractal::None,
+                1,
+            ),
+            joints: cellular(
+                seed,
+                stream::CLIFF_JOINTS,
+                1.0 / cfg.joints.cell_m.max(0.1),
+                CellularReturnType::CellValue,
+                cfg.joints.cell_jitter,
+            ),
+            cracks: cellular(
+                seed,
+                stream::CLIFF_JOINT_CRACKS,
+                1.0 / cfg.joints.cell_m.max(0.1),
+                CellularReturnType::Distance2Sub,
+                cfg.joints.cell_jitter,
+            ),
             river_dist,
             river_level,
             cell_m: plan.config().plan_cell_m,
@@ -174,9 +227,40 @@ impl Cliffs {
                     .map(|p| p.step_m.1)
                     .chain([cfg.default.step_m.1, cfg.banks.step_m.1])
                     .fold(0.0, f32::max)
-                + cfg.warp_amplitude * 2.0 * cfg.default.step_m.1.max(cfg.banks.step_m.1),
+                + cfg.warp_amplitude * 2.0 * cfg.default.step_m.1.max(cfg.banks.step_m.1)
+                + cfg.step_jitter
+                    * cfg
+                        .provinces
+                        .iter()
+                        .map(|p| p.step_m.1)
+                        .chain([cfg.default.step_m.1, cfg.banks.step_m.1])
+                        .fold(0.0, f32::max)
+                + cfg.joints.face_shift_m
+                + cfg.joints.tread_relief_m,
             cfg,
         })
+    }
+
+    /// Jitters and riser centre of step `k` at `(x, z)`.
+    fn step_shape(&self, x: f32, z: f32, k: f32) -> StepShape {
+        let c = &self.cfg;
+        let j = |kk: f32| {
+            if c.step_jitter == 0.0 {
+                0.0
+            } else {
+                c.step_jitter * self.step_jitter.get_noise_3d(x, kk * 97.0, z)
+            }
+        };
+        let centre = if c.riser_jitter == 0.0 {
+            0.5
+        } else {
+            0.5 + 0.5 * c.riser_jitter * self.step_jitter.get_noise_3d(x, k * 97.0 + 41.0, z)
+        };
+        StepShape {
+            jk: j(k),
+            jk1: j(k + 1.0),
+            centre,
+        }
     }
 
     fn rock_limit(registry: &MaterialRegistry, name: &str, roof_m: f32) -> f32 {
@@ -235,20 +319,44 @@ impl Cliffs {
                 let t = self.step.get_noise_2d(x, z);
                 let l = p.step_m.0 + (p.step_m.1 - p.step_m.0) * (0.5 + 0.5 * t);
                 let w = self.warp.get_noise_2d(x, z);
-                let u = (base + c.warp_amplitude * l * w) / l;
-                let (s, frac) = stair(u, c.riser_half_width);
+                // Joint blocks push the riser line (in the stair input) and lift their treads.
+                let joints = c.joints.enabled() && mask > c.joints.min_mask;
+                let ramp = smoothstep(c.joints.min_mask, 1.0, mask);
+                let block = if joints {
+                    self.joints.get_noise_2d(x, z)
+                } else {
+                    0.0
+                };
+                let u =
+                    (base + c.warp_amplitude * l * w + c.joints.face_shift_m * block * ramp) / l;
+                let shape = self.step_shape(x, z, u.floor());
+                let (s, frac) =
+                    stair_irregular(u, c.riser_half_width, shape.jk, shape.jk1, shape.centre);
                 let target = l * s;
                 out.height_m = base + mask * (target - base);
+                // Joint relief and cracks also move the tread the notch roof hangs from.
+                let mut joint_delta = 0.0;
+                // Distance to the nearest joint line, metres (Distance2Sub is `d2 - d1 - 1` in cells).
+                let mut edge_m = f32::MAX;
+                if joints {
+                    edge_m = (self.cracks.get_noise_2d(x, z) + 1.0) * c.joints.cell_m;
+                    let crack = (1.0 - edge_m / c.joints.crack_width_m.max(1.0e-3)).max(0.0);
+                    joint_delta =
+                        ramp * (c.joints.tread_relief_m * block - c.joints.crack_depth_m * crack);
+                    out.height_m += joint_delta;
+                }
                 out.mask = mask;
-                if mask >= NOTCH_MASK {
+                // Blocks shift the riser line abruptly across a joint: no undercut right at one.
+                if mask >= NOTCH_MASK && edge_m > NOTCH_JOINT_CLEARANCE_M {
                     out.notch = self.notch_for(
                         x,
                         z,
                         frac,
-                        l,
+                        shape.centre,
+                        l * (1.0 + shape.jk1 - shape.jk),
                         slope.max(c.slope_start),
-                        l * u.floor(),
-                        target,
+                        l * (u.floor() + shape.jk),
+                        target + joint_delta.min(0.0),
                         p.notch_cap_m,
                     );
                 }
@@ -269,7 +377,14 @@ impl Cliffs {
                         c.banks.step_m.0 + (c.banks.step_m.1 - c.banks.step_m.0) * (0.5 + 0.5 * t);
                     let w = self.warp.get_noise_2d(x - 53.0, z + 29.0);
                     let u = (out.height_m - ref_m + c.warp_amplitude * l * w) / l;
-                    let (s, frac) = stair(u.max(0.0), c.riser_half_width);
+                    let u = u.max(0.0);
+                    let mut shape = self.step_shape(x + 311.0, z - 97.0, u.floor());
+                    if u < 1.0 {
+                        // The lowest tread stands on the freeboard, never below the water.
+                        shape.jk = 0.0;
+                    }
+                    let (s, frac) =
+                        stair_irregular(u, c.riser_half_width, shape.jk, shape.jk1, shape.centre);
                     let target = ref_m + l * s;
                     let mask_total = mask.max(out.mask);
                     out.height_m += mask * (target - out.height_m);
@@ -279,9 +394,10 @@ impl Cliffs {
                             x,
                             z,
                             frac,
-                            l,
+                            shape.centre,
+                            l * (1.0 + shape.jk1 - shape.jk),
                             slope.max(c.banks.slope_start),
-                            ref_m + l * u.max(0.0).floor(),
+                            ref_m + l * (u.floor() + shape.jk),
                             target,
                             self.bank_notch_cap_m,
                         );
@@ -299,6 +415,7 @@ impl Cliffs {
         x: f32,
         z: f32,
         frac: f32,
+        centre: f32,
         step_m: f32,
         slope: f32,
         floor_m: f32,
@@ -306,11 +423,11 @@ impl Cliffs {
         cap_m: f32,
     ) -> Option<(f32, f32)> {
         let c = &self.cfg;
-        if frac <= 0.5 + c.riser_half_width {
+        if frac <= centre + c.riser_half_width {
             return None;
         }
         // Horizontal distance behind the face, along the fall line.
-        let behind_m = (frac - 0.5) * step_m / slope;
+        let behind_m = (frac - centre) * step_m / slope;
         let n = 0.5 + 0.5 * self.notch.get_noise_2d(x, z);
         let depth_m = (c.notch_depth_m.0 + (c.notch_depth_m.1 - c.notch_depth_m.0) * n).min(cap_m);
         if behind_m >= depth_m {
@@ -398,5 +515,129 @@ mod tests {
     fn cantilever_limit_matches_the_structural_example() {
         // 1 m of granite, 10 MPa, 2700 kg/m^3: 11.2 m.
         assert!((cantilever_limit_m(10.0e6, 1.0, 2700.0) - 11.2).abs() < 0.05);
+    }
+
+    #[test]
+    fn irregular_stair_without_jitter_is_the_even_stair() {
+        let hw = 0.004;
+        for i in 0..2000 {
+            let u = i as f32 * 0.0137 - 3.0;
+            let (a, fa) = stair(u, hw);
+            let (b, fb) = stair_irregular(u, hw, 0.0, 0.0, 0.5);
+            assert_eq!((a, fa), (b, fb), "u = {u}");
+        }
+    }
+
+    #[test]
+    fn irregular_stair_is_monotone_and_continuous() {
+        // Deterministic pseudo-random J in [-0.45, 0.45] per step index, centre in [0.3, 0.7].
+        let j = |k: i32| {
+            let h = (k as u32).wrapping_mul(2_654_435_761) ^ 0x9e37_79b9;
+            let h = h ^ (h >> 15);
+            (h % 1000) as f32 / 1000.0 * 0.9 - 0.45
+        };
+        let c = |k: i32| 0.3 + 0.4 * (((k as u32).wrapping_mul(40_503) >> 4) % 100) as f32 / 100.0;
+        let hw = 0.004;
+        let eval = |u: f32| {
+            let k = u.floor() as i32;
+            stair_irregular(u, hw, j(k), j(k + 1), c(k)).0
+        };
+        let mut prev = eval(0.0);
+        let n = 500_000;
+        for i in 1..=n {
+            let u = i as f32 * 50.0 / n as f32;
+            let v = eval(u);
+            assert!(v >= prev - 1.0e-5, "decreases at u = {u}: {prev} -> {v}");
+            prev = v;
+        }
+        for k in 1..50 {
+            let below = eval(k as f32 - 1.0e-4);
+            let above = eval(k as f32 + 1.0e-4);
+            assert!(
+                (above - below).abs() < 1.0e-3,
+                "jump at {k}: {below} {above}"
+            );
+            let exact = eval(k as f32);
+            assert!((exact - (k as f32 + j(k))).abs() < 1.0e-5);
+        }
+    }
+
+    fn fixture() -> (Cliffs, crate::data::WorldgenData) {
+        use crate::config::WorldConfig;
+        use crate::plan::WorldPlan;
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let data = crate::data::WorldgenData::load_bundled(&registry).expect("data");
+        let config = WorldConfig {
+            seed: 5,
+            size_m: (512.0, 512.0),
+            ..WorldConfig::default()
+        };
+        let plan = WorldPlan::generate(&config, &registry, &data).expect("plan");
+        let cliffs = Cliffs::new(&plan, &data.geology, &registry, 5).expect("cliffs");
+        (cliffs, data)
+    }
+
+    /// A rising plane of slope 0.9 along x, evaluated at `(x, z)`.
+    fn plane(c: &Cliffs, x: f32, z: f32) -> Terraced {
+        c.apply(x, z, 120.0 + 0.9 * x, 0.9, 1.0, || 0)
+    }
+
+    #[test]
+    fn joint_cliffs_are_deterministic_and_stay_within_the_rise_bound() {
+        let (a, _) = fixture();
+        let (b, _) = fixture();
+        let mut terraced = 0;
+        for i in 0..4000 {
+            let (x, z) = (i as f32 * 0.37 % 200.0, i as f32 * 0.91 % 200.0);
+            let (t1, t2) = (plane(&a, x, z), plane(&b, x, z));
+            assert_eq!(t1.height_m.to_bits(), t2.height_m.to_bits());
+            assert_eq!(t1.notch, t2.notch);
+            if t1.mask > 0.5 {
+                terraced += 1;
+            }
+            assert!(
+                (t1.height_m - (120.0 + 0.9 * x)).abs() <= a.max_rise_m(),
+                "{}",
+                t1.height_m
+            );
+        }
+        assert!(terraced > 100, "only {terraced} terraced samples");
+    }
+
+    #[test]
+    fn riser_plan_line_is_jagged_on_a_steep_cliff() {
+        let (c, _) = fixture();
+        // Find a 10 m stretch along z with a full cliff mask, then trace one riser along it.
+        let mut found = 0;
+        for z0 in (0..200).step_by(10) {
+            for x0 in (0..200).step_by(10) {
+                let z0 = z0 as f32;
+                let x0 = x0 as f32;
+                if (0..40).any(|i| plane(&c, x0 + 5.0, z0 + i as f32 * 0.25).mask < 0.9) {
+                    continue;
+                }
+                let mut offsets = std::collections::BTreeSet::new();
+                for i in 0..40 {
+                    let z = z0 + i as f32 * 0.25;
+                    // The first riser at least 2 m above the start: where the height jumps.
+                    let mut prev = plane(&c, x0, z).height_m;
+                    for j in 1..800 {
+                        let x = x0 + j as f32 * 0.02;
+                        let h = plane(&c, x, z).height_m;
+                        if h - prev > 0.15 {
+                            offsets.insert(((x - x0) / 0.25).round() as i32);
+                            break;
+                        }
+                        prev = h;
+                    }
+                }
+                found += 1;
+                assert!(
+                    offsets.len() >= 3,
+                    "riser offsets {offsets:?} at ({x0}, {z0})"
+                );
+            }
+        }
+        assert!(found > 0, "no steep cliff stretch found");
     }
 }

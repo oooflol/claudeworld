@@ -82,6 +82,15 @@
         detail_amplitude: 0.5,
         detail_frequency_per_m: 0.011,
         dip_deg: (0.3, 1.4),
+        // Lenses: each boundary also moves on its own by up to lens_amplitude x the thinner of its two
+        // layers, over ~1 / lens_frequency_per_m, so beds swell, thin and pinch along a cliff and
+        // contacts stop being parallel.
+        lens_amplitude: 0.30,
+        lens_frequency_per_m: 0.03,
+        // Flexure: a local tilt of all beds of a few degrees (amplitude x 2 pi x frequency = 0.11 -> ~6 deg)
+        // on top of the regional fold and the province dip.
+        flexure_amplitude_m: 3.0,
+        flexure_frequency_per_m: 0.006,
     ),
     // Cliffs. Where the plan slope of a province exceeds slope_start (complete at slope_full) the
     // surface is remapped onto flat treads joined by near-vertical risers of the province's step
@@ -96,7 +105,23 @@
         min_height_above_sea_m: 8.0,
         warp_amplitude: 0.45,
         warp_frequency_per_m: 0.02,
-        step_frequency_per_m: 0.004,
+        step_frequency_per_m: 0.012,   // was 0.004: the step height now varies within one cliff
+        // Irregular staircase: each step's riser height and riser position vary per step index (and
+        // slowly along the cliff), so steps and the fins they make are no longer evenly spaced.
+        // Monotone while step_jitter < 0.5.
+        step_jitter: 0.30,
+        riser_jitter: 0.30,
+        step_jitter_frequency_per_m: 0.012,
+        // Joint blocks: a cellular (Voronoi) field of 1.5-4 m blocks on rock faces. Each block pushes
+        // the riser line by up to face_shift_m (applied to the stair input, so the face is jagged in
+        // plan with vertical joint faces) and lifts its tread by up to tread_relief_m; V cracks
+        // follow the joints.
+        joints: (
+            cell_m: 2.6, cell_jitter: 0.85,
+            face_shift_m: 1.1, tread_relief_m: 0.35,
+            crack_width_m: 0.18, crack_depth_m: 0.6,
+            min_mask: 0.35,
+        ),
         // Terracing comes in patches: smooth where the patch noise is below the first value.
         patch_frequency_per_m: 0.02,
         patch_threshold: (-0.3, 0.1),

@@ -75,6 +75,11 @@ struct Mat {
     scale_m: f32,
     contrast: f32,
     is_grass: u32,
+    // Linear material albedo / mean albedo of its scan set (side projections and top projection).
+    scan_tint: vec3<f32>,
+    scan_layer: u32,
+    scan_top_tint: vec3<f32>,
+    scan_top_layer: u32,
 }
 @group(0) @binding(10) var<storage, read> materials: array<Mat>;
 @group(0) @binding(11) var terrain_pbr: texture_2d_array<f32>;
@@ -87,6 +92,16 @@ struct Mat {
 @group(0) @binding(14) var far_normal_tex: texture_2d_array<f32>;
 @group(0) @binding(15) var far_material_tex: texture_2d_array<u32>;
 @group(0) @binding(16) var<uniform> far_rings: array<vec4<f32>, 4>;
+// Photoscan sets (scan_tex.rs): albedo (sRGB) + height, normal xy + roughness + AO, and per layer
+// (1 / tile_m, hex rotation range in radians, 0, 0).
+@group(0) @binding(17) var scan_albedo_h: texture_2d_array<f32>;
+@group(0) @binding(18) var scan_nrm: texture_2d_array<f32>;
+@group(0) @binding(19) var<uniform> scan_sets: array<vec4<f32>, 8>;
+
+const NO_SCAN: u32 = 0xffffffffu;
+// Patched to `false` by the renderer when no photoscan set loaded: the scan code then never reaches
+// the GPU compiler (it costs registers even where no material uses it).
+const SCAN_ENABLED: bool = true;
 
 const LOOK_GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.32, 0.23, 0.14);
 // Planet radius (km) and the far end (m) of the aerial perspective froxels: keep in sync with
@@ -558,6 +573,61 @@ fn tri_normal_delta(layer: u32, inv_scale: f32, wp: vec3<f32>, dx: vec3<f32>, dy
     return d;
 }
 
+// ---- photoscan sets (1-tap triplanar; keeps register pressure low on Apple GPUs) ----
+
+// Photoscan albedo+height (1 fetch per active projection) for the first height-blend pass.
+fn tri_scan_ah(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>) -> vec4<f32> {
+    var rgb = vec3<f32>(0.0);
+    var h = 0.0;
+    for (var p = 0u; p < 3u; p++) {
+        let w = select(select(tw.z, tw.x, p == 1u), tw.y, p == 0u);
+        if (w <= 0.0) {
+            continue;
+        }
+        let top = p == 0u;
+        let layer = select(m.scan_layer, m.scan_top_layer, top);
+        let k = scan_sets[layer].x;
+        let uv = select(select(wp.xy, wp.zy, p == 1u), wp.xz, top);
+        let du = select(select(dx.xy, dx.zy, p == 1u), dx.xz, top);
+        let dv = select(select(dy.xy, dy.zy, p == 1u), dy.xz, top);
+        let ah = textureSampleGrad(scan_albedo_h, terrain_sampler, uv * k, layer, du * k, dv * k);
+        rgb += w * ah.rgb * select(m.scan_tint, m.scan_top_tint, top);
+        h += w * ah.a;
+    }
+    return vec4<f32>(rgb, h);
+}
+
+struct ScanNr {
+    tilt: vec3<f32>,
+    rough: f32,
+    ao: f32,
+}
+
+// Photoscan normal+rough+ao (only for surviving height-blend slots within detail range).
+fn tri_scan_nr(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>) -> ScanNr {
+    var o: ScanNr;
+    for (var p = 0u; p < 3u; p++) {
+        let w = select(select(tw.z, tw.x, p == 1u), tw.y, p == 0u);
+        if (w <= 0.0) {
+            continue;
+        }
+        let top = p == 0u;
+        let layer = select(m.scan_layer, m.scan_top_layer, top);
+        let k = scan_sets[layer].x;
+        let uv = select(select(wp.xy, wp.zy, p == 1u), wp.xz, top);
+        let du = select(select(dx.xy, dx.zy, p == 1u), dx.xz, top);
+        let dv = select(select(dy.xy, dy.zy, p == 1u), dy.xz, top);
+        let nr = textureSampleGrad(scan_nrm, terrain_sampler, uv * k, layer, du * k, dv * k);
+        let tx = nr.x * 2.0 - 1.0;
+        let ty = 1.0 - nr.y * 2.0;
+        o.rough += w * nr.z;
+        o.ao += w * nr.w;
+        o.tilt += w * select(select(vec3<f32>(tx, ty, 0.0), vec3<f32>(0.0, ty, tx), p == 1u),
+            vec3<f32>(tx, 0.0, ty), top);
+    }
+    return o;
+}
+
 // ---- terrain pass ----
 
 struct VsOut {
@@ -849,6 +919,44 @@ fn far_ring_sample(ring: u32, uv: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(far_normal_tex, atmos_sampler, clamp(uv, vec2<f32>(h), vec2<f32>(1.0 - h)), ring, 0.0);
 }
 
+// Adds the two materials of far material texel `m` (ids x, y; share z/255 of the second) with
+// bilinear weight `bw` to the four id/weight slots.
+fn far_add(ids: ptr<function, vec4<u32>>, ws: ptr<function, vec4<f32>>, id: u32, w: f32) {
+    if (w <= 0.0) {
+        return;
+    }
+    let live = (*ws) > vec4<f32>(0.0);
+    let hit = live & ((*ids) == vec4<u32>(id));
+    if (any(hit)) {
+        *ws += select(vec4<f32>(0.0), vec4<f32>(w), hit);
+        return;
+    }
+    // First free slot (a slot is free while its weight is 0).
+    if (!live.x) { (*ws).x = w; (*ids).x = id; return; }
+    if (!live.y) { (*ws).y = w; (*ids).y = id; return; }
+    if (!live.z) { (*ws).z = w; (*ids).z = id; return; }
+    if (!live.w) { (*ws).w = w; (*ids).w = id; }
+}
+
+fn far_acc(ids: ptr<function, vec4<u32>>, ws: ptr<function, vec4<f32>>, m: vec4<u32>, bw: f32) {
+    let share = f32(m.z) * (1.0 / 255.0);
+    far_add(ids, ws, m.x, bw * (1.0 - share));
+    far_add(ids, ws, m.y, bw * share);
+}
+
+// Orders slots `a` < `b` by id (swapping their weights along).
+fn far_cswap(ids: ptr<function, vec4<u32>>, ws: ptr<function, vec4<f32>>, a: u32, b: u32) {
+    let ia = (*ids)[a];
+    let ib = (*ids)[b];
+    if (ib < ia) {
+        let wa = (*ws)[a];
+        (*ids)[a] = ib;
+        (*ids)[b] = ia;
+        (*ws)[a] = (*ws)[b];
+        (*ws)[b] = wa;
+    }
+}
+
 // The baked surface at `xz`: the finest ring whose texture holds the point (two texels in from its
 // border), cross-faded to the next coarser ring over its outer 14 texels. Falls back to the
 // vertex data of `in` where nothing is baked.
@@ -880,13 +988,34 @@ fn far_surface(in: VsOut, xz: vec2<f32>) -> FarSurf {
     let nxz = t.xy * 2.0 - 1.0;
     s.n = normalize(vec3<f32>(nxz.x, sqrt(max(1.0 - dot(nxz, nxz), 1.0e-3)), nxz.y));
     s.canopy = t.z;
-    // The material pair of the nearest texel, weighted by the bilinearly filtered share of the
-    // second one (alpha of the normal texture): material borders are smooth, not stair-stepped.
-    let texel = vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(0.9999)) * FAR_TEXELS);
-    let m = textureLoad(far_material_tex, texel, ring, 0);
-    let single = m.x == m.y;
-    s.mat_ids = m.x | (m.y << 8u);
-    s.mat_w = vec4<f32>(select(1.0 - t.w, 1.0, single), select(t.w, 0.0, single), 0.0, 0.0);
+    // Material ids are not filterable, so gather the 2x2 texels around the point and accumulate their
+    // bilinear weights per id (each texel holds a pair with the share of the second): material borders
+    // follow the sub-texel position instead of stair-stepping with the 2 to 16 m texels. Four scalar
+    // slots, no dynamic indexing; an id beyond the fourth distinct one is dropped.
+    let fp = uv * FAR_TEXELS - 0.5;
+    let i0 = vec2<i32>(floor(fp));
+    let fr = fp - floor(fp);
+    let hi = vec2<i32>(i32(FAR_TEXELS) - 1);
+    let m00 = textureLoad(far_material_tex, clamp(i0, vec2<i32>(0), hi), ring, 0);
+    let m10 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), hi), ring, 0);
+    let m01 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), hi), ring, 0);
+    let m11 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), hi), ring, 0);
+    var ids = vec4<u32>(255u);
+    var ws = vec4<f32>(0.0);
+    far_acc(&ids, &ws, m00, (1.0 - fr.x) * (1.0 - fr.y));
+    far_acc(&ids, &ws, m10, fr.x * (1.0 - fr.y));
+    far_acc(&ids, &ws, m01, (1.0 - fr.x) * fr.y);
+    far_acc(&ids, &ws, m11, fr.x * fr.y);
+    // Ascending ids (sorting network of 5 compare-swaps; free slots carry id 255), then free slots
+    // repeat the first id.
+    far_cswap(&ids, &ws, 0u, 1u);
+    far_cswap(&ids, &ws, 2u, 3u);
+    far_cswap(&ids, &ws, 0u, 2u);
+    far_cswap(&ids, &ws, 1u, 3u);
+    far_cswap(&ids, &ws, 1u, 2u);
+    ids = select(vec4<u32>(ids.x), ids, ws > vec4<f32>(0.0));
+    s.mat_ids = ids.x | (ids.y << 8u) | (ids.z << 16u) | (ids.w << 24u);
+    s.mat_w = ws;
     return s;
 }
 
@@ -955,11 +1084,16 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     // Up to four materials: sample each one's pattern, then blend by height.
     var w4 = mat_w;
     w4 = w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4);
+    // Dominant slot (the only one that is hex-tiled and, on the far terrain, re-tiled at hill scale).
+    var dom = 0u;
+    for (var i = 1u; i < 4u; i++) {
+        if (w4[i] > w4[dom]) {
+            dom = i;
+        }
+    }
     // Hill-scale pattern of the dominant material (shared by all slots).
     var macro_p = vec4<f32>(0.5, 0.5, 1.0, 0.5);
     if (far_mix > 0.0 && in.far_flag > 0.5) {
-        // Far terrain carries at most two material slots.
-        let dom = select(0u, 1u, w4.y > w4.x);
         let md = materials[(mat_ids >> (8u * dom)) & 255u];
         macro_p = far_retile(md.pattern_layer, md.scale_m, wp, dwx, dwy, dist);
     }
@@ -971,11 +1105,21 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
             continue;
         }
         let m = materials[(mat_ids >> (8u * i)) & 255u];
-        pat[i] = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+        var h_val = 0.5;
+        if (SCAN_ENABLED && m.scan_layer != NO_SCAN && in.far_flag < 0.5) {
+            let ah = tri_scan_ah(m, wp, dwx, dwy, tw);
+            pat[i] = ah;
+            h_val = ah.a;
+        } else {
+            let p = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+            pat[i] = p;
+            h_val = p.x;
+        }
         // The hill-scale height pushes neighbouring slots in opposite directions: material borders
-        // break up into patches instead of following the coarse vertices.
+        // break up into patches instead of following the coarse vertices. Steep bedded faces keep
+        // their straight contacts (bands), so the push fades out with the slope.
         let side = select(-1.0, 1.0, ((mat_ids >> (8u * i)) & 1u) == 0u);
-        hs[i] = w4[i] * max(0.25 + pat[i].x + side * (macro_p.x - 0.5) * 0.9 * far_mix, 0.02);
+        hs[i] = w4[i] * max(0.25 + h_val + side * (macro_p.x - 0.5) * 0.9 * far_mix * (1.0 - steep), 0.02);
         max_h = max(max_h, hs[i]);
     }
     // Height-blend sharpness: crisp near the camera, soft on the coarse far clipmap triangles
@@ -998,14 +1142,28 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
         }
         let m = materials[(mat_ids >> (8u * i)) & 255u];
         let p = pat[i];
-        let contrast = 0.9 + 2.5 * m.contrast;
-        let shade = (1.0 + (p.y - 0.5) * contrast) * (1.0 + (macro_p.y - 0.5) * contrast * 0.9 * far_mix);
-        let cavity = mix(0.45, 1.0, p.z) * mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
-        albedo += hw[i] * m.albedo * (shade * cavity);
-        rough += hw[i] * clamp(m.roughness + (p.w - 0.5) * 0.5 + (macro_p.w - 0.5) * 0.3 * far_mix, 0.05, 1.0);
-        if (df > 0.01) {
-            tilt += (hw[i] * df * clamp(0.6 + 2.5 * m.contrast, 0.6, 1.4))
-                * tri_normal_delta(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+        if (SCAN_ENABLED && m.scan_layer != NO_SCAN && in.far_flag < 0.5) {
+            var scan_ao = 1.0;
+            var scan_r = m.roughness;
+            if (df > 0.01) {
+                let nr = tri_scan_nr(m, wp, dwx, dwy, tw);
+                scan_ao = mix(1.0, nr.ao, df);
+                scan_r = mix(m.roughness, nr.rough, df);
+                tilt += (hw[i] * df) * nr.tilt;
+            }
+            let cavity = mix(0.45, 1.0, scan_ao) * mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
+            albedo += hw[i] * p.rgb * cavity;
+            rough += hw[i] * clamp(scan_r, 0.05, 1.0);
+        } else {
+            let cavity = mix(0.45, 1.0, p.z) * mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
+            let contrast = 0.9 + 2.5 * m.contrast;
+            let shade = (1.0 + (p.y - 0.5) * contrast) * (1.0 + (macro_p.y - 0.5) * contrast * 0.9 * far_mix);
+            albedo += hw[i] * m.albedo * (shade * cavity);
+            rough += hw[i] * clamp(m.roughness + (p.w - 0.5) * 0.5 + (macro_p.w - 0.5) * 0.3 * far_mix, 0.05, 1.0);
+            if (df > 0.01) {
+                tilt += (hw[i] * df * clamp(0.6 + 2.5 * m.contrast, 0.6, 1.4))
+                    * tri_normal_delta(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+            }
         }
         hsum += hw[i];
         grass_w += hw[i] * f32(m.is_grass);
@@ -1020,12 +1178,15 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     // stable macro breakup.
     albedo *= mix(0.80, 1.0, smoothstep(0.35, 1.0, in.ao));
     if (steep > 0.0 && df > 0.0) {
-        let su = vec2<f32>((wp.x + wp.z) * 0.35, wp.y * 0.045);
+        // The stain coordinate is warped and the stain gated sparsely (about 30 % of the face, in
+        // irregular patches), so no regular comb of streaks runs down a wall.
+        let su = vec2<f32>((wp.x + wp.z) * 0.35 + 1.7 * vnoise2(wp.xz / 5.0), wp.y * 0.045);
         let sdx = vec2<f32>((dwx.x + dwx.z) * 0.35, dwx.y * 0.045);
         let sdy = vec2<f32>((dwy.x + dwy.z) * 0.35, dwy.y * 0.045);
         let streak = textureSampleGrad(terrain_pbr, terrain_sampler, su, 4u, sdx, sdy);
-        albedo *= 1.0 - 0.30 * steep * df * clamp((streak.y - 0.35) * 2.2, 0.0, 1.0);
-        rough = clamp(rough - 0.06 * steep * df * streak.y, 0.05, 1.0);
+        let stain_gate = smoothstep(0.45, 0.75, vnoise2(wp.xz / 7.0 + 3.7));
+        albedo *= 1.0 - 0.30 * steep * df * stain_gate * clamp((streak.y - 0.35) * 2.2, 0.0, 1.0);
+        rough = clamp(rough - 0.06 * steep * df * stain_gate * streak.y, 0.05, 1.0);
     }
     albedo *= macro_variation(wp);
     // Grass carpet: past the instanced tufts (cross-fading over 30 to 60 m) the turf itself gets a

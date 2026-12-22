@@ -21,7 +21,7 @@
         ),
         composition: [("SiO2", 0.72), ("Al2O3", 0.14), ("K2O", 0.045), ("Na2O", 0.035), ("CaO", 0.02), ("FeO", 0.025), ("MgO", 0.01), ("TiO2", 0.005)],
         tags: ["rock", "igneous", "stone"],
-        detail: (pattern: Grain, contrast: 0.14, roughness: 0.65),
+        detail: (pattern: Grain, contrast: 0.14, roughness: 0.65, texture_set: "grey_rock_face"),
     ),
     (
         name: "basalt",
@@ -44,7 +44,7 @@
         // (Oldowan and Acheulean sites on lava flows: Toth and Schick 2006), so it carries the
         // tag the stone-tool recipes ask for.
         tags: ["rock", "igneous", "stone", "knappable"],
-        detail: (pattern: Grain, contrast: 0.12, roughness: 0.62),
+        detail: (pattern: Grain, contrast: 0.12, roughness: 0.62, texture_set: "grey_rock_face"),
     ),
     (
         name: "limestone",
@@ -67,7 +67,7 @@
         // balances against it): Ca 38.04 %, C 11.69 %, O 48.29 %, Si 1.40 %, Mg 0.58 %.
         elements: [("Ca", 0.3804), ("C", 0.1169), ("O", 0.4829), ("Si", 0.0140), ("Mg", 0.0058)],
         tags: ["rock", "sedimentary", "stone", "carbonate"],
-        detail: (pattern: Banded, contrast: 0.12, roughness: 0.72),
+        detail: (pattern: Banded, contrast: 0.12, roughness: 0.72, texture_set: "grey_rock_face"),
     ),
     (
         name: "sandstone",
@@ -87,7 +87,7 @@
         ),
         composition: [("SiO2", 0.90), ("Al2O3", 0.04), ("Fe2O3", 0.02), ("CaCO3", 0.04)],
         tags: ["rock", "sedimentary", "stone"],
-        detail: (pattern: Banded, contrast: 0.13, roughness: 0.75),
+        detail: (pattern: Banded, contrast: 0.13, roughness: 0.75, texture_set: "layered_sedimentary_face"),
     ),
     (
         name: "shale",
@@ -107,6 +107,6 @@
         ),
         composition: [("SiO2", 0.58), ("Al2O3", 0.17), ("Fe2O3", 0.07), ("CaCO3", 0.06), ("K2O", 0.04), ("MgO", 0.03), ("H2O", 0.05)],
         tags: ["rock", "sedimentary", "stone", "clastic"],
-        detail: (pattern: Banded, contrast: 0.12, roughness: 0.7),
+        detail: (pattern: Banded, contrast: 0.12, roughness: 0.7, texture_set: "grey_rock_face"),
     ),
 ]

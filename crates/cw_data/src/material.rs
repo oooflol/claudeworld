@@ -219,7 +219,7 @@ fn default_roughness() -> f32 {
 }
 
 /// How the surface of a material looks up close. Purely visual: simulation never reads it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceDetail {
     /// Micro-texel pattern.
@@ -234,6 +234,11 @@ pub struct SurfaceDetail {
     /// Render-only 1 cm geometry close to the camera (plants).
     #[serde(default)]
     pub micro_shape: MicroShape,
+    /// Photoscan texture set (name in `assets/data/texture_sets.ron`) that replaces the
+    /// procedural pattern up close. The pattern is still used for the far terrain and as the
+    /// fallback when the set's files are missing.
+    #[serde(default)]
+    pub texture_set: Option<String>,
 }
 
 impl Default for SurfaceDetail {
@@ -243,6 +248,7 @@ impl Default for SurfaceDetail {
             contrast: DEFAULT_DETAIL_CONTRAST,
             roughness: DEFAULT_DETAIL_ROUGHNESS,
             micro_shape: MicroShape::None,
+            texture_set: None,
         }
     }
 }

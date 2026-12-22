@@ -776,6 +776,7 @@ dependencies = [
 name = "cw_render_smooth"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bytemuck",
  "cw_core",
  "cw_data",
@@ -784,6 +785,7 @@ dependencies = [
  "cw_render",
  "cw_voxel",
  "naga",
+ "png",
  "pollster",
  "rayon",
  "thiserror 2.0.21",

@@ -22,6 +22,9 @@ struct Province {
     stretch: Vec<(f32, f32)>,
     /// Dip of the beds: elevation change per metre east and per metre south.
     dip: (f32, f32),
+    /// Per boundary: the largest independent move of the boundary in metres, signed, `sym() *
+    /// min(thickness above, thickness below)` (scaled by `lens_amplitude` and the lens noise).
+    lens: Vec<f32>,
 }
 
 /// All provinces plus the fold and bedding noise.
@@ -35,14 +38,18 @@ pub struct Strata {
     pub bedding_amplitude_m: f32,
     thickness: FastNoiseLite,
     detail: FastNoiseLite,
+    lens_noise: FastNoiseLite,
+    flexure: FastNoiseLite,
+    lens_amplitude: f32,
+    flexure_amplitude_m: f32,
     thickness_amplitude: f32,
     detail_amplitude: f32,
     /// World centre in metres: the dip pivots there so it never moves the beds far.
     centre_m: (f32, f32),
 }
 
-/// The two thickness noise values of a column (see [`Strata::column_variation`]).
-pub type ColumnVariation = [f32; 2];
+/// The two thickness noise values and the lens noise of a column (see [`Strata::column_variation`]).
+pub type ColumnVariation = [f32; 3];
 
 impl Strata {
     /// Compiles the provinces; thicknesses are drawn deterministically from the world seed.
@@ -101,6 +108,16 @@ impl Strata {
                     (c1, c2)
                 })
                 .collect();
+            // Lens weights come from yet another stream, so nominal thicknesses, `stretch` and the
+            // dip are unchanged by the lenses.
+            let mut lrng = Pcg32::from_seed(derive_seed(seed, &[0x57A7C, pi as u64]));
+            let lens = (0..bounds.len())
+                .map(|k| {
+                    let above = if k == 0 { p.datum_m } else { bounds[k - 1] } - bounds[k];
+                    let below = bounds.get(k + 1).map_or(above, |&b| bounds[k] - b);
+                    (lrng.next_f32() * 2.0 - 1.0) * above.min(below)
+                })
+                .collect();
             let dip_angle = (data.variation.dip_deg.0
                 + (data.variation.dip_deg.1 - data.variation.dip_deg.0) * sym().abs())
             .to_radians();
@@ -113,6 +130,7 @@ impl Strata {
                 fold_scale: p.fold_scale,
                 stretch,
                 dip: (slope * heading.cos(), slope * heading.sin()),
+                lens,
             });
         }
         Ok(Self {
@@ -147,26 +165,53 @@ impl Strata {
                 Fractal::Fbm,
                 2,
             ),
+            lens_noise: simplex(
+                seed,
+                stream::STRATA_LENS,
+                data.variation.lens_frequency_per_m,
+                Fractal::Fbm,
+                2,
+            ),
+            flexure: simplex(
+                seed,
+                stream::STRATA_FLEXURE,
+                data.variation.flexure_frequency_per_m,
+                Fractal::None,
+                1,
+            ),
+            lens_amplitude: data.variation.lens_amplitude,
+            flexure_amplitude_m: data.variation.flexure_amplitude_m,
             thickness_amplitude: data.variation.thickness_amplitude,
             detail_amplitude: data.variation.detail_amplitude,
             centre_m,
         })
     }
 
-    /// The two thickness noise values at `(x, z)` metres.
+    /// The two thickness noise values and the lens noise at `(x, z)` metres.
     #[inline]
     pub fn column_variation(&self, x: f32, z: f32) -> ColumnVariation {
         [
             self.thickness.get_noise_2d(x, z),
             self.detail.get_noise_2d(x, z),
+            if self.lens_amplitude == 0.0 {
+                0.0
+            } else {
+                self.lens_noise.get_noise_2d(x, z)
+            },
         ]
     }
 
-    /// Elevation shift of all beds of a province at `(x, z)` from its dip (positive = up).
+    /// Elevation shift of all beds of a province at `(x, z)` from its dip and the local flexure
+    /// (positive = up). The single place that feeds the fold of the near chunks and the far surface.
     #[inline]
     pub fn dip_m(&self, province: usize, x: f32, z: f32) -> f32 {
         let (dx, dz) = self.provinces[province].dip;
-        dx * (x - self.centre_m.0) + dz * (z - self.centre_m.1)
+        let flexure = if self.flexure_amplitude_m == 0.0 {
+            0.0
+        } else {
+            self.flexure_amplitude_m * self.flexure.get_noise_2d(x, z)
+        };
+        dx * (x - self.centre_m.0) + dz * (z - self.centre_m.1) + flexure
     }
 
     /// Largest number of layer boundaries of any province.
@@ -188,14 +233,16 @@ impl Strata {
     /// to `out` (descending; a layer that would get negative thickness is pinched out to zero).
     pub fn bounds_into(&self, province: usize, n: ColumnVariation, out: &mut Vec<f32>) {
         let p = &self.provinces[province];
-        let (w1, w2) = (
+        let (w1, w2, w3) = (
             self.thickness_amplitude * n[0],
             self.detail_amplitude * n[1],
+            self.lens_amplitude * n[2],
         );
         out.clear();
         let mut prev = f32::MAX;
-        for (b, (c1, c2)) in p.bounds.iter().zip(&p.stretch) {
-            let v = (b - w1 * c1 - w2 * c2).min(prev);
+        for ((b, (c1, c2)), lens) in p.bounds.iter().zip(&p.stretch).zip(&p.lens) {
+            // The lens term is per boundary (non-cumulative): contacts stop being parallel.
+            let v = (b - w1 * c1 - w2 * c2 - w3 * lens).min(prev);
             out.push(v);
             prev = v;
         }
@@ -274,9 +321,9 @@ mod tests {
         // The bundled sedimentary basin (province 2) has many layers.
         let province = 2;
         let (mut nominal, mut a, mut b) = (Vec::new(), Vec::new(), Vec::new());
-        s.bounds_into(province, [0.0, 0.0], &mut nominal);
-        s.bounds_into(province, [1.0, 1.0], &mut a);
-        s.bounds_into(province, [-1.0, -1.0], &mut b);
+        s.bounds_into(province, [0.0, 0.0, 0.0], &mut nominal);
+        s.bounds_into(province, [1.0, 1.0, 1.0], &mut a);
+        s.bounds_into(province, [-1.0, -1.0, -1.0], &mut b);
         assert!(nominal.len() > 10);
         assert_eq!(nominal, s.provinces[province].bounds);
         for bounds in [&nominal, &a, &b] {
@@ -298,10 +345,57 @@ mod tests {
     fn dip_tilts_the_beds_gently_around_the_world_centre() {
         let s = strata();
         for p in 0..s.len() {
-            assert_eq!(s.dip_m(p, 2048.0, 2048.0), 0.0);
-            // At most about 1.4 degrees: 2000 m away shifts the beds by under 60 m.
-            assert!(s.dip_m(p, 4048.0, 2048.0).abs() < 60.0);
-            assert!(s.dip_m(p, 2048.0, 48.0).abs() < 60.0);
+            // At most about 1.4 degrees: 2000 m away shifts the beds by under 60 m, plus the local
+            // flexure (at most its amplitude; it does not vanish at the centre).
+            let flex = s.flexure_amplitude_m;
+            assert!(s.dip_m(p, 2048.0, 2048.0).abs() <= flex);
+            assert!(s.dip_m(p, 4048.0, 2048.0).abs() < 60.0 + flex);
+            assert!(s.dip_m(p, 2048.0, 48.0).abs() < 60.0 + flex);
         }
+    }
+
+    #[test]
+    fn lenses_make_neighbouring_contacts_non_parallel() {
+        let s = strata();
+        let province = 2;
+        // Two columns 30 m apart (about one lens wavelength / 1): the lens noise differs.
+        let (mut best, mut found) = (0.0f32, false);
+        for i in 0..400 {
+            let x = 100.0 + i as f32 * 7.3;
+            let (a, b) = (
+                s.column_variation(x, 500.0),
+                s.column_variation(x + 30.0, 500.0),
+            );
+            let (mut ba, mut bb) = (Vec::new(), Vec::new());
+            s.bounds_into(province, a, &mut ba);
+            s.bounds_into(province, b, &mut bb);
+            // Layer thickness change between the columns, per layer: differs in sign for >= 1 pair.
+            let dt: Vec<f32> = ba
+                .windows(2)
+                .zip(bb.windows(2))
+                .map(|(p, q)| (q[0] - q[1]) - (p[0] - p[1]))
+                .filter(|d| d.abs() > 0.05)
+                .collect();
+            if dt.iter().any(|d| *d > 0.0) && dt.iter().any(|d| *d < 0.0) {
+                found = true;
+            }
+            best = best.max(dt.iter().fold(0.0f32, |m, d| m.max(d.abs())));
+        }
+        assert!(
+            found,
+            "no pair of columns with thickening and thinning layers"
+        );
+        assert!(best > 1.0, "lenses barely change the thickness: {best}");
+    }
+
+    #[test]
+    fn lenses_and_flexure_are_off_with_zero_amplitudes() {
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let mut data = WorldgenData::load_bundled(&registry).expect("data");
+        data.geology.variation.lens_amplitude = 0.0;
+        data.geology.variation.flexure_amplitude_m = 0.0;
+        let s = Strata::new(3, &data.geology, &registry, (2048.0, 2048.0)).expect("strata");
+        assert_eq!(s.dip_m(1, 2048.0, 2048.0), 0.0);
+        assert_eq!(s.column_variation(10.0, 20.0)[2], 0.0);
     }
 }

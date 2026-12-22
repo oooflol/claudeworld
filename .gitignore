@@ -3,3 +3,4 @@ target/
 *.profraw
 saves/
 .claude/worktrees/
+assets/textures/cc0/**/*.png
