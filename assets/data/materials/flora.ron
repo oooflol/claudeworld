@@ -10,7 +10,7 @@
             display_name: "Birch wood",
             phase: Solid,
             density_kg_m3: 620.0, // air-dry silver birch 610-650 kg/m^3 (Wood Handbook, FPL-GTR-190)
-            color_srgb: (216, 210, 196),
+            color_srgb: (185, 180, 170),
             hardness_mohs: 1.8,
             hydraulic: (hydraulic_conductivity_m_s: 1.0e-12, porosity: 0.58),
             // Strength along grain, air-dry birch: crushing ~40 MPa, tension ~75 MPa (Wood Handbook).

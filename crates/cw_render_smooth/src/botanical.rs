@@ -777,11 +777,7 @@ impl BotanicalGpu {
             bind_group_layouts: &[Some(cascade_bgl), Some(&leaf_bgl)],
             immediate_size: 0,
         });
-        let color_target = [Some(wgpu::ColorTargetState {
-            format,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
+        let color_target = crate::renderer::opaque_targets(format);
         let main_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("smooth botanical"),
             layout: Some(&main_layout),

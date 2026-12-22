@@ -51,7 +51,7 @@
         display_name: "Limestone",
         phase: Solid,
         density_kg_m3: 2600.0,
-        color_srgb: (205, 198, 175),
+        color_srgb: (172, 166, 152),
         hardness_mohs: 3.0, // calcite
         // Strength: UCS 30-250 MPa, tensile 4-10 MPa for competent limestone (Goodman 1989).
         // Hydraulics: unkarstified limestone K 1e-9..1e-6 m/s (Freeze & Cherry 1979), lower end for intact rock; porosity 0.0-0.20 (Domenico & Schwartz 1998).

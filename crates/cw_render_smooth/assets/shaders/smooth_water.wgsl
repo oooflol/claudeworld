@@ -41,7 +41,8 @@ const W_RIPPLE_NEAR_M: f32 = 30.0;
 const W_RIPPLE_FAR_M: f32 = 220.0;
 const W_RIPPLE_DETAIL_M: f32 = 60.0;
 const W_WIND_DRIFT: vec2<f32> = vec2<f32>(0.10, 0.06);
-const W_SHORE_FOAM_M: f32 = 0.25;
+// Width of the shore foam band; shallow streams of 15 to 20 cm stay clear water.
+const W_SHORE_FOAM_M: f32 = 0.05;
 
 // ---- procedural ripples and foam (value noise advected by the flow, two cross-faded phases) ----
 
@@ -180,6 +181,7 @@ fn vs_water_hydro(@builtin(vertex_index) vi: u32, @builtin(instance_index) insta
 
 @fragment
 fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
+    g_frag_xy = in.pos.xy;
     let abs_xz = frame.cam_pos.xz + in.rel.xz;
     if (in.kind > 0.5 && in.kind < 1.5 && column_loaded(abs_xz)) {
         // Far water yields to the voxel water of loaded columns.
@@ -243,7 +245,7 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     let froude = speed / sqrt(9.81 * h_flow);
     let a_flow = smoothstep(0.8, 1.5, froude) * smoothstep(1.5, 3.0, speed);
     let a_shallow = smoothstep(0.30, 0.05, h_flow) * smoothstep(1.5, 3.5, speed) * 0.6;
-    let a_shore = (1.0 - smoothstep(0.02, W_SHORE_FOAM_M, depth_m)) * 0.55;
+    let a_shore = (1.0 - smoothstep(0.02, W_SHORE_FOAM_M, depth_m)) * 0.30;
     let amount = clamp(max(max(a_flow, a_shallow), a_shore), 0.0, 1.0);
     var foam = 0.0;
     if (amount > 0.01) {
@@ -275,8 +277,9 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     r = normalize(r);
     let sd = max(dot(r, sun), 0.0);
     let glint_gate = clamp(sun_i, 0.0, 1.0);
-    let refl = sky_base(r)
-        + sun_c * (vis * glint_gate) * (pow(sd, 800.0) * 8.0 + pow(sd, 80.0) * 0.5 + pow(sd, 12.0) * 0.12);
+    // The full sky (clouds, sun disk and halo) reflects; only a sharp sparkle of the rippled
+    // sun is added on top, shadowed like the surface.
+    let refl = sky(r) + sun_c * (vis * glint_gate) * (pow(sd, 800.0) * 4.0);
 
     var lit = body * (1.0 - fres) + refl * fres;
     // Transmittance as one number: the framebuffer behind the water keeps this share of itself.

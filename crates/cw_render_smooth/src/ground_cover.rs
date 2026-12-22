@@ -347,11 +347,7 @@ impl CoverGpu {
                 attributes: &INSTANCE_ATTRS,
             },
         ];
-        let color_target = [Some(wgpu::ColorTargetState {
-            format,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
+        let color_target = crate::renderer::opaque_targets(format);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("smooth cover"),
             layout: Some(&layout),

@@ -52,7 +52,7 @@
         display_name: "Sand",
         phase: Granular,
         density_kg_m3: 1600.0,
-        color_srgb: (220, 200, 140),
+        color_srgb: (190, 170, 128),
         hardness_mohs: 7.0, // quartz grains
         thermal: (
             specific_heat_j_kgk: 830.0,

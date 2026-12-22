@@ -76,7 +76,7 @@ impl RenderBackend {
                 )
                 .context("cannot create the renderer")?,
             )),
-            RendererKind::Smooth => Self::smooth(gpu, world, registry, mesher),
+            RendererKind::Smooth => Self::smooth(gpu, world, registry, mesher, internal),
         })
     }
 
@@ -101,7 +101,7 @@ impl RenderBackend {
                 )
                 .context("cannot create the renderer")?,
             )),
-            RendererKind::Smooth => Self::smooth(gpu, world, registry, mesher),
+            RendererKind::Smooth => Self::smooth(gpu, world, registry, mesher, internal),
         })
     }
 
@@ -110,6 +110,7 @@ impl RenderBackend {
         world: &mut VoxelWorld,
         registry: &MaterialRegistry,
         mesher: MesherKind,
+        internal: (u32, u32),
     ) -> Self {
         Self::Smooth(Box::new(SmoothRenderer::new(
             &gpu.device,
@@ -118,6 +119,7 @@ impl RenderBackend {
             world,
             registry,
             (gpu.config.width, gpu.config.height),
+            internal,
             mesher,
         )))
     }
@@ -146,7 +148,8 @@ impl RenderBackend {
         }
     }
 
-    /// Internal (ray) resolution target; the smooth renderer draws at the output size.
+    /// Internal resolution: the ray marcher's ray targets, the smooth renderer's scene targets
+    /// (both are upscaled to the output size).
     pub fn resize(&mut self, device: &wgpu::Device, internal: (u32, u32)) {
         match self {
             Self::Voxel(r) => r.resize(device, internal),
@@ -324,7 +327,7 @@ impl RenderBackend {
     pub fn internal_dimensions(&self) -> (u32, u32) {
         match self {
             Self::Voxel(r) => r.internal_dimensions(),
-            Self::Smooth(r) => r.output_dimensions(),
+            Self::Smooth(r) => r.internal_dimensions(),
         }
     }
 

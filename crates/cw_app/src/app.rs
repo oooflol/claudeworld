@@ -403,6 +403,7 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
         "shadow_lod" => settings.shadow_lod_distance_m = value,
         "taa" => settings.taa = value > 0.5,
         "taa_history" => settings.taa_history_weight = value,
+        "render_scale" => settings.render_scale = value.clamp(0.25, 1.0),
         "shadow_half" => settings.shadow_half_res = value > 0.5,
         "checker" => settings.checkerboard = value > 0.5,
         "ao" => settings.ao_strength = value,
@@ -688,8 +689,17 @@ fn view_target_m(world: &VoxelWorld, from_m: DVec3, forward: DVec3) -> Option<DV
         .find(|p| terrain_top_m(world, p.x, p.z) >= p.y)
 }
 
+/// Internal resolution of `--renderer smooth` relative to the window unless `--render-scale` or
+/// `--set render_scale=` says otherwise.
+const SMOOTH_DEFAULT_RENDER_SCALE: f32 = 0.70;
+
 fn make_settings(opts: &Options) -> RenderSettings {
     let mut settings = RenderSettings::default();
+    if opts.renderer == RendererKind::Smooth {
+        // The smooth renderer upscales a jittered internal frame temporally; 0.7 of the output
+        // size cuts the shaded pixels by half at no visible loss.
+        settings.render_scale = SMOOTH_DEFAULT_RENDER_SCALE;
+    }
     if let Some(scale) = opts.render_scale {
         settings.render_scale = scale;
     }
@@ -1469,7 +1479,8 @@ impl App {
             size.height,
             GpuConfig {
                 vsync: !(self.opts.bench_render || self.opts.bench_gpu_headless),
-                optional_features: wgpu::Features::TIMESTAMP_QUERY,
+                optional_features: wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::RG11B10UFLOAT_RENDERABLE,
                 max_buffer_limits: true,
             },
         ))

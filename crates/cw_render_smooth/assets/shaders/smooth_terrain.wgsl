@@ -1,6 +1,8 @@
 // Smooth terrain: sky background, the chunk meshes and the far mesh, lit like the ray marcher's
-// "look B" (sun + hemisphere ambient + ground bounce + GGX + aerial perspective + ACES), with
-// cascaded shadow maps and a subtle procedural micro-grain.
+// "look B" (sun + hemisphere ambient + ground bounce + GGX + aerial perspective), with cascaded
+// shadow maps and a subtle procedural micro-grain. Every scene shader writes linear, exposed HDR
+// colour; tone mapping and the sRGB encode happen once in smooth_resolve.wgsl. The opaque passes
+// also write a screen-space motion vector for the temporal upscaler.
 
 struct Frame {
     view_proj: mat4x4<f32>,
@@ -24,6 +26,13 @@ struct Frame {
     extra: vec4<f32>,
     // x = number of point lights
     lights_info: vec4<u32>,
+    // Previous frame's unjittered view-projection applied to this frame's camera-relative
+    // positions (it includes the camera translation between the two frames).
+    prev_view_proj: mat4x4<f32>,
+    // xy = projection jitter (NDC), zw = size of the internal render target (px)
+    jitter: vec4<f32>,
+    // x = frame index (0 with TAA off), y = animation time step since the previous frame (s)
+    taa_info: vec4<f32>,
     // Per light i: [2i] = camera-relative position (m) and radius (m), [2i + 1] = linear colour
     // times intensity and flicker amplitude.
     lights: array<vec4<f32>, 128>,
@@ -47,6 +56,25 @@ const CHUNK_M: f32 = 3.2;
 // Far terrain over a loaded column is pushed down by this much (no z-fighting with the voxels).
 const FAR_DIP_M: f32 = 0.45;
 const SHADOW_TEXELS: f32 = 2048.0;
+
+// Pixel position of the fragment being shaded (set by every fragment entry point), for the
+// screen-space shadow filter rotation.
+var<private> g_frag_xy: vec2<f32>;
+
+// Colour and screen-space motion of an opaque fragment.
+struct Opaque {
+    @location(0) color: vec4<f32>,
+    // Current minus previous NDC position, both unjittered.
+    @location(1) velocity: vec2<f32>,
+}
+
+// Motion vector of the fragment at `frag` (framebuffer position) whose surface point was at
+// `prev_clip` (clip space of the previous frame) one frame ago.
+fn motion_vector(frag: vec4<f32>, prev_clip: vec4<f32>) -> vec2<f32> {
+    let size = frame.jitter.zw;
+    let ndc = vec2<f32>(frag.x / size.x * 2.0 - 1.0, 1.0 - frag.y / size.y * 2.0) - frame.jitter.xy;
+    return ndc - prev_clip.xy / prev_clip.w;
+}
 
 fn night_scale() -> f32 {
     return mix(NIGHT_FLOOR, 1.0, frame.params.w);
@@ -206,49 +234,12 @@ fn apply_underwater(col: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     return mix(col, uw_col, uw);
 }
 
-// AgX filmic tone mapper (inset matrix, log2 encoding, 6th-order sigmoid, outset matrix, punchy
-// contrast). Rolls highlights off smoothly instead of clipping bright chalk and sand to white.
-fn agx_sigmoid(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
-}
-
-fn agx(x: vec3<f32>) -> vec3<f32> {
-    let inset = mat3x3<f32>(
-        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
-        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
-        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104));
-    let outset = mat3x3<f32>(
-        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
-        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
-        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116));
-    let min_ev = -12.47393;
-    let max_ev = 4.026069;
-    var v = inset * max(x, vec3<f32>(1.0e-10));
-    v = clamp((log2(v) - min_ev) / (max_ev - min_ev), vec3<f32>(0.0), vec3<f32>(1.0));
-    v = agx_sigmoid(v);
-    // Punchy look: slight saturation boost (the contrast power is folded into the final pow).
-    let l = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722));
-    v = l + (v - l) * 1.12;
-    v = outset * v;
-    // The sigmoid output is display-encoded (~gamma 2.2); one pow linearises it for srgb_encode
-    // and applies the punchy contrast (exponent 1.08 on top).
-    return clamp(pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.376)), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
-    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
-}
-
+// Linear HDR output of every scene pass: the exposure (with a balanced midday pull-down: high
+// sun is pulled down a little, golden hour and dusk stay at full) is applied here, the tone
+// mapping happens in the resolve pass. Clamped to what the R11G11B10 target can hold.
 fn finish(linear_col: vec3<f32>) -> vec4<f32> {
-    // Balanced exposure: pull high-sun midday down a little, keep golden hour and dusk at full.
     let exposure = frame.params.x * mix(1.0, 0.80, smoothstep(0.30, 0.55, frame.sun.y));
-    var c = agx(linear_col * exposure);
-    if (frame.misc.y == 0u) {
-        c = srgb_encode(c);
-    }
-    return vec4<f32>(c, 1.0);
+    return vec4<f32>(clamp(linear_col * exposure, vec3<f32>(0.0), vec3<f32>(60000.0)), 1.0);
 }
 
 // ---- sky pass ----
@@ -266,15 +257,21 @@ fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
 }
 
 @fragment
-fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+fn fs_sky(in: SkyOut) -> Opaque {
+    g_frag_xy = in.pos.xy;
+    // The unjittered view direction of this sample.
+    let ndc = in.ndc - frame.jitter.xy;
     let tan_y = frame.cam_fwd.w;
     let dir = normalize(frame.cam_fwd.xyz
-        + frame.cam_right.xyz * (in.ndc.x * tan_y * frame.cam_right.w)
-        + frame.cam_up.xyz * (in.ndc.y * tan_y));
+        + frame.cam_right.xyz * (ndc.x * tan_y * frame.cam_right.w)
+        + frame.cam_up.xyz * (ndc.y * tan_y));
+    // The sky is at infinity: only the camera rotation moves it.
+    let prev = frame.prev_view_proj * vec4<f32>(dir, 0.0);
+    let vel = ndc - prev.xy / prev.w;
     if (frame.misc.x != 0u) {
-        return finish(vec3<f32>(0.02) / frame.params.x);
+        return Opaque(finish(vec3<f32>(0.02) / frame.params.x), vel);
     }
-    return finish(apply_underwater(sky(dir), dir * 400.0));
+    return Opaque(finish(apply_underwater(sky(dir), dir * 400.0)), vel);
 }
 
 // ---- noise ----
@@ -334,6 +331,7 @@ struct VsOut {
     @location(3) rough: f32,
     @location(4) far_flag: f32,
     @location(5) ao: f32,
+    @location(6) prev_clip: vec4<f32>,
 }
 
 fn column_loaded(abs_xz: vec2<f32>) -> bool {
@@ -368,15 +366,22 @@ fn vs_main(
     out.rough = rough;
     out.far_flag = o.w;
     out.ao = ao;
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(rel, 1.0);
     return out;
 }
 
 
-// 6-tap Vogel-disk PCF (radius ~1.75 shadow texels), rotated per pixel.
-fn shadow_pcf(uv: vec2<f32>, ci: i32, depth_ref: f32, wp: vec3<f32>) -> f32 {
+// Interleaved gradient noise (Jimenez 2014), shifted every frame so the temporal upscaler
+// integrates it into a smooth penumbra.
+fn ign(pixel: vec2<f32>) -> f32 {
+    let p = pixel + vec2<f32>(5.588238 * frame.taa_info.x);
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// 6-tap Vogel-disk PCF (radius ~1.75 shadow texels), rotated per pixel and frame.
+fn shadow_pcf(uv: vec2<f32>, ci: i32, depth_ref: f32) -> f32 {
     let texel = 1.0 / SHADOW_TEXELS;
-    // Rotation from a world-position hash (about 2 cm cells): stable under camera stillness.
-    let rot = hash3(vec3<i32>(floor(wp * 48.0))) * 6.2831853;
+    let rot = ign(g_frag_xy) * 6.2831853;
     let cs = cos(rot);
     let sn = sin(rot);
     var lit = 0.0;
@@ -404,8 +409,7 @@ fn sun_visibility(rel: vec3<f32>, n: vec3<f32>, view_depth: f32, ndl: f32) -> f3
         return 1.0;
     }
     let depth_ref = c.z - 0.5 * info.y / info.z;
-    let wp = frame.cam_pos.xyz + rel;
-    var vis = shadow_pcf(uv, ci, depth_ref, wp);
+    var vis = shadow_pcf(uv, ci, depth_ref);
     // Cross-fade into the next cascade over the last 15% of cascades 0 and 1.
     if (ci < 2) {
         let far = info.x;
@@ -420,7 +424,7 @@ fn sun_visibility(rel: vec3<f32>, n: vec3<f32>, view_depth: f32, ndl: f32) -> f3
             let uv2 = vec2<f32>(c2.x * 0.5 + 0.5, 0.5 - c2.y * 0.5);
             var vis2 = 1.0;
             if (all(uv2 >= vec2<f32>(0.0)) && all(uv2 <= vec2<f32>(1.0)) && c2.z <= 1.0) {
-                vis2 = shadow_pcf(uv2, ci + 1, c2.z - 0.5 * info2.y / info2.z, wp);
+                vis2 = shadow_pcf(uv2, ci + 1, c2.z - 0.5 * info2.y / info2.z);
             }
             vis = mix(vis, vis2, w);
         }
@@ -484,8 +488,10 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     let D = a2 / (3.14159 * dd * dd);
     let fres_h = 0.04 + 0.96 * pow(1.0 - max(dot(hv, vdir), 0.0), 5.0);
     let spec = min(D * fres_h * 0.25, 4.0) * max(ndl, 0.0) * sun_i * vis * mix(0.4, 1.0, ao);
-    let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough * 0.5);
-    col += sun_col * spec + sky_irr * rim * max(n.y * 0.5 + 0.5, 0.0) * ao;
+    // Fresnel rim: only smooth surfaces catch it, and it takes the surface colour, so dark matte
+    // soil never gets a blue-grey grazing sheen.
+    let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough) * (1.0 - rough);
+    col += sun_col * spec + sky_irr * albedo * rim * max(n.y * 0.5 + 0.5, 0.0) * ao;
     col += point_light_sum(rel, n, albedo, 0.0);
 
     // Aerial perspective: height-attenuated optical depth plus sun-aligned Mie forward scatter.
@@ -501,7 +507,8 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VsOut) -> Opaque {
+    g_frag_xy = in.pos.xy;
     let wp = frame.cam_pos.xyz + in.rel;
     if (in.far_flag > 0.5 && column_loaded(wp.xz)) {
         // Far terrain yields to loaded voxel columns so carved riverbanks, caves and dug holes
@@ -556,13 +563,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
     }
+    let vel = motion_vector(in.pos, in.prev_clip);
     let view = frame.misc.x;
     if (view == 2u) {
-        return finish((n * 0.5 + 0.5) / frame.params.x);
+        return Opaque(finish((n * 0.5 + 0.5) / frame.params.x), vel);
     }
     if (view == 1u) {
-        return finish(albedo / frame.params.x);
+        return Opaque(finish(albedo / frame.params.x), vel);
     }
 
-    return finish(shade_surface(in.rel, n, normalize(in.normal), albedo, rough, in.ao));
+    return Opaque(finish(shade_surface(in.rel, n, normalize(in.normal), albedo, rough, in.ao)), vel);
 }

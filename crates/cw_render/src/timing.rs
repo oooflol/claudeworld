@@ -2,11 +2,29 @@
 //! results never stalls the frame.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 
-/// Query slots written per frame: begin/end of the primary, shadow, lighting and TAA (resolve +
-/// present) passes, then of the smoke passes (only valid when they ran).
-pub const QUERY_COUNT: u32 = 10;
+/// Query slots written per frame. The ray marcher uses the first ten: begin/end of the primary,
+/// shadow, lighting and TAA (resolve + present) passes, then of the smoke passes (only valid when
+/// they ran). The smooth renderer uses all sixteen, see [`GpuTimer::record_smooth`].
+pub const QUERY_COUNT: u32 = 16;
+
+/// Smooth renderer query layout: begin/end pairs of the three shadow cascades (slots 0 to 5), the
+/// opaque main pass, the water pass, the smoke pass and the TAAU resolve + tonemap passes.
+pub mod smooth_slots {
+    /// First slot of cascade `i` (its end is the next slot).
+    pub const fn cascade(i: u32) -> u32 {
+        2 * i
+    }
+    /// Opaque main pass begin.
+    pub const MAIN: u32 = 6;
+    /// Water pass begin.
+    pub const WATER: u32 = 8;
+    /// Smoke pass begin.
+    pub const SMOKE: u32 = 10;
+    /// Resolve (TAAU + tonemap + CAS) begin.
+    pub const RESOLVE: u32 = 12;
+}
 const RING: usize = 4;
 const IDLE: u8 = 0;
 const RECORDED: u8 = 1;
@@ -18,13 +36,14 @@ const READY: u8 = 3;
 pub struct GpuTimings {
     /// First pass begin to last pass end.
     pub total_ms: f32,
-    /// Primary ray pass.
+    /// Primary ray pass (smooth renderer: opaque terrain, far clipmap, trees, cover, boxes).
     pub primary_ms: f32,
-    /// Sun shadow pass.
+    /// Sun shadow pass (smooth renderer: the cascades redrawn this frame, cached ones excluded).
     pub shadow_ms: f32,
-    /// Lighting pass.
+    /// Lighting pass (smooth renderer: water and smoke).
     pub lighting_ms: f32,
-    /// Temporal resolve and present pass (TAA / upscale, writes the swapchain).
+    /// Temporal resolve and present pass (TAA / upscale, writes the swapchain; smooth renderer:
+    /// TAAU, tonemap and sharpen).
     pub taa_ms: f32,
     /// Smoke passes (sweep, sun visibility, march, composite); 0 when the smoke is not drawn.
     pub smoke_ms: f32,
@@ -35,6 +54,8 @@ struct Slot {
     state: Arc<AtomicU8>,
     /// The smoke passes ran in the frame this slot holds.
     smoke: Arc<AtomicU8>,
+    /// Smooth layout: bit `n` set when query slot `n` was written (0: ray marcher layout).
+    written: Arc<AtomicU16>,
 }
 
 /// Timestamp query set plus read-back ring.
@@ -76,6 +97,7 @@ impl GpuTimer {
                 }),
                 state: Arc::new(AtomicU8::new(IDLE)),
                 smoke: Arc::new(AtomicU8::new(0)),
+                written: Arc::new(AtomicU16::new(0)),
             })
             .collect();
         Self {
@@ -92,6 +114,17 @@ impl GpuTimer {
 
     /// Records the resolve and copy for this frame (call after all timed passes, before submit).
     pub fn record(&mut self, encoder: &mut wgpu::CommandEncoder, smoke_ran: bool) {
+        self.record_with(encoder, smoke_ran, 0);
+    }
+
+    /// Like [`GpuTimer::record`] for the smooth renderer's slot layout ([`smooth_slots`]).
+    /// `written` has bit `n` set for every query slot a pass wrote this frame; cached cascades
+    /// and absent water or smoke passes leave their bits clear and so contribute nothing.
+    pub fn record_smooth(&mut self, encoder: &mut wgpu::CommandEncoder, written: u16) {
+        self.record_with(encoder, false, written.max(1));
+    }
+
+    fn record_with(&mut self, encoder: &mut wgpu::CommandEncoder, smoke_ran: bool, written: u16) {
         let idx = self.frame % RING;
         self.frame += 1;
         let slot = &self.slots[idx];
@@ -101,6 +134,7 @@ impl GpuTimer {
         encoder.resolve_query_set(&self.query_set, 0..QUERY_COUNT, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &slot.buffer, 0, BYTES);
         slot.smoke.store(u8::from(smoke_ran), Ordering::Release);
+        slot.written.store(written, Ordering::Release);
         slot.state.store(RECORDED, Ordering::Release);
         self.recorded = Some(idx);
     }
@@ -127,6 +161,16 @@ impl GpuTimer {
                 let ts: &[u64] = bytemuck::cast_slice(&data);
                 let ms =
                     |a: usize, b: usize| ts[b].saturating_sub(ts[a]) as f32 * self.period_ns * 1e-6;
+                let written = slot.written.load(Ordering::Acquire);
+                if written != 0 {
+                    let timings = smooth_timings(ts, written, self.period_ns);
+                    self.latest = Some(timings);
+                    self.fresh.push(timings);
+                    drop(data);
+                    slot.buffer.unmap();
+                    slot.state.store(IDLE, Ordering::Release);
+                    continue;
+                }
                 let smoke_ms = if slot.smoke.load(Ordering::Acquire) != 0 {
                     ms(8, 9)
                 } else {
@@ -158,5 +202,48 @@ impl GpuTimer {
     /// Drains measurements that completed since the last call (each counted once).
     pub fn drain_fresh(&mut self) -> Vec<GpuTimings> {
         std::mem::take(&mut self.fresh)
+    }
+}
+
+/// Folds the timestamps of one smooth frame into [`GpuTimings`]. Only passes whose bits are set in
+/// `written` count, so a cached shadow cascade never adds a stale interval.
+///
+/// On a tile-based GPU a pass's begin stamp can precede the end of the pass before it (vertex work
+/// overlaps the previous fragment work), so each pass is charged the time from the end of the
+/// previous written pass to its own end (the first pass from its own begin). The parts then add
+/// up to the total.
+fn smooth_timings(ts: &[u64], written: u16, period_ns: f32) -> GpuTimings {
+    let ms = |ticks: u64| ticks as f32 * period_ns * 1e-6;
+    // Passes in submission order: (first query slot, bucket).
+    let order = [
+        (smooth_slots::cascade(0), 0),
+        (smooth_slots::cascade(1), 0),
+        (smooth_slots::cascade(2), 0),
+        (smooth_slots::MAIN, 1),
+        (smooth_slots::WATER, 2),
+        (smooth_slots::SMOKE, 3),
+        (smooth_slots::RESOLVE, 4),
+    ];
+    let mut parts = [0u64; 5];
+    let mut first: Option<u64> = None;
+    let mut prev_end = 0u64;
+    for (begin, bucket) in order {
+        let both = 0b11u16 << begin;
+        if written & both != both {
+            continue;
+        }
+        let (b, e) = (ts[begin as usize], ts[begin as usize + 1]);
+        let from = if first.is_none() { b } else { prev_end };
+        first.get_or_insert(b);
+        parts[bucket] += e.saturating_sub(from);
+        prev_end = prev_end.max(e);
+    }
+    GpuTimings {
+        total_ms: ms(prev_end.saturating_sub(first.unwrap_or(prev_end))),
+        shadow_ms: ms(parts[0]),
+        primary_ms: ms(parts[1]),
+        lighting_ms: ms(parts[2] + parts[3]),
+        smoke_ms: ms(parts[3]),
+        taa_ms: ms(parts[4]),
     }
 }
