@@ -8,6 +8,7 @@ struct DynVs {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
     @location(3) rough: f32,
+    @location(4) prev_clip: vec4<f32>,
 }
 
 fn dyn_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -32,18 +33,22 @@ fn vs_dyn(
     out.normal = dyn_rotate(rot, normal);
     out.color = color.rgb;
     out.rough = centre.w;
+    // Camera motion only (the boxes carry no previous transform).
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(rel, 1.0);
     return out;
 }
 
 @fragment
-fn fs_dyn(in: DynVs) -> @location(0) vec4<f32> {
+fn fs_dyn(in: DynVs) -> Opaque {
+    g_frag_xy = in.pos.xy;
     let n = normalize(in.normal);
+    let vel = motion_vector(in.pos, in.prev_clip);
     let view = frame.misc.x;
     if (view == 2u) {
-        return finish((n * 0.5 + 0.5) / frame.params.x);
+        return Opaque(finish((n * 0.5 + 0.5) / frame.params.x), vel);
     }
     if (view == 1u) {
-        return finish(in.color / frame.params.x);
+        return Opaque(finish(in.color / frame.params.x), vel);
     }
-    return finish(shade_surface(in.rel, n, n, in.color, in.rough, 1.0));
+    return Opaque(finish(shade_surface(in.rel, n, n, in.color, in.rough, 1.0)), vel);
 }

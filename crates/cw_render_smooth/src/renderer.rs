@@ -10,6 +10,7 @@ use crate::ground_cover::{CoverGpu, CoverPoint, collect_cover};
 use crate::mesher::{
     ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh, mesh_chunk_lod, mesh_chunk_water_lod,
 };
+use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform, jitter_px};
 use crate::trees::{SmoothTreeInstance, TreeGpu};
 use crate::water::WaterGpu;
 use crate::{MesherKind, SmoothError, SmoothStats};
@@ -17,7 +18,7 @@ use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
 use cw_core::glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
 use cw_data::{MaterialRegistry, PlantRegistry};
-use cw_render::timing::GpuTimer;
+use cw_render::timing::{GpuTimer, smooth_slots};
 use cw_render::{
     CameraView, DynamicBox, FarTerrainData, GpuTimings, MAX_POINT_LIGHTS, PointLight,
     RenderSettings, SyncStats, ViewMode, WaterGrid, WaterState,
@@ -29,6 +30,31 @@ use std::time::{Duration, Instant};
 
 const TERRAIN_WGSL: &str = include_str!("../assets/shaders/smooth_terrain.wgsl");
 const SHADOW_WGSL: &str = include_str!("../assets/shaders/smooth_shadow.wgsl");
+
+/// Motion vectors: current minus previous NDC position of every opaque pixel.
+const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// Sharpness of the contrast adaptive sharpening in the present pass.
+const CAS_SHARPNESS: f32 = 0.45;
+/// A camera jump of more than this many metres in one frame drops the temporal history.
+const RESET_DISTANCE_M: f64 = 25.0;
+/// A view direction change below this cosine (about 32 degrees) in one frame drops the history.
+const RESET_COS_ANGLE: f32 = 0.85;
+
+/// Colour targets of every opaque pass: linear HDR colour and the motion vector.
+pub(crate) fn opaque_targets(hdr: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetState>; 2] {
+    [
+        Some(wgpu::ColorTargetState {
+            format: hdr,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+        Some(wgpu::ColorTargetState {
+            format: VELOCITY_FORMAT,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+    ]
+}
 
 /// Resolution of one shadow cascade.
 const SHADOW_SIZE: u32 = 2048;
@@ -215,6 +241,12 @@ struct FrameUniform {
     extra: [f32; 4],
     /// x: number of point lights.
     lights_info: [u32; 4],
+    /// Previous frame's unjittered view-projection for this frame's camera-relative positions.
+    prev_view_proj: [[f32; 4]; 4],
+    /// xy: projection jitter (NDC), zw: internal target size (px).
+    jitter: [f32; 4],
+    /// x: frame index (0 without TAA), y: animation time step (s).
+    taa_info: [f32; 4],
     /// Per light: camera-relative position and radius, then colour times intensity and flicker.
     lights: [[f32; 4]; 2 * MAX_POINT_LIGHTS],
 }
@@ -244,11 +276,40 @@ struct FrameDraw {
 }
 
 struct Targets {
+    /// Internal (scene) resolution.
     size: (u32, u32),
+    /// Output (surface) resolution.
+    output: (u32, u32),
     depth_texture: wgpu::Texture,
     depth: wgpu::TextureView,
     /// Readable copy of the opaque depth, for the water pass.
     depth_copy: wgpu::Texture,
+    /// Linear HDR scene colour.
+    _hdr_texture: wgpu::Texture,
+    hdr: wgpu::TextureView,
+    /// Motion vectors of the opaque pixels.
+    _velocity_texture: wgpu::Texture,
+    velocity: wgpu::TextureView,
+    /// Ping-pong output-resolution history (linear HDR plus view depth).
+    _history_textures: [wgpu::Texture; 2],
+    history: [wgpu::TextureView; 2],
+    /// Tone mapped colour of the last resolve, input of the present pass.
+    _display_texture: wgpu::Texture,
+    display: wgpu::TextureView,
+}
+
+/// Temporal state carried from frame to frame.
+struct TemporalState {
+    /// Frames drawn since the history was last reset.
+    frame: u32,
+    /// Camera, unjittered view-projection (camera-relative) and animation time of the last frame.
+    prev: Option<(DVec3, Mat4, Vec3, f32)>,
+    /// The history texture holds the previous frame.
+    valid: bool,
+    /// History index the last frame was resolved into (what the present pass reads).
+    latest: usize,
+    /// History index the last frame read.
+    source: usize,
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -355,6 +416,9 @@ pub struct SmoothRenderer {
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
+    hdr_format: wgpu::TextureFormat,
+    resolve: ResolvePass,
+    temporal: TemporalState,
     targets: Targets,
     timer: Option<GpuTimer>,
     last_view: Option<(CameraView, RenderSettings)>,
@@ -381,6 +445,8 @@ pub struct SmoothRenderer {
 impl SmoothRenderer {
     /// Creates the renderer for a surface of `format` and meshes everything `world` already
     /// holds (a streamed world starts empty and is meshed by [`SmoothRenderer::sync_world`]).
+    /// `internal_size` is the scene resolution that is upscaled to `output_size`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -388,8 +454,19 @@ impl SmoothRenderer {
         world: &mut VoxelWorld,
         registry: &MaterialRegistry,
         output_size: (u32, u32),
+        internal_size: (u32, u32),
         mesher: MesherKind,
     ) -> Self {
+        // Linear HDR scene colour: packed 11/11/10-bit floats where the device can render to
+        // them, half floats otherwise.
+        let hdr_format = if device
+            .features()
+            .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+        {
+            wgpu::TextureFormat::Rg11b10Ufloat
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
         let bounds = world.bounds();
         let size = bounds.size();
         let cols = (
@@ -556,11 +633,7 @@ impl SmoothRenderer {
             mask: !0,
             alpha_to_coverage_enabled: false,
         };
-        let color_target = [Some(wgpu::ColorTargetState {
-            format,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
+        let color_target = opaque_targets(hdr_format);
         let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("smooth sky"),
             layout: Some(&main_layout),
@@ -649,7 +722,7 @@ impl SmoothRenderer {
         let trees = TreeGpu::new(
             device,
             queue,
-            format,
+            hdr_format,
             DEPTH_FORMAT,
             SAMPLES,
             TERRAIN_WGSL,
@@ -658,7 +731,7 @@ impl SmoothRenderer {
         );
         let cover = CoverGpu::new(
             device,
-            format,
+            hdr_format,
             DEPTH_FORMAT,
             SAMPLES,
             &crate::trees::main_wgsl(TERRAIN_WGSL),
@@ -666,20 +739,22 @@ impl SmoothRenderer {
         );
         let dynamic = DynamicGpu::new(
             device,
-            format,
+            hdr_format,
             DEPTH_FORMAT,
             SAMPLES,
             TERRAIN_WGSL,
             &frame_bgl,
             &cascade_bgl,
         );
-        let mut water = WaterGpu::new(device, format, DEPTH_FORMAT, SAMPLES, &frame_bgl);
-        let mut smoke = crate::smoke::SmokeGpu::new(device, format, &frame_bgl);
+        let mut water = WaterGpu::new(device, hdr_format, DEPTH_FORMAT, SAMPLES, &frame_bgl);
+        let mut smoke = crate::smoke::SmokeGpu::new(device, hdr_format, &frame_bgl);
         let timer = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| GpuTimer::new(device, queue));
-        let targets = Self::create_targets(device, output_size);
+        let targets = Self::create_targets(device, hdr_format, internal_size, output_size);
+        let mut resolve = ResolvePass::new(device, format);
+        Self::bind_resolve(device, &mut resolve, &targets);
         let depth_view = targets
             .depth_copy
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -744,6 +819,15 @@ impl SmoothRenderer {
             shadow_pipeline,
             sky_pipeline,
             terrain_pipeline,
+            hdr_format,
+            resolve,
+            temporal: TemporalState {
+                frame: 0,
+                prev: None,
+                valid: false,
+                latest: 0,
+                source: 0,
+            },
             targets,
             timer,
             last_view: None,
@@ -830,40 +914,105 @@ impl SmoothRenderer {
         })
     }
 
-    fn create_targets(device: &wgpu::Device, size: (u32, u32)) -> Targets {
-        let size = (size.0.max(1), size.1.max(1));
-        let extent = wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
+    fn create_targets(
+        device: &wgpu::Device,
+        hdr_format: wgpu::TextureFormat,
+        internal: (u32, u32),
+        output: (u32, u32),
+    ) -> Targets {
+        let size = (internal.0.max(1), internal.1.max(1));
+        let output = (output.0.max(1), output.1.max(1));
+        let extent = |s: (u32, u32)| wgpu::Extent3d {
+            width: s.0,
+            height: s.1,
             depth_or_array_layers: 1,
         };
-        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("smooth depth"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: SAMPLES,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let texture = |label: &str,
+                       s: (u32, u32),
+                       format: wgpu::TextureFormat,
+                       usage: wgpu::TextureUsages| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent(s),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let attach_sample =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let depth_texture = texture(
+            "smooth depth",
+            size,
+            DEPTH_FORMAT,
+            attach_sample | wgpu::TextureUsages::COPY_SRC,
+        );
         let depth = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let depth_copy = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("smooth depth copy"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+        let depth_copy = texture(
+            "smooth depth copy",
+            size,
+            DEPTH_FORMAT,
+            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let hdr_texture = texture(
+            "smooth hdr",
+            size,
+            hdr_format,
+            attach_sample | wgpu::TextureUsages::COPY_SRC,
+        );
+        let hdr = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let velocity_texture = texture("smooth velocity", size, VELOCITY_FORMAT, attach_sample);
+        let velocity = velocity_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let history_textures: [wgpu::Texture; 2] = std::array::from_fn(|_| {
+            texture("smooth history", output, HISTORY_FORMAT, attach_sample)
         });
+        let history = std::array::from_fn(|i| {
+            history_textures[i].create_view(&wgpu::TextureViewDescriptor::default())
+        });
+        let display_texture = texture("smooth display", output, DISPLAY_FORMAT, attach_sample);
+        let display = display_texture.create_view(&wgpu::TextureViewDescriptor::default());
         Targets {
             size,
+            output,
             depth_texture,
             depth,
             depth_copy,
+            _hdr_texture: hdr_texture,
+            hdr,
+            _velocity_texture: velocity_texture,
+            velocity,
+            _history_textures: history_textures,
+            history,
+            _display_texture: display_texture,
+            display,
         }
+    }
+
+    fn bind_resolve(device: &wgpu::Device, resolve: &mut ResolvePass, targets: &Targets) {
+        resolve.bind(
+            device,
+            &targets.hdr,
+            &targets.velocity,
+            &targets.depth,
+            [&targets.history[0], &targets.history[1]],
+            &targets.display,
+        );
+    }
+
+    /// Re-creates the render targets at the given sizes and rebinds everything that reads them.
+    fn rebuild_targets(&mut self, device: &wgpu::Device, internal: (u32, u32), output: (u32, u32)) {
+        self.targets = Self::create_targets(device, self.hdr_format, internal, output);
+        Self::bind_resolve(device, &mut self.resolve, &self.targets);
+        let view = self
+            .targets
+            .depth_copy
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.water.bind_depth(device, &view);
+        self.smoke.bind_depth(device, &view);
+        self.temporal.valid = false;
     }
 
     // ---- configuration ----
@@ -1033,25 +1182,30 @@ impl SmoothRenderer {
         }
     }
 
-    /// The renderer draws at the output size; the internal ray-march size is not used.
-    pub fn resize(&mut self, _device: &wgpu::Device, _internal_size: (u32, u32)) {}
+    /// Sets the internal render resolution (scene passes draw at this size, the resolve pass
+    /// upscales it to the output size). Re-creates the render targets when it changed.
+    pub fn resize(&mut self, device: &wgpu::Device, internal_size: (u32, u32)) {
+        let size = (internal_size.0.max(1), internal_size.1.max(1));
+        if size != self.targets.size {
+            self.rebuild_targets(device, size, self.targets.output);
+        }
+    }
 
-    /// Sets the size of the surface (re-creates the depth target when it changed).
+    /// Sets the size of the surface (re-creates the output-sized history when it changed).
     pub fn set_output_size(&mut self, device: &wgpu::Device, size: (u32, u32)) {
         let size = (size.0.max(1), size.1.max(1));
-        if size != self.targets.size {
-            self.targets = Self::create_targets(device, size);
-            let view = self
-                .targets
-                .depth_copy
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            self.water.bind_depth(device, &view);
-            self.smoke.bind_depth(device, &view);
+        if size != self.targets.output {
+            self.rebuild_targets(device, self.targets.size, size);
         }
     }
 
     /// Output size in pixels.
     pub fn output_dimensions(&self) -> (u32, u32) {
+        self.targets.output
+    }
+
+    /// Internal (scene) resolution in pixels.
+    pub fn internal_dimensions(&self) -> (u32, u32) {
         self.targets.size
     }
 
@@ -1587,6 +1741,7 @@ impl SmoothRenderer {
     /// Total GPU memory held in bytes (meshes, shadow maps, targets).
     pub fn gpu_bytes(&self) -> u64 {
         let pixels = u64::from(self.targets.size.0) * u64::from(self.targets.size.1);
+        let out_pixels = u64::from(self.targets.output.0) * u64::from(self.targets.output.1);
         let shadow = u64::from(SHADOW_SIZE) * u64::from(SHADOW_SIZE) * 4 * CASCADES as u64;
         self.mesh_bytes
             + self.water_bytes
@@ -1599,12 +1754,16 @@ impl SmoothRenderer {
             + self.trees.stats().bytes
             + self.cover.stats().bytes
             + shadow
+            // Depth, depth copy, HDR colour (up to 8 bytes) and velocity at the internal size,
+            // two half-float histories at the output size.
             + pixels * u64::from(SAMPLES) * 4
-            + pixels * 4
+            + pixels * (4 + 8 + 4)
+            + out_pixels * 20
     }
 
-    /// Latest completed GPU timings (`total_ms` is the whole frame; the other fields are the
-    /// three shadow cascades and the remainder, the main pass).
+    /// Latest completed GPU timings: `shadow_ms` the cascades redrawn that frame, `primary_ms` the
+    /// opaque scene, `lighting_ms` water and smoke, `taa_ms` the upscale, tone map and sharpen,
+    /// `total_ms` the whole frame.
     pub fn gpu_timings(&self) -> Option<GpuTimings> {
         self.timer.as_ref().and_then(GpuTimer::latest)
     }
@@ -1703,6 +1862,7 @@ impl SmoothRenderer {
         let (w, h) = self.targets.size;
         let aspect = w as f32 / h as f32;
         let forward = camera.forward.normalize_or(Vec3::NEG_Z);
+        let anim_time_s = self.water.state().time_s;
         let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
         let up = right.cross(forward);
         let tan_y = (settings.fov_y_deg.to_radians() * 0.5).tan();
@@ -1721,7 +1881,72 @@ impl SmoothRenderer {
             Vec4::new(0.0, 0.0, 0.0, -1.0),
             Vec4::new(0.0, 0.0, NEAR_M, 0.0),
         );
-        let view_proj = proj * view;
+        let view_proj_unjittered = proj * view;
+        // Temporal upscaling: sub-pixel jitter of the projection and the matrix that carries a
+        // camera-relative position of this frame into the previous frame's clip space.
+        let cam_pos = camera.position_m;
+        let reset = match self.temporal.prev {
+            Some((prev_cam, _, prev_fwd, _)) => {
+                !self.temporal.valid
+                    || (cam_pos - prev_cam).length() > RESET_DISTANCE_M
+                    || prev_fwd.dot(forward) < RESET_COS_ANGLE
+            }
+            None => true,
+        };
+        let taa = settings.taa;
+        if reset {
+            self.temporal.frame = 0;
+        }
+        let jitter_px = if taa {
+            jitter_px(self.temporal.frame)
+        } else {
+            [0.0, 0.0]
+        };
+        let jitter_ndc = [jitter_px[0] * 2.0 / w as f32, jitter_px[1] * 2.0 / h as f32];
+        let mut proj_jittered = proj;
+        proj_jittered.z_axis.x = -jitter_ndc[0];
+        proj_jittered.z_axis.y = -jitter_ndc[1];
+        let view_proj = proj_jittered * view;
+        let (prev_view_proj, anim_dt_s) = match self.temporal.prev {
+            Some((prev_cam, prev_vp, _, prev_time)) => (
+                prev_vp * Mat4::from_translation((cam_pos - prev_cam).as_vec3()),
+                (anim_time_s - prev_time).clamp(0.0, 0.25),
+            ),
+            None => (view_proj_unjittered, 0.0),
+        };
+        let history_weight = settings.taa_history_weight.clamp(0.0, 0.98);
+        let resolve = ResolveUniform {
+            sizes: [
+                self.targets.output.0 as f32,
+                self.targets.output.1 as f32,
+                w as f32,
+                h as f32,
+            ],
+            // Samples sit at the texel centres minus this offset (screen y points down).
+            jitter_hist: [
+                jitter_px[0],
+                -jitter_px[1],
+                if taa { history_weight } else { 0.0 },
+                f32::from(u8::from(!reset && taa)),
+            ],
+            misc: [
+                CAS_SHARPNESS,
+                f32::from(u8::from(self.format.is_srgb())),
+                NEAR_M,
+                0.0,
+            ],
+        };
+        self.resolve.write(queue, &resolve);
+        self.temporal.source = self.temporal.latest;
+        self.temporal.latest = 1 - self.temporal.source;
+        self.temporal.valid = true;
+        let frame_index = if taa {
+            (self.temporal.frame % 64) as f32
+        } else {
+            0.0
+        };
+        self.temporal.frame = self.temporal.frame.wrapping_add(1);
+        self.temporal.prev = Some((cam_pos, view_proj_unjittered, forward, anim_time_s));
         let live = Self::build_cascades(camera.position_m, forward, tan_y, aspect, sun);
 
         let cam = camera.position_m;
@@ -1959,6 +2184,9 @@ impl SmoothRenderer {
                 0.0,
             ],
             lights_info: [self.point_lights.len() as u32, 0, 0, 0],
+            prev_view_proj: prev_view_proj.to_cols_array_2d(),
+            jitter: [jitter_ndc[0], jitter_ndc[1], w as f32, h as f32],
+            taa_info: [frame_index, anim_dt_s, 0.0, 0.0],
             lights,
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -1978,9 +2206,29 @@ impl SmoothRenderer {
     ) {
         self.prepare(queue, camera, settings);
         self.encode(encoder, target, true);
+        let written = self.written_timestamps();
         if let Some(timer) = self.timer.as_mut() {
-            timer.record(encoder, false);
+            timer.record_smooth(encoder, written);
         }
+    }
+
+    /// Bit mask of the timestamp query slots the last encoded frame wrote: cascades that were
+    /// served from their cache and passes that did not run are absent.
+    fn written_timestamps(&self) -> u16 {
+        let both = |first: u32| 0b11u16 << first;
+        let mut mask = both(smooth_slots::MAIN) | both(smooth_slots::RESOLVE);
+        for i in 0..CASCADES {
+            if self.draw.render_cascade[i] && !self.skip("cascades") {
+                mask |= both(smooth_slots::cascade(i as u32));
+            }
+        }
+        if self.water_active && !self.skip("water") {
+            mask |= both(smooth_slots::WATER);
+        }
+        if self.smoke_active && !self.skip("smoke") {
+            mask |= both(smooth_slots::SMOKE);
+        }
+        mask
     }
 
     /// Debug switch: `CW_SMOOTH_SKIP=far,water,...` leaves passes out to measure what they cost.
@@ -1999,7 +2247,6 @@ impl SmoothRenderer {
                     end_of_pass_write_index: end,
                 })
         };
-        // The frame ends at the water pass when there is one (the total covers it).
         let water_pass = self.water_active && !self.skip("water");
         let smoke_pass = self.smoke_active && !self.skip("smoke");
         for (i, view) in self.shadow_layer_views.iter().enumerate() {
@@ -2049,29 +2296,36 @@ impl SmoothRenderer {
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("smooth main"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.hdr,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.velocity,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.targets.depth,
+                // The water, smoke and resolve passes read the opaque depth back.
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(0.0),
-                    // Kept only when the water pass reads it back.
-                    store: if self.water_active || self.smoke_active {
-                        wgpu::StoreOp::Store
-                    } else {
-                        wgpu::StoreOp::Discard
-                    },
+                    store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: stamps(Some(6), (!water_pass && !smoke_pass).then_some(7)),
+            timestamp_writes: stamps(Some(smooth_slots::MAIN), Some(smooth_slots::MAIN + 1)),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -2113,17 +2367,35 @@ impl SmoothRenderer {
         if water_pass || smoke_pass {
             self.copy_depth(encoder);
         }
+        let hdr = &self.targets.hdr;
         if water_pass {
-            let end = if smoke_pass {
-                None
-            } else {
-                stamps(None, Some(7))
-            };
-            self.encode_water(encoder, target, end);
+            self.encode_water(
+                encoder,
+                hdr,
+                stamps(Some(smooth_slots::WATER), Some(smooth_slots::WATER + 1)),
+            );
         }
         if smoke_pass {
-            self.encode_smoke(encoder, target, stamps(None, Some(7)));
+            self.encode_smoke(
+                encoder,
+                hdr,
+                stamps(Some(smooth_slots::SMOKE), Some(smooth_slots::SMOKE + 1)),
+            );
         }
+        // Temporal upscale into the history, then tone map and sharpen into the target.
+        let (src, dst) = (self.temporal.source, self.temporal.latest);
+        self.resolve.encode_resolve(
+            encoder,
+            src,
+            &self.targets.history[dst],
+            &self.targets.display,
+            stamps(Some(smooth_slots::RESOLVE), None),
+        );
+        self.resolve.encode_present(
+            encoder,
+            target,
+            stamps(None, Some(smooth_slots::RESOLVE + 1)),
+        );
     }
 
     /// Copies the opaque depth so the water and smoke shaders can read it.
@@ -2191,7 +2463,8 @@ impl SmoothRenderer {
                 view: &self.targets.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Discard,
+                    // The resolve pass reads the opaque depth afterwards.
+                    store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
             }),
@@ -2222,15 +2495,15 @@ impl SmoothRenderer {
         }
     }
 
-    /// Re-renders the last frame offscreen and returns it as tightly packed RGBA8 with sRGB
-    /// encoding, exactly what the surface shows. Blocking; for screenshots and tests. Returns
+    /// Returns the last frame as tightly packed RGBA8 with sRGB encoding, exactly what the
+    /// surface shows (the resolved history is run through the present pass again). Blocking; for screenshots and tests. Returns
     /// `(width, height, pixels)`.
     pub fn read_lit_image_srgb8(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> (u32, u32, Vec<u8>) {
-        let (w, h) = self.targets.size;
+        let (w, h) = self.targets.output;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("smooth readback"),
             size: wgpu::Extent3d {
@@ -2249,8 +2522,9 @@ impl SmoothRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("smooth readback"),
         });
+        // The last frame is already resolved in the history: only the display transform runs.
         if self.last_view.is_some() {
-            self.encode(&mut encoder, &view, false);
+            self.resolve.encode_present(&mut encoder, &view, None);
         }
         let padded = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2395,6 +2669,12 @@ mod tests {
             ("shadow", SHADOW_WGSL),
             ("trees", crate::trees::main_wgsl(TERRAIN_WGSL).as_str()),
             ("water", crate::water::water_wgsl().as_str()),
+            ("smoke", crate::smoke::smoke_wgsl().as_str()),
+            (
+                "cover",
+                crate::ground_cover::cover_wgsl(&crate::trees::main_wgsl(TERRAIN_WGSL)).as_str(),
+            ),
+            ("dynamic", crate::dynamic::main_wgsl(TERRAIN_WGSL).as_str()),
         ] {
             let module =
                 naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2446,6 +2726,7 @@ mod tests {
             format,
             &mut world,
             &registry,
+            size,
             size,
             MesherKind::DualContouring,
         );
@@ -2510,6 +2791,134 @@ mod tests {
         );
     }
 
+    /// Renders the slab at full and at 0.7 internal scale, with TAA on and off, over several
+    /// frames, and checks the picture and the GPU timings (skipped without a GPU).
+    #[test]
+    fn upscales_with_and_without_taa_and_reports_timings() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig {
+            optional_features: wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+            ..Default::default()
+        }) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let rock = registry
+            .iter()
+            .find(|(_, m)| {
+                matches!(m.phase, cw_data::Phase::Solid)
+                    && m.detail.micro_shape == cw_data::MicroShape::None
+            })
+            .map(|(id, _)| id)
+            .expect("a solid material");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(160, 96, 160),
+        ));
+        for z in 0..5 {
+            for y in 0..3 {
+                for x in 0..5 {
+                    world.mark_loaded_air(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+        world.fill_box(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(160, 40, 160),
+            Voxel::from_material(rock),
+        );
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let output = (320, 200);
+        let mut renderer = SmoothRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            format,
+            &mut world,
+            &registry,
+            output,
+            output,
+            MesherKind::SurfaceNets,
+        );
+        renderer.sync_world(&gpu.queue, &mut world);
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test target"),
+            size: wgpu::Extent3d {
+                width: output.0,
+                height: output.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let camera = CameraView {
+            position_m: DVec3::new(8.0, 9.0, 2.0),
+            forward: Vec3::new(0.0, -0.3, 1.0).normalize(),
+        };
+        let mut timings = Vec::new();
+        for (scale, taa) in [(1.0, false), (1.0, true), (0.7, false), (0.7, true)] {
+            let internal = (
+                (output.0 as f32 * scale) as u32,
+                (output.1 as f32 * scale) as u32,
+            );
+            renderer.resize(&gpu.device, internal);
+            renderer.set_output_size(&gpu.device, output);
+            assert_eq!(renderer.internal_dimensions(), internal);
+            assert_eq!(renderer.output_dimensions(), output);
+            let settings = RenderSettings {
+                taa,
+                ..RenderSettings::default()
+            };
+            for _ in 0..6 {
+                let mut encoder = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                renderer.render(&gpu.queue, &mut encoder, &view, &camera, &settings);
+                gpu.queue.submit(Some(encoder.finish()));
+                renderer.end_frame(&gpu.device);
+            }
+            timings.extend(renderer.flush_gpu_timings(&gpu.device));
+            let (w, h, rgba) = renderer.read_lit_image_srgb8(&gpu.device, &gpu.queue);
+            assert_eq!((w, h), output);
+            let px = |x: u32, y: u32| {
+                let i = ((y * w + x) * 4) as usize;
+                [
+                    i32::from(rgba[i]),
+                    i32::from(rgba[i + 1]),
+                    i32::from(rgba[i + 2]),
+                ]
+            };
+            let (sky, ground) = (px(w / 2, 4), px(w / 2, h - 4));
+            assert!(
+                sky[2] >= sky[0] && sky[2] > 120,
+                "scale {scale} taa {taa}: the sky is blue or cloud: {sky:?}"
+            );
+            assert!(
+                ground.iter().sum::<i32>() > 30 && ground[2] - ground[0] < 15,
+                "scale {scale} taa {taa}: the ground is lit rock: {ground:?}"
+            );
+        }
+        if gpu
+            .device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+        {
+            assert!(!timings.is_empty(), "no GPU timings arrived");
+            for t in &timings {
+                assert!(t.primary_ms > 0.0 && t.taa_ms > 0.0, "{t:?}");
+                assert!(t.total_ms >= t.primary_ms, "{t:?}");
+                assert!(t.shadow_ms >= 0.0 && t.shadow_ms <= t.total_ms, "{t:?}");
+            }
+            // The first frame after a resize redraws every cascade.
+            assert!(timings.iter().any(|t| t.shadow_ms > 0.0), "{timings:?}");
+        }
+    }
+
     /// Renders a rock slab with a pool, a box and a point light and checks that every Stage 3A
     /// feature changes the picture where it should (skipped without a GPU).
     #[test]
@@ -2561,6 +2970,7 @@ mod tests {
             format,
             &mut world,
             &registry,
+            size,
             size,
             MesherKind::SurfaceNets,
         );

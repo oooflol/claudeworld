@@ -10,6 +10,7 @@ struct TreeVs {
     @location(2) albedo: vec3<f32>,
     @location(3) tint: f32,
     @location(4) @interpolate(flat) part: f32,
+    @location(5) prev_clip: vec4<f32>,
 }
 
 fn tree_hash(x: u32) -> f32 {
@@ -35,6 +36,8 @@ fn vs_tree(v: TreeIn) -> TreeVs {
     out.albedo = select(bark, leaf, v.shade.x >= 0.5);
     out.tint = v.shade.y;
     out.part = v.shade.x;
+    // These trees do not sway, so only the camera moves them.
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(rel, 1.0);
     return out;
 }
 
@@ -115,12 +118,13 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
 }
 
 @fragment
-fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> Opaque {
+    g_frag_xy = in.pos.xy;
     var n = normalize(in.normal);
     if (!front) {
         n = -n;
     }
-    return tree_shade(in.rel, n, in.albedo, in.part >= 0.5, in.tint);
+    return Opaque(tree_shade(in.rel, n, in.albedo, in.part >= 0.5, in.tint), motion_vector(in.pos, in.prev_clip));
 }
 
 // ---- Botanical trees: species meshes with bark and alpha-tested leaf-sprig cards ----
@@ -134,6 +138,7 @@ struct BotVs {
     @location(4) leaf: vec3<f32>,
     @location(5) @interpolate(flat) kind: vec2<f32>,
     @location(6) tint: f32,
+    @location(7) prev_clip: vec4<f32>,
 }
 
 @vertex
@@ -151,11 +156,15 @@ fn vs_bot(v: BotIn) -> BotVs {
     out.leaf = v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue);
     out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 3.0));
     out.tint = v.extra.z * 1.25;
+    // Exact wind motion: the same vertex one animation step ago, in this frame's camera space.
+    let prev = bot_place(v, frame.extra.x - frame.taa_info.y);
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(prev, 1.0);
     return out;
 }
 
 @fragment
-fn fs_bot(in: BotVs) -> @location(0) vec4<f32> {
+fn fs_bot(in: BotVs) -> Opaque {
+    g_frag_xy = in.pos.xy;
     // Derivatives first: they need uniform control flow.
     let dp1 = dpdx(in.rel);
     let dp2 = dpdy(in.rel);
@@ -191,5 +200,5 @@ fn fs_bot(in: BotVs) -> @location(0) vec4<f32> {
         let detail = perturb_normal(n0, dp1, dp2, g1, g2, normalize(vec3<f32>(nm.xy * k, nm.z)));
         n = detail;
     }
-    return tree_shade(in.rel, n, albedo, is_leaf, in.tint);
+    return Opaque(tree_shade(in.rel, n, albedo, is_leaf, in.tint), motion_vector(in.pos, in.prev_clip));
 }

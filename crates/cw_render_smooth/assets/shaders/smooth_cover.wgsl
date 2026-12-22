@@ -20,27 +20,32 @@ struct CoverVs {
     @location(2) data: vec2<f32>,
     @location(3) color: vec3<f32>,
     @location(4) @interpolate(flat) id: u32,
+    @location(5) prev_clip: vec4<f32>,
 }
 
 const COVER_FADE_START_M: f32 = 38.0;
 const COVER_FADE_END_M: f32 = 55.0;
 
-@vertex
-fn vs_cover(v: CoverIn) -> CoverVs {
+// Camera-relative position of a vertex at animation time `t`.
+fn cover_place(v: CoverIn, t: f32) -> vec3<f32> {
     let base = v.ip.xyz - frame.cam_pos.xyz;
     let fade = 1.0 - smoothstep(COVER_FADE_START_M, COVER_FADE_END_M, length(base));
     let scale = v.ip.w * fade;
     var local = tree_rotate_y(v.pos * scale, v.ic.w);
     // Wind: a slow gust field plus a quicker flutter, growing with the square of the height.
     let h = v.data.x;
-    let t = frame.extra.x;
     let ph = dot(v.ip.xz, vec2<f32>(0.71, 0.43));
     let gust = sin(t * 1.7 + ph) * 0.6 + sin(t * 3.3 + ph * 1.9) * 0.4;
     let flutter = sin(t * 6.1 + ph * 3.1 + h * 2.0);
     let amp = 0.07 * scale * h * h;
     local.x += (gust + 0.25 * flutter) * amp;
     local.z += (gust * 0.5 - 0.2 * flutter) * amp;
-    let rel = base + local;
+    return base + local;
+}
+
+@vertex
+fn vs_cover(v: CoverIn) -> CoverVs {
+    let rel = cover_place(v, frame.extra.x);
     var out: CoverVs;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
     out.rel = rel;
@@ -48,11 +53,14 @@ fn vs_cover(v: CoverIn) -> CoverVs {
     out.data = v.data;
     out.color = v.ic.xyz;
     out.id = bitcast<u32>(v.ip.x * 13.0 + v.ip.z * 7.0);
+    // Exact sway motion: the same vertex one animation step ago, in this frame's camera space.
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(cover_place(v, frame.extra.x - frame.taa_info.y), 1.0);
     return out;
 }
 
 @fragment
-fn fs_cover(in: CoverVs) -> @location(0) vec4<f32> {
+fn fs_cover(in: CoverVs) -> Opaque {
+    g_frag_xy = in.pos.xy;
     var n = normalize(in.normal);
     if (dot(n, in.rel) > 0.0) {
         n = -n;
@@ -73,5 +81,5 @@ fn fs_cover(in: CoverVs) -> @location(0) vec4<f32> {
         if (k == 3u) { petal = vec3<f32>(0.90, 0.30, 0.38); }
         albedo = mix(petal, in.color, 0.25);
     }
-    return tree_shade(in.rel, n, albedo, true, mix(0.6, 1.0, h));
+    return Opaque(tree_shade(in.rel, n, albedo, true, mix(0.6, 1.0, h)), motion_vector(in.pos, in.prev_clip));
 }
