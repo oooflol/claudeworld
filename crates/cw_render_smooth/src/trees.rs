@@ -14,18 +14,20 @@
 
 use crate::botanical::BotanicalGpu;
 use crate::frustum::Frustum;
+use crate::impostors::{ImpostorGpu, SHADOW_CASCADE};
 use cw_core::glam::{DVec3, Vec3};
 use cw_core::rng::Pcg32;
 use cw_data::PlantMorphology;
 
-const DEFORM_WGSL: &str = include_str!("../assets/shaders/smooth_trees_deform.wgsl");
+pub(crate) const DEFORM_WGSL: &str = include_str!("../assets/shaders/smooth_trees_deform.wgsl");
 const TREES_WGSL: &str = include_str!("../assets/shaders/smooth_trees.wgsl");
 const TREES_SHADOW_WGSL: &str = include_str!("../assets/shaders/smooth_trees_shadow.wgsl");
 
 /// Distance where level of detail 1 starts, in metres.
-pub const LOD1_START_M: f32 = 55.0;
-/// Distance where level of detail 2 starts, in metres.
-pub const LOD2_START_M: f32 = 200.0;
+pub const LOD1_START_M: f32 = 50.0;
+/// Distance where level of detail 2 (the octahedral impostors of [`crate::impostors`] for
+/// species trees, the silhouette meshes for the rest) starts, in metres.
+pub const LOD2_START_M: f32 = 140.0;
 /// Farthest distance a tree is drawn at, in metres.
 pub const MAX_TREE_DISTANCE_M: f32 = 900.0;
 /// Levels of detail per archetype.
@@ -478,6 +480,12 @@ pub(crate) struct TreeInstGpu {
 }
 
 impl TreeInstGpu {
+    /// The instance of an impostor: the unused `c.w` carries the species slot.
+    pub(crate) fn with_slot(mut self, slot: usize) -> Self {
+        self.c[3] = slot as f32;
+        self
+    }
+
     fn new(t: &SmoothTreeInstance, rel: Vec3) -> Self {
         let cs = t.crown_start_frac.clamp(0.0, 0.95);
         let top = cs + TRUNK_INTO_CROWN[t.archetype().index()] * (1.0 - cs);
@@ -562,6 +570,15 @@ pub(crate) fn upload_mesh(
         index_count,
         triangles,
         bytes,
+    }
+}
+
+impl GpuMesh {
+    /// Draws the mesh once, with the vertex buffer in slot 0 and no instance buffer.
+    pub(crate) fn draw_single(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_vertex_buffer(0, self.vertex.slice(..));
+        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, 0..1);
     }
 }
 
@@ -676,6 +693,7 @@ pub(crate) struct TreeGpu {
     main_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     botanical: BotanicalGpu,
+    pub(crate) impostors: ImpostorGpu,
     trees: Vec<SmoothTreeInstance>,
     stats: TreeStats,
 }
@@ -793,9 +811,20 @@ impl TreeGpu {
             frame_bgl,
             cascade_bgl,
         );
+        let impostors = ImpostorGpu::new(
+            device,
+            format,
+            depth_format,
+            samples,
+            &main_wgsl(terrain_wgsl),
+            frame_bgl,
+            cascade_bgl,
+            botanical.leaf_layout(),
+        );
         Self {
             meshes,
             botanical,
+            impostors,
             main: (0..2 * TREE_LODS).map(|_| Bucket::default()).collect(),
             shadow: (0..2 * SHADOW_LODS).map(|_| Bucket::default()).collect(),
             shadow_ranges: [[(0, 0); CASCADES]; 2 * SHADOW_LODS],
@@ -820,6 +849,7 @@ impl TreeGpu {
         tier: TreeDetailTier,
     ) {
         self.botanical.build(device, queue, species, tier);
+        self.impostors.bake(device, queue, &self.botanical);
     }
 
     pub(crate) fn set_tier(
@@ -828,7 +858,17 @@ impl TreeGpu {
         queue: &wgpu::Queue,
         tier: TreeDetailTier,
     ) {
+        let before = self.botanical.tier();
         self.botanical.set_tier(device, queue, tier);
+        if before != tier {
+            self.impostors.bake(device, queue, &self.botanical);
+        }
+    }
+
+    /// Number of species with botanical meshes (and impostors).
+    #[cfg(test)]
+    pub(crate) fn species_count(&self) -> usize {
+        self.botanical.slot_count()
     }
 
     pub(crate) fn tier(&self) -> TreeDetailTier {
@@ -838,6 +878,7 @@ impl TreeGpu {
     pub(crate) fn stats(&self) -> TreeStats {
         let mut s = self.stats;
         s.bytes = self.botanical.bytes()
+            + self.impostors.bytes()
             + self.meshes.iter().map(|m| m.bytes).sum::<u64>()
             + self
                 .main
@@ -865,6 +906,7 @@ impl TreeGpu {
         let mut bot_main: Vec<Vec<TreeInstGpu>> = vec![Vec::new(); bot_n];
         let mut bot_shadow: Vec<[Vec<TreeInstGpu>; CASCADES]> =
             (0..bot_n).map(|_| Default::default()).collect();
+        let (mut imp_main, mut imp_shadow) = (Vec::new(), Vec::new());
         for t in &self.trees {
             let rel = (DVec3::new(
                 f64::from(t.anchor_m[0]),
@@ -877,7 +919,22 @@ impl TreeGpu {
                 continue;
             }
             let lod = usize::from(dist >= LOD1_START_M) + usize::from(dist >= LOD2_START_M);
-            let slot = self.botanical.slot(t.species_index).filter(|_| lod < 2);
+            let species_slot = self.botanical.slot(t.species_index);
+            // Far species trees are impostors; the rest keep the silhouette meshes.
+            if lod == 2
+                && let Some(slot) = species_slot.filter(|&s| self.impostors.has(s))
+            {
+                let (min, max) = self.impostors.bounds(slot, rel, t.height_m);
+                let inst = TreeInstGpu::new(t, rel).with_slot(slot);
+                if main.intersects_aabb(min, max) {
+                    imp_main.push(inst);
+                }
+                if cascades[SHADOW_CASCADE].intersects_aabb(min, max) {
+                    imp_shadow.push(inst);
+                }
+                continue;
+            }
+            let slot = species_slot.filter(|_| lod < 2);
             let reach = if slot.is_some() {
                 (t.crown_radius_m * 1.3).max(t.height_m * 0.25) + 0.8
             } else {
@@ -928,6 +985,9 @@ impl TreeGpu {
             self.shadow[i].upload(device, queue, &all);
         }
         self.botanical.upload(device, queue, &bot_main, &bot_shadow);
+        self.impostors.upload(device, queue, &imp_main, &imp_shadow);
+        stats.drawn[2] += self.impostors.drawn();
+        stats.triangles += 2 * self.impostors.drawn() as u64;
         let bs = self.botanical.stats();
         stats.triangles += bs.triangles;
         for (d, n) in stats.drawn.iter_mut().zip(bs.drawn) {
@@ -938,6 +998,7 @@ impl TreeGpu {
 
     pub(crate) fn draw_main(&self, pass: &mut wgpu::RenderPass<'_>, frame_bind: &wgpu::BindGroup) {
         self.botanical.draw_main(pass, frame_bind);
+        self.impostors.draw_main(pass, frame_bind);
         pass.set_pipeline(&self.main_pipeline);
         pass.set_bind_group(0, frame_bind, &[]);
         for (i, bucket) in self.main.iter().enumerate() {
@@ -952,6 +1013,7 @@ impl TreeGpu {
         cascade_bind: &wgpu::BindGroup,
     ) {
         self.botanical.draw_shadow(pass, cascade, cascade_bind);
+        self.impostors.draw_shadow(pass, cascade, cascade_bind);
         pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, cascade_bind, &[]);
         for (i, bucket) in self.shadow.iter().enumerate() {

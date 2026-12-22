@@ -1359,7 +1359,8 @@ impl SmoothRenderer {
     }
 
     /// Replaces the instanced trees. They are frustum culled and bucketed by distance every frame
-    /// (level of detail 0 under 55 m, 1 under 200 m, 2 out to 900 m); levels 0 and 1 cast shadows.
+    /// (level of detail 0 under 50 m, 1 under 140 m, 2 out to 900 m: octahedral impostors for species
+    /// trees); levels 0 and 1 cast shadows, impostors into the last cascade.
     pub fn set_trees(&mut self, trees: &[SmoothTreeInstance]) {
         self.trees.set_trees(trees);
         self.tree_revision += 1;
@@ -3079,6 +3080,11 @@ mod tests {
             ("terrain bake", crate::terrain_tex::bake_wgsl()),
             ("shadow", SHADOW_WGSL),
             ("trees", crate::trees::main_wgsl(TERRAIN_WGSL).as_str()),
+            (
+                "impostors",
+                crate::impostors::main_wgsl(&crate::trees::main_wgsl(TERRAIN_WGSL)).as_str(),
+            ),
+            ("impostors shadow", crate::impostors::shadow_wgsl().as_str()),
             ("water", crate::water::water_wgsl().as_str()),
             ("smoke", crate::smoke::smoke_wgsl().as_str()),
             (
@@ -3099,6 +3105,109 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }
+    }
+
+    /// The impostor shadow shader reads the sun direction from row 2 of a cascade matrix.
+    #[test]
+    fn the_cascade_matrix_encodes_the_sun_direction() {
+        let sun = Vec3::new(0.3, 0.8, -0.2).normalize();
+        let cascades = SmoothRenderer::build_cascades(
+            DVec3::new(100.0, 50.0, 100.0),
+            Vec3::new(0.0, -0.2, 1.0).normalize(),
+            0.6,
+            1.7,
+            sun,
+        );
+        for c in &cascades {
+            let row2 = c.view_proj.row(2).truncate();
+            let toward_sun = -row2.normalize();
+            assert!(
+                (toward_sun - sun).length() < 1.0e-5,
+                "{toward_sun:?} {sun:?}"
+            );
+        }
+    }
+
+    /// Bakes the impostors of every bundled tree species and checks the atlas on the GPU.
+    #[test]
+    fn baked_impostors_have_coverage_and_unit_normals() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let plants = PlantRegistry::load_bundled(&materials).expect("plants");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(32, 32, 32),
+        ));
+        let mut renderer = SmoothRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &mut world,
+            &materials,
+            (64, 64),
+            (64, 64),
+            MesherKind::DualContouring,
+        );
+        let started = std::time::Instant::now();
+        renderer.init_species(&gpu.queue, &plants, &materials);
+        let total_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let imp = &renderer.trees.impostors;
+        println!(
+            "impostor bake {:.1} ms (encode), init_species total {total_ms:.0} ms",
+            imp.bake_ms
+        );
+        let tile = crate::impostors::TILE_PX;
+        let mut species_checked = 0;
+        let mut min_covered = usize::MAX;
+        for slot in 0..renderer.trees.species_count() {
+            assert!(imp.has(slot));
+            let albedo = imp.read_layer(&gpu.device, &gpu.queue, 2 * slot as u32);
+            let normal = imp.read_layer(&gpu.device, &gpu.queue, 2 * slot as u32 + 1);
+            let stride = crate::impostors::ATLAS_PX as usize * 4;
+            for iy in 0..crate::impostors::TILES {
+                for ix in 0..crate::impostors::TILES {
+                    let dir = crate::impostors::tile_direction(ix, iy);
+                    let (mut covered, mut leafy) = (0usize, 0usize);
+                    for y in 0..tile {
+                        for x in 0..tile {
+                            let at =
+                                (iy * tile + y) as usize * stride + (ix * tile + x) as usize * 4;
+                            if albedo[at + 3] < 255 {
+                                continue;
+                            }
+                            covered += 1;
+                            leafy += usize::from(normal[at + 3] > 128);
+                            // Octahedral decode: unit by construction, and facing the baked camera.
+                            let e = |b: u8| f32::from(b) / 255.0 * 2.0 - 1.0;
+                            let (ex, ey) = (e(normal[at]), e(normal[at + 1]));
+                            let mut n = Vec3::new(ex, ey, 1.0 - ex.abs() - ey.abs());
+                            if n.z < 0.0 {
+                                let (sx, sy) = (
+                                    if n.x >= 0.0 { 1.0 } else { -1.0 },
+                                    if n.y >= 0.0 { 1.0 } else { -1.0 },
+                                );
+                                n = Vec3::new((1.0 - n.y.abs()) * sx, (1.0 - n.x.abs()) * sy, n.z);
+                            }
+                            let n = n.normalize();
+                            assert!(n.is_finite() && (n.length() - 1.0).abs() < 1.0e-4);
+                            assert!(n.dot(dir) > -0.25, "slot {slot} tile ({ix}, {iy}): {n:?}");
+                        }
+                    }
+                    assert!(
+                        covered > 100,
+                        "slot {slot} tile ({ix}, {iy}) covers only {covered} texels"
+                    );
+                    assert!(leafy <= covered);
+                    min_covered = min_covered.min(covered);
+                }
+            }
+            species_checked += 1;
+        }
+        println!("{species_checked} species, least covered tile {min_covered} texels");
+        assert!(species_checked >= 3, "{species_checked} species");
     }
 
     /// Renders a rock slab with a block on it and checks the picture (skipped without a GPU).

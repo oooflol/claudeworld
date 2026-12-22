@@ -782,16 +782,20 @@ fn fs_main(in: VsOut) -> Opaque {
         hs[i] = w4[i] * (0.25 + pat[i].x);
         max_h = max(max_h, hs[i]);
     }
+    // Height-blend sharpness: crisp near the camera, soft on the coarse far clipmap triangles
+    // (8 to 16 m) where sharp boundaries would read as zebra stripes.
+    let blend_sharp = mix(0.18, 0.55, max(smoothstep(70.0, 160.0, dist), select(0.0, 1.0, in.far_flag > 0.5)));
     var hw = vec4<f32>(0.0);
     for (var i = 0u; i < 4u; i++) {
         if (w4[i] >= 0.004) {
-            hw[i] = max(hs[i] - (max_h - 0.18), 0.001);
+            hw[i] = max(hs[i] - (max_h - blend_sharp), 0.001);
         }
     }
     var albedo = vec3<f32>(0.0);
     var rough = 0.0;
     var tilt = vec3<f32>(0.0);
     var hsum = 0.0;
+    var grass_w = 0.0;
     for (var i = 0u; i < 4u; i++) {
         if (hw[i] < 0.02) {
             continue;
@@ -806,7 +810,9 @@ fn fs_main(in: VsOut) -> Opaque {
                 * tri_normal_delta(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
         }
         hsum += hw[i];
+        grass_w += hw[i] * f32(m.is_grass);
     }
+    grass_w = grass_w / max(hsum, 1.0e-4);
     albedo = albedo / max(hsum, 1.0e-4);
     rough = rough / max(hsum, 1.0e-4);
     tilt = tilt / max(hsum, 1.0e-4);
@@ -824,6 +830,20 @@ fn fs_main(in: VsOut) -> Opaque {
         rough = clamp(rough - 0.06 * steep * df * streak.y, 0.05, 1.0);
     }
     albedo *= macro_variation(wp);
+    // Grass carpet: past the instanced tufts (cross-fading over 30 to 60 m) the turf itself gets a
+    // blade/root colour blend, directional streaks, density darkening and a grazing sheen.
+    let carpet = grass_w * smoothstep(30.0, 60.0, dist) * (1.0 - steep);
+    let ndv_c = clamp(dot(n, -d), 0.0, 1.0);
+    if (carpet > 0.0) {
+        let tuv = wp.xz * 0.55;
+        let turf = textureSampleGrad(terrain_pbr, terrain_sampler, tuv, 5u, dwx.xz * 0.55, dwy.xz * 0.55);
+        let streak = turf.y - 0.5;
+        let blade_root = mix(vec3<f32>(0.62, 0.78, 0.40), vec3<f32>(0.78, 0.74, 0.46), smoothstep(0.35, 0.75, turf.x));
+        albedo = mix(albedo, albedo * blade_root * 1.12, 0.40 * carpet);
+        albedo *= 1.0 + streak * 0.55 * carpet * (0.4 + 0.6 * ndv_c);
+        albedo *= 1.0 - 0.28 * carpet * pow(1.0 - ndv_c, 2.0) - 0.14 * carpet * (1.0 - turf.z);
+        rough = mix(rough, max(rough, 0.82), 0.6 * carpet);
+    }
     let vel = motion_vector(in.pos, in.prev_clip);
     let view = frame.misc.x;
     if (view == 2u) {
@@ -834,5 +854,8 @@ fn fs_main(in: VsOut) -> Opaque {
     }
 
     // The smooth geometric normal feeds the GTAO: the grain and crag micro-normals would only add noise.
-    return make_opaque(shade_surface(in.rel, n, normalize(in.normal), albedo, rough, in.ao), normalize(in.normal), vel);
+    var lit = shade_surface(in.rel, n, normalize(in.normal), albedo, rough, in.ao);
+    // Ashikhmin/Charlie-style grazing sheen of the grass carpet, lit by the sky.
+    lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao);
+    return make_opaque(lit, normalize(in.normal), vel);
 }

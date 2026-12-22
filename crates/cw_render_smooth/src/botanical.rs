@@ -1,8 +1,8 @@
 //! Species-accurate tree meshes grown from `cw_flora` skeletons (Tier B "game" and Tier C "hero").
 //!
 //! For every species with a morphology, two seeded skeletons are grown at [`GROWTH_T`] and
-//! meshed at two levels of detail (LOD 0 under 55 m, LOD 1 to 200 m; farther trees use the
-//! Stage 2B silhouettes of [`crate::trees`]). Meshes are normalised by the skeleton height, so an
+//! meshed at two levels of detail (LOD 0 under 50 m, LOD 1 to 140 m; farther trees are the
+//! octahedral impostors of [`crate::impostors`], baked from the LOD 0 mesh). Meshes are normalised by the skeleton height, so an
 //! instance scales them to its own `height_m`. Wood is tapered tubes; foliage is alpha-tested
 //! leaf-sprig cards (texture layer chosen by [`crate::foliage_tex::leaf_style`]) with canopy
 //! normals blended 60 % outward from the crown centre and inner-crown ambient darkening.
@@ -532,6 +532,15 @@ const BOT_ATTRS: [wgpu::VertexAttribute; 4] = [
     },
 ];
 
+/// The vertex layout of a botanical mesh alone (no instance buffer), for the impostor bake.
+pub(crate) fn bot_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<BotVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &BOT_ATTRS,
+    }
+}
+
 fn bot_layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
     [
         wgpu::VertexBufferLayout {
@@ -565,6 +574,8 @@ pub(crate) struct BotanicalGpu {
     slots: Vec<Option<usize>>,
     /// `[slot][variation * BOT_LODS + lod]`.
     meshes: Vec<Vec<GpuMesh>>,
+    /// Bounding box (min, max) of the variation 0, level 0 mesh per slot, in tree space.
+    bounds: Vec<([f32; 3], [f32; 3])>,
     main: Vec<Bucket>,
     shadow: Vec<Bucket>,
     shadow_ranges: Vec<[(u32, u32); 3]>,
@@ -852,6 +863,7 @@ impl BotanicalGpu {
         Self {
             slots: Vec::new(),
             meshes: Vec::new(),
+            bounds: Vec::new(),
             main: Vec::new(),
             shadow: Vec::new(),
             shadow_ranges: Vec::new(),
@@ -942,7 +954,16 @@ impl BotanicalGpu {
             .collect();
         self.slots.clear();
         self.meshes.clear();
+        self.bounds.clear();
         for (slot, sm) in built.iter().enumerate() {
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for v in &sm.meshes[0][0].vertices {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v.pos[k]);
+                    hi[k] = hi[k].max(v.pos[k]);
+                }
+            }
+            self.bounds.push((lo, hi));
             let at = usize::from(sm.species_index);
             if self.slots.len() <= at {
                 self.slots.resize(at + 1, None);
@@ -1003,6 +1024,30 @@ impl BotanicalGpu {
         }
         let sources = std::mem::take(&mut self.sources);
         self.build(device, queue, sources, tier);
+    }
+
+    /// Number of species with meshes (slots are `0..slot_count()`).
+    pub(crate) fn slot_count(&self) -> usize {
+        self.meshes.len()
+    }
+
+    /// The level 0 mesh of the first variation of `slot`, which the impostors are baked from.
+    pub(crate) fn bake_mesh(&self, slot: usize) -> Option<&GpuMesh> {
+        self.meshes.get(slot).and_then(|m| m.first())
+    }
+
+    /// Bounding box (min, max) of that mesh in tree space (unit height).
+    pub(crate) fn bounds(&self, slot: usize) -> ([f32; 3], [f32; 3]) {
+        self.bounds[slot]
+    }
+
+    /// Layout and bind group of the leaf and bark textures.
+    pub(crate) fn leaf_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.leaf_bgl
+    }
+
+    pub(crate) fn leaf_group(&self) -> &wgpu::BindGroup {
+        &self.leaf_bind
     }
 
     /// Bucket index of a tree.
