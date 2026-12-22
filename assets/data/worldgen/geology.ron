@@ -82,6 +82,15 @@
         detail_amplitude: 0.5,
         detail_frequency_per_m: 0.011,
         dip_deg: (0.3, 1.4),
+        // Lenses: each boundary also moves on its own by up to lens_amplitude x the thinner of its two
+        // layers, over ~1 / lens_frequency_per_m, so beds swell, thin and pinch along a cliff and
+        // contacts stop being parallel.
+        lens_amplitude: 0.30,
+        lens_frequency_per_m: 0.03,
+        // Flexure: a local tilt of all beds of a few degrees (amplitude x 2 pi x frequency = 0.11 -> ~6 deg)
+        // on top of the regional fold and the province dip.
+        flexure_amplitude_m: 3.0,
+        flexure_frequency_per_m: 0.006,
     ),
     // Cliffs. Where the plan slope of a province exceeds slope_start (complete at slope_full) the
     // surface is remapped onto flat treads joined by near-vertical risers of the province's step

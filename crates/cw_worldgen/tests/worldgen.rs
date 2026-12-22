@@ -421,12 +421,14 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// Re-recorded for Round-3 #4 (meso-scale cliffs): the staircase has per-step height and riser
 /// jitter and cliff faces get cellular joint blocks and cracks, so cliff columns change (both
 /// samples contain cliffs). Existing saves regenerate different terrain under their chunk diffs.
+/// Re-recorded for Round-3 #4 strata (per-boundary lenses and local flexure): bed contacts and
+/// the rock at depth moved in every sedimentary column.
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0xb851_444b_93ad_78ae, 0x61ca_3061_19ba_d366];
+    let expected: [u64; 2] = [0xd3a8_d4a7_505a_5694, 0x810b_9fed_67f8_3bf0];
     assert_eq!(got, expected);
 }
 

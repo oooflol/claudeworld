@@ -1141,6 +1141,16 @@ pub struct VariationData {
     pub detail_frequency_per_m: f32,
     /// Range of the dip angle of a province's beds in degrees (direction random per province).
     pub dip_deg: Range,
+    /// Lenses: each boundary also moves on its own by up to this fraction of the thinner of its
+    /// two layers, so beds swell, thin and pinch along a cliff and contacts stop being parallel.
+    pub lens_amplitude: f32,
+    /// Frequency of the lens noise.
+    pub lens_frequency_per_m: f32,
+    /// Flexure: amplitude of a local tilt of all beds, metres (amplitude x 2 pi x frequency is the
+    /// largest slope), on top of the regional fold and the province dip.
+    pub flexure_amplitude_m: f32,
+    /// Frequency of the flexure noise.
+    pub flexure_frequency_per_m: f32,
 }
 
 impl Default for VariationData {
@@ -1151,6 +1161,10 @@ impl Default for VariationData {
             detail_amplitude: 0.0,
             detail_frequency_per_m: 0.012,
             dip_deg: (0.0, 0.0),
+            lens_amplitude: 0.0,
+            lens_frequency_per_m: 0.03,
+            flexure_amplitude_m: 0.0,
+            flexure_frequency_per_m: 0.006,
         }
     }
 }
