@@ -25,7 +25,7 @@
         display_name: "Clay",
         phase: Granular,
         density_kg_m3: 1800.0,
-        color_srgb: (160, 110, 90),
+        color_srgb: (146, 114, 86),
         hardness_mohs: 2.0,
         thermal: (
             specific_heat_j_kgk: 880.0,

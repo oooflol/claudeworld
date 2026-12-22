@@ -880,13 +880,61 @@ fn far_surface(in: VsOut, xz: vec2<f32>) -> FarSurf {
     let nxz = t.xy * 2.0 - 1.0;
     s.n = normalize(vec3<f32>(nxz.x, sqrt(max(1.0 - dot(nxz, nxz), 1.0e-3)), nxz.y));
     s.canopy = t.z;
-    // The material pair of the nearest texel, weighted by the bilinearly filtered share of the
-    // second one (alpha of the normal texture): material borders are smooth, not stair-stepped.
-    let texel = vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(0.9999)) * FAR_TEXELS);
-    let m = textureLoad(far_material_tex, texel, ring, 0);
-    let single = m.x == m.y;
-    s.mat_ids = m.x | (m.y << 8u);
-    s.mat_w = vec4<f32>(select(1.0 - t.w, 1.0, single), select(t.w, 0.0, single), 0.0, 0.0);
+    // Material ids are not filterable, so gather the 2x2 texels around the point and accumulate their
+    // bilinear weights per id (each texel holds a pair with the share of the second): material borders
+    // follow the sub-texel position instead of stair-stepping with the 2 to 16 m texels.
+    let fp = uv * FAR_TEXELS - 0.5;
+    let i0 = vec2<i32>(floor(fp));
+    let fr = fp - floor(fp);
+    var ids = vec4<u32>(255u);
+    var ws = vec4<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        let d = vec2<i32>(i32(k & 1u), i32(k >> 1u));
+        let bw = select(1.0 - fr.x, fr.x, d.x == 1) * select(1.0 - fr.y, fr.y, d.y == 1);
+        let m = textureLoad(far_material_tex, clamp(i0 + d, vec2<i32>(0), vec2<i32>(i32(FAR_TEXELS) - 1)), ring, 0);
+        let share = f32(m.z) / 255.0;
+        for (var e = 0u; e < 2u; e++) {
+            let id = select(m.x, m.y, e == 1u);
+            let w = bw * select(1.0 - share, share, e == 1u);
+            if (w <= 0.0) {
+                continue;
+            }
+            // Merge into a slot with this id, else take a free one, else evict the weakest.
+            var slot = 4u;
+            var weakest = 0u;
+            for (var j = 0u; j < 4u; j++) {
+                if (ws[j] > 0.0 && ids[j] == id) {
+                    slot = j;
+                }
+                if (ws[j] < ws[weakest]) {
+                    weakest = j;
+                }
+            }
+            if (slot == 4u) {
+                if (ws[weakest] >= w) {
+                    continue;
+                }
+                slot = weakest;
+                ws[slot] = 0.0;
+                ids[slot] = id;
+            }
+            ws[slot] += w;
+        }
+    }
+    // Ascending ids (insertion sort of 4; free slots carry id 255), then free slots repeat the first id.
+    for (var a = 1u; a < 4u; a++) {
+        for (var b = a; b > 0u && ids[b - 1u] > ids[b]; b--) {
+            let ti = ids[b]; ids[b] = ids[b - 1u]; ids[b - 1u] = ti;
+            let tw = ws[b]; ws[b] = ws[b - 1u]; ws[b - 1u] = tw;
+        }
+    }
+    for (var j = 1u; j < 4u; j++) {
+        if (ws[j] <= 0.0) {
+            ids[j] = ids[0];
+        }
+    }
+    s.mat_ids = ids.x | (ids.y << 8u) | (ids.z << 16u) | (ids.w << 24u);
+    s.mat_w = ws;
     return s;
 }
 
@@ -958,8 +1006,12 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     // Hill-scale pattern of the dominant material (shared by all slots).
     var macro_p = vec4<f32>(0.5, 0.5, 1.0, 0.5);
     if (far_mix > 0.0 && in.far_flag > 0.5) {
-        // Far terrain carries at most two material slots.
-        let dom = select(0u, 1u, w4.y > w4.x);
+        var dom = 0u;
+        for (var i = 1u; i < 4u; i++) {
+            if (w4[i] > w4[dom]) {
+                dom = i;
+            }
+        }
         let md = materials[(mat_ids >> (8u * dom)) & 255u];
         macro_p = far_retile(md.pattern_layer, md.scale_m, wp, dwx, dwy, dist);
     }
@@ -973,9 +1025,10 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
         let m = materials[(mat_ids >> (8u * i)) & 255u];
         pat[i] = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
         // The hill-scale height pushes neighbouring slots in opposite directions: material borders
-        // break up into patches instead of following the coarse vertices.
+        // break up into patches instead of following the coarse vertices. Steep bedded faces keep
+        // their straight contacts (bands), so the push fades out with the slope.
         let side = select(-1.0, 1.0, ((mat_ids >> (8u * i)) & 1u) == 0u);
-        hs[i] = w4[i] * max(0.25 + pat[i].x + side * (macro_p.x - 0.5) * 0.9 * far_mix, 0.02);
+        hs[i] = w4[i] * max(0.25 + pat[i].x + side * (macro_p.x - 0.5) * 0.9 * far_mix * (1.0 - steep), 0.02);
         max_h = max(max_h, hs[i]);
     }
     // Height-blend sharpness: crisp near the camera, soft on the coarse far clipmap triangles
@@ -1020,12 +1073,15 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     // stable macro breakup.
     albedo *= mix(0.80, 1.0, smoothstep(0.35, 1.0, in.ao));
     if (steep > 0.0 && df > 0.0) {
-        let su = vec2<f32>((wp.x + wp.z) * 0.35, wp.y * 0.045);
+        // The stain coordinate is warped and the stain gated sparsely (about 30 % of the face, in
+        // irregular patches), so no regular comb of streaks runs down a wall.
+        let su = vec2<f32>((wp.x + wp.z) * 0.35 + 1.7 * vnoise2(wp.xz / 5.0), wp.y * 0.045);
         let sdx = vec2<f32>((dwx.x + dwx.z) * 0.35, dwx.y * 0.045);
         let sdy = vec2<f32>((dwy.x + dwy.z) * 0.35, dwy.y * 0.045);
         let streak = textureSampleGrad(terrain_pbr, terrain_sampler, su, 4u, sdx, sdy);
-        albedo *= 1.0 - 0.30 * steep * df * clamp((streak.y - 0.35) * 2.2, 0.0, 1.0);
-        rough = clamp(rough - 0.06 * steep * df * streak.y, 0.05, 1.0);
+        let stain_gate = smoothstep(0.45, 0.75, vnoise2(wp.xz / 7.0 + 3.7));
+        albedo *= 1.0 - 0.30 * steep * df * stain_gate * clamp((streak.y - 0.35) * 2.2, 0.0, 1.0);
+        rough = clamp(rough - 0.06 * steep * df * stain_gate * streak.y, 0.05, 1.0);
     }
     albedo *= macro_variation(wp);
     // Grass carpet: past the instanced tufts (cross-fading over 30 to 60 m) the turf itself gets a
