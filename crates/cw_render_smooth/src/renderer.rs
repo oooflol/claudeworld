@@ -9,6 +9,7 @@ use crate::exposure::{self, ExposureGpu, ExposureUniform};
 use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
 use crate::frustum::Frustum;
 use crate::ground_cover::{CoverGpu, CoverPoint, collect_cover};
+use crate::gtao::{AO_FORMAT, GtaoInputs, GtaoPass, half_size};
 use crate::mesher::{
     ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh, mesh_chunk_lod, mesh_chunk_water_lod,
 };
@@ -35,6 +36,9 @@ const SHADOW_WGSL: &str = include_str!("../assets/shaders/smooth_shadow.wgsl");
 
 /// Motion vectors: current minus previous NDC position of every opaque pixel.
 const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+/// Octahedral world normals of the opaque pixels (half floats: renderable on every device,
+/// `Rg16Snorm` would need an extra device feature).
+const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 /// Sharpness of the contrast adaptive sharpening in the present pass.
 /// Aerial perspective distances are multiplied by this before the atmosphere is marched, so a few
 /// kilometres of terrain gain the haze of tens: the world is small compared to the real
@@ -46,19 +50,21 @@ const RESET_DISTANCE_M: f64 = 25.0;
 /// A view direction change below this cosine (about 32 degrees) in one frame drops the history.
 const RESET_COS_ANGLE: f32 = 0.85;
 
-/// Colour targets of every opaque pass: linear HDR colour and the motion vector.
-pub(crate) fn opaque_targets(hdr: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetState>; 2] {
+/// Colour targets of every opaque pass: direct light, motion vector, octahedral normal and
+/// ambient light (the HDR format for both lights).
+pub(crate) fn opaque_targets(hdr: wgpu::TextureFormat) -> [Option<wgpu::ColorTargetState>; 4] {
+    let target = |format| {
+        Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })
+    };
     [
-        Some(wgpu::ColorTargetState {
-            format: hdr,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        }),
-        Some(wgpu::ColorTargetState {
-            format: VELOCITY_FORMAT,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        }),
+        target(hdr),
+        target(VELOCITY_FORMAT),
+        target(NORMAL_FORMAT),
+        target(hdr),
     ]
 }
 
@@ -224,6 +230,8 @@ struct GpuRegion {
 /// One far clipmap tile on the GPU, with its world-space box.
 struct FarTileGpu {
     terrain: GpuBuf,
+    /// Baked horizon per terrain vertex (vertex buffer slot 1 of the far pipeline).
+    horizon: wgpu::Buffer,
     water: Option<GpuBuf>,
     min: Vec3,
     max: Vec3,
@@ -304,9 +312,21 @@ struct Targets {
     depth: wgpu::TextureView,
     /// Readable copy of the opaque depth, for the water pass.
     depth_copy: wgpu::Texture,
-    /// Linear HDR scene colour.
+    /// Linear HDR scene colour: the composite pass's output, everything after it works on this.
     _hdr_texture: wgpu::Texture,
     hdr: wgpu::TextureView,
+    /// Direct light of the opaque pixels (and the finished sky), before the composite pass.
+    _direct_texture: wgpu::Texture,
+    direct: wgpu::TextureView,
+    /// Ambient light of the opaque pixels, before the composite pass.
+    _ambient_texture: wgpu::Texture,
+    ambient: wgpu::TextureView,
+    /// Octahedral world normals of the opaque pixels.
+    _normal_texture: wgpu::Texture,
+    normal: wgpu::TextureView,
+    /// Half-resolution GTAO visibility.
+    _ao_texture: wgpu::Texture,
+    ao: wgpu::TextureView,
     /// Motion vectors of the opaque pixels.
     _velocity_texture: wgpu::Texture,
     velocity: wgpu::TextureView,
@@ -346,6 +366,17 @@ fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
         array_stride: size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &VERTEX_ATTRIBUTES,
+    }
+}
+
+const HORIZON_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![5 => Uint32x2];
+
+/// The far clipmap's second vertex stream: 8 baked horizon bytes per vertex.
+fn horizon_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: 8,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &HORIZON_ATTRIBUTES,
     }
 }
 
@@ -436,6 +467,8 @@ pub struct SmoothRenderer {
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
+    far_pipeline: wgpu::RenderPipeline,
+    gtao: GtaoPass,
     hdr_format: wgpu::TextureFormat,
     atmos: AtmosGpu,
     exposure: ExposureGpu,
@@ -622,6 +655,16 @@ impl SmoothRenderer {
                     count: None,
                 },
                 storage_entry(8, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let offsets_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -747,6 +790,36 @@ impl SmoothRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("smooth far terrain"),
+            layout: Some(&main_layout),
+            vertex: wgpu::VertexState {
+                module: &terrain_module,
+                entry_point: Some("vs_far"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[vertex_layout(), horizon_layout()],
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample,
+            fragment: Some(wgpu::FragmentState {
+                module: &terrain_module,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("smooth shadow"),
             layout: Some(&shadow_layout),
@@ -801,6 +874,7 @@ impl SmoothRenderer {
             &frame_bgl,
             &cascade_bgl,
         );
+        let gtao = GtaoPass::new(device, hdr_format, TERRAIN_WGSL, &frame_bgl);
         let mut water = WaterGpu::new(device, hdr_format, DEPTH_FORMAT, SAMPLES, &frame_bgl);
         let mut smoke = crate::smoke::SmokeGpu::new(device, hdr_format, &frame_bgl);
         let timer = device
@@ -811,6 +885,8 @@ impl SmoothRenderer {
         let mut resolve = ResolvePass::new(device, format);
         let mut exposure = exposure;
         Self::bind_resolve(device, &mut resolve, &mut exposure, &targets);
+        let mut gtao = gtao;
+        Self::bind_gtao(device, &mut gtao, &targets);
         let depth_view = targets
             .depth_copy
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -875,6 +951,8 @@ impl SmoothRenderer {
             shadow_pipeline,
             sky_pipeline,
             terrain_pipeline,
+            far_pipeline,
+            gtao,
             hdr_format,
             atmos,
             exposure,
@@ -972,6 +1050,10 @@ impl SmoothRenderer {
                     binding: 8,
                     resource: atmos.sky_sh().as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(atmos.sky_clear()),
+                },
             ],
         })
     }
@@ -1041,6 +1123,14 @@ impl SmoothRenderer {
             attach_sample | wgpu::TextureUsages::COPY_SRC,
         );
         let hdr = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let direct_texture = texture("smooth direct light", size, hdr_format, attach_sample);
+        let direct = direct_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let ambient_texture = texture("smooth ambient light", size, hdr_format, attach_sample);
+        let ambient = ambient_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let normal_texture = texture("smooth normals", size, NORMAL_FORMAT, attach_sample);
+        let normal = normal_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let ao_texture = texture("smooth gtao", half_size(size), AO_FORMAT, attach_sample);
+        let ao = ao_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let velocity_texture = texture("smooth velocity", size, VELOCITY_FORMAT, attach_sample);
         let velocity = velocity_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let history_textures: [wgpu::Texture; 2] = std::array::from_fn(|_| {
@@ -1059,6 +1149,14 @@ impl SmoothRenderer {
             depth_copy,
             _hdr_texture: hdr_texture,
             hdr,
+            _direct_texture: direct_texture,
+            direct,
+            _ambient_texture: ambient_texture,
+            ambient,
+            _normal_texture: normal_texture,
+            normal,
+            _ao_texture: ao_texture,
+            ao,
             _velocity_texture: velocity_texture,
             velocity,
             _history_textures: history_textures,
@@ -1066,6 +1164,19 @@ impl SmoothRenderer {
             _display_texture: display_texture,
             display,
         }
+    }
+
+    fn bind_gtao(device: &wgpu::Device, gtao: &mut GtaoPass, targets: &Targets) {
+        gtao.bind(
+            device,
+            &GtaoInputs {
+                depth: &targets.depth,
+                normal: &targets.normal,
+                direct: &targets.direct,
+                ambient: &targets.ambient,
+                ao: &targets.ao,
+            },
+        );
     }
 
     fn bind_resolve(
@@ -1090,6 +1201,7 @@ impl SmoothRenderer {
     fn rebuild_targets(&mut self, device: &wgpu::Device, internal: (u32, u32), output: (u32, u32)) {
         self.targets = Self::create_targets(device, self.hdr_format, internal, output);
         Self::bind_resolve(device, &mut self.resolve, &mut self.exposure, &self.targets);
+        Self::bind_gtao(device, &mut self.gtao, &self.targets);
         let view = self
             .targets
             .depth_copy
@@ -1346,8 +1458,20 @@ impl SmoothRenderer {
                         bytes: Self::water_mesh_bytes(&t.water),
                     }
                 });
+                let horizon = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("smooth far horizon"),
+                    size: (t.horizon.len() * 8) as u64,
+                    usage: wgpu::BufferUsages::VERTEX,
+                    mapped_at_creation: true,
+                });
+                horizon
+                    .slice(..)
+                    .get_mapped_range_mut()
+                    .copy_from_slice(bytemuck::cast_slice(&t.horizon));
+                horizon.unmap();
                 FarTileGpu {
                     terrain,
+                    horizon,
                     water,
                     min: t.min,
                     max: t.max,
@@ -1843,6 +1967,9 @@ impl SmoothRenderer {
             // two half-float histories at the output size.
             + pixels * u64::from(SAMPLES) * 4
             + pixels * (4 + 8 + 4)
+            // Direct and ambient light, octahedral normals and the half-resolution GTAO.
+            + pixels * (8 + 8 + 4)
+            + pixels / 4
             + out_pixels * 20
     }
 
@@ -2359,7 +2486,9 @@ impl SmoothRenderer {
         let mut mask = both(smooth_slots::MAIN)
             | both(smooth_slots::RESOLVE)
             | both(smooth_slots::ATMOS)
-            | both(smooth_slots::EXPOSURE);
+            | both(smooth_slots::EXPOSURE)
+            | both(smooth_slots::GTAO)
+            | both(smooth_slots::COMPOSITE);
         for i in 0..CASCADES {
             if self.draw.render_cascade[i] && !self.skip("cascades") {
                 mask |= both(smooth_slots::cascade(i as u32));
@@ -2447,30 +2576,25 @@ impl SmoothRenderer {
             self.dynamic
                 .draw_shadow(&mut pass, i, &self.cascade_binds[i]);
         }
+        let attachment = |view| wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                store: wgpu::StoreOp::Store,
+            },
+        };
         // Sky view, aerial perspective and sky SH: every main-pass shader samples them.
         self.atmos
             .encode(encoder, compute_stamps(smooth_slots::ATMOS));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("smooth main"),
             color_attachments: &[
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.hdr,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.velocity,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
+                Some(attachment(&self.targets.direct)),
+                Some(attachment(&self.targets.velocity)),
+                Some(attachment(&self.targets.normal)),
+                Some(attachment(&self.targets.ambient)),
             ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.targets.depth,
@@ -2505,9 +2629,11 @@ impl SmoothRenderer {
             }
         }
         if !self.skip("far") {
+            pass.set_pipeline(&self.far_pipeline);
             for &k in &self.draw.far {
                 let t = &self.far_tiles[k].terrain;
                 pass.set_vertex_buffer(0, t.vertex.slice(..));
+                pass.set_vertex_buffer(1, self.far_tiles[k].horizon.slice(..));
                 pass.set_index_buffer(t.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..t.index_count, 0, 0..1);
             }
@@ -2520,6 +2646,24 @@ impl SmoothRenderer {
         }
         self.dynamic.draw_main(&mut pass, &self.frame_bind);
         drop(pass);
+        // Half-resolution GTAO of the ambient light, then the full-resolution composite: contact
+        // shadows on the direct light, `direct + ambient`, aerial perspective.
+        self.gtao.encode_gtao(
+            encoder,
+            &self.frame_bind,
+            &self.targets.ao,
+            !self.skip("gtao"),
+            stamps(Some(smooth_slots::GTAO), Some(smooth_slots::GTAO + 1)),
+        );
+        self.gtao.encode_composite(
+            encoder,
+            &self.frame_bind,
+            &self.targets.hdr,
+            stamps(
+                Some(smooth_slots::COMPOSITE),
+                Some(smooth_slots::COMPOSITE + 1),
+            ),
+        );
         if water_pass || smoke_pass {
             self.copy_depth(encoder);
         }
@@ -2874,6 +3018,7 @@ mod tests {
             ("dynamic", crate::dynamic::main_wgsl(TERRAIN_WGSL).as_str()),
             ("atmosphere", crate::atmos::ATMOS_WGSL),
             ("exposure", crate::exposure::EXPOSURE_WGSL),
+            ("gtao", crate::gtao::gtao_wgsl(TERRAIN_WGSL).as_str()),
         ] {
             let module =
                 naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {e}"));

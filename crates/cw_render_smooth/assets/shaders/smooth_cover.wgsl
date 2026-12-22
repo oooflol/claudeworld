@@ -81,5 +81,5 @@ fn fs_cover(in: CoverVs) -> Opaque {
         if (k == 3u) { petal = vec3<f32>(0.90, 0.30, 0.38); }
         albedo = mix(petal, in.color, 0.25);
     }
-    return Opaque(tree_shade(in.rel, n, albedo, true, mix(0.6, 1.0, h)), motion_vector(in.pos, in.prev_clip));
+    return tree_out(in.rel, n, albedo, true, mix(0.6, 1.0, h), motion_vector(in.pos, in.prev_clip));
 }

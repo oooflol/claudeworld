@@ -45,6 +45,8 @@ struct SkySh {
 @group(0) @binding(7) var ap_out: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(8) var samp: sampler;
 @group(0) @binding(9) var<storage, read_write> sh_out: SkySh;
+// The sky view without clouds: the per-pixel clouds of the sky pass are drawn over it.
+@group(0) @binding(10) var sv_clear_out: texture_storage_2d<rgba16float, write>;
 
 const PI: f32 = 3.14159265;
 const TAU: f32 = 6.2831853;
@@ -443,6 +445,7 @@ fn cs_sky_view(@builtin(global_invocation_id) id: vec3<u32>) {
     // Night glow, brighter towards the horizon.
     col += NIGHT_GLOW * (0.6 + 0.4 * (1.0 - abs(dir.y)));
 
+    textureStore(sv_clear_out, vec2<i32>(id.xy), vec4<f32>(min(col, vec3<f32>(60000.0)), 1.0));
     var sun_vis = 1.0;
     if (dir.y > 0.02) {
         let cl = clouds(dir, col);
