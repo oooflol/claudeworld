@@ -4,6 +4,8 @@
 //! the part of the world they cover and what they draw stay put; the cached map is then sampled
 //! with its own matrix (shifted to the live camera, see [`relative_to`]) so shadows never slide.
 //! At most one of the two is re-rendered per frame, so a fast flight spreads the cost out.
+//! Cascade 1 caches only its static casters; moving boxes are drawn over a copy each frame
+//! (see [`plan_overlay`]), so an animal walking by never invalidates the terrain shadow map.
 
 use cw_core::glam::{DVec3, Mat4, Vec3};
 
@@ -19,6 +21,11 @@ pub(crate) const CENTRE_DRIFT_M: [f32; 3] = [0.0, 2.0, 8.0];
 /// slowly across the screen and its texels are coarse, so refreshing it every fourth frame at
 /// most is invisible and trims the average shadow cost.
 pub(crate) const LAST_CASCADE_COOLDOWN_FRAMES: u32 = 4;
+
+/// Fewest frames between two re-renders of cascade `i` that were only caused by re-meshed regions
+/// (streaming chunks, edits) or a rebuilt far clipmap inside it. A new chunk's shadow arriving a
+/// few frames late is invisible; redrawing the whole map for every chunk is not affordable.
+pub(crate) const REGION_REFRESH_COOLDOWN_FRAMES: [u32; 3] = [0, 40, 60];
 
 /// What a cached cascade depth map was rendered for.
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +86,53 @@ pub(crate) fn amortize_last(stale: [f32; 2], frames_since_render: u32) -> [f32; 
     out
 }
 
+/// What to do with cascade 1's live depth layer this frame, given its static-only cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OverlayPlan {
+    /// Copy the static-only depth map over the live layer first.
+    pub copy: bool,
+    /// Draw the dynamic casters on top of the live layer afterwards.
+    pub overlay: bool,
+    /// Signature of the dynamic casters the live layer holds once the plan ran (`None`: none).
+    pub applied: Option<u64>,
+}
+
+/// Plans the dynamic overlay of cascade 1. `static_redrawn`: the static map was just re-rendered
+/// (so the live layer is stale); `casters`/`signature`: dynamic casters overlapping the cascade
+/// and their state hash; `applied`: what the live layer holds right now.
+pub(crate) fn plan_overlay(
+    static_redrawn: bool,
+    casters: usize,
+    signature: u64,
+    applied: Option<u64>,
+) -> OverlayPlan {
+    if casters == 0 {
+        return OverlayPlan {
+            copy: static_redrawn || applied.is_some(),
+            overlay: false,
+            applied: None,
+        };
+    }
+    if !static_redrawn && applied == Some(signature) {
+        return OverlayPlan {
+            copy: false,
+            overlay: false,
+            applied,
+        };
+    }
+    OverlayPlan {
+        copy: true,
+        overlay: true,
+        applied: Some(signature),
+    }
+}
+
+/// Whether a cascade that was forced by changed regions may be re-rendered now, `age` frames after
+/// its last render.
+pub(crate) fn forced_refresh_due(index: usize, age: u32) -> bool {
+    age >= REGION_REFRESH_COOLDOWN_FRAMES[index]
+}
+
 /// The cached matrix expressed for positions relative to the live camera `cam` (the matrix was
 /// made for positions relative to `cached_cam`).
 pub(crate) fn relative_to(view_proj: Mat4, cached_cam: DVec3, cam: DVec3) -> Mat4 {
@@ -99,6 +153,37 @@ mod tests {
             depth_range_m: 500.0,
             content: 7,
         }
+    }
+
+    #[test]
+    fn the_dynamic_overlay_is_only_redone_when_needed() {
+        // Nothing moving and a clean layer: nothing to do.
+        let p = plan_overlay(false, 0, 0, None);
+        assert_eq!((p.copy, p.overlay, p.applied), (false, false, None));
+        // A fresh static map with no casters is just copied.
+        assert!(plan_overlay(true, 0, 0, None).copy);
+        // A caster appears: copy and overlay.
+        let p = plan_overlay(false, 2, 9, None);
+        assert_eq!((p.copy, p.overlay, p.applied), (true, true, Some(9)));
+        // The same casters standing still: the layer is already right.
+        let p = plan_overlay(false, 2, 9, Some(9));
+        assert_eq!((p.copy, p.overlay, p.applied), (false, false, Some(9)));
+        // They moved, or the static map was redrawn underneath them.
+        assert!(plan_overlay(false, 2, 10, Some(9)).overlay);
+        assert!(plan_overlay(true, 2, 9, Some(9)).overlay);
+        // The last caster left: the layer is restored from the static map.
+        let p = plan_overlay(false, 0, 0, Some(9));
+        assert_eq!((p.copy, p.overlay, p.applied), (true, false, None));
+    }
+
+    #[test]
+    fn region_driven_refreshes_wait_out_their_cooldown() {
+        assert!(forced_refresh_due(0, 0));
+        assert!(!forced_refresh_due(
+            1,
+            REGION_REFRESH_COOLDOWN_FRAMES[1] - 1
+        ));
+        assert!(forced_refresh_due(1, REGION_REFRESH_COOLDOWN_FRAMES[1]));
     }
 
     #[test]

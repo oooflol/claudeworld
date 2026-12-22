@@ -303,6 +303,8 @@ struct FrameDraw {
     far_water: Vec<usize>,
     /// Cascades re-rendered this frame (the others keep their cached depth map).
     render_cascade: [bool; CASCADES],
+    /// Cascade 1: copy the static map over the live layer, and draw the dynamic casters on top.
+    cascade1_plan: cascade_cache::OverlayPlan,
 }
 
 struct Targets {
@@ -460,10 +462,18 @@ pub struct SmoothRenderer {
     cascade_forced: [bool; CASCADES],
     /// Frames since each cascade was last re-rendered (saturating).
     cascade_age: [u32; CASCADES],
+    /// Static-only depth map of cascade 1 (the cache); the live layer is a copy plus dynamic casters.
+    cascade1_static_view: wgpu::TextureView,
+    cascade1_static_tex: wgpu::Texture,
+    /// Matrix of the dynamic-caster overlay pass (the matrix cascade 1 is sampled with).
+    overlay_buffer: wgpu::Buffer,
+    overlay_bind: wgpu::BindGroup,
+    /// Dynamic casters the live layer of cascade 1 currently holds (signature), if any.
+    layer1_dynamic: Option<u64>,
     skip_list: Vec<String>,
     /// Bumped whenever the trees change (their shadows are cached with the cascades).
     tree_revision: u64,
-    _shadow_texture: wgpu::Texture,
+    shadow_texture: wgpu::Texture,
     shadow_array_view: wgpu::TextureView,
     shadow_layer_views: [wgpu::TextureView; CASCADES],
     shadow_sampler: wgpu::Sampler,
@@ -582,9 +592,27 @@ impl SmoothRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let cascade1_static = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("smooth cascade 1 static"),
+            size: wgpu::Extent3d {
+                width: SHADOW_SIZE,
+                height: SHADOW_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let cascade1_static_view =
+            cascade1_static.create_view(&wgpu::TextureViewDescriptor::default());
         let shadow_array_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -735,6 +763,15 @@ impl SmoothRenderer {
                 }],
             })
         });
+        let overlay_buffer = buffer("smooth cascade overlay", 64, wgpu::BufferUsages::UNIFORM);
+        let overlay_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smooth cascade overlay bind"),
+            layout: &cascade_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: overlay_buffer.as_entire_binding(),
+            }],
+        });
         let atmos = AtmosGpu::new(device);
         let exposure = ExposureGpu::new(device);
         let post = PostPass::new(device, hdr_format, &frame_bgl);
@@ -839,7 +876,7 @@ impl SmoothRenderer {
             multisample,
             fragment: Some(wgpu::FragmentState {
                 module: &terrain_module,
-                entry_point: Some("fs_main"),
+                entry_point: Some("fs_chunk"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &color_target,
             }),
@@ -869,7 +906,7 @@ impl SmoothRenderer {
             multisample,
             fragment: Some(wgpu::FragmentState {
                 module: &terrain_module,
-                entry_point: Some("fs_main"),
+                entry_point: Some("fs_far"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &color_target,
             }),
@@ -995,11 +1032,16 @@ impl SmoothRenderer {
             cascade_cache: [None; CASCADES],
             cascade_forced: [false; CASCADES],
             cascade_age: [u32::MAX; CASCADES],
+            cascade1_static_view,
+            cascade1_static_tex: cascade1_static,
+            overlay_buffer,
+            overlay_bind,
+            layer1_dynamic: None,
             skip_list: std::env::var("CW_SMOOTH_SKIP")
                 .map(|v| v.split(',').map(str::to_owned).collect())
                 .unwrap_or_default(),
             tree_revision: 0,
-            _shadow_texture: shadow_texture,
+            shadow_texture,
             shadow_array_view,
             shadow_layer_views,
             shadow_sampler,
@@ -2337,11 +2379,7 @@ impl SmoothRenderer {
         // Which cascades to re-render. Cascade 0 is cheap and always drawn; 1 and 2 keep their
         // depth maps while the sun, their slice, what they draw and the terrain inside stay put,
         // and at most one of them is redrawn per frame.
-        let content = [
-            0,
-            self.tree_revision ^ self.dynamic.shadow_signature(1).rotate_left(17),
-            self.tree_revision,
-        ];
+        let content = [0, self.tree_revision, self.tree_revision];
         let changed = std::mem::take(&mut self.changed_boxes);
         let far_changed = std::mem::take(&mut self.far_changed);
         let mut stale = [f32::INFINITY; CASCADES];
@@ -2363,7 +2401,7 @@ impl SmoothRenderer {
             if region_changed || (far_changed && i == CASCADES - 1) {
                 self.cascade_forced[i] = true;
             }
-            if self.cascade_forced[i] {
+            if self.cascade_forced[i] && cascade_cache::forced_refresh_due(i, self.cascade_age[i]) {
                 stale[i] = f32::INFINITY;
             }
         }
@@ -2376,6 +2414,13 @@ impl SmoothRenderer {
             // Never rendered: nothing to reuse.
             *render |= cache.is_none();
         }
+        let plan = cascade_cache::plan_overlay(
+            render_cascade[1],
+            self.dynamic.shadow_count(1),
+            self.dynamic.shadow_signature(1),
+            self.layer1_dynamic,
+        );
+        self.layer1_dynamic = plan.applied;
         let mut cascades = live;
         for i in 0..CASCADES {
             self.cascade_age[i] = if render_cascade[i] {
@@ -2413,9 +2458,16 @@ impl SmoothRenderer {
             }
         }
 
+        queue.write_buffer(
+            &self.overlay_buffer,
+            0,
+            bytemuck::cast_slice(&cascades[1].view_proj.to_cols_array()),
+        );
+
         // Cull every region box against the camera frustum and each re-rendered cascade's box.
         let mut draw = FrameDraw {
             render_cascade,
+            cascade1_plan: plan,
             ..FrameDraw::default()
         };
         let (mut drawn_chunks, mut drawn_triangles) = (0usize, 0u64);
@@ -2608,7 +2660,8 @@ impl SmoothRenderer {
             | both(smooth_slots::GTAO)
             | both(smooth_slots::COMPOSITE);
         for i in 0..CASCADES {
-            if self.draw.render_cascade[i] && !self.skip("cascades") {
+            let overlay = i == 1 && self.draw.cascade1_plan.overlay;
+            if (self.draw.render_cascade[i] || overlay) && !self.skip("cascades") {
                 mask |= both(smooth_slots::cascade(i as u32));
             }
         }
@@ -2649,11 +2702,17 @@ impl SmoothRenderer {
                     end_of_pass_write_index: Some(first + 1),
                 })
         };
-        for (i, view) in self.shadow_layer_views.iter().enumerate() {
+        for (i, layer_view) in self.shadow_layer_views.iter().enumerate() {
             // Cached cascades keep their depth map from the frame they were drawn in.
             if !self.draw.render_cascade[i] || self.skip("cascades") {
                 continue;
             }
+            // Cascade 1 draws its static casters into a cache that is copied to the live layer.
+            let (view, overlay) = match i {
+                1 => (&self.cascade1_static_view, self.draw.cascade1_plan.overlay),
+                _ => (layer_view, false),
+            };
+            let (first, last) = (2 * i as u32, 2 * i as u32 + 1);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("smooth shadow cascade"),
                 color_attachments: &[],
@@ -2665,7 +2724,7 @@ impl SmoothRenderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: stamps(Some(2 * i as u32), Some(2 * i as u32 + 1)),
+                timestamp_writes: stamps(Some(first), (!overlay).then_some(last)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2691,8 +2750,54 @@ impl SmoothRenderer {
                 }
             }
             self.trees.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
-            self.dynamic
-                .draw_shadow(&mut pass, i, &self.cascade_binds[i]);
+            // Cascade 1's moving boxes go over a copy of this map instead (`encode_overlay`).
+            if i != 1 {
+                self.dynamic
+                    .draw_shadow(&mut pass, i, &self.cascade_binds[i]);
+            }
+        }
+        // Cascade 1: the live layer is the cached static map plus this frame's moving boxes.
+        let plan = self.draw.cascade1_plan;
+        if plan.copy && !self.skip("cascades") {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.cascade1_static_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.shadow_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: 1 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: SHADOW_SIZE,
+                    height: SHADOW_SIZE,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        if plan.overlay && !self.skip("cascades") {
+            // With a static redraw the pass timer began there and ends here.
+            let begin = (!self.draw.render_cascade[1]).then_some(2);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("smooth shadow cascade 1 dynamic"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_layer_views[1],
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: stamps(begin, Some(3)),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.dynamic.draw_shadow(&mut pass, 1, &self.overlay_bind);
         }
         let attachment = |view| wgpu::RenderPassColorAttachment {
             view,

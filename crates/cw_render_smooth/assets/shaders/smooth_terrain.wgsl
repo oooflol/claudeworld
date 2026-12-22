@@ -768,18 +768,30 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     return l;
 }
 
+// Near voxel chunks: no `discard` anywhere in this entry point, so Apple GPUs keep early-Z /
+// hidden-surface removal for the (huge) near-chunk triangle load.
 @fragment
-fn fs_main(in: VsOut) -> Opaque {
+fn fs_chunk(in: VsOut) -> Opaque {
+    return shade_terrain(in);
+}
+
+// Far clipmap: yields to loaded voxel columns so carved riverbanks, caves and dug holes never
+// show the coarse far-terrain mesh poking through.
+@fragment
+fn fs_far(in: VsOut) -> Opaque {
+    if (column_loaded((frame.cam_pos.xyz + in.rel).xz)) {
+        discard;
+    }
+    return shade_terrain(in);
+}
+
+// Shared terrain shading body of `fs_chunk` and `fs_far`.
+fn shade_terrain(in: VsOut) -> Opaque {
     g_frag_xy = in.pos.xy;
     if (in.horizon > -1.0) {
         g_far_vis = smoothstep(in.horizon - 0.04, in.horizon + 0.04, frame.sun.y);
     }
     let wp = frame.cam_pos.xyz + in.rel;
-    if (in.far_flag > 0.5 && column_loaded(wp.xz)) {
-        // Far terrain yields to loaded voxel columns so carved riverbanks, caves and dug holes
-        // never show the coarse far-terrain mesh poking through.
-        discard;
-    }
     let dist = length(in.rel);
     let d = in.rel / max(dist, 1.0e-4);
     var n = normalize(in.normal);

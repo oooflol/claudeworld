@@ -284,6 +284,13 @@ impl DynamicGpu {
         self.shadow_signatures[cascade]
     }
 
+    /// Number of boxes shadow cascade `cascade` draws in the last prepared frame.
+    pub(crate) fn shadow_count(&self, cascade: usize) -> usize {
+        self.shadow_ranges
+            .get(cascade)
+            .map_or(0, |&(start, end)| (end - start) as usize)
+    }
+
     /// Boxes handed to the renderer.
     pub(crate) fn total(&self) -> usize {
         self.boxes.len()
