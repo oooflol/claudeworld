@@ -72,6 +72,16 @@ pub mod stream {
     pub const COVER_CLUMPS: u64 = 27;
     /// Accent patches (wildflowers, ferns) within herbaceous ground cover.
     pub const COVER_ACCENT: u64 = 28;
+    /// Per-step height and riser jitter of the cliff staircase.
+    pub const CLIFF_STEP_JITTER: u64 = 29;
+    /// Cellular joint blocks of cliff faces.
+    pub const CLIFF_JOINTS: u64 = 30;
+    /// Cracks along the joints (cellular edge distance, same seed offset pattern as the blocks).
+    pub const CLIFF_JOINT_CRACKS: u64 = 31;
+    /// Per-boundary lenses of the strata.
+    pub const STRATA_LENS: u64 = 32;
+    /// Local flexure (tilt) of the strata.
+    pub const STRATA_FLEXURE: u64 = 33;
 }
 
 /// Builds an OpenSimplex2 noise source.
@@ -107,6 +117,22 @@ pub fn cell_values(seed: u64, stream: u64, frequency: f32) -> FastNoiseLite {
     n.set_frequency(Some(frequency));
     n.set_cellular_return_type(Some(CellularReturnType::CellValue));
     n.set_cellular_jitter(Some(1.0));
+    n
+}
+
+/// Builds a cellular (Voronoi) noise source of `return_type` with feature `jitter` in `[0, 1]`.
+pub fn cellular(
+    seed: u64,
+    stream: u64,
+    frequency: f32,
+    return_type: CellularReturnType,
+    jitter: f32,
+) -> FastNoiseLite {
+    let mut n = FastNoiseLite::with_seed(derive_seed(seed, &[0x006E_015E, stream]) as i32);
+    n.set_noise_type(Some(NoiseType::Cellular));
+    n.set_frequency(Some(frequency));
+    n.set_cellular_return_type(Some(return_type));
+    n.set_cellular_jitter(Some(jitter));
     n
 }
 

@@ -418,12 +418,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// biomes carpet dry snow-free soil with noise-patched grass, wildflowers and ferns (surface
 /// sample only; the underground sample keeps its value). Re-recorded for the regolith mantle: gentle
 /// slopes (including terraced cut banks) keep a soil floor, so bedrock outcrops only on steep faces.
+/// Re-recorded for Round-3 #4 (meso-scale cliffs): the staircase has per-step height and riser
+/// jitter and cliff faces get cellular joint blocks and cracks, so cliff columns change (both
+/// samples contain cliffs). Existing saves regenerate different terrain under their chunk diffs.
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x5db6_2729_af89_015a, 0xf841_4a31_9e0e_e6a5];
+    let expected: [u64; 2] = [0xb851_444b_93ad_78ae, 0x61ca_3061_19ba_d366];
     assert_eq!(got, expected);
 }
 

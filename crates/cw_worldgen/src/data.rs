@@ -980,6 +980,59 @@ pub struct CliffsData {
     pub default: CliffProvinceParams,
     /// Cut banks along rivers.
     pub banks: BanksData,
+    /// Per-step height variation of the staircase, as a fraction of the step height: each step's
+    /// height is `l (1 + J(k + 1) - J(k))` with `|J| <= step_jitter`. Monotone while below 0.5;
+    /// 0 reproduces the even staircase.
+    pub step_jitter: f32,
+    /// Per-step shift of the riser position within the step (fraction of the step, 0 = centred).
+    pub riser_jitter: f32,
+    /// Frequency of the noise that varies the jitter along the cliff.
+    pub step_jitter_frequency_per_m: f32,
+    /// Joint blocks and cracks on cliff faces.
+    pub joints: JointsData,
+}
+
+/// Joint blocks: a cellular (Voronoi) field of blocks on rock faces. Each block pushes the riser
+/// line by up to `face_shift_m` (jagged in plan, with vertical joint faces) and lifts its tread by
+/// up to `tread_relief_m`; cracks follow the joints. All zero = off.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JointsData {
+    /// Mean block size in metres.
+    pub cell_m: f32,
+    /// Cellular feature jitter, 0 (grid) to 1.
+    pub cell_jitter: f32,
+    /// Largest shift of the riser line by a block, metres.
+    pub face_shift_m: f32,
+    /// Largest lift of a block's tread, metres.
+    pub tread_relief_m: f32,
+    /// Width of a crack along a joint, metres.
+    pub crack_width_m: f32,
+    /// Depth of a crack, metres.
+    pub crack_depth_m: f32,
+    /// Cliff mask above which joints show.
+    pub min_mask: f32,
+}
+
+impl Default for JointsData {
+    fn default() -> Self {
+        Self {
+            cell_m: 2.6,
+            cell_jitter: 0.85,
+            face_shift_m: 0.0,
+            tread_relief_m: 0.0,
+            crack_width_m: 0.18,
+            crack_depth_m: 0.0,
+            min_mask: 0.35,
+        }
+    }
+}
+
+impl JointsData {
+    /// Whether any joint effect is on.
+    pub fn enabled(&self) -> bool {
+        self.face_shift_m != 0.0 || self.tread_relief_m != 0.0 || self.crack_depth_m != 0.0
+    }
 }
 
 /// Cliff parameters of one rock province.
@@ -1062,6 +1115,10 @@ impl Default for CliffsData {
                 step_m: (2.0, 4.0),
                 freeboard_m: 0.3,
             },
+            step_jitter: 0.0,
+            riser_jitter: 0.0,
+            step_jitter_frequency_per_m: 0.012,
+            joints: JointsData::default(),
         }
     }
 }
