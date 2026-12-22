@@ -133,3 +133,12 @@ rounded, root-darkened blades; leaves get thin-surface transmission and dithered
 - `post.rs` / `smooth_post.wgsl`: Dual-Kawase bloom (5 down, 4 up mips, soft knee 1.2 on exposed colour) and quarter-resolution radial sun shafts; `smooth_resolve.wgsl` adds `bloom * 0.045` and `shafts * 0.35` before AgX (display path only, never the TAA history). Not timed separately (counted in `total`).
 - Cloud shadows: `cloud_sun_shadow` in `smooth_terrain.wgsl` (terrain, trees, water).
 - Cascade 2 re-renders at most every 4th frame on drift (`cascade_cache::amortize_last`).
+
+**Photoscan sets (Round-3 #4):** `scan_tex.rs` (`ScanTextures`, `ScanLayout`) decodes the packed CC0 PNGs of
+`assets/data/texture_sets.ron` in parallel, builds 11-level mip chains on the CPU (albedo in linear space,
+normals renormalised) and uploads two 1024^2 arrays (`scan_albedo_h` sRGB + height, `scan_nrm` normal XY +
+roughness + AO) at bindings 17 to 19 of group 0. `MaterialGpu` is 64 bytes: `scan_tint` / `scan_layer` (and the
+top-projection pair) point a material at its set, with the set's mean albedo divided out so `color_srgb` stays
+the mean colour. `smooth_terrain.wgsl` samples scans with hex tiling (Mikkelsen 2022) on the dominant slot within
+80 m. Missing or broken files disable only that set (procedural fallback). Fetch and pack with
+`scripts/fetch_cc0_textures.sh` (`examples/pack_texture_set.rs`); see `docs/adr/0008-cc0-texture-sets.md`.

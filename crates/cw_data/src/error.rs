@@ -116,6 +116,14 @@ pub enum DataError {
         /// What is wrong.
         message: String,
     },
+    /// A photoscan texture set definition is invalid (see `texture_sets.ron`).
+    #[error("texture set `{set}`: {message}")]
+    BadTextureSet {
+        /// Name of the set, or of the material that references an unknown one.
+        set: String,
+        /// What is wrong.
+        message: String,
+    },
     /// The required `air` material is not defined.
     #[error("material `air` is required but was not found in {}", dir.display())]
     MissingAir {

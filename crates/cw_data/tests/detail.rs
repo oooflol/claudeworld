@@ -5,7 +5,7 @@ use cw_data::{DetailPattern, MaterialRegistry, SurfaceDetail, ValidationKind};
 #[test]
 fn bundled_rocks_and_soils_have_detail() {
     let reg = MaterialRegistry::load_bundled().expect("load");
-    let detail = |n: &str| reg.get(reg.id_of(n).expect(n)).expect(n).detail;
+    let detail = |n: &str| reg.get(reg.id_of(n).expect(n)).expect(n).detail.clone();
     assert_eq!(detail("granite").pattern, DetailPattern::Grain);
     assert_eq!(detail("sand").pattern, DetailPattern::Speckle);
     assert_eq!(detail("oak_wood").pattern, DetailPattern::Streak);

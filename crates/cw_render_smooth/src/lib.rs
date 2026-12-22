@@ -18,6 +18,7 @@ pub mod mesher;
 mod post;
 pub mod renderer;
 mod resolve;
+pub mod scan_tex;
 mod smoke;
 pub mod terrain_tex;
 pub mod trees;

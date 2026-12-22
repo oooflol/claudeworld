@@ -10,6 +10,8 @@ Data-driven registries. Loads and validates RON definitions from `assets/data/`.
 
 Each material file is a RON list of materials. `air` is mandatory and is id 0; the rest get ids in sorted name order (save files must persist a name-to-id table).
 
+**Texture sets (Round-3 #4):** `TextureSetRegistry::load_bundled` / `load_file` / `parse`, `get(name)`, `index_of(name)`, `iter()` (file order), `validate(&MaterialRegistry)` for `assets/data/texture_sets.ron`: photoscan sets (`TextureSetDef`: provenance `TextureSource`, packed PNG paths, `tile_m`, `hex_rotation_deg`, optional `top_set`). `validate` rejects duplicate names, `tile_m <= 0`, rotation outside `[0, 180]`, unknown or nested `top_set`, and any material whose `detail.texture_set` is unknown. `SurfaceDetail::texture_set` (optional, default none) selects the set; the procedural `pattern` remains the far/fallback look. `DataError::BadTextureSet`.
+
 **Depends on:** `cw_core`, `serde`, `ron`, `thiserror`, `tracing`.
 
 ## M4 task A

@@ -16,6 +16,7 @@ cw_voxel.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
+png.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 pollster.workspace = true
@@ -23,6 +24,11 @@ pollster.workspace = true
 [dev-dependencies]
 cw_gpu.workspace = true
 naga.workspace = true
+anyhow.workspace = true
+
+[[example]]
+name = "pack_texture_set"
+test = true
 
 [lints]
 workspace = true

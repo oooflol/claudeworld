@@ -1,0 +1,21 @@
+// Photoscan surface sets (CC0). Paths are relative to assets/. The mean colour of each set is
+// computed at load and divided out: a material's color_srgb stays its mean albedo (far terrain,
+// mips and the far-ring bake agree with it), the scan contributes only relative structure.
+// The packed PNGs are not in git: run scripts/fetch_cc0_textures.sh (see docs/adr/0008). A set whose
+// files are missing is skipped and its materials keep their procedural pattern.
+(
+    sets: [
+        (
+            name: "layered_sedimentary_face",
+            source: (provider: "polyhaven", asset_id: "cliff_side", license: "CC0-1.0"),
+            albedo_height: "textures/cc0/cliff_side/albedo_height.png",
+            normal_rough_ao: "textures/cc0/cliff_side/normal_rough_ao.png",
+            tile_m: 1.83,
+            hex_rotation_deg: 0.0,
+            top_set: Some("grey_rock_face"),
+        ),
+        (name: "grey_rock_face",    source: (provider: "polyhaven", asset_id: "rock_face_03",      license: "CC0-1.0"), albedo_height: "textures/cc0/rock_face_03/albedo_height.png",      normal_rough_ao: "textures/cc0/rock_face_03/normal_rough_ao.png",      tile_m: 2.70, hex_rotation_deg: 25.0,  top_set: None),
+        (name: "river_pebbles",     source: (provider: "polyhaven", asset_id: "dry_river_pebbles", license: "CC0-1.0"), albedo_height: "textures/cc0/dry_river_pebbles/albedo_height.png", normal_rough_ao: "textures/cc0/dry_river_pebbles/normal_rough_ao.png", tile_m: 2.00, hex_rotation_deg: 180.0, top_set: None),
+        (name: "forest_floor_soil", source: (provider: "polyhaven", asset_id: "forest_ground_05",  license: "CC0-1.0"), albedo_height: "textures/cc0/forest_ground_05/albedo_height.png",  normal_rough_ao: "textures/cc0/forest_ground_05/normal_rough_ao.png",  tile_m: 2.00, hex_rotation_deg: 180.0, top_set: None),
+    ],
+)

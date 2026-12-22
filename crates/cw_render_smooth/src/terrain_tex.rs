@@ -6,6 +6,7 @@
 //! The layer of a material is chosen from its [`DetailPattern`] and [`MicroShape`] alone (never
 //! its name); `smooth_terrain.wgsl` blends up to four materials per pixel by height.
 
+use crate::scan_tex::{NO_SCAN, ScanLayout};
 use cw_data::{DetailPattern, MaterialRegistry, MicroShape};
 
 /// Layers of the arrays: none, grain, speckle, banded, streak, grass.
@@ -29,7 +30,7 @@ pub fn bake_wgsl() -> &'static str {
 /// World size of one tile of a layer, metres.
 const LAYER_SCALE_M: [f32; LAYER_COUNT as usize] = [2.0, 3.0, 1.6, 3.2, 1.6, 2.4];
 
-/// One entry of the GPU material table, mirrors `Mat` in `smooth_terrain.wgsl` (32 bytes).
+/// One entry of the GPU material table, mirrors `Mat` in `smooth_terrain.wgsl` (64 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct MaterialGpu {
@@ -45,7 +46,19 @@ pub struct MaterialGpu {
     pub contrast: f32,
     /// 1 for grass and flower cover, which grow instanced blades on top.
     pub is_grass: u32,
+    /// Linear material albedo / mean linear albedo of its scan set (1 when none), per channel
+    /// clamped to `[0.25, 4]`.
+    pub scan_tint: [f32; 3],
+    /// Layer of the scan arrays, [`NO_SCAN`] for the procedural pattern.
+    pub scan_layer: u32,
+    /// Like `scan_tint`, relative to the mean of the set used on the top projection.
+    pub scan_top_tint: [f32; 3],
+    /// Layer used on the top projection (the set's `top_set`, else `scan_layer`).
+    pub scan_top_layer: u32,
 }
+
+// The WGSL `Mat` struct is laid out for exactly this size.
+const _: () = assert!(size_of::<MaterialGpu>() == 64);
 
 impl Default for MaterialGpu {
     fn default() -> Self {
@@ -56,6 +69,10 @@ impl Default for MaterialGpu {
             scale_m: LAYER_SCALE_M[0],
             contrast: 0.12,
             is_grass: 0,
+            scan_tint: [1.0; 3],
+            scan_layer: NO_SCAN,
+            scan_top_tint: [1.0; 3],
+            scan_top_layer: NO_SCAN,
         }
     }
 }
@@ -70,8 +87,10 @@ fn srgb_to_linear(c: u8) -> f32 {
 }
 
 /// Builds the GPU material table (index = material id, [`MATERIAL_SLOTS`] entries) from the
-/// registry's colour and surface detail. Ground cover takes the turf layer.
-pub fn material_gpu_table(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
+/// registry's colour and surface detail. Ground cover takes the turf layer; a material whose
+/// `texture_set` loaded (see [`ScanLayout`]) points at its scan layers, tinted so the scan's mean
+/// albedo becomes the material colour.
+pub fn material_gpu_table(registry: &MaterialRegistry, scan: &ScanLayout) -> Vec<MaterialGpu> {
     let mut table = vec![MaterialGpu::default(); MATERIAL_SLOTS];
     for (id, m) in registry.iter() {
         let Some(slot) = table.get_mut(id.index()) else {
@@ -89,12 +108,28 @@ pub fn material_gpu_table(registry: &MaterialRegistry) -> Vec<MaterialGpu> {
                 DetailPattern::Streak => 4,
             }
         };
+        let albedo = [
+            srgb_to_linear(m.color_srgb.0),
+            srgb_to_linear(m.color_srgb.1),
+            srgb_to_linear(m.color_srgb.2),
+        ];
+        let tint = |mean: [f32; 3]| {
+            std::array::from_fn(|c| (albedo[c] / mean[c].max(1.0e-4)).clamp(0.25, 4.0))
+        };
+        let entry = if cover {
+            None
+        } else {
+            m.detail
+                .texture_set
+                .as_deref()
+                .and_then(|name| scan.get(name))
+        };
         *slot = MaterialGpu {
-            albedo: [
-                srgb_to_linear(m.color_srgb.0),
-                srgb_to_linear(m.color_srgb.1),
-                srgb_to_linear(m.color_srgb.2),
-            ],
+            albedo,
+            scan_tint: entry.map_or([1.0; 3], |e| tint(e.mean_linear)),
+            scan_layer: entry.map_or(NO_SCAN, |e| e.layer),
+            scan_top_tint: entry.map_or([1.0; 3], |e| tint(e.top_mean_linear)),
+            scan_top_layer: entry.map_or(NO_SCAN, |e| e.top_layer),
             roughness: m.detail.roughness.clamp(0.05, 1.0),
             pattern_layer: layer,
             scale_m: LAYER_SCALE_M[layer as usize],
@@ -343,7 +378,7 @@ mod tests {
     #[test]
     fn material_table_follows_the_registry_patterns() {
         let registry = MaterialRegistry::load_bundled().expect("materials");
-        let table = material_gpu_table(&registry);
+        let table = material_gpu_table(&registry, &ScanLayout::default());
         assert_eq!(table.len(), MATERIAL_SLOTS);
         let mut layers = [false; LAYER_COUNT as usize];
         for (id, m) in registry.iter() {

@@ -16,6 +16,7 @@ use crate::mesher::{
 };
 use crate::post::PostPass;
 use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform, jitter_px};
+use crate::scan_tex::ScanTextures;
 use crate::terrain_tex::{MATERIAL_SLOTS, MaterialGpu, TerrainTextures, material_gpu_table};
 use crate::trees::{SmoothTreeInstance, TreeGpu};
 use crate::water::WaterGpu;
@@ -23,7 +24,7 @@ use crate::{MesherKind, SmoothError, SmoothStats};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
 use cw_core::glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
-use cw_data::{MaterialRegistry, PlantRegistry};
+use cw_data::{MaterialRegistry, PlantRegistry, TextureSetRegistry};
 use cw_render::timing::{GpuTimer, smooth_slots};
 use cw_render::{
     CameraView, DynamicBox, FarTerrainData, GpuTimings, MAX_POINT_LIGHTS, PointLight,
@@ -35,6 +36,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 const TERRAIN_WGSL: &str = include_str!("../assets/shaders/smooth_terrain.wgsl");
+
+/// The terrain shader source with the photoscan code compiled in (`scan`) or out.
+fn terrain_wgsl(scan: bool) -> String {
+    if scan {
+        TERRAIN_WGSL.to_string()
+    } else {
+        TERRAIN_WGSL.replace(
+            "const SCAN_ENABLED: bool = true;",
+            "const SCAN_ENABLED: bool = false;",
+        )
+    }
+}
 const SHADOW_WGSL: &str = include_str!("../assets/shaders/smooth_shadow.wgsl");
 
 /// Motion vectors: current minus previous NDC position of every opaque pixel.
@@ -491,6 +504,7 @@ pub struct SmoothRenderer {
     atmos: AtmosGpu,
     /// The baked terrain pattern layers (kept alive for the frame bind group).
     terrain_tex: TerrainTextures,
+    scan: ScanTextures,
     /// The GPU material table (`MaterialGpu` per material index).
     material_buffer: wgpu::Buffer,
     /// Baked per-ring surface textures of the far clipmap.
@@ -769,6 +783,37 @@ impl SmoothRenderer {
                     },
                     count: None,
                 },
+                // Photoscan sets (scan_tex.rs): albedo + height, normal + roughness + AO, per-layer uniform.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 17,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 18,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 19,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let offsets_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -812,6 +857,13 @@ impl SmoothRenderer {
         let post = PostPass::new(device, hdr_format, &frame_bgl);
         let terrain_tex = TerrainTextures::bake(device, queue);
         let far_surface = FarSurfaceGpu::new(device);
+        let texture_sets = TextureSetRegistry::load_bundled()
+            .and_then(|sets| sets.validate(registry).map(|()| sets))
+            .unwrap_or_else(|e| {
+                tracing::warn!("texture sets unavailable, using procedural patterns: {e}");
+                TextureSetRegistry::default()
+            });
+        let scan = ScanTextures::load(device, queue, &texture_sets);
         let material_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smooth material table"),
             size: (MATERIAL_SLOTS * size_of::<MaterialGpu>()) as u64,
@@ -821,7 +873,7 @@ impl SmoothRenderer {
         queue.write_buffer(
             &material_buffer,
             0,
-            bytemuck::cast_slice(&material_gpu_table(registry)),
+            bytemuck::cast_slice(&material_gpu_table(registry, &scan.layout)),
         );
         let frame_bind = Self::make_frame_bind(
             device,
@@ -835,12 +887,13 @@ impl SmoothRenderer {
             &terrain_tex,
             &material_buffer,
             &far_surface,
+            &scan,
         );
         let offsets_bind = Self::make_offsets_bind(device, &offsets_bgl, &offsets_buffer);
 
         let terrain_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("smooth terrain"),
-            source: wgpu::ShaderSource::Wgsl(TERRAIN_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(terrain_wgsl(!scan.layout.is_empty()).into()),
         });
         let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("smooth shadow"),
@@ -1094,6 +1147,7 @@ impl SmoothRenderer {
             hdr_format,
             atmos,
             terrain_tex,
+            scan,
             material_buffer,
             far_surface,
             exposure,
@@ -1154,6 +1208,7 @@ impl SmoothRenderer {
         terrain: &TerrainTextures,
         materials: &wgpu::Buffer,
         far_surface: &FarSurfaceGpu,
+        scan: &ScanTextures,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth frame bind"),
@@ -1226,6 +1281,18 @@ impl SmoothRenderer {
                 wgpu::BindGroupEntry {
                     binding: 16,
                     resource: far_surface.rings.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: wgpu::BindingResource::TextureView(&scan.albedo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: wgpu::BindingResource::TextureView(&scan.nrm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: scan.sets_buffer.as_entire_binding(),
                 },
             ],
         })
@@ -2145,6 +2212,7 @@ impl SmoothRenderer {
             &self.terrain_tex,
             &self.material_buffer,
             &self.far_surface,
+            &self.scan,
         );
         self.offsets_bind =
             Self::make_offsets_bind(&self.device, &self.offsets_bgl, &self.offsets_buffer);
