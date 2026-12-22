@@ -1103,6 +1103,14 @@ impl Atmos {
             .map(|l| self.ambient.level(self.cell_centre_y_m(o[1] + l)))
             .collect();
         self.gpu.set_ambient(&levels);
+        if let Some((cool, warm)) = &self.ambient_band {
+            let band = |a: &Ambient| -> Vec<_> {
+                (-1..=ny)
+                    .map(|l| a.level(self.cell_centre_y_m(o[1] + l)))
+                    .collect()
+            };
+            self.gpu.set_ambient_band(&band(cool), &band(warm));
+        }
     }
 
     /// The state of a cell that becomes gas: what the store holds for it, else ambient air.

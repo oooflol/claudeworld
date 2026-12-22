@@ -625,8 +625,8 @@ impl AtmosGpu {
             ),
             amb: storage(
                 &device,
-                "atmos ambient levels",
-                (u64::from(dims[1]) + 2) * 64,
+                "atmos ambient levels (current, coolest recent, warmest recent)",
+                (u64::from(dims[1]) + 2) * 64 * 3,
             ),
             updates: storage(
                 &device,
@@ -997,11 +997,28 @@ impl AtmosGpu {
         (g[2] * self.dims[1] + g[1]) * self.dims[0] + g[0]
     }
 
-    /// Uploads the ambient table: one level per local y from -1 to `ny`.
+    /// Uploads the ambient table: one level per local y from -1 to `ny`. The band of the
+    /// recent past (see [`AtmosGpu::set_ambient_band`]) is reset to this table.
     pub fn set_ambient(&mut self, levels: &[AmbientLevel]) {
         debug_assert_eq!(levels.len(), self.dims[1] as usize + 2);
+        let table_bytes = (levels.len() * 64) as u64;
+        for k in 0..3 {
+            self.queue
+                .write_buffer(&self.buf.amb, k * table_bytes, bytemuck::cast_slice(levels));
+        }
+    }
+
+    /// Uploads the ambient air at the coolest and at the warmest of the recent past (same layout
+    /// as [`AtmosGpu::set_ambient`]). The checkpoint scan counts air between them as ambient,
+    /// like the cells that leave the window.
+    pub fn set_ambient_band(&mut self, cool: &[AmbientLevel], warm: &[AmbientLevel]) {
+        debug_assert_eq!(cool.len(), self.dims[1] as usize + 2);
+        debug_assert_eq!(warm.len(), cool.len());
+        let table_bytes = (cool.len() * 64) as u64;
         self.queue
-            .write_buffer(&self.buf.amb, 0, bytemuck::cast_slice(levels));
+            .write_buffer(&self.buf.amb, table_bytes, bytemuck::cast_slice(cool));
+        self.queue
+            .write_buffer(&self.buf.amb, 2 * table_bytes, bytemuck::cast_slice(warm));
     }
 
     /// Tells the kernels which vapour condenses (`None`: none does).
