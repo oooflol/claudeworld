@@ -1,7 +1,9 @@
 // Smooth terrain: sky background, the chunk meshes and the far mesh, lit by the physical
 // atmosphere of smooth_atmos.wgsl (sun colour from the transmittance LUT, L2 spherical harmonic
-// sky ambient, ground bounce, aerial perspective froxels) plus GGX and cascaded shadow maps and a
-// subtle procedural micro-grain. Every scene shader writes linear HDR scene radiance; the
+// sky ambient, ground bounce, aerial perspective froxels) plus GGX and cascaded shadow maps.
+// The ground is shaded from up to four material ids per vertex: each material samples one of the
+// six baked procedural pattern layers (smooth_terrain_bake.wgsl) and the materials are blended by
+// height, so soil and turf settle into the hollows of rock instead of fading into it. Every scene shader writes linear HDR scene radiance; the
 // auto exposure, tone mapping and the sRGB encode happen once in smooth_resolve.wgsl. The opaque
 // passes write four targets: the direct light (sun, specular), the screen-space motion vector for
 // the temporal upscaler, the octahedral world normal and the ambient light (sky, bounce, point
@@ -62,6 +64,22 @@ struct SkySh {
 @group(0) @binding(8) var<storage, read> sky_sh: SkySh;
 // The sky view LUT without clouds, under the per-pixel clouds of the sky pass.
 @group(0) @binding(9) var sky_clear: texture_2d<f32>;
+
+// The GPU material table (index = vertex material id; mirrors `MaterialGpu` in terrain_tex.rs),
+// the baked pattern layers (terrain_pbr: r height, g albedo modulation, b cavity, a roughness
+// modulation; terrain_norm: tangent normal) and their repeating sampler.
+struct Mat {
+    albedo: vec3<f32>,
+    roughness: f32,
+    pattern_layer: u32,
+    scale_m: f32,
+    contrast: f32,
+    is_grass: u32,
+}
+@group(0) @binding(10) var<storage, read> materials: array<Mat>;
+@group(0) @binding(11) var terrain_pbr: texture_2d_array<f32>;
+@group(0) @binding(12) var terrain_norm: texture_2d_array<f32>;
+@group(0) @binding(13) var terrain_sampler: sampler;
 
 const LOOK_GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.32, 0.23, 0.14);
 // Planet radius (km) and the far end (m) of the aerial perspective froxels: keep in sync with
@@ -424,24 +442,84 @@ fn vnoise3(x: vec3<f32>) -> f32 {
         mix(mix(c001, c101, u.x), mix(c011, c111, u.x), u.y), u.z);
 }
 
-// Smooth low-frequency colour variation (6 m and 18 m wavelengths).
+fn vnoise2(x: vec2<f32>) -> f32 {
+    let i = floor(x);
+    let f = x - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let b = vec2<i32>(i);
+    let c00 = hash3(vec3<i32>(b, 7));
+    let c10 = hash3(vec3<i32>(b + vec2<i32>(1, 0), 7));
+    let c01 = hash3(vec3<i32>(b + vec2<i32>(0, 1), 7));
+    let c11 = hash3(vec3<i32>(b + vec2<i32>(1, 1), 7));
+    return mix(mix(c00, c10, u.x), mix(c01, c11, u.x), u.y);
+}
+
+// Distance-stable low-frequency colour breakup (60 m and 250 m wavelengths): two cheap lookups
+// that keep far hills and cliffs from reading as flat pastel bands.
 fn macro_variation(wp: vec3<f32>) -> vec3<f32> {
-    let n1 = vnoise3(wp / 6.0);
-    let n2 = vnoise3(wp / 18.0 + vec3<f32>(17.3, 5.1, 9.7));
-    let m = (n1 * 0.55 + n2 * 0.45 - 0.5) * 2.0;
+    let n1 = vnoise2(wp.xz / 60.0 + vec2<f32>(wp.y * 0.004, 0.0));
+    let n2 = vnoise2(wp.xz / 250.0 + vec2<f32>(17.3, 5.1));
+    let m = (n1 * 0.6 + n2 * 0.4 - 0.5) * 2.0;
     let h = (n2 - 0.5) * 2.0;
-    return (1.0 + 0.08 * clamp(m * 1.6, -1.0, 1.0)) * vec3<f32>(1.0 + 0.035 * h, 1.0, 1.0 - 0.035 * h);
+    return (1.0 + 0.12 * clamp(m * 1.5, -1.0, 1.0)) * vec3<f32>(1.0 + 0.05 * h, 1.0, 1.0 - 0.05 * h);
 }
 
-// Micro-grain: two octaves of value noise (about 6 cm and 2.5 cm), centred on zero.
-fn grain(wp: vec3<f32>) -> f32 {
-    return vnoise3(wp * 17.0) * 0.6 + vnoise3(wp * 41.0 + vec3<f32>(3.1, 7.7, 1.3)) * 0.4 - 0.5;
+// Weights of the three planar projections (x: faces along x, uv = zy; y: from above, uv = xz;
+// z: faces along z, uv = xy) for a surface normal `n`. Gentle slopes use the top-down projection
+// alone; steeper faces blend all three.
+fn projection_weights(n: vec3<f32>) -> vec3<f32> {
+    var t = pow(abs(n), vec3<f32>(4.0));
+    t = t / max(t.x + t.y + t.z, 1.0e-4);
+    t = mix(vec3<f32>(0.0, 1.0, 0.0), t, smoothstep(0.12, 0.28, 1.0 - abs(n.y)));
+    t = select(t, vec3<f32>(0.0), t < vec3<f32>(0.03));
+    return t / max(t.x + t.y + t.z, 1.0e-4);
 }
 
-// Rock crag field: a ridged 3 m octave (crease lines) plus a finer 12 cm octave, in [0, 1].
-fn crag(wp: vec3<f32>) -> f32 {
-    let r = 1.0 - abs(vnoise3(wp * 3.1) * 2.0 - 1.0);
-    return r * 0.65 + vnoise3(wp * 8.3 + vec3<f32>(2.7, 9.1, 4.4)) * 0.35;
+// Pattern layer sampled on the top projection (horizontal bedding makes no sense from above).
+fn top_layer(layer: u32) -> u32 {
+    return select(layer, 1u, layer == 3u);
+}
+
+// Height, albedo modulation, cavity and roughness modulation of a pattern layer at `wp`, blended
+// over the active projections. `dx`, `dy` are the screen derivatives of the world position, so
+// the lookups stay valid inside non-uniform control flow.
+fn tri_pbr(layer: u32, inv_scale: f32, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>) -> vec4<f32> {
+    var r = vec4<f32>(0.0);
+    if (tw.y > 0.0) {
+        r += tw.y * textureSampleGrad(terrain_pbr, terrain_sampler, wp.xz * inv_scale, top_layer(layer),
+            dx.xz * inv_scale, dy.xz * inv_scale);
+    }
+    if (tw.x > 0.0) {
+        r += tw.x * textureSampleGrad(terrain_pbr, terrain_sampler, wp.zy * inv_scale, layer,
+            dx.zy * inv_scale, dy.zy * inv_scale);
+    }
+    if (tw.z > 0.0) {
+        r += tw.z * textureSampleGrad(terrain_pbr, terrain_sampler, wp.xy * inv_scale, layer,
+            dx.xy * inv_scale, dy.xy * inv_scale);
+    }
+    return r;
+}
+
+// World-space tilt of the normal from the baked tangent normals of a layer (to be added to the
+// surface normal and projected onto its tangent plane).
+fn tri_normal_delta(layer: u32, inv_scale: f32, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>) -> vec3<f32> {
+    var d = vec3<f32>(0.0);
+    if (tw.y > 0.0) {
+        let t = textureSampleGrad(terrain_norm, terrain_sampler, wp.xz * inv_scale, top_layer(layer),
+            dx.xz * inv_scale, dy.xz * inv_scale).xy * 2.0 - 1.0;
+        d += tw.y * vec3<f32>(t.x, 0.0, t.y);
+    }
+    if (tw.x > 0.0) {
+        let t = textureSampleGrad(terrain_norm, terrain_sampler, wp.zy * inv_scale, layer,
+            dx.zy * inv_scale, dy.zy * inv_scale).xy * 2.0 - 1.0;
+        d += tw.x * vec3<f32>(0.0, t.y, t.x);
+    }
+    if (tw.z > 0.0) {
+        let t = textureSampleGrad(terrain_norm, terrain_sampler, wp.xy * inv_scale, layer,
+            dx.xy * inv_scale, dy.xy * inv_scale).xy * 2.0 - 1.0;
+        d += tw.z * vec3<f32>(t.x, t.y, 0.0);
+    }
+    return d;
 }
 
 // ---- terrain pass ----
@@ -450,8 +528,9 @@ struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) rel: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) color: vec3<f32>,
-    @location(3) rough: f32,
+    // Material ids of the four slots (bytes) of the provoking vertex, and their weights.
+    @location(2) @interpolate(flat) mat_ids: u32,
+    @location(3) mat_w: vec4<f32>,
     @location(4) far_flag: f32,
     @location(5) ao: f32,
     @location(6) prev_clip: vec4<f32>,
@@ -472,8 +551,8 @@ fn column_loaded(abs_xz: vec2<f32>) -> bool {
 fn place_vertex(
     pos: vec3<f32>,
     normal: vec3<f32>,
-    color: vec3<f32>,
-    rough: f32,
+    mat_ids: u32,
+    mat_w: vec4<f32>,
     ao: f32,
     instance: u32,
 ) -> VsOut {
@@ -486,8 +565,8 @@ fn place_vertex(
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
     out.rel = rel;
     out.normal = normal;
-    out.color = color;
-    out.rough = rough;
+    out.mat_ids = mat_ids;
+    out.mat_w = mat_w;
     out.far_flag = o.w;
     out.ao = ao;
     out.prev_clip = frame.prev_view_proj * vec4<f32>(rel, 1.0);
@@ -499,12 +578,12 @@ fn place_vertex(
 fn vs_main(
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) color: vec3<f32>,
-    @location(3) rough: f32,
+    @location(2) mat_ids: u32,
+    @location(3) mat_w: vec4<f32>,
     @location(4) ao: f32,
     @builtin(instance_index) instance: u32,
 ) -> VsOut {
-    return place_vertex(pos, normal, color, rough, ao, instance);
+    return place_vertex(pos, normal, mat_ids, mat_w, ao, instance);
 }
 
 // Far clipmap vertex: like `vs_main`, plus the baked horizon (sine of the elevation of the
@@ -513,13 +592,13 @@ fn vs_main(
 fn vs_far(
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) color: vec3<f32>,
-    @location(3) rough: f32,
+    @location(2) mat_ids: u32,
+    @location(3) mat_w: vec4<f32>,
     @location(4) ao: f32,
     @location(5) horizon: vec2<u32>,
     @builtin(instance_index) instance: u32,
 ) -> VsOut {
-    var out = place_vertex(pos, normal, color, rough, ao, instance);
+    var out = place_vertex(pos, normal, mat_ids, mat_w, ao, instance);
     let az = fract(atan2(frame.sun.z, frame.sun.x) * 0.15915494 + 1.0) * 8.0;
     let i0 = u32(floor(az)) & 7u;
     let i1 = (i0 + 1u) & 7u;
@@ -679,51 +758,72 @@ fn fs_main(in: VsOut) -> Opaque {
     let dist = length(in.rel);
     let d = in.rel / max(dist, 1.0e-4);
     var n = normalize(in.normal);
-    var albedo = in.color * macro_variation(wp);
-    var rough = in.rough;
-    // Distance-faded 3D detail: strata and fracture micro-normals on cliffs, grain on ground.
-    let detail = 1.0 - smoothstep(40.0, 180.0, dist);
-    let steep = smoothstep(0.10, 0.48, 1.0 - abs(n.y));
-    let gentle = 1.0 - steep;
-    if (detail > 0.0) {
-        if (steep > 0.0) {
-            // Sedimentary layers: world height warped by low-frequency noise so they undulate.
-            let warp = (vnoise3(wp * vec3<f32>(0.04, 0.08, 0.04)) - 0.5) * 14.0
-                + (vnoise3(wp * 0.23 + vec3<f32>(5.2, 1.7, 8.3)) - 0.5) * 1.6;
-            let ly = wp.y + warp;
-            let band = sin(ly * 4.2) * 0.6 + sin(ly * 11.0 + 1.3) * 0.4;
-            let layer = hash3(vec3<i32>(0, i32(floor(ly * 1.6)), 3)) - 0.5;
-            let tint = vec3<f32>(1.0 + 0.07 * layer, 1.0 + 0.01 * layer, 1.0 - 0.08 * layer);
-            let k = steep * detail;
-            albedo *= mix(vec3<f32>(1.0), tint * (1.0 + 0.20 * band), k);
-            // Fracture micro-normal from the gradient of two noise octaves (ridged: creases).
-            let c0 = crag(wp);
-            let e = 0.03;
-            let grad = vec3<f32>(crag(wp + vec3<f32>(e, 0.0, 0.0)) - c0,
-                crag(wp + vec3<f32>(0.0, e, 0.0)) - c0,
-                crag(wp + vec3<f32>(0.0, 0.0, e)) - c0) / e;
-            n = normalize(n - (grad - n * dot(grad, n)) * (0.20 * k));
-            rough = clamp(rough + (0.5 - c0) * 0.25 * k - band * 0.03 * k, 0.05, 1.0);
+    let slope = 1.0 - abs(n.y);
+    let steep = smoothstep(0.10, 0.48, slope);
+    // Pattern detail fades to its neutral mean with distance (the mips do the same smoothly).
+    let df = 1.0 - smoothstep(60.0, 220.0, dist);
+    let dwx = dpdx(in.rel);
+    let dwy = dpdy(in.rel);
+    let tw = projection_weights(n);
+
+    // Up to four materials: sample each one's pattern, then blend by height.
+    var w4 = in.mat_w;
+    w4 = w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4);
+    var pat: array<vec4<f32>, 4>;
+    var hs = vec4<f32>(0.0);
+    var max_h = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        if (w4[i] < 0.004) {
+            continue;
         }
-        if (gentle > 0.0) {
-            // Soil / grass / sand grain: a mid octave everywhere, fine octaves close up.
-            let mid = vnoise3(wp * 2.3 + vec3<f32>(11.0, 2.0, 4.0)) - 0.5;
-            albedo *= 1.0 + mid * 0.08 * gentle * detail;
-            let near = 1.0 - smoothstep(12.0, 45.0, dist);
-            if (near > 0.0 && in.far_flag < 0.5) {
-                let g = grain(wp);
-                let w = gentle * near;
-                albedo *= 1.0 + g * 0.12 * w;
-                rough = clamp(rough + g * 0.12 * w, 0.05, 1.0);
-                let e = 0.02;
-                let gx = grain(wp + vec3<f32>(e, 0.0, 0.0)) - g;
-                let gy = grain(wp + vec3<f32>(0.0, e, 0.0)) - g;
-                let gz = grain(wp + vec3<f32>(0.0, 0.0, e)) - g;
-                let gr = vec3<f32>(gx, gy, gz) / e;
-                n = normalize(n - (gr - n * dot(gr, n)) * (0.012 * w));
-            }
+        let m = materials[(in.mat_ids >> (8u * i)) & 255u];
+        let p = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+        pat[i] = mix(vec4<f32>(0.5, 0.5, 1.0, 0.5), p, df);
+        hs[i] = w4[i] * (0.25 + pat[i].x);
+        max_h = max(max_h, hs[i]);
+    }
+    var hw = vec4<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        if (w4[i] >= 0.004) {
+            hw[i] = max(hs[i] - (max_h - 0.18), 0.001);
         }
     }
+    var albedo = vec3<f32>(0.0);
+    var rough = 0.0;
+    var tilt = vec3<f32>(0.0);
+    var hsum = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        if (hw[i] < 0.02) {
+            continue;
+        }
+        let m = materials[(in.mat_ids >> (8u * i)) & 255u];
+        let p = pat[i];
+        let shade = 1.0 + (p.y - 0.5) * (0.9 + 2.5 * m.contrast);
+        albedo += hw[i] * m.albedo * (shade * mix(0.45, 1.0, p.z));
+        rough += hw[i] * clamp(m.roughness + (p.w - 0.5) * 0.5, 0.05, 1.0);
+        if (df > 0.01) {
+            tilt += (hw[i] * df * clamp(0.6 + 2.5 * m.contrast, 0.6, 1.4))
+                * tri_normal_delta(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+        }
+        hsum += hw[i];
+    }
+    albedo = albedo / max(hsum, 1.0e-4);
+    rough = rough / max(hsum, 1.0e-4);
+    tilt = tilt / max(hsum, 1.0e-4);
+    n = normalize(n + (tilt - n * dot(tilt, n)));
+
+    // Weathering: darker crevices, water-staining streaks down steep faces, and the distance
+    // stable macro breakup.
+    albedo *= mix(0.80, 1.0, smoothstep(0.35, 1.0, in.ao));
+    if (steep > 0.0 && df > 0.0) {
+        let su = vec2<f32>((wp.x + wp.z) * 0.35, wp.y * 0.045);
+        let sdx = vec2<f32>((dwx.x + dwx.z) * 0.35, dwx.y * 0.045);
+        let sdy = vec2<f32>((dwy.x + dwy.z) * 0.35, dwy.y * 0.045);
+        let streak = textureSampleGrad(terrain_pbr, terrain_sampler, su, 4u, sdx, sdy);
+        albedo *= 1.0 - 0.30 * steep * df * clamp((streak.y - 0.35) * 2.2, 0.0, 1.0);
+        rough = clamp(rough - 0.06 * steep * df * streak.y, 0.05, 1.0);
+    }
+    albedo *= macro_variation(wp);
     let vel = motion_vector(in.pos, in.prev_clip);
     let view = frame.misc.x;
     if (view == 2u) {

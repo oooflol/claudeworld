@@ -81,7 +81,7 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
     let wrap = select(0.0, 0.45, foliage);
     let diffuse = max((ndl + wrap) / (1.0 + wrap), 0.0);
     var vis = 0.0;
-    if (diffuse > 0.0 && sun_i > 0.0) {
+    if ((diffuse > 0.0 || foliage) && sun_i > 0.0) {
         // Look the shadow map up on the sun-facing side of the surface.
         let ns = select(-n, n, ndl >= 0.0);
         vis = sun_visibility(rel, ns, dot(rel, frame.cam_fwd.xyz), abs(ndl));
@@ -91,11 +91,17 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
     let shade = clamp(tint, 0.0, 1.2);
     var direct = albedo * (sun_col * (diffuse * sun_i * vis * mix(1.0, shade, 0.4)));
 
-    // Back-lit canopy: sunlight scattered through the leaves towards a viewer looking at the sun.
-    if (foliage) {
-        let toward_sun = pow(max(dot(d, sun), 0.0), 4.0);
-        let through = toward_sun * max(-ndl, 0.0) * 0.9;
-        direct += albedo * vec3<f32>(1.0, 1.1, 0.5) * sun_col * (through * sun_i * vis * shade);
+    if (foliage && sun_i > 0.0) {
+        // Thin leaves: sunlight transmitted through to a viewer on the other side (albedo squared
+        // gives the saturated yellow-green glow, strongest looking towards the sun) and a faint
+        // waxy cuticle highlight.
+        let cos_vs = max(dot(d, sun), 0.0);
+        let trans = clamp((0.25 - ndl) / 1.25, 0.0, 1.0);
+        let phase = 0.30 + 0.70 * pow(cos_vs, 3.0);
+        direct += albedo * albedo * vec3<f32>(1.15, 1.2, 0.5) * sun_col * (trans * phase * 2.4 * sun_i * vis * shade);
+        let hv = normalize(sun - d);
+        let ndh = max(dot(n, hv), 0.0);
+        direct += sun_col * (pow(ndh, 36.0) * 0.10 * max(ndl, 0.0) * sun_i * vis * shade);
     }
 
     // Local point lights (fires, furnaces); foliage wraps the light around its edges.
@@ -167,7 +173,8 @@ fn fs_bot(in: BotVs) -> Opaque {
     let duv2 = dpdy(in.uv);
     let t = textureSample(leaf_tex, leaf_samp, in.uv, i32(in.kind.y));
     let is_leaf = in.kind.x > 0.5;
-    if (is_leaf && t.a < 0.5) {
+    // TAA-dithered alpha threshold: leaf edges resolve smoothly under the temporal upscaler.
+    if (is_leaf && t.a < 0.5 + 0.12 * (ign(in.pos.xy) - 0.5)) {
         discard;
     }
     let dist = length(in.rel);

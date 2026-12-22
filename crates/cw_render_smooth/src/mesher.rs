@@ -61,10 +61,12 @@ pub struct Vertex {
     pub pos: [f32; 3],
     /// Unit surface normal (towards the air).
     pub normal: [f32; 3],
-    /// Linear albedo.
-    pub color: [f32; 3],
-    /// Microfacet roughness in `[0.05, 1]`.
-    pub roughness: f32,
+    /// Material indices of up to four materials around the vertex (an index into the GPU
+    /// material table; slots with weight 0 repeat the first material), ascending so that
+    /// neighbouring vertices agree on what a slot means.
+    pub mat_ids: [u8; 4],
+    /// Share of each material in `[0, 255]` (sums to 255).
+    pub mat_weights: [u8; 4],
     /// Baked ambient occlusion in `[0, 1]`: 1 on open ground, lower in cavities and under
     /// overhangs.
     pub ao: f32,
@@ -75,8 +77,8 @@ impl Default for Vertex {
         Self {
             pos: [0.0; 3],
             normal: [0.0; 3],
-            color: [0.0; 3],
-            roughness: 0.0,
+            mat_ids: [0; 4],
+            mat_weights: [255, 0, 0, 0],
             ao: 1.0,
         }
     }
@@ -116,9 +118,9 @@ impl ChunkMesh {
                 v.pos
                     .iter()
                     .chain(&v.normal)
-                    .chain(&v.color)
-                    .chain(Some(&v.roughness))
+                    .chain(Some(&v.ao))
                     .all(|c| c.is_finite())
+                    && v.mat_weights.iter().map(|&w| u32::from(w)).sum::<u32>() == 255
             })
     }
 }
@@ -277,12 +279,31 @@ struct Window {
     blur: bool,
     /// Mean occupancy of every cell in `[-1, 1]` (`+1` solid, `-1` air), unblurred.
     density: Vec<f32>,
-    /// Mean linear albedo (rgb) and roughness (w) of the solid voxels of every cell.
-    albedo: Vec<[f32; 4]>,
-    /// Whether the cell holds any solid voxel (its `albedo` is meaningful).
-    colored: Vec<bool>,
+    /// The (up to four) most common materials of the solid voxels of every cell.
+    mats: Vec<CellMats>,
     any_solid: bool,
     any_air: bool,
+}
+
+/// The most common materials of the solid voxels of one cell, by descending count.
+#[derive(Clone, Copy, Default)]
+struct CellMats {
+    /// Material indices (unused slots have a zero count).
+    ids: [u8; 4],
+    /// Solid voxels of each material.
+    count: [u16; 4],
+}
+
+impl CellMats {
+    /// Solid voxels counted in the cell.
+    fn total(&self) -> u32 {
+        self.count.iter().map(|&c| u32::from(c)).sum()
+    }
+}
+
+/// Material index as stored in a vertex (indices beyond 255 map to material 0).
+fn id_u8(index: usize) -> u8 {
+    u8::try_from(index).unwrap_or(0)
 }
 
 impl Window {
@@ -356,8 +377,7 @@ fn sample_window(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos, lod: 
         stride,
         blur: lod <= BLUR_MAX_LOD,
         density: vec![-1.0; g * g * g],
-        albedo: vec![[0.0; 4]; g * g * g],
-        colored: vec![false; g * g * g],
+        mats: vec![CellMats::default(); g * g * g],
         any_solid: false,
         any_air: false,
     };
@@ -367,37 +387,47 @@ fn sample_window(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos, lod: 
             for sx in 0..g {
                 let origin =
                     IVec3::new(sx as i32 - HALO, sy as i32 - HALO, sz as i32 - HALO) * stride;
-                let (mut count, mut col, mut rough) = (0u32, Vec3::ZERO, 0.0f32);
+                let mut count = 0u32;
+                // Distinct materials of the cell and their voxel counts (rare extras are dropped).
+                let mut acc = [(0usize, 0u16); 8];
+                let mut kinds = 0usize;
                 for dz in 0..stride {
                     for dy in 0..stride {
                         for dx in 0..stride {
                             let l = origin + IVec3::new(dx, dy, dz);
-                            let Some(id) = sampler.material(l) else {
+                            let Some(mut id) = sampler.material(l) else {
                                 continue;
                             };
-                            let mut m = table.get(id);
-                            if !m.solid {
+                            if !table.get(id).solid {
                                 continue;
                             }
                             // Ground cover above tints the ground it grows on.
-                            if let Some(above) = sampler.material(l + IVec3::Y) {
-                                let above = table.get(above);
-                                if above.cover {
-                                    m = above;
-                                }
+                            if let Some(above) = sampler.material(l + IVec3::Y)
+                                && table.get(above).cover
+                            {
+                                id = above;
                             }
                             count += 1;
-                            col += Vec3::from(m.color);
-                            rough += m.roughness;
+                            if let Some(e) = acc[..kinds].iter_mut().find(|e| e.0 == id) {
+                                e.1 += 1;
+                            } else if kinds < acc.len() {
+                                acc[kinds] = (id, 1);
+                                kinds += 1;
+                            }
                         }
                     }
                 }
                 let i = w.gi(sx, sy, sz);
                 w.density[i] = 2.0 * count as f32 / volume - 1.0;
-                if count > 0 {
-                    let k = 1.0 / count as f32;
-                    w.albedo[i] = [col.x * k, col.y * k, col.z * k, rough * k];
-                    w.colored[i] = true;
+                if kinds > 0 {
+                    let list = &mut acc[..kinds];
+                    list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                    let mut cell = CellMats::default();
+                    for (k, e) in list.iter().take(4).enumerate() {
+                        cell.ids[k] = id_u8(e.0);
+                        cell.count[k] = e.1;
+                    }
+                    w.mats[i] = cell;
                 }
                 w.any_solid |= w.density[i] >= 0.0;
                 w.any_air |= w.density[i] < 0.0;
@@ -405,6 +435,103 @@ fn sample_window(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos, lod: 
         }
     }
     w
+}
+
+/// The materials of the vertex of the cell with lower corner `(px, py, pz)` at `pc` inside it:
+/// the four most common materials of the surrounding 4^3 cells (so that neighbouring vertices
+/// share their slots), ascending by index, weighted by the trilinear share of the eight corner
+/// cells. Weights are bytes summing to 255.
+fn vertex_materials(w: &Window, px: usize, py: usize, pz: usize, pc: Vec3) -> ([u8; 4], [u8; 4]) {
+    // Candidate materials: voxel counts over the neighbourhood.
+    let mut cand = [(0u8, 0u32); 16];
+    let mut kinds = 0usize;
+    for z in pz.saturating_sub(1)..(pz + 3).min(w.g) {
+        for y in py.saturating_sub(1)..(py + 3).min(w.g) {
+            for x in px.saturating_sub(1)..(px + 3).min(w.g) {
+                let cell = &w.mats[w.gi(x, y, z)];
+                for k in 0..4 {
+                    if cell.count[k] == 0 {
+                        continue;
+                    }
+                    let (id, c) = (cell.ids[k], u32::from(cell.count[k]));
+                    if let Some(e) = cand[..kinds].iter_mut().find(|e| e.0 == id) {
+                        e.1 += c;
+                    } else if kinds < cand.len() {
+                        cand[kinds] = (id, c);
+                        kinds += 1;
+                    }
+                }
+            }
+        }
+    }
+    if kinds == 0 {
+        return ([0; 4], [255, 0, 0, 0]);
+    }
+    let list = &mut cand[..kinds];
+    list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut ids = [0u8; 4];
+    let top = kinds.min(4);
+    for (slot, e) in ids.iter_mut().zip(list.iter()).take(top) {
+        *slot = e.0;
+    }
+    ids[..top].sort_unstable();
+    for k in top..4 {
+        ids[k] = ids[0];
+    }
+    // Trilinear share of the corner cells that hold solid voxels.
+    let mut weight = [0.0f32; 4];
+    for i in 0..8 {
+        let (ox, oy, oz) = (i & 1, (i >> 1) & 1, i >> 2);
+        let cell = &w.mats[w.gi(px + ox, py + oy, pz + oz)];
+        let total = cell.total();
+        if total == 0 {
+            continue;
+        }
+        let wt = (if ox == 0 { 1.0 - pc.x } else { pc.x })
+            * (if oy == 0 { 1.0 - pc.y } else { pc.y })
+            * (if oz == 0 { 1.0 - pc.z } else { pc.z });
+        for k in 0..4 {
+            if cell.count[k] == 0 {
+                continue;
+            }
+            if let Some(slot) = ids[..top].iter().position(|&id| id == cell.ids[k]) {
+                weight[slot] += wt * f32::from(cell.count[k]) / total as f32;
+            }
+        }
+    }
+    if weight.iter().sum::<f32>() < 1.0e-4 {
+        // No solid cell at the corners: the neighbourhood's counts decide.
+        for e in list.iter() {
+            if let Some(slot) = ids[..top].iter().position(|&id| id == e.0) {
+                weight[slot] = e.1 as f32;
+            }
+        }
+    }
+    (ids, quantize_weights(weight))
+}
+
+/// Normalises non-negative weights to bytes that sum to exactly 255 (largest remainder).
+pub(crate) fn quantize_weights(weight: [f32; 4]) -> [u8; 4] {
+    let sum: f32 = weight.iter().sum();
+    if sum <= 0.0 {
+        return [255, 0, 0, 0];
+    }
+    let scaled = weight.map(|v| v / sum * 255.0);
+    let mut out = scaled.map(|v| v.floor() as u8);
+    let mut left = 255 - out.iter().map(|&v| u32::from(v)).sum::<u32>();
+    let mut order = [0usize, 1, 2, 3];
+    order.sort_by(|&a, &b| {
+        let (fa, fb) = (scaled[a].fract(), scaled[b].fract());
+        fb.total_cmp(&fa).then(a.cmp(&b))
+    });
+    for &k in order.iter().cycle() {
+        if left == 0 {
+            break;
+        }
+        out[k] += 1;
+        left -= 1;
+    }
+    out
 }
 
 /// Separable `[1, 2, 1] / 4` blur of the density; valid for grid indices `1..=g - 2`.
@@ -694,7 +821,88 @@ pub fn mesh_chunk_lod(
     let lod = lod.min(MAX_LOD);
     let mut mesh = mesh_chunk_lod_no_skirts(world, table, pos, kind, lod);
     append_boundary_skirts(&mut mesh, 1usize << lod);
+    unify_triangle_materials(&mut mesh);
     mesh
+}
+
+/// Gives the three vertices of every triangle the same four material ids.
+///
+/// The shader takes the ids of the provoking vertex and interpolates the weights per slot, so a
+/// triangle whose vertices name different materials would blend unrelated ones. Such a triangle
+/// (a material boundary) gets its own copies of its vertices, remapped to the four heaviest
+/// materials among the three; all other vertices stay shared.
+pub(crate) fn unify_triangle_materials(mesh: &mut ChunkMesh) {
+    let active = |v: &Vertex| {
+        let mut ids = [0u8; 4];
+        let mut n = 0;
+        for k in 0..4 {
+            if v.mat_weights[k] > 0 && !ids[..n].contains(&v.mat_ids[k]) {
+                ids[n] = v.mat_ids[k];
+                n += 1;
+            }
+        }
+        (ids, n)
+    };
+    let mut out = Vec::with_capacity(mesh.indices.len());
+    for t in mesh.indices.chunks_exact(3) {
+        let vs = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize]);
+        let same = vs[1].mat_ids == vs[0].mat_ids && vs[2].mat_ids == vs[0].mat_ids;
+        if same {
+            out.extend_from_slice(t);
+            continue;
+        }
+        // Heaviest materials among the three vertices.
+        let mut total = [(0u8, 0u32); 12];
+        let mut kinds = 0;
+        for v in &vs {
+            for k in 0..4 {
+                if v.mat_weights[k] == 0 {
+                    continue;
+                }
+                let (id, w) = (v.mat_ids[k], u32::from(v.mat_weights[k]));
+                if let Some(e) = total[..kinds].iter_mut().find(|e| e.0 == id) {
+                    e.1 += w;
+                } else {
+                    total[kinds] = (id, w);
+                    kinds += 1;
+                }
+            }
+        }
+        let list = &mut total[..kinds];
+        list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let top = kinds.min(4);
+        let mut set = [0u8; 4];
+        for (slot, e) in set.iter_mut().zip(list.iter()).take(top) {
+            *slot = e.0;
+        }
+        if top == 0 {
+            out.extend_from_slice(t);
+            continue;
+        }
+        set[..top].sort_unstable();
+        for k in top..4 {
+            set[k] = set[0];
+        }
+        for v in &vs {
+            let mut nv = *v;
+            let mut w = [0.0f32; 4];
+            let (ids, n) = active(v);
+            for &id in &ids[..n] {
+                let share: u32 = (0..4)
+                    .filter(|&k| v.mat_ids[k] == id)
+                    .map(|k| u32::from(v.mat_weights[k]))
+                    .sum();
+                if let Some(slot) = set[..top].iter().position(|&s| s == id) {
+                    w[slot] += share as f32;
+                }
+            }
+            nv.mat_ids = set;
+            nv.mat_weights = quantize_weights(w);
+            out.push(mesh.vertices.len() as u32);
+            mesh.vertices.push(nv);
+        }
+    }
+    mesh.indices = out;
 }
 
 /// The chunk surface alone: neighbours of the same level share their seam vertices exactly.
@@ -863,53 +1071,16 @@ fn mesh_window(w: &Window, kind: MesherKind, lod: u8) -> ChunkMesh {
                         )
                     }
                 };
-                // Colour and roughness from the cells with solid voxels at the cell corners,
-                // weighted trilinearly; a cell with none looks at its 4^3 neighbourhood.
-                let (mut col, mut rough, mut wsum) = (Vec3::ZERO, 0.0f32, 0.0f32);
                 let pc = p.clamp(Vec3::ZERO, Vec3::ONE);
-                for i in 0..8 {
-                    let (ox, oy, oz) = (i & 1, (i >> 1) & 1, i >> 2);
-                    let idx = w.gi(px + ox, py + oy, pz + oz);
-                    if !w.colored[idx] {
-                        continue;
-                    }
-                    let wt = (if ox == 0 { 1.0 - pc.x } else { pc.x })
-                        * (if oy == 0 { 1.0 - pc.y } else { pc.y })
-                        * (if oz == 0 { 1.0 - pc.z } else { pc.z });
-                    let a = w.albedo[idx];
-                    col += Vec3::new(a[0], a[1], a[2]) * wt;
-                    rough += a[3] * wt;
-                    wsum += wt;
-                }
-                if wsum < 1.0e-4 {
-                    (col, rough, wsum) = (Vec3::ZERO, 0.0, 0.0);
-                    for z in pz.saturating_sub(1)..(pz + 3).min(g) {
-                        for y in py.saturating_sub(1)..(py + 3).min(g) {
-                            for x in px.saturating_sub(1)..(px + 3).min(g) {
-                                let idx = w.gi(x, y, z);
-                                if w.colored[idx] {
-                                    let a = w.albedo[idx];
-                                    col += Vec3::new(a[0], a[1], a[2]);
-                                    rough += a[3];
-                                    wsum += 1.0;
-                                }
-                            }
-                        }
-                    }
-                }
-                let (color, roughness) = if wsum > 0.0 {
-                    (col / wsum, rough / wsum)
-                } else {
-                    (Vec3::splat(0.5), 0.85)
-                };
+                let (mat_ids, mat_weights) = vertex_materials(w, px, py, pz, pc);
                 let local =
                     (Vec3::new(cx as f32, cy as f32, cz as f32) + p + Vec3::splat(0.5)) * cell_m;
                 cell_vertex[ci(cx, cy, cz)] = mesh.vertices.len() as u32;
                 mesh.vertices.push(Vertex {
                     pos: local.to_array(),
                     normal: normal.to_array(),
-                    color: color.to_array(),
-                    roughness,
+                    mat_ids,
+                    mat_weights,
                     ao: vertex_ao(
                         &w.density,
                         g,
@@ -1282,7 +1453,7 @@ mod tests {
     }
 
     #[test]
-    fn colours_blend_between_materials() {
+    fn material_weights_sum_to_255_and_blend_across_a_boundary() {
         let t = table();
         let mut w = empty_world();
         fill(&mut w, [0, 0, 0], [96, 40, 96]);
@@ -1291,17 +1462,96 @@ mod tests {
             VoxelPos::new(96, 40, 96),
             Voxel::from_material(MaterialId(2)),
         );
-        let m = mesh_chunk(&w, &t, ChunkPos::new(1, 1, 1), MesherKind::SurfaceNets);
-        let reds: Vec<f32> = m.vertices.iter().map(|v| v.color[0]).collect();
-        let (lo, hi) = (
-            reds.iter().cloned().fold(f32::MAX, f32::min),
-            reds.iter().cloned().fold(0.0, f32::max),
+        for kind in KINDS {
+            let m = mesh_chunk(&w, &t, ChunkPos::new(1, 1, 1), kind);
+            assert!(!m.vertices.is_empty());
+            let mut pure_rock = false;
+            let mut pure_sand = false;
+            let mut blended = false;
+            for v in &m.vertices {
+                let sum: u32 = v.mat_weights.iter().map(|&x| u32::from(x)).sum();
+                assert_eq!(sum, 255);
+                // Active slots name solid materials only.
+                for (&id, &wt) in v.mat_ids.iter().zip(&v.mat_weights) {
+                    assert!(wt == 0 || id == 1 || id == 2, "{id}");
+                }
+                let weight_of = |m: u8| -> u32 {
+                    v.mat_ids
+                        .iter()
+                        .zip(&v.mat_weights)
+                        .filter(|(i, _)| **i == m)
+                        .map(|(_, &x)| u32::from(x))
+                        .sum()
+                };
+                let (rock, sand) = (weight_of(1), weight_of(2));
+                pure_rock |= rock == 255;
+                pure_sand |= sand == 255;
+                blended |= rock > 20 && sand > 20;
+            }
+            assert!(pure_rock && pure_sand && blended, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn material_identity_is_the_same_across_a_chunk_seam() {
+        let t = table();
+        let mut w = empty_world();
+        fill(&mut w, [0, 0, 0], [96, 40, 96]);
+        w.fill_box(
+            VoxelPos::new(30, 39, 0),
+            VoxelPos::new(66, 40, 96),
+            Voxel::from_material(MaterialId(2)),
         );
-        assert!(lo < 0.45 && hi > 0.7, "{lo} {hi}");
-        assert!(
-            reds.iter().any(|&r| r > lo + 0.05 && r < hi - 0.05),
-            "needs a blended vertex"
+        let a = mesh_chunk(&w, &t, ChunkPos::new(0, 1, 1), MesherKind::SurfaceNets);
+        let b = mesh_chunk(&w, &t, ChunkPos::new(1, 1, 1), MesherKind::SurfaceNets);
+        let chunk_m = N as f32 * VOXEL_SIZE_M;
+        let mut matched = 0;
+        for va in &a.vertices {
+            // The seam is the plane x = chunk_m of chunk a, x = 0 of chunk b.
+            for vb in &b.vertices {
+                let same = (va.pos[0] - chunk_m - vb.pos[0]).abs() < 1.0e-4
+                    && (va.pos[1] - vb.pos[1]).abs() < 1.0e-4
+                    && (va.pos[2] - vb.pos[2]).abs() < 1.0e-4;
+                if same {
+                    assert_eq!(va.mat_ids, vb.mat_ids);
+                    assert_eq!(va.mat_weights, vb.mat_weights);
+                    matched += 1;
+                }
+            }
+        }
+        assert!(matched > 8, "{matched} shared seam vertices");
+    }
+
+    #[test]
+    fn every_triangle_has_one_material_set() {
+        let t = table();
+        let mut w = empty_world();
+        fill(&mut w, [0, 0, 0], [96, 40, 96]);
+        w.fill_box(
+            VoxelPos::new(48, 39, 0),
+            VoxelPos::new(96, 40, 96),
+            Voxel::from_material(MaterialId(2)),
         );
+        let m = mesh_chunk_lod(&w, &t, ChunkPos::new(1, 1, 1), MesherKind::SurfaceNets, 0);
+        for tri in m.indices.chunks_exact(3) {
+            let ids = |i: u32| m.vertices[i as usize].mat_ids;
+            assert_eq!(ids(tri[0]), ids(tri[1]));
+            assert_eq!(ids(tri[0]), ids(tri[2]));
+        }
+        assert!(m.is_valid());
+    }
+
+    #[test]
+    fn quantized_weights_sum_exactly() {
+        for w in [
+            [1.0, 1.0, 1.0, 0.0],
+            [0.3, 0.3, 0.3, 0.1],
+            [5.0, 0.0, 0.0, 0.0],
+            [0.0; 4],
+        ] {
+            let q = quantize_weights(w);
+            assert_eq!(q.iter().map(|&x| u32::from(x)).sum::<u32>(), 255);
+        }
     }
 
     #[test]

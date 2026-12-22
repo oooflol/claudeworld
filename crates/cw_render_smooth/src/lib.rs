@@ -16,6 +16,7 @@ pub mod mesher;
 pub mod renderer;
 mod resolve;
 mod smoke;
+pub mod terrain_tex;
 pub mod trees;
 pub mod water;
 

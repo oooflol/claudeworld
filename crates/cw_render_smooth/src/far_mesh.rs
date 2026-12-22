@@ -12,7 +12,7 @@
 //! without cracks. Vertices hold absolute world metres; the renderer shifts the meshes by the
 //! (f64) camera position every frame.
 
-use crate::mesher::{ChunkMesh, MaterialTable, Vertex, WaterMesh, WaterVertex};
+use crate::mesher::{ChunkMesh, Vertex, WaterMesh, WaterVertex};
 use cw_core::glam::Vec3;
 use cw_render::FarTerrainData;
 use rayon::prelude::*;
@@ -134,8 +134,10 @@ pub fn plan_water_depth_m(data: &FarTerrainData, x: f64, z: f64, y_m: f64) -> f3
     (f64::from(level) - y_m).max(0.0) as f32
 }
 
-/// Ground colour and roughness at `(x, z)`: the four nearest cells' materials blended bilinearly.
-fn ground_colour(data: &FarTerrainData, table: &MaterialTable, x: f32, z: f32) -> ([f32; 3], f32) {
+/// Ground materials at `(x, z)`: the four nearest cells' surface materials, up to four distinct
+/// ones, ascending by index with bilinear weights summing to 255 (the layout of
+/// [`crate::mesher::Vertex`]).
+fn ground_materials(data: &FarTerrainData, x: f32, z: f32) -> ([u8; 4], [u8; 4]) {
     let (w, h) = data.cells;
     let u = (x / data.cell_m - 0.5).clamp(0.0, (w - 1) as f32);
     let v = (z / data.cell_m - 0.5).clamp(0.0, (h - 1) as f32);
@@ -144,18 +146,30 @@ fn ground_colour(data: &FarTerrainData, table: &MaterialTable, x: f32, z: f32) -
         (v.floor() as usize).min(h - 2),
     );
     let (fu, fv) = (u - i0 as f32, v - j0 as f32);
-    let (mut c, mut r) = (Vec3::ZERO, 0.0f32);
+    let mut found = [(0u8, 0.0f32); 4];
+    let mut kinds = 0;
     for (di, dj, wt) in [
         (0, 0, (1.0 - fu) * (1.0 - fv)),
         (1, 0, fu * (1.0 - fv)),
         (0, 1, (1.0 - fu) * fv),
         (1, 1, fu * fv),
     ] {
-        let m = table.entry(usize::from(data.surface_material[(j0 + dj) * w + i0 + di]));
-        c += Vec3::from(m.color) * wt;
-        r += m.roughness * wt;
+        let id = u8::try_from(data.surface_material[(j0 + dj) * w + i0 + di]).unwrap_or(0);
+        if let Some(e) = found[..kinds].iter_mut().find(|e| e.0 == id) {
+            e.1 += wt;
+        } else {
+            found[kinds] = (id, wt);
+            kinds += 1;
+        }
     }
-    (c.to_array(), r)
+    found[..kinds].sort_by_key(|e| e.0);
+    let mut ids = [found[0].0; 4];
+    let mut weights = [0.0f32; 4];
+    for (k, e) in found[..kinds].iter().enumerate() {
+        ids[k] = e.0;
+        weights[k] = e.1;
+    }
+    (ids, crate::mesher::quantize_weights(weights))
 }
 
 /// Horizon of the ground at `(x, z)` (world metres, height `y_m`): for each of 8 azimuths
@@ -266,11 +280,7 @@ fn tile_specs(centre_m: (f32, f32), size_m: (f32, f32)) -> Vec<TileSpec> {
 
 /// Builds the clipmap around `centre_m` (see [`clipmap_centre`]). Returns no tiles when the data
 /// is degenerate. Tiles are meshed in parallel.
-pub fn build_clipmap(
-    data: &FarTerrainData,
-    table: &MaterialTable,
-    centre_m: (f32, f32),
-) -> FarClipmap {
+pub fn build_clipmap(data: &FarTerrainData, centre_m: (f32, f32)) -> FarClipmap {
     let (w, h) = data.cells;
     if w < 2 || h < 2 || data.height_m.len() != w * h || data.surface_material.len() != w * h {
         return FarClipmap {
@@ -282,7 +292,7 @@ pub fn build_clipmap(
     let specs = tile_specs(centre_m, size_m);
     let tiles: Vec<FarTile> = specs
         .par_iter()
-        .map(|spec| build_tile(data, table, spec, size_m))
+        .map(|spec| build_tile(data, spec, size_m))
         .filter(|t| !t.terrain.is_empty())
         .collect();
     FarClipmap { centre_m, tiles }
@@ -295,12 +305,7 @@ fn far_ao(rise: f32) -> f32 {
     1.0 - 0.28 * (rise / 0.2).clamp(0.0, 1.0)
 }
 
-fn build_tile(
-    data: &FarTerrainData,
-    table: &MaterialTable,
-    spec: &TileSpec,
-    size_m: (f32, f32),
-) -> FarTile {
+fn build_tile(data: &FarTerrainData, spec: &TileSpec, size_m: (f32, f32)) -> FarTile {
     let step = spec.step_m;
     let pos_of = |i: i64, j: i64| {
         (
@@ -339,7 +344,7 @@ fn build_tile(
         let dx = height_at(x + step, z) - height_at(x - step, z);
         let dz = height_at(x, z + step) - height_at(x, z - step);
         let normal = Vec3::new(-dx / (2.0 * step), 1.0, -dz / (2.0 * step)).normalize();
-        let (color, roughness) = ground_colour(data, table, x, z);
+        let (mat_ids, mat_weights) = ground_materials(data, x, z);
         // Concavity AO: a vertex below the mean of its four neighbours sits in a valley.
         let avg = 0.25
             * (height_at(x + step, z)
@@ -350,8 +355,8 @@ fn build_tile(
         Vertex {
             pos: [x, y, z],
             normal: normal.to_array(),
-            color,
-            roughness,
+            mat_ids,
+            mat_weights,
             ao,
         }
     };
@@ -390,6 +395,7 @@ fn build_tile(
             );
         }
     }
+    crate::mesher::unify_triangle_materials(&mut terrain);
     let horizon = if spec.ring >= HORIZON_FIRST_RING {
         terrain
             .vertices
@@ -452,18 +458,6 @@ fn add_water_quad(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesher::MaterialEntry;
-
-    fn table() -> MaterialTable {
-        let m = |c: f32| MaterialEntry {
-            solid: true,
-            color: [c; 3],
-            roughness: 0.8,
-            cover: false,
-            liquid: false,
-        };
-        MaterialTable::new(vec![m(0.0), m(0.3), m(0.6)])
-    }
 
     /// A 4096 m world of 4 m cells: a gentle slope with bumps and a lake in one corner.
     fn world() -> FarTerrainData {
@@ -518,7 +512,7 @@ mod tests {
     #[test]
     fn rings_are_valid_strictly_coarser_and_cover_the_world_once() {
         let data = world();
-        let map = build_clipmap(&data, &table(), clipmap_centre(2000.0, 2100.0));
+        let map = build_clipmap(&data, clipmap_centre(2000.0, 2100.0));
         assert!(!map.tiles.is_empty());
         // Every ring is present, with cells of exactly its step.
         for (ring, &step) in RING_STEPS_M.iter().enumerate() {
@@ -546,12 +540,10 @@ mod tests {
         // Finite values everywhere, every triangle faces up, bounds hold every vertex.
         for t in &map.tiles {
             for v in &t.terrain.vertices {
-                assert!(
-                    v.pos
-                        .iter()
-                        .chain(&v.normal)
-                        .chain(&v.color)
-                        .all(|x| x.is_finite())
+                assert!(v.pos.iter().chain(&v.normal).all(|x| x.is_finite()));
+                assert_eq!(
+                    v.mat_weights.iter().map(|&w| u32::from(w)).sum::<u32>(),
+                    255
                 );
                 let p = Vec3::from(v.pos);
                 assert!(p.cmpge(t.min - Vec3::splat(1.0e-3)).all());
@@ -571,7 +563,7 @@ mod tests {
     fn rings_meet_without_cracks() {
         let data = world();
         let centre = clipmap_centre(2048.0, 2048.0);
-        let map = build_clipmap(&data, &table(), centre);
+        let map = build_clipmap(&data, centre);
         // Along the outer border of ring 0 every vertex lies on the line between the two
         // nearest vertices of the coarse grid (the edge ring 1 draws).
         let e = RING_EXTENTS_M[0];
@@ -599,7 +591,7 @@ mod tests {
     #[test]
     fn water_follows_the_wet_cells_and_the_camera_moves_the_rings() {
         let data = world();
-        let map = build_clipmap(&data, &table(), clipmap_centre(100.0, 100.0));
+        let map = build_clipmap(&data, clipmap_centre(100.0, 100.0));
         let water: Vec<&FarTile> = map.tiles.iter().filter(|t| !t.water.is_empty()).collect();
         assert!(!water.is_empty());
         for t in water {
@@ -635,7 +627,7 @@ mod tests {
         // The wall 120 m away rises 200 m: sin(atan(200 / 120)) is about 0.86.
         assert!(bytes[0] > 190 && bytes[0] < 240, "{bytes:?}");
         // The coarse rings carry horizons, the finest ring none.
-        let map = build_clipmap(&data, &table(), clipmap_centre(2048.0, 2048.0));
+        let map = build_clipmap(&data, clipmap_centre(2048.0, 2048.0));
         for t in &map.tiles {
             assert_eq!(t.horizon.len(), t.terrain.vertices.len());
             if t.ring < HORIZON_FIRST_RING {
@@ -657,6 +649,6 @@ mod tests {
     fn degenerate_data_gives_no_tiles() {
         let mut data = world();
         data.cells = (1, 1);
-        assert!(build_clipmap(&data, &table(), (0.0, 0.0)).tiles.is_empty());
+        assert!(build_clipmap(&data, (0.0, 0.0)).tiles.is_empty());
     }
 }

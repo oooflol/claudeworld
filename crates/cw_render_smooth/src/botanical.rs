@@ -124,7 +124,7 @@ impl Mesher {
 
     fn crown_tint(&self, p: Vec3) -> f32 {
         let d = (p - self.crown_c).length() / self.crown_r.max(1.0e-3);
-        (0.42 + 0.58 * smoothstep(0.1, 1.0, d) + 0.08 * (p.y / self.height_m)).min(1.2)
+        (0.30 + 0.70 * smoothstep(0.1, 1.0, d) + 0.06 * (p.y / self.height_m)).min(1.2)
     }
 
     fn wind_at(&self, p: Vec3, order: u8, tip: f32) -> f32 {
@@ -442,7 +442,12 @@ pub fn build_botanical_mesh(
         }
     } else if lod == 0 {
         let n = terminals.len().max(1);
-        let per = (GAME_CARDS / n).clamp(1, 4);
+        // Conifers get denser tiered needle fronds.
+        let per = if m.style == 2 {
+            (GAME_CARDS / n + 2).clamp(3, 6)
+        } else {
+            (GAME_CARDS / n).clamp(1, 4)
+        };
         let stride = n.div_ceil(GAME_CARDS).max(1);
         for &i in terminals.iter().step_by(stride) {
             m.cluster(
