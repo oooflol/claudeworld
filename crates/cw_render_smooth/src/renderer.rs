@@ -839,7 +839,7 @@ impl SmoothRenderer {
             multisample,
             fragment: Some(wgpu::FragmentState {
                 module: &terrain_module,
-                entry_point: Some("fs_main"),
+                entry_point: Some("fs_chunk"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &color_target,
             }),
@@ -869,7 +869,7 @@ impl SmoothRenderer {
             multisample,
             fragment: Some(wgpu::FragmentState {
                 module: &terrain_module,
-                entry_point: Some("fs_main"),
+                entry_point: Some("fs_far"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &color_target,
             }),
