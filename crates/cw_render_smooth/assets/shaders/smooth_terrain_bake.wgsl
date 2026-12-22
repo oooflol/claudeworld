@@ -116,19 +116,30 @@ fn layer_none(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(h * 0.85 + g * 0.15, 0.0, 1.0), a, 1.0 - cav * 0.6, 0.5 + (g - 0.5) * 0.7);
 }
 
-// 1: hard stone: Voronoi fractured plates, sharp crevices, crystal speckles.
+// 1: natural fractured rock and riverbed stone: Voronoi plates whose coordinates are domain
+// warped (2-octave FBM) so the cells are irregular and jagged, plus multi-scale ridged fracture
+// lines and smoothly varying crack darkness, with crystal speckles.
 fn layer_grain(uv: vec2<f32>) -> vec4<f32> {
-    let w = worley(uv, vec2<i32>(7), 11u);
+    let wx = fbm(uv, vec2<i32>(4), 2, 61u) - 0.5;
+    let wy = fbm(uv + vec2<f32>(0.31, 0.17), vec2<i32>(4), 2, 63u) - 0.5;
+    let wuv = uv + vec2<f32>(wx, wy) * 0.30;
+    let w = worley(wuv, vec2<i32>(5), 11u);
     let edge = w.y - w.x;
-    let plate = smoothstep(0.0, 0.16, edge);
-    let crack = 1.0 - smoothstep(0.0, 0.07, edge);
+    // Ridged fracture noise at two scales: thin jagged lines crossing the plates.
+    let r1 = 1.0 - abs(2.0 * fbm(wuv, vec2<i32>(11), 3, 67u) - 1.0);
+    let r2 = 1.0 - abs(2.0 * fbm(wuv, vec2<i32>(29), 2, 69u) - 1.0);
+    let ridge = max(0.9 * smoothstep(0.92, 0.985, r1), 0.7 * smoothstep(0.93, 0.99, r2));
+    let wide = fbm(uv, vec2<i32>(3), 3, 71u);
+    let crack_w = mix(0.04, 0.11, wide);
+    let crack = max(1.0 - smoothstep(0.0, crack_w, edge), ridge);
+    let plate = smoothstep(0.0, 0.20, edge) * (1.0 - 0.6 * ridge);
     let tilt = hash1(vec2<i32>(i32(w.z * 997.0), 5), 3u);
     let fine = fbm(uv, vec2<i32>(40), 4, 5u);
-    let h = clamp(plate * (0.55 + 0.30 * w.z + 0.10 * tilt) + (fine - 0.5) * 0.22 + 0.10, 0.0, 1.0);
+    let h = clamp(plate * (0.50 + 0.30 * w.z + 0.15 * tilt) + (fine - 0.5) * 0.30 + (wide - 0.5) * 0.18 + 0.12, 0.0, 1.0);
     let sp = vn(uv * 192.0, vec2<i32>(192), 9u);
     let crystal = step(0.90, sp) * 0.6 - step(sp, 0.07) * 0.4;
-    let a = clamp(0.30 + 0.45 * w.z + (fine - 0.5) * 0.35 + crystal - crack * 0.35, 0.0, 1.0);
-    let cav = clamp(1.0 - crack * 0.9 - (1.0 - fine) * 0.15, 0.0, 1.0);
+    let a = clamp(0.30 + 0.45 * w.z + (fine - 0.5) * 0.35 + (wide - 0.5) * 0.25 + crystal - crack * (0.20 + 0.25 * wide), 0.0, 1.0);
+    let cav = clamp(1.0 - crack * 0.85 - (1.0 - fine) * 0.15, 0.0, 1.0);
     let r = clamp(0.42 + crack * 0.45 + (fine - 0.5) * 0.35 - crystal * 0.5, 0.0, 1.0);
     return vec4<f32>(h, a, cav, r);
 }

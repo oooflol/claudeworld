@@ -1,6 +1,7 @@
 // Instanced ground cover (grass tufts, wildflowers, ferns). Appended to the terrain, deform and
 // tree shaders, so it shares their lighting (sun, cascaded shadows, aerial perspective) through
-// `tree_shade`. Plants sway with the animation time and shrink away between 38 m and 55 m.
+// `tree_shade`. Plants sway with the animation time; from 45 m only ~25 % stay (grown 1.3x into sparse clumps) and
+// they shrink away by 80 m, where the terrain's grass-carpet shading takes over.
 
 struct CoverIn {
     @location(0) pos: vec3<f32>,
@@ -24,13 +25,25 @@ struct CoverVs {
     @location(5) prev_clip: vec4<f32>,
 }
 
-const COVER_FADE_START_M: f32 = 38.0;
-const COVER_FADE_END_M: f32 = 55.0;
+// Keep in sync with ground_cover.rs.
+const COVER_THIN_START_M: f32 = 45.0;
+const COVER_THIN_FULL_M: f32 = 56.0;
+const COVER_FADE_START_M: f32 = 66.0;
+const COVER_FADE_END_M: f32 = 80.0;
+const COVER_THIN_KEEP: f32 = 0.25;
+const COVER_FAR_GROWTH: f32 = 1.3;
 
 // Camera-relative position of a vertex at animation time `t`.
 fn cover_place(v: CoverIn, t: f32) -> vec3<f32> {
     let base = v.ip.xyz - frame.cam_pos.xyz;
-    let fade = 1.0 - smoothstep(COVER_FADE_START_M, COVER_FADE_END_M, length(base));
+    let dist = length(base);
+    // Deterministic thinning rank from the yaw (the CPU uses the same), scaled out smoothly as
+    // the surviving share drops so no tuft pops.
+    let rank = fract(v.ic.w * 17.31);
+    let keep = mix(1.0, COVER_THIN_KEEP, smoothstep(COVER_THIN_START_M, COVER_THIN_FULL_M, dist));
+    let thin = clamp((keep - rank) * 8.0, 0.0, 1.0);
+    let grow = mix(1.0, COVER_FAR_GROWTH, smoothstep(COVER_THIN_START_M, COVER_THIN_FULL_M, dist));
+    let fade = thin * grow * (1.0 - smoothstep(COVER_FADE_START_M, COVER_FADE_END_M, dist));
     let scale = v.ip.w * fade;
     var local = tree_rotate_y(v.pos * scale, v.ic.w);
     // Wind: a slow gust field plus a quicker flutter, growing with the square of the height.

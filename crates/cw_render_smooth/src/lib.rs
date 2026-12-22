@@ -12,6 +12,7 @@ pub mod foliage_tex;
 pub mod frustum;
 pub mod ground_cover;
 mod gtao;
+pub mod impostors;
 pub mod mesher;
 pub mod renderer;
 mod resolve;

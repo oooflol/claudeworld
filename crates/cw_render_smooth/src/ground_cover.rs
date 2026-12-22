@@ -4,7 +4,9 @@
 //! (`MicroShape::Grass`, `Flower`, `Frond`) standing on solid ground and keeps one deterministic
 //! spawn point per 0.4 m cell. Three tiny procedural meshes (18, 20 and 24 triangles) are drawn
 //! with one instanced draw call each. The vertex shader sways them with the animation time and
-//! scales them down between [`FADE_START_M`] and [`FADE_END_M`], so nothing pops.
+//! thins and scales them between [`FADE_START_M`] and [`FADE_END_M`], so nothing pops: from
+//! [`THIN_START_M`] only about a quarter of the tufts stay, grown by 1.3x into sparse mid-distance
+//! clumps that hand over to the terrain's grass-carpet shading.
 
 use crate::mesher::MaterialTable;
 use crate::trees::{Bucket, GpuMesh, draw_instanced, upload_mesh};
@@ -16,10 +18,15 @@ use std::collections::BTreeMap;
 
 const COVER_WGSL: &str = include_str!("../assets/shaders/smooth_cover.wgsl");
 
-/// Cover scales down from this distance, m.
-pub const FADE_START_M: f32 = 38.0;
+/// Cover thins out from this distance, m.
+pub const FADE_START_M: f32 = 45.0;
 /// Cover is gone beyond this distance, m.
-pub const FADE_END_M: f32 = 55.0;
+pub const FADE_END_M: f32 = 80.0;
+/// Share of the tufts that survive the thinning between 50 m and the end of the fade.
+pub const THIN_KEEP: f32 = 0.25;
+/// Beyond this distance a tuft the shader has already thinned away is not even uploaded, m.
+const CULL_THINNED_M: f32 = 58.0;
+const _: () = assert!(FADE_START_M < CULL_THINNED_M && CULL_THINNED_M < FADE_END_M);
 /// Most tufts alive at once.
 pub const MAX_COVER_INSTANCES: usize = 40_000;
 /// Edge of the spawn cell in voxels (0.4 m).
@@ -42,6 +49,11 @@ pub enum CoverKind {
 
 /// Kinds of cover.
 pub const COVER_KINDS: usize = 3;
+
+/// The thinning rank of a tuft in `[0, 1)`, derived from its yaw (the shader computes the same).
+fn thin_rank(yaw: f32) -> f32 {
+    (yaw * 17.31).fract()
+}
 
 /// One spawn point.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -456,7 +468,9 @@ impl CoverGpu {
                     f64::from(p.pos_m[2]),
                 ) - cam)
                     .length();
-                if d <= GATHER_M {
+                // Tufts the shader has thinned to nothing at this distance are not uploaded.
+                let thinned = d > f64::from(CULL_THINNED_M) && thin_rank(p.yaw) >= THIN_KEEP + 0.06;
+                if d <= GATHER_M && !thinned {
                     found.push((d as f32, *p));
                 }
             }
@@ -594,6 +608,14 @@ mod tests {
         world.set(VoxelPos::new(1, 9, 1), Voxel::AIR);
         let fewer = collect_cover(&world, &table, ChunkPos::new(0, 0, 0));
         assert!(fewer.len() <= 4);
+    }
+
+    #[test]
+    fn thinning_keeps_about_a_quarter() {
+        let kept = (0..10_000)
+            .filter(|&i| thin_rank(i as f32 * 0.000_628) < THIN_KEEP + 0.06)
+            .count();
+        assert!((2700..3600).contains(&kept), "{kept}");
     }
 
     #[test]
