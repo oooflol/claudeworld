@@ -12,6 +12,7 @@
 //! without cracks. Vertices hold absolute world metres; the renderer shifts the meshes by the
 //! (f64) camera position every frame.
 
+use crate::far_surface::{FarSurface, bake_far_surface};
 use crate::mesher::{ChunkMesh, Vertex, WaterMesh, WaterVertex};
 use cw_core::glam::Vec3;
 use cw_render::FarTerrainData;
@@ -65,6 +66,8 @@ pub struct FarClipmap {
     pub centre_m: (f32, f32),
     /// Non-empty tiles, ring by ring.
     pub tiles: Vec<FarTile>,
+    /// The per-ring surface textures `fs_far` samples (see [`crate::far_surface`]).
+    pub surface: FarSurface,
 }
 
 impl FarClipmap {
@@ -137,7 +140,7 @@ pub fn plan_water_depth_m(data: &FarTerrainData, x: f64, z: f64, y_m: f64) -> f3
 /// Ground materials at `(x, z)`: the four nearest cells' surface materials, up to four distinct
 /// ones, ascending by index with bilinear weights summing to 255 (the layout of
 /// [`crate::mesher::Vertex`]).
-fn ground_materials(data: &FarTerrainData, x: f32, z: f32) -> ([u8; 4], [u8; 4]) {
+pub(crate) fn ground_materials(data: &FarTerrainData, x: f32, z: f32) -> ([u8; 4], [u8; 4]) {
     let (w, h) = data.cells;
     let u = (x / data.cell_m - 0.5).clamp(0.0, (w - 1) as f32);
     let v = (z / data.cell_m - 0.5).clamp(0.0, (h - 1) as f32);
@@ -286,6 +289,7 @@ pub fn build_clipmap(data: &FarTerrainData, centre_m: (f32, f32)) -> FarClipmap 
         return FarClipmap {
             centre_m,
             tiles: Vec::new(),
+            surface: FarSurface::default(),
         };
     }
     let size_m = (w as f32 * data.cell_m, h as f32 * data.cell_m);
@@ -295,7 +299,11 @@ pub fn build_clipmap(data: &FarTerrainData, centre_m: (f32, f32)) -> FarClipmap 
         .map(|spec| build_tile(data, spec, size_m))
         .filter(|t| !t.terrain.is_empty())
         .collect();
-    FarClipmap { centre_m, tiles }
+    FarClipmap {
+        centre_m,
+        tiles,
+        surface: bake_far_surface(data, centre_m),
+    }
 }
 
 /// Gentle concavity AO of the far terrain from the mean neighbour rise per cell width

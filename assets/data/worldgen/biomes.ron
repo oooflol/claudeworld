@@ -13,6 +13,19 @@
     // of safety FS = c / (gamma z sin(b) cos(b)) + tan(phi) / tan(b) of every layer boundary is
     // at least this (c = cohesion_dry_pa, phi = angle of repose of the material; b = plan slope).
     stability: (min_factor_of_safety: 1.2),
+    // Regolith mantle: a minimum soil cover on gentle ground so bedrock strata outcrop only on steep
+    // faces, cliffs and channel cuts instead of striping the hills. Slope is rise over run (0.70 is
+    // about 35 degrees). A column keeps at least that thickness of its biome's soil layers (never
+    // more than the biome's own soil depth). The thickness runs from flat_thickness_m on flat ground
+    // to steep_thickness_m at max_slope, scaled by plan curvature (thicker in hollows, thinner on
+    // ridges), and the mantle fades to nothing over `transition` below max_slope.
+    regolith: (
+        max_slope: 0.70,
+        transition: 0.15,
+        flat_thickness_m: 0.8,
+        steep_thickness_m: 0.3,
+        curvature_gain: 3.0,
+    ),
     beds: (
         river: [("gravel", 0.8)],
         lake: [("silt", 2.5)],

@@ -65,6 +65,10 @@ lighting (`shade_surface`). Up to 64 point lights add to terrain, trees and boxe
   re-merged and re-uploaded when any of its chunks changes), so a frame draws ~100-200 regions.
 - The far terrain is a 4-ring clipmap (`far_mesh`: 4/8/16/32 m cells out to 256/640/1536 m/world
   edge) in 4 quadrant tiles per ring, rebuilt when the camera moves 32 m; ring borders are stitched.
+  Each rebuild also bakes per-ring 256 x 256 surface textures (`far_surface`: baked normals with
+  erosion detail, a material pair per texel, forest canopy density; 2 MiB) that `fs_far` samples;
+  `fs_far` dither-fades over a 7 m band inside the loaded columns instead of a hard `discard`
+  (`fs_chunk` stays discard-free).
 - Shadow cascades 1 and 2 are cached (`cascade_cache`): re-rendered when the sun, their slice,
   trees/boxes or terrain inside change, at most one per frame; cascade 0 is drawn every frame.
 - `CW_SMOOTH_SKIP=far,water,hydro,depthcopy,sky,trees,chunks` leaves passes out for profiling.

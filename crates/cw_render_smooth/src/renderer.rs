@@ -7,6 +7,7 @@ use crate::cascade_cache::{self, CachedCascade};
 use crate::dynamic::{self, DynamicGpu};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
 use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
+use crate::far_surface::FarSurfaceGpu;
 use crate::frustum::Frustum;
 use crate::ground_cover::{CoverGpu, CoverPoint, collect_cover};
 use crate::gtao::{AO_FORMAT, GtaoInputs, GtaoPass, half_size};
@@ -492,6 +493,8 @@ pub struct SmoothRenderer {
     terrain_tex: TerrainTextures,
     /// The GPU material table (`MaterialGpu` per material index).
     material_buffer: wgpu::Buffer,
+    /// Baked per-ring surface textures of the far clipmap.
+    far_surface: FarSurfaceGpu,
     exposure: ExposureGpu,
     /// Dual-Kawase bloom and radial sun shafts.
     post: PostPass,
@@ -734,6 +737,38 @@ impl SmoothRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // Far clipmap surface: per-ring normal / canopy texture, material texture and the
+                // ring windows (see far_surface.rs).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 16,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let offsets_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -776,6 +811,7 @@ impl SmoothRenderer {
         let exposure = ExposureGpu::new(device);
         let post = PostPass::new(device, hdr_format, &frame_bgl);
         let terrain_tex = TerrainTextures::bake(device, queue);
+        let far_surface = FarSurfaceGpu::new(device);
         let material_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smooth material table"),
             size: (MATERIAL_SLOTS * size_of::<MaterialGpu>()) as u64,
@@ -798,6 +834,7 @@ impl SmoothRenderer {
             &atmos,
             &terrain_tex,
             &material_buffer,
+            &far_surface,
         );
         let offsets_bind = Self::make_offsets_bind(device, &offsets_bgl, &offsets_buffer);
 
@@ -1058,6 +1095,7 @@ impl SmoothRenderer {
             atmos,
             terrain_tex,
             material_buffer,
+            far_surface,
             exposure,
             post,
             last_frame_at: None,
@@ -1115,6 +1153,7 @@ impl SmoothRenderer {
         atmos: &AtmosGpu,
         terrain: &TerrainTextures,
         materials: &wgpu::Buffer,
+        far_surface: &FarSurfaceGpu,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth frame bind"),
@@ -1175,6 +1214,18 @@ impl SmoothRenderer {
                 wgpu::BindGroupEntry {
                     binding: 13,
                     resource: wgpu::BindingResource::Sampler(&terrain.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(&far_surface.normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: wgpu::BindingResource::TextureView(&far_surface.material_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: far_surface.rings.as_entire_binding(),
                 },
             ],
         })
@@ -1565,7 +1616,7 @@ impl SmoothRenderer {
     pub fn set_far_terrain(
         &mut self,
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         data: &FarTerrainData,
     ) -> Result<(), SmoothError> {
         let (w, h) = data.cells;
@@ -1576,16 +1627,17 @@ impl SmoothRenderer {
         }
         self.far_data = Some(data.clone());
         let cam = self.lod_camera();
-        self.rebuild_clipmap(device, cam);
+        self.rebuild_clipmap(device, queue, cam);
         Ok(())
     }
 
     /// Meshes the clipmap around `cam` and replaces the GPU tiles.
-    fn rebuild_clipmap(&mut self, device: &wgpu::Device, cam: DVec3) {
+    fn rebuild_clipmap(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: DVec3) {
         let Some(data) = &self.far_data else {
             return;
         };
         let map: FarClipmap = build_clipmap(data, clipmap_centre(cam.x, cam.z));
+        self.far_surface.upload(queue, &map.surface);
         self.far_triangles = map.terrain_triangles() as u64;
         self.far_water_triangles = map.water_triangles() as u64;
         self.far_tiles = map
@@ -2092,6 +2144,7 @@ impl SmoothRenderer {
             &self.atmos,
             &self.terrain_tex,
             &self.material_buffer,
+            &self.far_surface,
         );
         self.offsets_bind =
             Self::make_offsets_bind(&self.device, &self.offsets_bgl, &self.offsets_buffer);
@@ -2349,7 +2402,7 @@ impl SmoothRenderer {
                 .is_none_or(|at| needs_rebuild(at, (cam.x, cam.z)))
         {
             let device = self.device.clone();
-            self.rebuild_clipmap(&device, cam);
+            self.rebuild_clipmap(&device, queue, cam);
         }
         // Camera-relative region offsets (the f64 subtraction keeps far-away worlds jitter free).
         self.offsets[0] = [(-cam.x) as f32, (-cam.y) as f32, (-cam.z) as f32, 1.0];
