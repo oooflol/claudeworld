@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// Query slots written per frame. The ray marcher uses the first ten: begin/end of the primary,
 /// shadow, lighting and TAA (resolve + present) passes, then of the smoke passes (only valid when
-/// they ran). The smooth renderer uses all eighteen, see [`GpuTimer::record_smooth`].
-pub const QUERY_COUNT: u32 = 18;
+/// they ran). The smooth renderer uses all twenty-two, see [`GpuTimer::record_smooth`].
+pub const QUERY_COUNT: u32 = 22;
 
 /// Smooth renderer query layout: begin/end pairs of the three shadow cascades (slots 0 to 5), the
 /// opaque main pass, the water pass, the smoke pass, the TAAU resolve + tonemap passes, the
@@ -29,6 +29,10 @@ pub mod smooth_slots {
     pub const ATMOS: u32 = 14;
     /// Auto exposure compute passes begin.
     pub const EXPOSURE: u32 = 16;
+    /// Half-resolution GTAO compute pass begin.
+    pub const GTAO: u32 = 18;
+    /// Contact shadow, ambient occlusion and aerial perspective composite pass begin.
+    pub const COMPOSITE: u32 = 20;
 }
 const RING: usize = 4;
 const IDLE: u8 = 0;
@@ -55,6 +59,8 @@ pub struct GpuTimings {
     /// Smooth renderer: atmosphere LUTs (sky view, aerial perspective, sky SH) and auto
     /// exposure; 0 for the ray marcher.
     pub atmos_ms: f32,
+    /// Smooth renderer: GTAO plus the contact shadow and fog composite; 0 for the ray marcher.
+    pub ao_ms: f32,
 }
 
 struct Slot {
@@ -194,6 +200,7 @@ impl GpuTimer {
                     // earlier compute passes), so the resolve + present pass is the remainder.
                     taa_ms: (ms(0, 7) - ms(0, 1) - ms(2, 3) - ms(4, 5) - smoke_ms).max(0.0),
                     atmos_ms: 0.0,
+                    ao_ms: 0.0,
                 };
                 self.latest = Some(timings);
                 self.fresh.push(timings);
@@ -230,12 +237,14 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         (smooth_slots::cascade(2), 0),
         (smooth_slots::ATMOS, 5),
         (smooth_slots::MAIN, 1),
+        (smooth_slots::GTAO, 6),
+        (smooth_slots::COMPOSITE, 6),
         (smooth_slots::WATER, 2),
         (smooth_slots::SMOKE, 3),
         (smooth_slots::EXPOSURE, 5),
         (smooth_slots::RESOLVE, 4),
     ];
-    let mut parts = [0u64; 6];
+    let mut parts = [0u64; 7];
     let mut first: Option<u64> = None;
     let mut prev_end = 0u64;
     for (begin, bucket) in order {
@@ -257,5 +266,6 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         smoke_ms: ms(parts[3]),
         taa_ms: ms(parts[4]),
         atmos_ms: ms(parts[5]),
+        ao_ms: ms(parts[6]),
     }
 }

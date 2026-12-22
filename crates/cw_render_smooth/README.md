@@ -18,6 +18,13 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   a 1-workgroup L2 spherical harmonics pass (sky ambient + sun colour). `exposure.rs` +
   `smooth_exposure.wgsl`: 64-bin log-luminance histogram, trimmed mean, eased adaptation; the
   resolve pass multiplies the adapted exposure in before AgX. Scene shaders write unexposed HDR.
+- **Grounding (S2A):** the opaque passes write four targets (direct light, motion, octahedral
+  normal as `Rg16Float`, ambient light). `gtao.rs` + `smooth_gtao.wgsl`: a half-resolution GTAO
+  occludes the ambient light only; a composite pass upsamples it (depth and normal aware), adds a
+  12-step screen-space contact shadow to the direct light only, and applies the aerial
+  perspective once for every opaque pixel. Far clipmap vertices carry 8 baked horizon bytes
+  (`far_mesh::horizon_bytes`, second vertex stream, `vs_far`) that shadow terrain beyond the last
+  cascade. The sky pass draws the clouds per pixel over a cloud-free sky view LUT.
 - **Smoke:** `set_smoke_grid` binds the atmosphere window; `smooth_smoke.wgsl` marches it after the water pass.
 
 Both meshers share everything but the vertex placement: a blurred `[1, 2, 1]^3` density, one vertex

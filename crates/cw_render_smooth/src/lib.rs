@@ -11,6 +11,7 @@ pub mod far_mesh;
 pub mod foliage_tex;
 pub mod frustum;
 pub mod ground_cover;
+mod gtao;
 pub mod mesher;
 pub mod renderer;
 mod resolve;

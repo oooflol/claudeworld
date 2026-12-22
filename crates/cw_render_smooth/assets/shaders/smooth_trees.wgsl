@@ -1,6 +1,6 @@
 // Instanced smooth trees. Appended to smooth_terrain.wgsl (frame uniform, shadow map, sky, fog,
 // AgX) and smooth_trees_deform.wgsl (per-instance deformation), so trees are lit exactly like
-// the terrain: sun + hemisphere ambient + cascaded shadows + aerial perspective + ACES, plus
+// the terrain: sun + hemisphere ambient + cascaded shadows (the composite pass adds aerial perspective), plus
 // foliage wrap lighting, back-lit translucency and per-tree colour variation.
 
 struct TreeVs {
@@ -64,15 +64,15 @@ fn perturb_normal(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>,
 }
 
 // Shared lighting of every tree fragment: `n` faces the viewer, `tint` is the ambient shade.
-fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tint: f32) -> vec4<f32> {
+fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tint: f32) -> Lit {
     let dist = length(rel);
     let d = rel / max(dist, 1.0e-4);
     let view = frame.misc.x;
     if (view == 2u) {
-        return finish(n * 0.5 + 0.5);
+        return Lit(n * 0.5 + 0.5, vec3<f32>(0.0));
     }
     if (view == 1u) {
-        return finish(albedo);
+        return Lit(albedo, vec3<f32>(0.0));
     }
 
     let sun = frame.sun.xyz;
@@ -89,21 +89,27 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
     let sun_col = sun_color();
     let ambient = ambient_light(n);
     let shade = clamp(tint, 0.0, 1.2);
-    var col = albedo * (sun_col * (diffuse * sun_i * vis * mix(1.0, shade, 0.4)) + ambient * shade);
+    var direct = albedo * (sun_col * (diffuse * sun_i * vis * mix(1.0, shade, 0.4)));
 
     // Back-lit canopy: sunlight scattered through the leaves towards a viewer looking at the sun.
     if (foliage) {
         let toward_sun = pow(max(dot(d, sun), 0.0), 4.0);
         let through = toward_sun * max(-ndl, 0.0) * 0.9;
-        col += albedo * vec3<f32>(1.0, 1.1, 0.5) * sun_col * (through * sun_i * vis * shade);
+        direct += albedo * vec3<f32>(1.0, 1.1, 0.5) * sun_col * (through * sun_i * vis * shade);
     }
 
     // Local point lights (fires, furnaces); foliage wraps the light around its edges.
-    col += point_light_sum(rel, n, albedo, select(0.0, 0.35, foliage)) * shade;
+    let ambient_lit = albedo * ambient * shade + point_light_sum(rel, n, albedo, select(0.0, 0.35, foliage)) * shade;
+    return Lit(direct, ambient_lit);
+}
 
-    // Aerial perspective, as for the terrain.
-    col = apply_underwater(apply_aerial(col, rel), rel);
-    return finish(col);
+// The opaque outputs of a tree or cover fragment.
+fn tree_out(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tint: f32, vel: vec2<f32>) -> Opaque {
+    let l = tree_shade(rel, n, albedo, foliage, tint);
+    if (frame.misc.x != 0u) {
+        return make_flat(l.direct, n, vel);
+    }
+    return make_opaque(l, n, vel);
 }
 
 @fragment
@@ -113,7 +119,7 @@ fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> Opaque {
     if (!front) {
         n = -n;
     }
-    return Opaque(tree_shade(in.rel, n, in.albedo, in.part >= 0.5, in.tint), motion_vector(in.pos, in.prev_clip));
+    return tree_out(in.rel, n, in.albedo, in.part >= 0.5, in.tint, motion_vector(in.pos, in.prev_clip));
 }
 
 // ---- Botanical trees: species meshes with bark and alpha-tested leaf-sprig cards ----
@@ -189,5 +195,5 @@ fn fs_bot(in: BotVs) -> Opaque {
         let detail = perturb_normal(n0, dp1, dp2, g1, g2, normalize(vec3<f32>(nm.xy * k, nm.z)));
         n = detail;
     }
-    return Opaque(tree_shade(in.rel, n, albedo, is_leaf, in.tint), motion_vector(in.pos, in.prev_clip));
+    return tree_out(in.rel, n, albedo, is_leaf, in.tint, motion_vector(in.pos, in.prev_clip));
 }

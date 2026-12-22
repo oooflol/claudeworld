@@ -27,6 +27,17 @@ pub const RING_EXTENTS_M: [f32; 3] = [256.0, 640.0, 1536.0];
 pub const REBUILD_DISTANCE_M: f32 = 32.0;
 /// Number of rings.
 const RINGS: usize = RING_STEPS_M.len();
+/// Number of azimuths the horizon is baked for (every 45 degrees from +x towards +z).
+pub const HORIZON_AZIMUTHS: usize = 8;
+/// Marching samples per horizon azimuth, exponentially spaced from [`HORIZON_NEAR_M`] to
+/// [`HORIZON_FAR_M`].
+const HORIZON_STEPS: usize = 14;
+/// Distance of the first horizon sample.
+const HORIZON_NEAR_M: f32 = 24.0;
+/// Distance of the last horizon sample.
+const HORIZON_FAR_M: f32 = 2400.0;
+/// Rings finer than this are never shaded by the horizon (the cascaded shadow maps cover them).
+const HORIZON_FIRST_RING: usize = 1;
 
 /// One quadrant of one ring: terrain and water meshes in absolute world metres plus bounds.
 #[derive(Clone, Debug, Default)]
@@ -37,6 +48,10 @@ pub struct FarTile {
     pub terrain: ChunkMesh,
     /// Water surface at `water_level_m` over the cells that have one.
     pub water: WaterMesh,
+    /// Per terrain vertex: the sine of the horizon elevation at 8 azimuths, one byte each (see
+    /// [`horizon_bytes`]), packed little endian into two words. All zero on the rings the
+    /// shadow cascades cover.
+    pub horizon: Vec<[u32; 2]>,
     /// Lower corner of the bounding box of both meshes, world metres.
     pub min: Vec3,
     /// Upper corner of the bounding box of both meshes, world metres.
@@ -141,6 +156,48 @@ fn ground_colour(data: &FarTerrainData, table: &MaterialTable, x: f32, z: f32) -
         r += m.roughness * wt;
     }
     (c.to_array(), r)
+}
+
+/// Horizon of the ground at `(x, z)` (world metres, height `y_m`): for each of 8 azimuths
+/// (direction `(cos(k * 45 deg), sin(k * 45 deg))` in `(x, z)`) the sine of the highest elevation
+/// angle at which the height field blocks the sky, clamped to `[0, 1]` and stored in one byte
+/// (`255` = straight up). A sun whose elevation sine is below the stored value is hidden behind
+/// the terrain; the renderer interpolates between the two nearest azimuths.
+pub fn horizon_bytes(data: &FarTerrainData, x: f32, z: f32, y_m: f32) -> [u8; HORIZON_AZIMUTHS] {
+    let size = (
+        data.cells.0 as f32 * data.cell_m,
+        data.cells.1 as f32 * data.cell_m,
+    );
+    let ratio = (HORIZON_FAR_M / HORIZON_NEAR_M).powf(1.0 / (HORIZON_STEPS - 1) as f32);
+    let mut out = [0u8; HORIZON_AZIMUTHS];
+    for (k, byte) in out.iter_mut().enumerate() {
+        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+        let (dx, dz) = (a.cos(), a.sin());
+        let mut best = 0.0f32;
+        let mut dist = HORIZON_NEAR_M;
+        for _ in 0..HORIZON_STEPS {
+            let (px, pz) = (x + dx * dist, z + dz * dist);
+            if px < 0.0 || pz < 0.0 || px > size.0 || pz > size.1 {
+                break;
+            }
+            let rise = bilinear(data, &data.height_m, px, pz) - y_m;
+            if rise > 0.0 {
+                best = best.max(rise / (rise * rise + dist * dist).sqrt());
+            }
+            dist *= ratio;
+        }
+        *byte = (best * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// Packs 8 horizon bytes into two little endian words (byte `k` in word `k / 4`, bits
+/// `8 * (k % 4)`), the layout `vs_far` unpacks.
+pub fn pack_horizon(bytes: [u8; HORIZON_AZIMUTHS]) -> [u32; 2] {
+    [
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+    ]
 }
 
 /// One quadrant of a ring, in grid indices of the ring's step.
@@ -333,10 +390,20 @@ fn build_tile(
             );
         }
     }
+    let horizon = if spec.ring >= HORIZON_FIRST_RING {
+        terrain
+            .vertices
+            .iter()
+            .map(|v| pack_horizon(horizon_bytes(data, v.pos[0], v.pos[2], v.pos[1])))
+            .collect()
+    } else {
+        vec![[0; 2]; terrain.vertices.len()]
+    };
     FarTile {
         ring: spec.ring,
         terrain,
         water,
+        horizon,
         min: lo,
         max: hi,
     }
@@ -547,6 +614,43 @@ mod tests {
         // A corner camera still covers the whole world once.
         let area: f64 = map.tiles.iter().map(|t| area_xz(&t.terrain)).sum();
         assert!((area - 4096.0 * 4096.0).abs() < 1.0, "{area}");
+    }
+
+    #[test]
+    fn a_valley_floor_sees_high_horizons_over_its_ridges_and_low_ones_down_the_valley() {
+        // A valley running along z: walls 200 m high 120 m either side of x = 2048, flat otherwise.
+        let mut data = world();
+        let (w, h) = data.cells;
+        for j in 0..h {
+            for i in 0..w {
+                let x = (i as f32 + 0.5) * data.cell_m;
+                let wall = (x - 2048.0).abs() > 120.0;
+                data.height_m[j * w + i] = if wall { 250.0 } else { 50.0 };
+            }
+        }
+        let bytes = horizon_bytes(&data, 2048.0, 2048.0, 50.0);
+        // +x (azimuth 0) and -x (azimuth 4) face the walls, +-z (2 and 6) run down the valley.
+        assert!(bytes[0] > 100 && bytes[4] > 100, "{bytes:?}");
+        assert!(bytes[2] < 5 && bytes[6] < 5, "{bytes:?}");
+        // The wall 120 m away rises 200 m: sin(atan(200 / 120)) is about 0.86.
+        assert!(bytes[0] > 190 && bytes[0] < 240, "{bytes:?}");
+        // The coarse rings carry horizons, the finest ring none.
+        let map = build_clipmap(&data, &table(), clipmap_centre(2048.0, 2048.0));
+        for t in &map.tiles {
+            assert_eq!(t.horizon.len(), t.terrain.vertices.len());
+            if t.ring < HORIZON_FIRST_RING {
+                assert!(t.horizon.iter().all(|h| *h == [0, 0]));
+            }
+        }
+        assert!(
+            map.tiles
+                .iter()
+                .any(|t| t.ring >= HORIZON_FIRST_RING && t.horizon.iter().any(|h| *h != [0, 0]))
+        );
+        assert_eq!(
+            pack_horizon([1, 2, 3, 4, 5, 6, 7, 8]),
+            [0x0403_0201, 0x0807_0605]
+        );
     }
 
     #[test]

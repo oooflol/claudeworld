@@ -107,6 +107,7 @@ pub(crate) struct AtmosGpu {
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     sky_view: wgpu::TextureView,
+    sky_clear: wgpu::TextureView,
     aerial: wgpu::TextureView,
     sky_sh: wgpu::Buffer,
     // Kept alive for the views and bind groups.
@@ -176,6 +177,12 @@ impl AtmosGpu {
             1,
         );
         let sv_tex = make_texture("smooth sky view lut", SKY_VIEW_SIZE.0, SKY_VIEW_SIZE.1, 1);
+        let sv_clear_tex = make_texture(
+            "smooth clear sky view lut",
+            SKY_VIEW_SIZE.0,
+            SKY_VIEW_SIZE.1,
+            1,
+        );
         let ap_tex = make_texture(
             "smooth aerial perspective lut",
             AERIAL_SIZE,
@@ -183,8 +190,13 @@ impl AtmosGpu {
             AERIAL_SIZE,
         );
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let (t_view, ms_view, sv_view, ap_view) =
-            (view(&t_tex), view(&ms_tex), view(&sv_tex), view(&ap_tex));
+        let (t_view, ms_view, sv_view, ap_view, sv_clear_view) = (
+            view(&t_tex),
+            view(&ms_tex),
+            view(&sv_tex),
+            view(&ap_tex),
+            view(&sv_clear_tex),
+        );
         // Zeroed: black spherical harmonics and a black sun until the first frame is recorded.
         let sky_sh = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("smooth sky sh"),
@@ -272,6 +284,7 @@ impl AtmosGpu {
                 sampled_texture(4),
                 storage_texture(5, d2),
                 sampler_entry(),
+                storage_texture(10, d2),
             ],
             vec![
                 u(),
@@ -279,6 +292,7 @@ impl AtmosGpu {
                 tex(4, &ms_view),
                 tex(5, &sv_view),
                 s(),
+                tex(10, &sv_clear_view),
             ],
             (SKY_VIEW_SIZE.0.div_ceil(8), SKY_VIEW_SIZE.1.div_ceil(8), 1),
         );
@@ -324,9 +338,10 @@ impl AtmosGpu {
             uniform,
             sampler,
             sky_view: sv_view,
+            sky_clear: sv_clear_view,
             aerial: ap_view,
             sky_sh,
-            _textures: vec![t_tex, ms_tex, sv_tex, ap_tex],
+            _textures: vec![t_tex, ms_tex, sv_tex, sv_clear_tex, ap_tex],
             transmittance,
             multi_scatter,
             sky_view_stage,
@@ -339,6 +354,11 @@ impl AtmosGpu {
     /// The sky view LUT (sampled by the scene shaders).
     pub(crate) fn sky_view(&self) -> &wgpu::TextureView {
         &self.sky_view
+    }
+
+    /// The sky view LUT without clouds (the sky pass draws them per pixel).
+    pub(crate) fn sky_clear(&self) -> &wgpu::TextureView {
+        &self.sky_clear
     }
 
     /// The aerial perspective froxel LUT (sampled by the scene shaders).
