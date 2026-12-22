@@ -112,7 +112,7 @@ claudeworld [options]
                              demo_snapshot, demo_shots, demo_perf_from_s, demo_perf_to_s, burn_rate_scale, cave_*)
   --bench-gpu-headless       settle the view (--camera, --sun, --set), render 20 warm-up + 120 measured frames
                              offscreen (no present, no vsync) and log gpu_bench p50/p95 ms of total, primary,
-                             shadow, lighting and taa; exits 0
+                             shadow, lighting, taa and atmos (atmosphere LUTs + auto exposure); exits 0
   --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
 

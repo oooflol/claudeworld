@@ -43,12 +43,13 @@ fn p50_p95(samples: &[GpuTimings], f: Column) -> (f32, f32) {
 
 /// One parseable line: `gpu_bench frames=N total_p50=.. total_p95=.. primary_p50=.. ...` (ms).
 pub fn report_line(samples: &[GpuTimings]) -> String {
-    let columns: [(&str, Column); 5] = [
+    let columns: [(&str, Column); 6] = [
         ("total", |t| t.total_ms),
         ("primary", |t| t.primary_ms),
         ("shadow", |t| t.shadow_ms),
         ("lighting", |t| t.lighting_ms),
         ("taa", |t| t.taa_ms),
+        ("atmos", |t| t.atmos_ms),
     ];
     let mut line = format!("gpu_bench frames={}", samples.len());
     for (name, f) in columns {

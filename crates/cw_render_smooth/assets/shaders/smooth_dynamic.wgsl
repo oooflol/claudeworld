@@ -45,10 +45,10 @@ fn fs_dyn(in: DynVs) -> Opaque {
     let vel = motion_vector(in.pos, in.prev_clip);
     let view = frame.misc.x;
     if (view == 2u) {
-        return Opaque(finish((n * 0.5 + 0.5) / frame.params.x), vel);
+        return Opaque(finish(n * 0.5 + 0.5), vel);
     }
     if (view == 1u) {
-        return Opaque(finish(in.color / frame.params.x), vel);
+        return Opaque(finish(in.color), vel);
     }
     return Opaque(finish(shade_surface(in.rel, n, n, in.color, in.rough, 1.0)), vel);
 }

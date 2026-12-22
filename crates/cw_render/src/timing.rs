@@ -2,15 +2,16 @@
 //! results never stalls the frame.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// Query slots written per frame. The ray marcher uses the first ten: begin/end of the primary,
 /// shadow, lighting and TAA (resolve + present) passes, then of the smoke passes (only valid when
-/// they ran). The smooth renderer uses all sixteen, see [`GpuTimer::record_smooth`].
-pub const QUERY_COUNT: u32 = 16;
+/// they ran). The smooth renderer uses all eighteen, see [`GpuTimer::record_smooth`].
+pub const QUERY_COUNT: u32 = 18;
 
 /// Smooth renderer query layout: begin/end pairs of the three shadow cascades (slots 0 to 5), the
-/// opaque main pass, the water pass, the smoke pass and the TAAU resolve + tonemap passes.
+/// opaque main pass, the water pass, the smoke pass, the TAAU resolve + tonemap passes, the
+/// atmosphere LUT passes and the auto exposure passes.
 pub mod smooth_slots {
     /// First slot of cascade `i` (its end is the next slot).
     pub const fn cascade(i: u32) -> u32 {
@@ -24,6 +25,10 @@ pub mod smooth_slots {
     pub const SMOKE: u32 = 10;
     /// Resolve (TAAU + tonemap + CAS) begin.
     pub const RESOLVE: u32 = 12;
+    /// Atmosphere compute passes (sky view, aerial perspective, sky SH) begin.
+    pub const ATMOS: u32 = 14;
+    /// Auto exposure compute passes begin.
+    pub const EXPOSURE: u32 = 16;
 }
 const RING: usize = 4;
 const IDLE: u8 = 0;
@@ -47,6 +52,9 @@ pub struct GpuTimings {
     pub taa_ms: f32,
     /// Smoke passes (sweep, sun visibility, march, composite); 0 when the smoke is not drawn.
     pub smoke_ms: f32,
+    /// Smooth renderer: atmosphere LUTs (sky view, aerial perspective, sky SH) and auto
+    /// exposure; 0 for the ray marcher.
+    pub atmos_ms: f32,
 }
 
 struct Slot {
@@ -55,7 +63,7 @@ struct Slot {
     /// The smoke passes ran in the frame this slot holds.
     smoke: Arc<AtomicU8>,
     /// Smooth layout: bit `n` set when query slot `n` was written (0: ray marcher layout).
-    written: Arc<AtomicU16>,
+    written: Arc<AtomicU32>,
 }
 
 /// Timestamp query set plus read-back ring.
@@ -97,7 +105,7 @@ impl GpuTimer {
                 }),
                 state: Arc::new(AtomicU8::new(IDLE)),
                 smoke: Arc::new(AtomicU8::new(0)),
-                written: Arc::new(AtomicU16::new(0)),
+                written: Arc::new(AtomicU32::new(0)),
             })
             .collect();
         Self {
@@ -120,11 +128,11 @@ impl GpuTimer {
     /// Like [`GpuTimer::record`] for the smooth renderer's slot layout ([`smooth_slots`]).
     /// `written` has bit `n` set for every query slot a pass wrote this frame; cached cascades
     /// and absent water or smoke passes leave their bits clear and so contribute nothing.
-    pub fn record_smooth(&mut self, encoder: &mut wgpu::CommandEncoder, written: u16) {
+    pub fn record_smooth(&mut self, encoder: &mut wgpu::CommandEncoder, written: u32) {
         self.record_with(encoder, false, written.max(1));
     }
 
-    fn record_with(&mut self, encoder: &mut wgpu::CommandEncoder, smoke_ran: bool, written: u16) {
+    fn record_with(&mut self, encoder: &mut wgpu::CommandEncoder, smoke_ran: bool, written: u32) {
         let idx = self.frame % RING;
         self.frame += 1;
         let slot = &self.slots[idx];
@@ -185,6 +193,7 @@ impl GpuTimer {
                     // Render-pass timestamps are not reliable on Metal (the begin stamp can precede
                     // earlier compute passes), so the resolve + present pass is the remainder.
                     taa_ms: (ms(0, 7) - ms(0, 1) - ms(2, 3) - ms(4, 5) - smoke_ms).max(0.0),
+                    atmos_ms: 0.0,
                 };
                 self.latest = Some(timings);
                 self.fresh.push(timings);
@@ -212,23 +221,25 @@ impl GpuTimer {
 /// overlaps the previous fragment work), so each pass is charged the time from the end of the
 /// previous written pass to its own end (the first pass from its own begin). The parts then add
 /// up to the total.
-fn smooth_timings(ts: &[u64], written: u16, period_ns: f32) -> GpuTimings {
+fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
     let ms = |ticks: u64| ticks as f32 * period_ns * 1e-6;
     // Passes in submission order: (first query slot, bucket).
     let order = [
         (smooth_slots::cascade(0), 0),
         (smooth_slots::cascade(1), 0),
         (smooth_slots::cascade(2), 0),
+        (smooth_slots::ATMOS, 5),
         (smooth_slots::MAIN, 1),
         (smooth_slots::WATER, 2),
         (smooth_slots::SMOKE, 3),
+        (smooth_slots::EXPOSURE, 5),
         (smooth_slots::RESOLVE, 4),
     ];
-    let mut parts = [0u64; 5];
+    let mut parts = [0u64; 6];
     let mut first: Option<u64> = None;
     let mut prev_end = 0u64;
     for (begin, bucket) in order {
-        let both = 0b11u16 << begin;
+        let both = 0b11u32 << begin;
         if written & both != both {
             continue;
         }
@@ -245,5 +256,6 @@ fn smooth_timings(ts: &[u64], written: u16, period_ns: f32) -> GpuTimings {
         lighting_ms: ms(parts[2] + parts[3]),
         smoke_ms: ms(parts[3]),
         taa_ms: ms(parts[4]),
+        atmos_ms: ms(parts[5]),
     }
 }

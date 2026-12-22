@@ -1,5 +1,5 @@
 // Instanced smooth trees. Appended to smooth_terrain.wgsl (frame uniform, shadow map, sky, fog,
-// ACES) and smooth_trees_deform.wgsl (per-instance deformation), so trees are lit exactly like
+// AgX) and smooth_trees_deform.wgsl (per-instance deformation), so trees are lit exactly like
 // the terrain: sun + hemisphere ambient + cascaded shadows + aerial perspective + ACES, plus
 // foliage wrap lighting, back-lit translucency and per-tree colour variation.
 
@@ -69,10 +69,10 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
     let d = rel / max(dist, 1.0e-4);
     let view = frame.misc.x;
     if (view == 2u) {
-        return finish((n * 0.5 + 0.5) / frame.params.x);
+        return finish(n * 0.5 + 0.5);
     }
     if (view == 1u) {
-        return finish(albedo / frame.params.x);
+        return finish(albedo);
     }
 
     let sun = frame.sun.xyz;
@@ -86,12 +86,8 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
         let ns = select(-n, n, ndl >= 0.0);
         vis = sun_visibility(rel, ns, dot(rel, frame.cam_fwd.xyz), abs(ndl));
     }
-    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
-    let sky_irr = mix(LOOK_SKY_IRR, vec3<f32>(0.50, 0.42, 0.52), sunset * 0.55) * frame.params.z * night_scale();
-    let sun_col = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.60, 0.30), sunset * 0.72);
-    let sun_horizontal = sun_col * (sun.y * sun_i);
-    let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + sky_irr);
-    let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * n.y);
+    let sun_col = sun_color();
+    let ambient = ambient_light(n);
     let shade = clamp(tint, 0.0, 1.2);
     var col = albedo * (sun_col * (diffuse * sun_i * vis * mix(1.0, shade, 0.4)) + ambient * shade);
 
@@ -106,14 +102,7 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
     col += point_light_sum(rel, n, albedo, select(0.0, 0.35, foliage)) * shade;
 
     // Aerial perspective, as for the terrain.
-    let cam_y = frame.cam_pos.y;
-    let avg_y = cam_y + 0.5 * d.y * dist;
-    let height_density = mix(0.65, 1.35, exp(-max(avg_y, 0.0) * 0.0045));
-    let fog = 1.0 - exp(-dist * frame.params.y * 1.25 * height_density);
-    let sd = max(dot(d, sun), 0.0);
-    let mie = pow(sd, 6.0) * (0.20 + 0.45 * sunset) * night_scale();
-    let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_col * (mie * 0.65);
-    col = apply_underwater(mix(col, fog_col, fog), rel);
+    col = apply_underwater(apply_aerial(col, rel), rel);
     return finish(col);
 }
 
