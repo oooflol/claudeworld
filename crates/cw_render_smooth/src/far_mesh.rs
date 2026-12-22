@@ -395,6 +395,7 @@ fn build_tile(data: &FarTerrainData, spec: &TileSpec, size_m: (f32, f32)) -> Far
             );
         }
     }
+    crate::mesher::unify_triangle_materials(&mut terrain);
     let horizon = if spec.ring >= HORIZON_FIRST_RING {
         terrain
             .vertices

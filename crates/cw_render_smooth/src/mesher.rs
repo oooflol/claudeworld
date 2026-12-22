@@ -821,7 +821,88 @@ pub fn mesh_chunk_lod(
     let lod = lod.min(MAX_LOD);
     let mut mesh = mesh_chunk_lod_no_skirts(world, table, pos, kind, lod);
     append_boundary_skirts(&mut mesh, 1usize << lod);
+    unify_triangle_materials(&mut mesh);
     mesh
+}
+
+/// Gives the three vertices of every triangle the same four material ids.
+///
+/// The shader takes the ids of the provoking vertex and interpolates the weights per slot, so a
+/// triangle whose vertices name different materials would blend unrelated ones. Such a triangle
+/// (a material boundary) gets its own copies of its vertices, remapped to the four heaviest
+/// materials among the three; all other vertices stay shared.
+pub(crate) fn unify_triangle_materials(mesh: &mut ChunkMesh) {
+    let active = |v: &Vertex| {
+        let mut ids = [0u8; 4];
+        let mut n = 0;
+        for k in 0..4 {
+            if v.mat_weights[k] > 0 && !ids[..n].contains(&v.mat_ids[k]) {
+                ids[n] = v.mat_ids[k];
+                n += 1;
+            }
+        }
+        (ids, n)
+    };
+    let mut out = Vec::with_capacity(mesh.indices.len());
+    for t in mesh.indices.chunks_exact(3) {
+        let vs = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize]);
+        let same = vs[1].mat_ids == vs[0].mat_ids && vs[2].mat_ids == vs[0].mat_ids;
+        if same {
+            out.extend_from_slice(t);
+            continue;
+        }
+        // Heaviest materials among the three vertices.
+        let mut total = [(0u8, 0u32); 12];
+        let mut kinds = 0;
+        for v in &vs {
+            for k in 0..4 {
+                if v.mat_weights[k] == 0 {
+                    continue;
+                }
+                let (id, w) = (v.mat_ids[k], u32::from(v.mat_weights[k]));
+                if let Some(e) = total[..kinds].iter_mut().find(|e| e.0 == id) {
+                    e.1 += w;
+                } else {
+                    total[kinds] = (id, w);
+                    kinds += 1;
+                }
+            }
+        }
+        let list = &mut total[..kinds];
+        list.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let top = kinds.min(4);
+        let mut set = [0u8; 4];
+        for (slot, e) in set.iter_mut().zip(list.iter()).take(top) {
+            *slot = e.0;
+        }
+        if top == 0 {
+            out.extend_from_slice(t);
+            continue;
+        }
+        set[..top].sort_unstable();
+        for k in top..4 {
+            set[k] = set[0];
+        }
+        for v in &vs {
+            let mut nv = *v;
+            let mut w = [0.0f32; 4];
+            let (ids, n) = active(v);
+            for &id in &ids[..n] {
+                let share: u32 = (0..4)
+                    .filter(|&k| v.mat_ids[k] == id)
+                    .map(|k| u32::from(v.mat_weights[k]))
+                    .sum();
+                if let Some(slot) = set[..top].iter().position(|&s| s == id) {
+                    w[slot] += share as f32;
+                }
+            }
+            nv.mat_ids = set;
+            nv.mat_weights = quantize_weights(w);
+            out.push(mesh.vertices.len() as u32);
+            mesh.vertices.push(nv);
+        }
+    }
+    mesh.indices = out;
 }
 
 /// The chunk surface alone: neighbours of the same level share their seam vertices exactly.
@@ -1439,6 +1520,25 @@ mod tests {
             }
         }
         assert!(matched > 8, "{matched} shared seam vertices");
+    }
+
+    #[test]
+    fn every_triangle_has_one_material_set() {
+        let t = table();
+        let mut w = empty_world();
+        fill(&mut w, [0, 0, 0], [96, 40, 96]);
+        w.fill_box(
+            VoxelPos::new(48, 39, 0),
+            VoxelPos::new(96, 40, 96),
+            Voxel::from_material(MaterialId(2)),
+        );
+        let m = mesh_chunk_lod(&w, &t, ChunkPos::new(1, 1, 1), MesherKind::SurfaceNets, 0);
+        for tri in m.indices.chunks_exact(3) {
+            let ids = |i: u32| m.vertices[i as usize].mat_ids;
+            assert_eq!(ids(tri[0]), ids(tri[1]));
+            assert_eq!(ids(tri[0]), ids(tri[2]));
+        }
+        assert!(m.is_valid());
     }
 
     #[test]

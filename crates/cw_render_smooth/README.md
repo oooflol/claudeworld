@@ -112,3 +112,13 @@ Single-run means, not interleaved A/B pairs, so differences under about 0.5 ms a
 per tree at LOD 0 (unit test output): oak game 4.7 k / hero 36 k, conifer 4.5 k / 37 k, willow
 4.1 k / 22 k, birch 2.9 k / 9 k; LOD 1 is 0.4 to 0.6 k. Smaller species (shrubs, ferns) stay below the
 25 k hero target because their skeletons have few segments.
+
+## Material-id terrain (Sprint 2B)
+
+`Vertex` (36 B) carries up to four material ids with byte weights instead of a colour; every
+triangle's vertices share one id set (`unify_triangle_materials`). `terrain_tex` bakes six
+tileable 512 px procedural pattern layers (height, albedo, cavity, roughness and normal, with
+mips) in a compute pass (`smooth_terrain_bake.wgsl`) and builds the GPU material table
+(`MaterialGpu`) from the registry's `DetailPattern` / `MicroShape`. `smooth_terrain.wgsl` blends
+the materials by height with triplanar sampling. Ground cover draws petal-card flowers and
+rounded, root-darkened blades; leaves get thin-surface transmission and dithered alpha.
