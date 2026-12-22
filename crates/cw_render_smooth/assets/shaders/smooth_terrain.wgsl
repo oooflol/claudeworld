@@ -744,7 +744,12 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     let direct_diffuse = albedo * (sun_col * (max(ndl, 0.0) * sun_i * vis));
 
     // GGX specular + Fresnel rim, roughness from the material data.
-    let a2 = pow(rough, 4.0);
+    // Toksvig-style specular AA: widen the lobe where the normal varies within a pixel.
+    let dndx = dpdx(n);
+    let dndy = dpdy(n);
+    let variance = min(dot(dndx, dndx) + dot(dndy, dndy), 0.5);
+    let rough_aa = sqrt(clamp(rough * rough + variance * 0.65, 0.0025, 1.0));
+    let a2 = pow(rough_aa, 4.0);
     let vdir = -d;
     let hv = normalize(sun + vdir);
     let ndh = max(dot(n, hv), 0.0);
