@@ -1,13 +1,14 @@
 // Temporal upscaler and display transform of the smooth renderer, two fullscreen passes at the
 // output resolution:
 //
-//   fs_resolve  gathers the 3 x 3 internal texels around each output pixel with a Gaussian
-//               kernel centred on the jittered sample positions, reprojects the previous output
-//               (Catmull-Rom) with the motion vector of the closest texel, clamps it to the
-//               neighbourhood in YCoCg (mean +- variance), drops it where the depth changed
-//               (disocclusion) and blends. Writes linear HDR plus the view depth (alpha) to the
-//               history texture. With TAA off the history weight is 0: a plain upscale. It also
-//               writes the AgX tone mapped, sRGB encoded colour to the display texture.
+//   fs_resolve  gathers the five internal texels of a cross around each output pixel with a
+//               Gaussian kernel centred on the jittered sample positions, reprojects the previous
+//               output (five-tap Catmull-Rom) with the motion vector of the closest texel, clamps
+//               it to the neighbourhood in YCoCg (mean +- variance of the cross), drops it where
+//               the depth changed (disocclusion) and blends. Writes linear HDR plus the view depth
+//               (alpha) to the history texture. With TAA off the history weight is 0: a plain
+//               upscale. It also writes the exposed, AgX tone mapped, sRGB encoded colour to the
+//               display texture. The exposure comes from the auto exposure pass.
 //   fs_present  AMD contrast adaptive sharpening of the display texture (and, for an sRGB
 //               surface, the decode back to linear), into the swapchain.
 
@@ -17,8 +18,14 @@ struct Resolve {
     // xy = offset of this frame's samples from the texel centres (px, y down),
     // z = history weight, w = 1 when the history is valid
     jitter_hist: vec4<f32>,
-    // x = sharpness 0..1, y = 1 when the target is sRGB (hardware encode), z = near plane (m)
+    // x = sharpness 0..1, y = 1 when the target is sRGB (hardware encode), z = near plane (m),
+    // w = user exposure multiplier, 0 for the debug views (shown unexposed)
     misc: vec4<f32>,
+}
+
+struct ExposureState {
+    // x = adapted exposure from the auto exposure pass
+    v: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> r: Resolve;
@@ -28,6 +35,7 @@ struct Resolve {
 @group(0) @binding(4) var history: texture_2d<f32>;
 @group(0) @binding(5) var history_samp: sampler;
 @group(0) @binding(6) var resolved: texture_2d<f32>;
+@group(0) @binding(7) var<storage, read> exposure_state: ExposureState;
 
 // Depth stored for the sky (m).
 const SKY_DEPTH_M: f32 = 60000.0;
@@ -117,28 +125,31 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
     var m2 = vec3<f32>(0.0);
     var nearest = base;
     var nearest_d = -1.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let i = base + vec2<i32>(dx, dy);
-            let c = compress(load_hdr(i));
-            let s = vec2<f32>(i) + 0.5 - jit - p;
-            // Compact polynomial stand-in for a Gaussian (zero at 1.5 texels).
-            let q = max(1.0 - dot(s, s) * (1.0 / 2.25), 0.0);
-            let w = q * q;
-            acc += c * w;
-            wsum += w;
-            let y = to_ycocg(c);
-            m1 += y;
-            m2 += y * y;
-            // Closest depth over the plus-shaped neighbourhood decides velocity and rejection.
-            if (dx == 0 || dy == 0) {
-                let ic = clamp(i, vec2<i32>(0), max_px);
-                let d = textureLoad(depth, ic, 0);
-                if (d > nearest_d) {
-                    nearest_d = d;
-                    nearest = ic;
-                }
-            }
+    // The cross of five texels: centre, left, right, up, down. The diagonals of a 3 x 3 gather
+    // carry almost no weight in the kernel but cost four more loads per pixel.
+    for (var k = 0; k < 5; k++) {
+        var off = vec2<i32>(0);
+        if (k == 1) { off = vec2<i32>(-1, 0); }
+        if (k == 2) { off = vec2<i32>(1, 0); }
+        if (k == 3) { off = vec2<i32>(0, -1); }
+        if (k == 4) { off = vec2<i32>(0, 1); }
+        let i = base + off;
+        let c = compress(load_hdr(i));
+        let s = vec2<f32>(i) + 0.5 - jit - p;
+        // Compact polynomial stand-in for a Gaussian (zero at 1.5 texels).
+        let q = max(1.0 - dot(s, s) * (1.0 / 2.25), 0.0);
+        let w = q * q;
+        acc += c * w;
+        wsum += w;
+        let y = to_ycocg(c);
+        m1 += y;
+        m2 += y * y;
+        // Closest depth over the cross decides velocity and rejection.
+        let ic = clamp(i, vec2<i32>(0), max_px);
+        let d = textureLoad(depth, ic, 0);
+        if (d > nearest_d) {
+            nearest_d = d;
+            nearest = ic;
         }
     }
     let cur = acc / wsum;
@@ -155,8 +166,8 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
             let rel = abs(h_depth - stored_depth) / max(stored_depth, 0.5);
             // Disocclusion: the surface now here was not at the reprojected place before.
             weight *= 1.0 - smoothstep(0.04, 0.16, rel);
-            let mean = m1 / 9.0;
-            let sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
+            let mean = m1 * 0.2;
+            let sigma = sqrt(max(m2 * 0.2 - mean * mean, vec3<f32>(0.0)));
             let lo = mean - CLAMP_GAMMA * sigma;
             let hi = mean + CLAMP_GAMMA * sigma;
             let h = clamp(to_ycocg(compress(history_bicubic(prev_uv))), lo, hi);
@@ -164,7 +175,9 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
         }
     }
     let col = clamp(decompress(result), vec3<f32>(0.0), vec3<f32>(60000.0));
-    return ResolveOut(vec4<f32>(col, stored_depth), vec4<f32>(srgb_encode(agx(col)), 1.0));
+    // Debug views (misc.w = 0) bypass the auto exposure.
+    let exposure = select(1.0, exposure_state.v.x * r.misc.w, r.misc.w > 0.0);
+    return ResolveOut(vec4<f32>(col, stored_depth), vec4<f32>(srgb_encode(agx(col * exposure)), 1.0));
 }
 
 // ---- display transform ----

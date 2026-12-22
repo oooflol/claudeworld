@@ -2,9 +2,11 @@
 //! Dual Contouring and draws it with three shadow cascades, the "look B" lighting of the ray
 //! marcher, a smooth far terrain and instanced multi-LOD trees, as a sibling of [`cw_render`] for side-by-side comparison.
 
+mod atmos;
 pub mod botanical;
 mod cascade_cache;
 pub mod dynamic;
+mod exposure;
 pub mod far_mesh;
 pub mod foliage_tex;
 pub mod frustum;

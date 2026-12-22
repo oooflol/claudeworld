@@ -17,7 +17,8 @@ pub(crate) struct ResolveUniform {
     pub sizes: [f32; 4],
     /// Sample offset in pixels (xy), history weight (z), history valid flag (w).
     pub jitter_hist: [f32; 4],
-    /// Sharpness, 1 when the surface is sRGB, near plane in metres.
+    /// Sharpness, 1 when the surface is sRGB, near plane in metres, exposure multiplier (0 for
+    /// the debug views, which are shown unexposed).
     pub misc: [f32; 4],
 }
 
@@ -84,6 +85,17 @@ impl ResolvePass {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                // The adapted exposure of the auto exposure pass.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -172,6 +184,7 @@ impl ResolvePass {
     }
 
     /// (Re)creates the bind groups for new render targets.
+    #[allow(clippy::too_many_arguments)] // one resource per binding
     pub(crate) fn bind(
         &mut self,
         device: &wgpu::Device,
@@ -180,6 +193,7 @@ impl ResolvePass {
         depth: &wgpu::TextureView,
         history: [&wgpu::TextureView; 2],
         display: &wgpu::TextureView,
+        exposure: &wgpu::Buffer,
     ) {
         self.bind_resolve = history
             .iter()
@@ -211,6 +225,10 @@ impl ResolvePass {
                         wgpu::BindGroupEntry {
                             binding: 5,
                             resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: exposure.as_entire_binding(),
                         },
                     ],
                 })

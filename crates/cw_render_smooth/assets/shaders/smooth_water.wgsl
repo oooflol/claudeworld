@@ -234,7 +234,7 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     }
     let n = normalize(vec3<f32>(-slope.x * fade, 1.0, -slope.y * fade));
     if (view == 2u) {
-        return vec4<f32>(finish((n * 0.5 + 0.5) / frame.params.x).rgb, 1.0);
+        return vec4<f32>(finish(n * 0.5 + 0.5).rgb, 1.0);
     }
     if (view != 0u) {
         return vec4<f32>(0.0);
@@ -259,9 +259,8 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     if (sun.y > 0.0) {
         vis = sun_visibility(in.rel, vec3<f32>(0.0, 1.0, 0.0), dot(in.rel, frame.cam_fwd.xyz), sun.y);
     }
-    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
-    let sun_c = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.62, 0.30), sunset * 0.72);
-    let sky_irr = mix(LOOK_SKY_IRR, vec3<f32>(0.50, 0.42, 0.52), sunset * 0.55) * frame.params.z * night_scale();
+    let sun_c = sun_color();
+    let sky_irr = sky_irr_up();
     let turb = select(0.0, smoothstep(1.0, 3.0, speed), hydro);
 
     // Body: light scattered back out of the water column.
@@ -296,15 +295,10 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     lit *= edge;
     alpha *= edge;
 
-    // Aerial perspective: the water takes the fog colour with distance; the bed behind is
-    // fogged already.
-    let cam_y = frame.cam_pos.y;
-    let avg_y = cam_y + 0.5 * d.y * dist;
-    let height_density = mix(0.65, 1.35, exp(-max(avg_y, 0.0) * 0.0045));
-    let fog = 1.0 - exp(-dist * frame.params.y * 1.25 * height_density);
-    let mie = pow(max(dot(d, sun), 0.0), 6.0) * (0.20 + 0.45 * sunset) * night_scale();
-    let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08) + sun_c * (mie * 0.65);
-    lit = mix(lit, fog_col * alpha, fog);
+    // Aerial perspective: the water takes the haze with distance; the bed behind is hazed
+    // already (lit is premultiplied by alpha).
+    let ap = aerial(in.rel);
+    lit = lit * ap.a + ap.rgb * alpha;
     lit = apply_underwater(lit, in.rel);
     return vec4<f32>(finish(lit).rgb, alpha);
 }

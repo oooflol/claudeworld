@@ -2,8 +2,10 @@
 //! far clipmap, three (partly cached) shadow cascades, the main pass (sky, terrain regions, far
 //! terrain, instanced trees; no MSAA) and the offscreen read-back.
 
+use crate::atmos::{AERIAL_FAR_M, AtmosGpu, AtmosUniform, SKY_SH_BYTES, altitude_km};
 use crate::cascade_cache::{self, CachedCascade};
 use crate::dynamic::{self, DynamicGpu};
+use crate::exposure::{self, ExposureGpu, ExposureUniform};
 use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
 use crate::frustum::Frustum;
 use crate::ground_cover::{CoverGpu, CoverPoint, collect_cover};
@@ -34,6 +36,10 @@ const SHADOW_WGSL: &str = include_str!("../assets/shaders/smooth_shadow.wgsl");
 /// Motion vectors: current minus previous NDC position of every opaque pixel.
 const VELOCITY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 /// Sharpness of the contrast adaptive sharpening in the present pass.
+/// Aerial perspective distances are multiplied by this before the atmosphere is marched, so a few
+/// kilometres of terrain gain the haze of tens: the world is small compared to the real
+/// atmosphere's scale and would otherwise look crystal clear.
+const AERIAL_DISTANCE_SCALE: f32 = 12.0;
 const CAS_SHARPNESS: f32 = 0.45;
 /// A camera jump of more than this many metres in one frame drops the temporal history.
 const RESET_DISTANCE_M: f64 = 25.0;
@@ -221,6 +227,20 @@ struct FarTileGpu {
     water: Option<GpuBuf>,
     min: Vec3,
     max: Vec3,
+}
+
+/// GPU state of the atmosphere and the auto exposure, see [`SmoothRenderer::read_atmosphere`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtmosphereReadout {
+    /// L2 spherical harmonics of the sky: nine RGB coefficients, convolved so that evaluating
+    /// them along a normal gives the sky irradiance divided by pi.
+    pub sky_sh: [[f32; 3]; 9],
+    /// Colour of the sun at the camera (its transmittance through the atmosphere).
+    pub sun_color: [f32; 3],
+    /// Adapted exposure multiplier applied before tone mapping.
+    pub exposure: f32,
+    /// Trimmed mean luminance of the last frame the exposure was measured on.
+    pub mean_luminance: f32,
 }
 
 /// Frame uniform, mirrors `Frame` in `smooth_terrain.wgsl`.
@@ -417,6 +437,10 @@ pub struct SmoothRenderer {
     sky_pipeline: wgpu::RenderPipeline,
     terrain_pipeline: wgpu::RenderPipeline,
     hdr_format: wgpu::TextureFormat,
+    atmos: AtmosGpu,
+    exposure: ExposureGpu,
+    /// Wall clock of the last prepared frame (the exposure adapts in real time).
+    last_frame_at: Option<Instant>,
     resolve: ResolvePass,
     temporal: TemporalState,
     targets: Targets,
@@ -570,6 +594,34 @@ impl SmoothRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                // Atmosphere: sky view, aerial perspective froxels, their sampler, sky SH.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                storage_entry(8, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let offsets_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -599,6 +651,8 @@ impl SmoothRenderer {
                 }],
             })
         });
+        let atmos = AtmosGpu::new(device);
+        let exposure = ExposureGpu::new(device);
         let frame_bind = Self::make_frame_bind(
             device,
             &frame_bgl,
@@ -607,6 +661,7 @@ impl SmoothRenderer {
             &mask_buffer,
             &shadow_array_view,
             &shadow_sampler,
+            &atmos,
         );
         let offsets_bind = Self::make_offsets_bind(device, &offsets_bgl, &offsets_buffer);
 
@@ -754,7 +809,8 @@ impl SmoothRenderer {
             .then(|| GpuTimer::new(device, queue));
         let targets = Self::create_targets(device, hdr_format, internal_size, output_size);
         let mut resolve = ResolvePass::new(device, format);
-        Self::bind_resolve(device, &mut resolve, &targets);
+        let mut exposure = exposure;
+        Self::bind_resolve(device, &mut resolve, &mut exposure, &targets);
         let depth_view = targets
             .depth_copy
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -820,6 +876,9 @@ impl SmoothRenderer {
             sky_pipeline,
             terrain_pipeline,
             hdr_format,
+            atmos,
+            exposure,
+            last_frame_at: None,
             resolve,
             temporal: TemporalState {
                 frame: 0,
@@ -862,6 +921,7 @@ impl SmoothRenderer {
         renderer
     }
 
+    #[allow(clippy::too_many_arguments)] // one resource per binding
     fn make_frame_bind(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -870,6 +930,7 @@ impl SmoothRenderer {
         mask: &wgpu::Buffer,
         shadow: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
+        atmos: &AtmosGpu,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth frame bind"),
@@ -894,6 +955,22 @@ impl SmoothRenderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(atmos.sky_view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(atmos.aerial()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(atmos.sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: atmos.sky_sh().as_entire_binding(),
                 },
             ],
         })
@@ -991,7 +1068,12 @@ impl SmoothRenderer {
         }
     }
 
-    fn bind_resolve(device: &wgpu::Device, resolve: &mut ResolvePass, targets: &Targets) {
+    fn bind_resolve(
+        device: &wgpu::Device,
+        resolve: &mut ResolvePass,
+        exposure: &mut ExposureGpu,
+        targets: &Targets,
+    ) {
         resolve.bind(
             device,
             &targets.hdr,
@@ -999,13 +1081,15 @@ impl SmoothRenderer {
             &targets.depth,
             [&targets.history[0], &targets.history[1]],
             &targets.display,
+            exposure.state(),
         );
+        exposure.bind(device, &targets.hdr, targets.size);
     }
 
     /// Re-creates the render targets at the given sizes and rebinds everything that reads them.
     fn rebuild_targets(&mut self, device: &wgpu::Device, internal: (u32, u32), output: (u32, u32)) {
         self.targets = Self::create_targets(device, self.hdr_format, internal, output);
-        Self::bind_resolve(device, &mut self.resolve, &self.targets);
+        Self::bind_resolve(device, &mut self.resolve, &mut self.exposure, &self.targets);
         let view = self
             .targets
             .depth_copy
@@ -1731,6 +1815,7 @@ impl SmoothRenderer {
             &self.mask_buffer,
             &self.shadow_array_view,
             &self.shadow_sampler,
+            &self.atmos,
         );
         self.offsets_bind =
             Self::make_offsets_bind(&self.device, &self.offsets_bgl, &self.offsets_buffer);
@@ -1933,10 +2018,39 @@ impl SmoothRenderer {
                 CAS_SHARPNESS,
                 f32::from(u8::from(self.format.is_srgb())),
                 NEAR_M,
-                0.0,
+                // The user exposure is relative to the default settings'; the debug views skip
+                // the exposure altogether.
+                if settings.view_mode == ViewMode::Lit {
+                    settings.exposure / exposure::REFERENCE_USER_EXPOSURE
+                } else {
+                    0.0
+                },
             ],
         };
         self.resolve.write(queue, &resolve);
+        let now = Instant::now();
+        let frame_dt_s = self
+            .last_frame_at
+            .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.25));
+        self.last_frame_at = Some(now);
+        self.exposure.write(
+            queue,
+            &ExposureUniform {
+                size: [w as f32, h as f32, 0.0, 0.0],
+                key: [
+                    exposure::KEY,
+                    exposure::MIN_EXPOSURE,
+                    exposure::MAX_EXPOSURE,
+                    exposure::SCENE_REFERRED,
+                ],
+                adapt: [
+                    frame_dt_s,
+                    exposure::ADAPT_SPEED,
+                    f32::from(u8::from(reset)),
+                    exposure::BASE_EXPOSURE,
+                ],
+            },
+        );
         self.temporal.source = self.temporal.latest;
         self.temporal.latest = 1 - self.temporal.source;
         self.temporal.valid = true;
@@ -2151,6 +2265,32 @@ impl SmoothRenderer {
                 crate::far_mesh::plan_water_depth_m(d, cam.x, cam.z, cam.y),
             )
         });
+        self.atmos.write(
+            queue,
+            &AtmosUniform {
+                sun: [
+                    sun.x,
+                    sun.y,
+                    sun.z,
+                    std::f32::consts::PI * settings.sun_intensity,
+                ],
+                cam: [
+                    cam.x as f32,
+                    cam.y as f32,
+                    cam.z as f32,
+                    altitude_km(cam.y as f32),
+                ],
+                cam_fwd: [forward.x, forward.y, forward.z, tan_y],
+                cam_right: [right.x, right.y, right.z, aspect],
+                cam_up: [up.x, up.y, up.z, 0.0],
+                misc: [
+                    self.water.state().time_s,
+                    AERIAL_DISTANCE_SCALE * (settings.fog_density_per_m * 700.0),
+                    AERIAL_FAR_M,
+                    0.0,
+                ],
+            },
+        );
         let uniform = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             shadow_vp,
@@ -2214,9 +2354,12 @@ impl SmoothRenderer {
 
     /// Bit mask of the timestamp query slots the last encoded frame wrote: cascades that were
     /// served from their cache and passes that did not run are absent.
-    fn written_timestamps(&self) -> u16 {
-        let both = |first: u32| 0b11u16 << first;
-        let mut mask = both(smooth_slots::MAIN) | both(smooth_slots::RESOLVE);
+    fn written_timestamps(&self) -> u32 {
+        let both = |first: u32| 0b11u32 << first;
+        let mut mask = both(smooth_slots::MAIN)
+            | both(smooth_slots::RESOLVE)
+            | both(smooth_slots::ATMOS)
+            | both(smooth_slots::EXPOSURE);
         for i in 0..CASCADES {
             if self.draw.render_cascade[i] && !self.skip("cascades") {
                 mask |= both(smooth_slots::cascade(i as u32));
@@ -2249,6 +2392,16 @@ impl SmoothRenderer {
         };
         let water_pass = self.water_active && !self.skip("water");
         let smoke_pass = self.smoke_active && !self.skip("smoke");
+        let compute_stamps = |first: u32| {
+            self.timer
+                .as_ref()
+                .filter(|_| timed)
+                .map(|t| wgpu::ComputePassTimestampWrites {
+                    query_set: &t.query_set,
+                    beginning_of_pass_write_index: Some(first),
+                    end_of_pass_write_index: Some(first + 1),
+                })
+        };
         for (i, view) in self.shadow_layer_views.iter().enumerate() {
             // Cached cascades keep their depth map from the frame they were drawn in.
             if !self.draw.render_cascade[i] || self.skip("cascades") {
@@ -2294,6 +2447,9 @@ impl SmoothRenderer {
             self.dynamic
                 .draw_shadow(&mut pass, i, &self.cascade_binds[i]);
         }
+        // Sky view, aerial perspective and sky SH: every main-pass shader samples them.
+        self.atmos
+            .encode(encoder, compute_stamps(smooth_slots::ATMOS));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("smooth main"),
             color_attachments: &[
@@ -2382,7 +2538,10 @@ impl SmoothRenderer {
                 stamps(Some(smooth_slots::SMOKE), Some(smooth_slots::SMOKE + 1)),
             );
         }
-        // Temporal upscale into the history, then tone map and sharpen into the target.
+        // Exposure from the finished HDR frame, then temporal upscale into the history, tone map
+        // and sharpen into the target.
+        self.exposure
+            .encode(encoder, compute_stamps(smooth_slots::EXPOSURE));
         let (src, dst) = (self.temporal.source, self.temporal.latest);
         self.resolve.encode_resolve(
             encoder,
@@ -2492,6 +2651,44 @@ impl SmoothRenderer {
         }
         if !self.skip("hydro") {
             self.water.draw_hydro(&mut pass, &self.frame_bind);
+        }
+    }
+
+    /// Drops the temporal history and makes the auto exposure snap to the scene on the next
+    /// frame (headless screenshots and teleports are exposed at once).
+    pub fn reset_history(&mut self) {
+        self.temporal.valid = false;
+    }
+
+    /// Blocking read-back of the atmosphere's GPU state (adapted exposure, sky spherical
+    /// harmonics, sun colour), for tests and diagnostics.
+    pub fn read_atmosphere(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> AtmosphereReadout {
+        let bytes = SKY_SH_BYTES + 16;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smooth atmosphere readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("smooth atmosphere readback"),
+        });
+        encoder.copy_buffer_to_buffer(self.atmos.sky_sh(), 0, &staging, 0, SKY_SH_BYTES);
+        encoder.copy_buffer_to_buffer(self.exposure.state(), 0, &staging, SKY_SH_BYTES, 16);
+        queue.submit(Some(encoder.finish()));
+        staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let data = staging.slice(..).get_mapped_range();
+        let f: &[f32] = bytemuck::cast_slice(&data);
+        let mut sky_sh = [[0.0f32; 3]; 9];
+        for (i, c) in sky_sh.iter_mut().enumerate() {
+            *c = [f[4 * i], f[4 * i + 1], f[4 * i + 2]];
+        }
+        AtmosphereReadout {
+            sky_sh,
+            sun_color: [f[36], f[37], f[38]],
+            exposure: f[40],
+            mean_luminance: f[41],
         }
     }
 
@@ -2675,6 +2872,8 @@ mod tests {
                 crate::ground_cover::cover_wgsl(&crate::trees::main_wgsl(TERRAIN_WGSL)).as_str(),
             ),
             ("dynamic", crate::dynamic::main_wgsl(TERRAIN_WGSL).as_str()),
+            ("atmosphere", crate::atmos::ATMOS_WGSL),
+            ("exposure", crate::exposure::EXPOSURE_WGSL),
         ] {
             let module =
                 naga::front::wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2789,6 +2988,52 @@ mod tests {
             ground.iter().sum::<i32>() > 30,
             "the ground is lit: {ground:?}"
         );
+        // Midday atmosphere: finite sky spherical harmonics, a bluish sky and a warm sun.
+        let noon = renderer.read_atmosphere(&gpu.device, &gpu.queue);
+        assert!(
+            noon.exposure.is_finite() && noon.exposure > 0.0,
+            "adapted exposure {noon:?}"
+        );
+        assert!(
+            noon.sky_sh.iter().flatten().all(|c| c.is_finite()),
+            "{noon:?}"
+        );
+        let dc = noon.sky_sh[0];
+        assert!(dc[2] > 0.0 && dc[2] > dc[0], "a blue sky: {dc:?}");
+        let sun = noon.sun_color;
+        assert!(sun[0] >= sun[2] && sun[0] > 0.3, "a warm sun: {sun:?}");
+
+        // A low sun: its light turns orange and dims, the sky ambient follows.
+        let render_with = |renderer: &mut SmoothRenderer, settings: &RenderSettings| {
+            for _ in 0..3 {
+                let mut encoder = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                renderer.render(&gpu.queue, &mut encoder, &view, &camera, settings);
+                gpu.queue.submit(Some(encoder.finish()));
+                renderer.end_frame(&gpu.device);
+            }
+            renderer.read_atmosphere(&gpu.device, &gpu.queue)
+        };
+        let low = RenderSettings {
+            sun_elevation_deg: 6.0,
+            ..RenderSettings::default()
+        };
+        renderer.reset_history();
+        let dusk = render_with(&mut renderer, &low);
+        assert!(
+            dusk.sky_sh.iter().flatten().all(|c| c.is_finite()),
+            "{dusk:?}"
+        );
+        let ratio = |c: [f32; 3]| c[0] / c[2].max(1e-6);
+        assert!(
+            ratio(dusk.sun_color) > 2.0 * ratio(noon.sun_color),
+            "a low sun is redder: {:?} vs {:?}",
+            dusk.sun_color,
+            noon.sun_color
+        );
+        assert!(dusk.sun_color[1] < noon.sun_color[1], "and dimmer");
+        assert!(dusk.exposure.is_finite() && dusk.exposure > 0.0, "{dusk:?}");
     }
 
     /// Renders the slab at full and at 0.7 internal scale, with TAA on and off, over several

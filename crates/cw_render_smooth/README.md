@@ -5,13 +5,19 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
 
 - **Responsibility:** mesh `VoxelWorld` chunks (Surface Nets or Dual Contouring on one shared dual
   grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, a
-  main pass without MSAA, sky, aerial perspective and ACES.
+  main pass without MSAA, a physical atmosphere, auto exposure and AgX.
 - **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
   `set_dynamic_boxes`, `set_water_grid`, `set_water_state`, `set_point_lights`, `render`,
-  `end_frame`, `read_lit_image_srgb8`, `stats`), `MesherKind`, `SmoothStats`, `TreeDetailTier`,
+  `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `MesherKind`, `SmoothStats`, `TreeDetailTier`,
   `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`.
 - **Dependencies:** `cw_core`, `cw_data`, `cw_flora`, `cw_voxel`, `cw_render` (camera, settings, far terrain
   and timing types only), `wgpu`, `rayon`.
+- **Atmosphere (S1B):** `atmos.rs` + `smooth_atmos.wgsl` implement Hillaire 2020: transmittance and
+  multi-scatter LUTs (built once), a per-frame 192 x 108 sky view LUT with the drifting clouds
+  composited in, a 32^3 aerial perspective froxel LUT (replaces every hand-tuned fog formula) and
+  a 1-workgroup L2 spherical harmonics pass (sky ambient + sun colour). `exposure.rs` +
+  `smooth_exposure.wgsl`: 64-bin log-luminance histogram, trimmed mean, eased adaptation; the
+  resolve pass multiplies the adapted exposure in before AgX. Scene shaders write unexposed HDR.
 - **Smoke:** `set_smoke_grid` binds the atmosphere window; `smooth_smoke.wgsl` marches it after the water pass.
 
 Both meshers share everything but the vertex placement: a blurred `[1, 2, 1]^3` density, one vertex

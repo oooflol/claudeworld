@@ -114,9 +114,8 @@ fn fs_smoke(in: SkyOutS) -> @location(0) vec4<f32> {
 
     let sun = frame.sun.xyz;
     let sun_i = frame.sun.w;
-    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
-    let sun_col = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.60, 0.30), sunset * 0.72);
-    let sky_irr = mix(LOOK_SKY_IRR, vec3<f32>(0.50, 0.42, 0.52), sunset * 0.55) * frame.params.z * night_scale();
+    let sun_col = sun_color();
+    let sky_irr = sky_irr_up();
     let phase = 0.35 + 1.6 * hg_phase(dot(d, sun));
     let albedo = vec3<f32>(0.42, 0.41, 0.40) * sk.optics.y + vec3<f32>(0.08) * (1.0 - sk.optics.y);
     let nlights = min(frame.lights_info.x, 8u);
@@ -171,9 +170,8 @@ fn fs_smoke(in: SkyOutS) -> @location(0) vec4<f32> {
         discard;
     }
     let alpha = 1.0 - trans;
-    // Aerial perspective, as for the terrain.
-    let fog = 1.0 - exp(-t_first * frame.params.y * 1.25);
-    let fog_col = sky_base(d) * vec3<f32>(0.93, 0.98, 1.08);
-    let lit = mix(acc, fog_col * alpha, fog);
+    // Aerial perspective, as for the terrain (the plume is premultiplied by its alpha).
+    let ap = aerial(d * t_first);
+    let lit = acc * ap.a + ap.rgb * alpha;
     return vec4<f32>(finish(lit).rgb, alpha);
 }

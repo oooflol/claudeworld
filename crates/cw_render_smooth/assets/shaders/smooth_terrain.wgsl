@@ -1,8 +1,9 @@
-// Smooth terrain: sky background, the chunk meshes and the far mesh, lit like the ray marcher's
-// "look B" (sun + hemisphere ambient + ground bounce + GGX + aerial perspective), with cascaded
-// shadow maps and a subtle procedural micro-grain. Every scene shader writes linear, exposed HDR
-// colour; tone mapping and the sRGB encode happen once in smooth_resolve.wgsl. The opaque passes
-// also write a screen-space motion vector for the temporal upscaler.
+// Smooth terrain: sky background, the chunk meshes and the far mesh, lit by the physical
+// atmosphere of smooth_atmos.wgsl (sun colour from the transmittance LUT, L2 spherical harmonic
+// sky ambient, ground bounce, aerial perspective froxels) plus GGX and cascaded shadow maps and a
+// subtle procedural micro-grain. Every scene shader writes linear HDR scene radiance; the
+// auto exposure, tone mapping and the sRGB encode happen once in smooth_resolve.wgsl. The opaque
+// passes also write a screen-space motion vector for the temporal upscaler.
 
 struct Frame {
     view_proj: mat4x4<f32>,
@@ -18,7 +19,8 @@ struct Frame {
     // xyz = right, w = aspect
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
-    // exposure, fog density (1/m), ambient multiplier, daylight (1 day .. 0 night)
+    // exposure (applied by the resolve pass), aerial perspective density scale, ambient
+    // multiplier, daylight (1 day .. 0 night)
     params: vec4<f32>,
     // view mode, 1 when the target is sRGB (hardware encodes), loaded-mask columns x and z
     misc: vec4<u32>,
@@ -43,15 +45,25 @@ struct Frame {
 @group(0) @binding(2) var<storage, read> loaded_mask: array<u32>;
 @group(0) @binding(3) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
+// Atmosphere (smooth_atmos.wgsl): sky dome around the camera (rgb radiance, a = sun disk
+// visibility behind the clouds), aerial perspective froxels (rgb in-scattering, a mean
+// transmittance) and the sky spherical harmonics plus the sun colour.
+@group(0) @binding(5) var sky_view: texture_2d<f32>;
+@group(0) @binding(6) var aerial_lut: texture_3d<f32>;
+@group(0) @binding(7) var atmos_sampler: sampler;
 
-const SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.93, 0.80);
-const SKY_HORIZON: vec3<f32> = vec3<f32>(0.62, 0.76, 0.93);
-const SKY_ZENITH: vec3<f32> = vec3<f32>(0.10, 0.26, 0.64);
-const SKY_DISPLAY_SCALE: f32 = 0.62;
-const NIGHT_FLOOR: f32 = 0.1;
-const LOOK_SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.93, 0.82);
-const LOOK_SKY_IRR: vec3<f32> = vec3<f32>(0.34, 0.57, 0.97);
+struct SkySh {
+    c: array<vec4<f32>, 9>,
+    sun: vec4<f32>,
+}
+@group(0) @binding(8) var<storage, read> sky_sh: SkySh;
+
 const LOOK_GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.32, 0.23, 0.14);
+// Planet radius (km) and the far end (m) of the aerial perspective froxels: keep in sync with
+// smooth_atmos.wgsl and atmos.rs.
+const PLANET_KM: f32 = 6360.0;
+const AP_FAR_M: f32 = 12000.0;
+const NIGHT_FLOOR: f32 = 0.1;
 const CHUNK_M: f32 = 3.2;
 // Far terrain over a loaded column is pushed down by this much (no z-fighting with the voxels).
 const FAR_DIP_M: f32 = 0.45;
@@ -87,88 +99,81 @@ fn hg_phase(cos_t: f32) -> f32 {
     return (1.0 - g * g) / (12.566 * denom * sqrt(denom));
 }
 
-// Sky without clouds or sun disk (also the fog colour of aerial perspective and the water
-// reflection): Rayleigh-style zenith blue and horizon haze, warm sunset band around the sun's
-// azimuth, Mie forward-scatter halo, dim blue twilight after sunset.
-fn sky_base(dir: vec3<f32>) -> vec3<f32> {
-    let up = clamp(dir.y, 0.0, 1.0);
-    let sun = frame.sun.xyz;
-    let sunset = (1.0 - smoothstep(0.08, 0.40, sun.y)) * smoothstep(-0.08, 0.04, sun.y);
-    let sd = dot(dir, sun);
-    let horizon_band = pow(1.0 - up, 3.0);
-    let zenith = mix(SKY_ZENITH, vec3<f32>(0.14, 0.22, 0.44), sunset * 0.65);
-    let horizon = mix(SKY_HORIZON, vec3<f32>(0.92, 0.50, 0.30), sunset * 0.85);
-    var col = mix(horizon, zenith, pow(up, 0.5));
-    // Mie forward scatter: a warm halo that widens and reddens as the sun gets low.
-    let mie = hg_phase(sd) * (0.10 + 0.40 * sunset) * (0.35 + 0.65 * horizon_band);
-    col += vec3<f32>(1.3, 0.62, 0.26) * mie;
-    // Golden-hour glow hugging the horizon towards the sun.
-    let glow = pow(max(sd, 0.0), 2.5) * exp(-up * 5.0) * sunset;
-    col += vec3<f32>(1.0, 0.42, 0.16) * (glow * 1.8);
-    // Dusk afterglow: the sun is just below the horizon.
-    let dusk = smoothstep(-0.25, -0.03, sun.y) * (1.0 - smoothstep(-0.03, 0.05, sun.y));
-    col += vec3<f32>(0.55, 0.22, 0.20) * (dusk * pow(max(sd, 0.0), 2.0) * exp(-up * 6.0) * 0.5);
-    col = mix(col, horizon * 0.45, clamp(-dir.y * 3.0, 0.0, 1.0));
-    return col * (SKY_DISPLAY_SCALE * night_scale());
+// Colour of the sun at the camera: its transmittance through the atmosphere (white above the
+// air, orange-gold when low, black in the planet's shadow).
+fn sun_color() -> vec3<f32> {
+    return sky_sh.sun.xyz;
 }
 
-// Altitude (m above sea level) of the flat cloud layer and its wind drift (m/s).
-const CLOUD_ALT_M: f32 = 1800.0;
-const CLOUD_WIND: vec2<f32> = vec2<f32>(7.0, 3.0);
-
-fn cloud_fbm(p: vec2<f32>, z: f32, octaves: i32) -> f32 {
-    var amp = 0.5;
-    var freq = 1.0;
-    var sum = 0.0;
-    var norm = 0.0;
-    for (var i = 0; i < octaves; i++) {
-        sum += amp * vnoise3(vec3<f32>(p * freq, z * freq + f32(i) * 1.7));
-        norm += amp;
-        amp *= 0.5;
-        freq *= 2.03;
-    }
-    return sum / norm;
+// Irradiance / pi of the sky towards the normal `n` (what an albedo multiplies), from the L2
+// spherical harmonics of the sky view.
+fn eval_sky_sh(n: vec3<f32>) -> vec3<f32> {
+    var r = sky_sh.c[0].rgb * 0.282095;
+    r += sky_sh.c[1].rgb * (0.488603 * n.y) + sky_sh.c[2].rgb * (0.488603 * n.z) + sky_sh.c[3].rgb * (0.488603 * n.x);
+    r += sky_sh.c[4].rgb * (1.092548 * n.x * n.y) + sky_sh.c[5].rgb * (1.092548 * n.y * n.z);
+    r += sky_sh.c[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0));
+    r += sky_sh.c[7].rgb * (1.092548 * n.x * n.z) + sky_sh.c[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
+    return max(r, vec3<f32>(0.0));
 }
 
-// Procedural cloud layer seen along `dir`: rgb colour and coverage alpha. Sun lit warm tops,
-// sky tinted undersides, fading into the horizon haze so there is never a hard cut-off.
-fn clouds(dir: vec3<f32>) -> vec4<f32> {
-    let h = CLOUD_ALT_M - frame.cam_pos.y;
-    if (dir.y <= 0.02 || h <= 0.0) {
-        return vec4<f32>(0.0);
+// Clear and cloudy sky light straight overhead.
+fn sky_irr_up() -> vec3<f32> {
+    return eval_sky_sh(vec3<f32>(0.0, 1.0, 0.0)) * frame.params.z;
+}
+
+// Light arriving from everywhere but the sun at a surface with normal `n`: the sky from above,
+// blended with the light the sunlit ground bounces back from below.
+fn ambient_light(n: vec3<f32>) -> vec3<f32> {
+    let sky = eval_sky_sh(n) * frame.params.z;
+    let sun_horizontal = sun_color() * (max(frame.sun.y, 0.0) * frame.sun.w);
+    let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + sky_irr_up());
+    return mix(ground_bounce, sky, 0.5 + 0.5 * n.y);
+}
+
+// Radiance of the sky dome along `dir` from the sky view LUT (rgb) and the share of the sun disk
+// the clouds leave visible (a). Keep the parameterisation in sync with `sv_dir` in
+// smooth_atmos.wgsl.
+fn sky_lut(dir: vec3<f32>) -> vec4<f32> {
+    let h_km = max(frame.cam_pos.y, 2.0) * 0.001;
+    let cos_h = -sqrt(h_km * (2.0 * PLANET_KM + h_km)) / (PLANET_KM + h_km);
+    let zh = acos(clamp(cos_h, -1.0, 1.0));
+    let zeta = acos(clamp(dir.y, -1.0, 1.0));
+    var v = 0.0;
+    if (zeta < zh) {
+        v = 0.5 - 0.5 * sqrt(max(1.0 - zeta / zh, 0.0));
+    } else {
+        v = 0.5 + 0.5 * sqrt(max((zeta - zh) / (3.14159265 - zh), 0.0));
     }
-    let sun = frame.sun.xyz;
-    let t_s = frame.extra.x;
-    let hit = frame.cam_pos.xz + dir.xz * (h / dir.y) + CLOUD_WIND * t_s;
-    let uv = hit / 2600.0;
-    let z = t_s * 0.004;
-    let n = cloud_fbm(uv, z, 4);
-    let d = smoothstep(0.50, 0.68, n);
-    if (d <= 0.001) {
-        return vec4<f32>(0.0);
-    }
-    // One cheap tap towards the sun: thicker cloud there shades this point.
-    let toward = sun.xz / max(sun.y, 0.25) * 0.05;
-    let d_sun = smoothstep(0.50, 0.68, cloud_fbm(uv + toward, z, 2));
-    let lit = clamp(1.0 - 0.85 * d_sun + 0.35 * (1.0 - d), 0.0, 1.0);
-    let sunset = (1.0 - smoothstep(0.08, 0.40, sun.y)) * smoothstep(-0.08, 0.04, sun.y);
-    let sun_c = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.34, 0.12), sunset);
-    let sun_amt = frame.sun.w * (1.0 / 3.2);
-    let under = sky_base(vec3<f32>(0.0, 1.0, 0.0)) * vec3<f32>(0.80, 0.85, 0.95) + vec3<f32>(0.03, 0.035, 0.05) * night_scale();
-    // Silver lining: thin edges forward-scatter the sun.
-    let sd = max(dot(dir, sun), 0.0);
-    let silver = pow(sd, 6.0) * (1.0 - d) * 1.2;
-    let top = sun_c * (sun_amt * (0.55 + 0.75 * lit + silver * lit)) + under * 0.45;
-    var col = mix(under, top, lit);
-    col += sun_c * (pow(sd, 3.0) * 1.1 * sunset * (0.3 + 0.7 * lit) * min(sun_amt, 1.0));
-    let haze = smoothstep(0.02, 0.22, dir.y);
-    col = mix(sky_base(dir), col, haze);
-    return vec4<f32>(col, d * haze);
+    let u = fract(atan2(dir.x, dir.z) * 0.15915494 + 1.0);
+    // Keep clear of the pole rows.
+    return textureSampleLevel(sky_view, atmos_sampler, vec2<f32>(u, clamp(v, 0.004, 0.996)), 0.0);
+}
+
+// Aerial perspective towards the camera-relative point `rel`: rgb = light scattered into the
+// view ray on the way, a = how much of the surface colour survives.
+fn aerial(rel: vec3<f32>) -> vec4<f32> {
+    let dist = max(length(rel), 1.0e-3);
+    let vz = max(dot(rel, frame.cam_fwd.xyz), 0.05 * dist);
+    let tan_y = frame.cam_fwd.w;
+    let x = dot(rel, frame.cam_right.xyz) / (vz * tan_y * frame.cam_right.w);
+    let y = dot(rel, frame.cam_up.xyz) / (vz * tan_y);
+    let uv = clamp(vec2<f32>(0.5 + 0.5 * x, 0.5 - 0.5 * y), vec2<f32>(0.0156), vec2<f32>(0.9844));
+    // Slice i holds the scattering out to AP_FAR_M * ((i + 1) / 32)^2; before the first slice it
+    // fades in from nothing.
+    let w = sqrt(min(dist / AP_FAR_M, 1.0));
+    let tz = max(w - 0.015625, 0.015625);
+    let ap = textureSampleLevel(aerial_lut, atmos_sampler, vec3<f32>(uv, tz), 0.0);
+    return mix(vec4<f32>(0.0, 0.0, 0.0, 1.0), ap, min(w * 32.0, 1.0));
+}
+
+fn apply_aerial(col: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
+    let ap = aerial(rel);
+    return col * ap.a + ap.rgb;
 }
 
 // Faint stars on the night sky.
 fn stars(dir: vec3<f32>) -> vec3<f32> {
-    let night = 1.0 - smoothstep(-0.12, 0.0, frame.sun.y);
+    let night = 1.0 - smoothstep(-0.12, -0.05, frame.sun.y);
     if (night <= 0.0 || dir.y <= 0.0) {
         return vec3<f32>(0.0);
     }
@@ -180,23 +185,23 @@ fn stars(dir: vec3<f32>) -> vec3<f32> {
     let local = fract(cell) - 0.5;
     let spot = smoothstep(0.35, 0.0, length(local));
     let tint = mix(vec3<f32>(0.8, 0.9, 1.2), vec3<f32>(1.2, 1.0, 0.8), fract(h * 977.0));
-    return tint * (spot * night * 0.9 * smoothstep(0.0, 0.1, dir.y) * (h - 0.9965) * 285.0);
+    return tint * (spot * night * 0.12 * smoothstep(0.0, 0.1, dir.y) * (h - 0.9965) * 285.0);
 }
 
+// The whole sky along `dir`: sky view LUT (atmosphere and clouds), the crisp sun disk and, after
+// sunset, the stars; also what the water reflects.
 fn sky(dir: vec3<f32>) -> vec3<f32> {
-    let sd = max(dot(dir, frame.sun.xyz), 0.0);
-    let sunset = (1.0 - smoothstep(0.08, 0.40, frame.sun.y)) * smoothstep(-0.08, 0.04, frame.sun.y);
-    let sun_tint = mix(SUN_COLOR, vec3<f32>(1.0, 0.33, 0.08), sunset * 0.95);
-    var col = sky_base(dir);
-    let cl = clouds(dir);
-    // Sun: crisp disk with a soft limb, plus the near halo; dimmed behind clouds.
-    var sun_light = sun_tint * (pow(sd, 300.0) * 0.5 + pow(sd, 12.0) * 0.12);
+    let lut = sky_lut(dir);
+    let sd = dot(dir, frame.sun.xyz);
+    var col = lut.rgb;
+    // Sun disk with a soft limb, as bright as the sun (clipped far above white), dimmed by clouds.
+    var disk = 0.0;
     if (frame.sun.w > 0.0) {
-        sun_light += sun_tint * (smoothstep(0.99975, 0.99992, sd) * 6.0);
+        disk = smoothstep(0.99975, 0.99992, sd) * 400.0 * frame.sun.w;
     }
-    col += sun_light * (1.0 - cl.a);
-    col += stars(dir) * (1.0 - cl.a);
-    return mix(col, cl.rgb, cl.a);
+    col += sun_color() * disk * lut.a;
+    col += stars(dir) * lut.a;
+    return col;
 }
 
 // ---- underwater ----
@@ -234,12 +239,10 @@ fn apply_underwater(col: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     return mix(col, uw_col, uw);
 }
 
-// Linear HDR output of every scene pass: the exposure (with a balanced midday pull-down: high
-// sun is pulled down a little, golden hour and dusk stay at full) is applied here, the tone
-// mapping happens in the resolve pass. Clamped to what the R11G11B10 target can hold.
+// Linear HDR output of every scene pass, unexposed: the auto exposure and the tone mapping happen
+// in the resolve pass. Clamped to what the R11G11B10 target can hold.
 fn finish(linear_col: vec3<f32>) -> vec4<f32> {
-    let exposure = frame.params.x * mix(1.0, 0.80, smoothstep(0.30, 0.55, frame.sun.y));
-    return vec4<f32>(clamp(linear_col * exposure, vec3<f32>(0.0), vec3<f32>(60000.0)), 1.0);
+    return vec4<f32>(clamp(linear_col, vec3<f32>(0.0), vec3<f32>(60000.0)), 1.0);
 }
 
 // ---- sky pass ----
@@ -269,7 +272,7 @@ fn fs_sky(in: SkyOut) -> Opaque {
     let prev = frame.prev_view_proj * vec4<f32>(dir, 0.0);
     let vel = ndc - prev.xy / prev.w;
     if (frame.misc.x != 0u) {
-        return Opaque(finish(vec3<f32>(0.02) / frame.params.x), vel);
+        return Opaque(finish(vec3<f32>(0.02)), vel);
     }
     return Opaque(finish(apply_underwater(sky(dir), dir * 400.0)), vel);
 }
@@ -470,12 +473,8 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     if (ndl > 0.0) {
         vis = sun_visibility(rel, ng, dot(rel, frame.cam_fwd.xyz), ndl);
     }
-    let sunset = (1.0 - smoothstep(0.02, 0.36, sun.y)) * smoothstep(-0.05, 0.05, sun.y);
-    let sky_irr = mix(LOOK_SKY_IRR, vec3<f32>(0.50, 0.42, 0.52), sunset * 0.55) * frame.params.z * night_scale();
-    let sun_col = mix(LOOK_SUN_COLOR, vec3<f32>(1.0, 0.60, 0.30), sunset * 0.72);
-    let sun_horizontal = sun_col * (sun.y * sun_i);
-    let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + sky_irr);
-    let ambient = mix(ground_bounce, sky_irr, 0.5 + 0.5 * n.y);
+    let sun_col = sun_color();
+    let ambient = ambient_light(n);
     var col = albedo * (sun_col * (max(ndl, 0.0) * sun_i * vis) + ambient * ao);
 
     // GGX specular + Fresnel rim, roughness from the material data.
@@ -491,19 +490,11 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     // Fresnel rim: only smooth surfaces catch it, and it takes the surface colour, so dark matte
     // soil never gets a blue-grey grazing sheen.
     let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough) * (1.0 - rough);
-    col += sun_col * spec + sky_irr * albedo * rim * max(n.y * 0.5 + 0.5, 0.0) * ao;
+    col += sun_col * spec + sky_irr_up() * albedo * rim * max(n.y * 0.5 + 0.5, 0.0) * ao;
     col += point_light_sum(rel, n, albedo, 0.0);
 
-    // Aerial perspective: height-attenuated optical depth plus sun-aligned Mie forward scatter.
-    let cam_y = frame.cam_pos.y;
-    let avg_y = cam_y + 0.5 * d.y * dist;
-    let height_density = mix(0.65, 1.35, exp(-max(avg_y, 0.0) * 0.0045));
-    let fog = 1.0 - exp(-dist * frame.params.y * 1.25 * height_density);
-    let sd = max(dot(d, sun), 0.0);
-    let mie = pow(sd, 6.0) * (0.20 + 0.45 * sunset) * night_scale();
-    let fog_tint = mix(vec3<f32>(0.93, 0.98, 1.08), vec3<f32>(0.85, 0.94, 1.10), smoothstep(0.3, 0.7, sun.y));
-    let fog_col = sky_base(d) * fog_tint + sun_col * (mie * 0.65);
-    return apply_underwater(mix(col, fog_col, fog), rel);
+    // Aerial perspective from the froxel LUT: one fetch for extinction and in-scattering.
+    return apply_underwater(apply_aerial(col, rel), rel);
 }
 
 @fragment
@@ -566,10 +557,10 @@ fn fs_main(in: VsOut) -> Opaque {
     let vel = motion_vector(in.pos, in.prev_clip);
     let view = frame.misc.x;
     if (view == 2u) {
-        return Opaque(finish((n * 0.5 + 0.5) / frame.params.x), vel);
+        return Opaque(finish(n * 0.5 + 0.5), vel);
     }
     if (view == 1u) {
-        return Opaque(finish(albedo / frame.params.x), vel);
+        return Opaque(finish(albedo), vel);
     }
 
     return Opaque(finish(shade_surface(in.rel, n, normalize(in.normal), albedo, rough, in.ao)), vel);
