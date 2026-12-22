@@ -271,6 +271,26 @@ fn sky_clouds(dir: vec3<f32>, sky_clear_col: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(col, d * haze);
 }
 
+// Share of the sun left at `rel` (camera relative) after the drifting cloud layer: the point is
+// projected along the sun onto the cloud plane and looks up the very cloud field the sky draws
+// (two octaves only). Fades out when the sun is low so sunsets stay warm and dramatic.
+fn cloud_sun_shadow(rel: vec3<f32>) -> f32 {
+    let sun = frame.sun.xyz;
+    let fade = smoothstep(0.05, 0.20, sun.y);
+    if (fade <= 0.0) {
+        return 1.0;
+    }
+    let wp = frame.cam_pos.xyz + rel;
+    let t_cloud = (CLOUD_ALT_M - wp.y) / max(sun.y, 0.08);
+    if (t_cloud <= 0.0) {
+        return 1.0;
+    }
+    let t_s = frame.extra.x;
+    let hit = wp.xz + sun.xz * t_cloud + CLOUD_WIND * t_s;
+    let cov = smoothstep(0.50, 0.68, cloud_fbm(hit / 2600.0, t_s * 0.004, 2));
+    return mix(1.0, mix(1.0, 0.52, cov), fade);
+}
+
 // The sky pass's sky: the clear sky LUT with razor-sharp per-pixel clouds, the sun disk dimmed by
 // them and the stars. (Water reflections and the ambient SH use the low-resolution `sky`.)
 fn sky_crisp(dir: vec3<f32>) -> vec3<f32> {
@@ -717,7 +737,7 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     let ndl = dot(n, sun);
     var vis = 0.0;
     if (ndl > 0.0) {
-        vis = sun_visibility(rel, ng, dot(rel, frame.cam_fwd.xyz), ndl);
+        vis = sun_visibility(rel, ng, dot(rel, frame.cam_fwd.xyz), ndl) * cloud_sun_shadow(rel);
     }
     let sun_col = sun_color();
     let ambient = ambient_light(n);

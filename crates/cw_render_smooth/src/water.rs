@@ -74,6 +74,7 @@ pub(crate) struct WaterGpu {
     dummy_bind: wgpu::BindGroup,
     _dummy_buffers: [wgpu::Buffer; 2],
     depth_bind: Option<wgpu::BindGroup>,
+    sampler: wgpu::Sampler,
     params_buffer: wgpu::Buffer,
     draw_buffer: wgpu::Buffer,
     bound: Option<Bound>,
@@ -120,6 +121,22 @@ impl WaterGpu {
                     count: None,
                 },
                 uniform_entry(1, both),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let storage = |binding| wgpu::BindGroupLayoutEntry {
@@ -263,6 +280,14 @@ impl WaterGpu {
             dummy_bind,
             _dummy_buffers: [dummy_gd, dummy_flux],
             depth_bind: None,
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("smooth water scene sampler"),
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             params_buffer,
             draw_buffer: buffer("smooth water draw", size_of::<DrawUniform>()),
             bound: None,
@@ -271,8 +296,13 @@ impl WaterGpu {
         }
     }
 
-    /// (Re)binds the readable copy of the opaque depth.
-    pub(crate) fn bind_depth(&mut self, device: &wgpu::Device, depth_copy: &wgpu::TextureView) {
+    /// (Re)binds the readable copies of the opaque depth and of the opaque HDR frame.
+    pub(crate) fn bind_depth(
+        &mut self,
+        device: &wgpu::Device,
+        depth_copy: &wgpu::TextureView,
+        hdr_copy: &wgpu::TextureView,
+    ) {
         self.depth_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth water bind"),
             layout: &self.depth_bgl,
@@ -284,6 +314,14 @@ impl WaterGpu {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: self.draw_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(hdr_copy),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
         }));

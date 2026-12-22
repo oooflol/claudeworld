@@ -36,6 +36,13 @@ struct ExposureState {
 @group(0) @binding(5) var history_samp: sampler;
 @group(0) @binding(6) var resolved: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read> exposure_state: ExposureState;
+// Dual-Kawase bloom (exposed linear, half internal size) and radial sun shafts (linear, quarter
+// size) from smooth_post.wgsl.
+@group(0) @binding(8) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(9) var shafts_tex: texture_2d<f32>;
+
+const BLOOM_STRENGTH: f32 = 0.045;
+const SHAFT_STRENGTH: f32 = 0.35;
 
 // Depth stored for the sky (m).
 const SKY_DEPTH_M: f32 = 60000.0;
@@ -177,7 +184,13 @@ fn fs_resolve(@builtin(position) frag: vec4<f32>) -> ResolveOut {
     let col = clamp(decompress(result), vec3<f32>(0.0), vec3<f32>(60000.0));
     // Debug views (misc.w = 0) bypass the auto exposure.
     let exposure = select(1.0, exposure_state.v.x * r.misc.w, r.misc.w > 0.0);
-    return ResolveOut(vec4<f32>(col, stored_depth), vec4<f32>(srgb_encode(agx(col * exposure)), 1.0));
+    // Bloom and sun shafts join the display path only (never the history), right before AgX.
+    // The debug views (exposure multiplier 0) stay clean.
+    let fx = select(0.0, 1.0, r.misc.w > 0.0);
+    let bloom = textureSampleLevel(bloom_tex, history_samp, uv, 0.0).rgb;
+    let shafts = textureSampleLevel(shafts_tex, history_samp, uv, 0.0).rgb;
+    let lit = (col + shafts * (SHAFT_STRENGTH * fx)) * exposure + bloom * (BLOOM_STRENGTH * fx);
+    return ResolveOut(vec4<f32>(col, stored_depth), vec4<f32>(srgb_encode(agx(lit)), 1.0));
 }
 
 // ---- display transform ----

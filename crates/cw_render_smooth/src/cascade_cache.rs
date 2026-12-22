@@ -15,6 +15,11 @@ pub(crate) const SUN_EPSILON: f32 = 1.0e-4;
 /// moves horizontally or turns.
 pub(crate) const CENTRE_DRIFT_M: [f32; 3] = [0.0, 2.0, 8.0];
 
+/// Fewest frames between two drift-driven re-renders of the last cascade. The far slice moves
+/// slowly across the screen and its texels are coarse, so refreshing it every fourth frame at
+/// most is invisible and trims the average shadow cost.
+pub(crate) const LAST_CASCADE_COOLDOWN_FRAMES: u32 = 4;
+
 /// What a cached cascade depth map was rendered for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CachedCascade {
@@ -60,6 +65,18 @@ pub(crate) fn pick_staggered(stale: [f32; 2]) -> [bool; 2] {
     let first = stale[0] >= 1.0 && stale[0] >= stale[1];
     let second = stale[1] >= 1.0 && !first;
     [first, second]
+}
+
+/// Applies the cooldown of the last cascade (index 1 of `stale`, cascade 2): a merely drifted map
+/// (finite staleness) waits until `frames_since_render` reaches
+/// [`LAST_CASCADE_COOLDOWN_FRAMES`]. Infinite staleness (first render, teleport, sun change,
+/// changed content) still snaps immediately.
+pub(crate) fn amortize_last(stale: [f32; 2], frames_since_render: u32) -> [f32; 2] {
+    let mut out = stale;
+    if out[1].is_finite() && frames_since_render < LAST_CASCADE_COOLDOWN_FRAMES {
+        out[1] = out[1].min(0.999);
+    }
+    out
 }
 
 /// The cached matrix expressed for positions relative to the live camera `cam` (the matrix was
@@ -122,6 +139,34 @@ mod tests {
         assert_eq!(pick_staggered([3.0, 1.5]), [true, false]);
         assert_eq!(pick_staggered([0.5, 1.2]), [false, true]);
         assert_eq!(pick_staggered([0.5, 0.9]), [false, false]);
+    }
+
+    #[test]
+    fn cascade_two_refreshes_at_most_every_fourth_frame_while_moving() {
+        // Drifted far past the threshold: held back until the cooldown ran out.
+        let drifting = [0.5, 3.0];
+        for age in 0..LAST_CASCADE_COOLDOWN_FRAMES {
+            assert_eq!(pick_staggered(amortize_last(drifting, age)), [false, false]);
+        }
+        assert_eq!(
+            pick_staggered(amortize_last(drifting, LAST_CASCADE_COOLDOWN_FRAMES)),
+            [false, true]
+        );
+        // Simulated flight: the number of refreshes over 40 frames is at most 10.
+        let (mut age, mut renders) = (LAST_CASCADE_COOLDOWN_FRAMES, 0);
+        for _ in 0..40 {
+            if pick_staggered(amortize_last(drifting, age))[1] {
+                renders += 1;
+                age = 0;
+            }
+            age += 1;
+        }
+        assert!(renders <= 10, "{renders}");
+        // Snaps immediately on first render, teleport or sun change (infinite staleness).
+        let snap = [0.0, f32::INFINITY];
+        assert_eq!(pick_staggered(amortize_last(snap, 0)), [false, true]);
+        // A steady cascade is unaffected.
+        assert_eq!(amortize_last([0.0, 0.2], 0), [0.0, 0.2]);
     }
 
     #[test]

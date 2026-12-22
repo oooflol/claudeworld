@@ -87,6 +87,9 @@ impl ResolvePass {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // Bloom and sun shafts (smooth_post.wgsl), added before tone mapping.
+                texture_entry(8, true, false),
+                texture_entry(9, true, false),
                 // The adapted exposure of the auto exposure pass.
                 wgpu::BindGroupLayoutEntry {
                     binding: 7,
@@ -194,6 +197,8 @@ impl ResolvePass {
         history: [&wgpu::TextureView; 2],
         display: &wgpu::TextureView,
         exposure: &wgpu::Buffer,
+        bloom: &wgpu::TextureView,
+        shafts: &wgpu::TextureView,
     ) {
         self.bind_resolve = history
             .iter()
@@ -229,6 +234,14 @@ impl ResolvePass {
                         wgpu::BindGroupEntry {
                             binding: 7,
                             resource: exposure.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(bloom),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(shafts),
                         },
                     ],
                 })
