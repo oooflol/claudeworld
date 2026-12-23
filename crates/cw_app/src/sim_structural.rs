@@ -262,6 +262,7 @@ impl CollapseDemo {
                     y_mm: (c.y * 1000.0) as i32,
                     z_mm: (c.z * 1000.0) as i32,
                     radius_mm: (SLOT_RADIUS_M * 1000.0) as u32,
+                    request: 0,
                 });
                 count += 1;
             }

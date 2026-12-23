@@ -138,6 +138,23 @@ pub struct BodyState {
     pub radius_m: f32,
     /// Seconds since the body was created.
     pub age_s: f32,
+    /// Cheap fingerprint of the body's voxels (cells and exact values), recomputed whenever they
+    /// change: render caches and proxies key on it (ADR 0009).
+    pub voxel_signature: u64,
+}
+
+/// FNV-style hash of a body's voxels in their stored order ((y, z, x) sorted cells).
+pub fn voxel_signature(voxels: &[BodyVoxel]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for v in voxels {
+        let cell = (v.cell.x as u32 as u64)
+            | ((v.cell.y as u32 as u64) << 21)
+            | ((v.cell.z as u32 as u64) << 42);
+        for w in [cell, u64::from(v.voxel.raw())] {
+            h = (h ^ w).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h ^ voxels.len() as u64
 }
 
 /// A hard contact of a body with terrain during the last tick.
@@ -241,7 +258,8 @@ struct Body {
     collider: ColliderHandle,
     origin_cell: IVec3,
     pivot_cells: Vec3,
-    voxels: Vec<BodyVoxel>,
+    voxels: Arc<[BodyVoxel]>,
+    signature: u64,
     boxes: Arc<[LocalBox]>,
     grid: Arc<BodyGrid>,
     /// Centre of mass in body-local metres (origin at the pivot).
@@ -727,6 +745,7 @@ impl PhysicsWorld {
             &mut self.rapier.bodies,
         );
         let grid = Arc::new(BodyGrid::new(dims, built.pivot_cells, &local));
+        let signature = voxel_signature(&local);
         self.bodies.insert(
             id,
             Body {
@@ -734,7 +753,8 @@ impl PhysicsWorld {
                 collider,
                 origin_cell,
                 pivot_cells: built.pivot_cells,
-                voxels: local,
+                voxels: local.into(),
+                signature,
                 boxes: built.boxes,
                 grid,
                 com_local_m: from_r(built.total.local_com),
@@ -781,6 +801,7 @@ impl PhysicsWorld {
             voxel_count: body.voxels.len(),
             radius_m: body.radius_m,
             age_s: body.age_s,
+            voxel_signature: body.signature,
         }
     }
 
@@ -804,7 +825,13 @@ impl PhysicsWorld {
 
     /// The voxels of a body (body-local cells with exact values).
     pub fn body_voxels(&self, id: BodyId) -> Option<&[BodyVoxel]> {
-        self.bodies.get(&id).map(|b| b.voxels.as_slice())
+        self.bodies.get(&id).map(|b| &*b.voxels)
+    }
+
+    /// The voxels of a body, shared (cheap to hand to other threads; replaced, never mutated,
+    /// when the body is edited).
+    pub fn shared_voxels(&self, id: BodyId) -> Option<Arc<[BodyVoxel]>> {
+        self.bodies.get(&id).map(|b| Arc::clone(&b.voxels))
     }
 
     /// Enables or disables a body. A disabled body is frozen and ignored by the simulation
@@ -1200,7 +1227,7 @@ impl PhysicsWorld {
         let r2 = (radius_m / VOXEL_SIZE_M).powi(2);
         let mut removed = Vec::new();
         let mut kept: Vec<BodyVoxel> = Vec::with_capacity(body.voxels.len());
-        for v in &body.voxels {
+        for v in body.voxels.iter() {
             let d = v.cell.as_vec3() + Vec3::splat(0.5) - c;
             if d.length_squared() <= r2 {
                 removed.push(v.voxel);
@@ -1370,7 +1397,7 @@ impl PhysicsWorld {
             }
             mix(u64::from(s.sleeping));
             mix(b.voxels.len() as u64);
-            for v in &b.voxels {
+            for v in b.voxels.iter() {
                 mix((v.cell.x as u32 as u64)
                     | ((v.cell.y as u32 as u64) << 16)
                     | ((v.cell.z as u32 as u64) << 32));

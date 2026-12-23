@@ -395,6 +395,7 @@ fn dig_slot(s: &mut Scene, body: u32) {
             y_mm: 0,
             z_mm: i * 600,
             radius_mm: 600,
+            request: 0,
         });
     }
 }
@@ -440,6 +441,7 @@ fn picking_hits_a_falling_body_and_a_dig_splits_it_without_losing_voxels() {
         y_mm: 0,
         z_mm: 0,
         radius_mm: 500,
+        request: 0,
     });
     s.tick(1);
     assert_eq!(s.view.stats().dropped_digs, 1);

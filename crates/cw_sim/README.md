@@ -18,7 +18,7 @@ Simulation framework (PLAN section 5, ADR 0002). Subsystem crates implement `Sub
 
 **Depends on:** `cw_core`, `cw_data`, `cw_voxel` (`rayon` in tests).
 
-- `SimEvent` variants: `VoxelsRemoved`, `VoxelsAdded`, `PourStream`, `ClusterDetached`, `DigBody` (a body-local sphere dug out of a moving rigid body).
+- `SimEvent` variants: `VoxelsRemoved`, `VoxelsAdded`, `PourStream`, `ClusterDetached`, `DigBody` (a body-local sphere dug out of a moving rigid body; a non-zero `request` asks for a report of the removed voxels), and from Round-5 Stage 3 (ADR 0009) `BodyDetached { body, source_cells }` (a cluster became body `body`), `KeepBody { body }` (keep it as an object, never re-voxelise) and `TakeBody { body, request, max_mass_g }` (remove the whole body if light enough, for an inventory).
 
 **Tests:** same seed and scripted edits give the same state hash for 1, 3 and 8 rayon threads; wake/sleep rules; unloaded chunks; event order and delivery tick; rate divisors; RNG stream independence.
 

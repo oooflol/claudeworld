@@ -123,6 +123,7 @@ pub fn dig_body_event(pick: &BodyPick, brush: &Brush) -> SimEvent {
         y_mm: (c.y * 1000.0).round() as i32,
         z_mm: (c.z * 1000.0).round() as i32,
         radius_mm: (brush.radius_m * 1000.0).round() as u32,
+        request: 0,
     }
 }
 

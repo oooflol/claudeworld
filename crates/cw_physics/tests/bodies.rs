@@ -462,3 +462,36 @@ fn ray_picks_the_nearest_body_in_its_pose() {
     let h2 = phys.raycast_bodies(origin, Vec3::Z, 100.0).expect("hit");
     assert!(h2.hit.distance_m > 9.2);
 }
+
+#[test]
+fn the_voxel_signature_follows_the_voxels_and_nothing_else() {
+    let reg = registry();
+    let world = world_with_floor(&reg, 10);
+    let mut phys = PhysicsWorld::new();
+    let voxels = cube(&reg, "granite", VoxelPos::new(0, 30, 0), 6);
+    let a = phys
+        .add_body(&voxels, Vec3::ZERO, Vec3::ZERO, &reg)
+        .expect("body");
+    let b = phys
+        .add_body(&voxels, Vec3::ZERO, Vec3::ZERO, &reg)
+        .expect("body");
+    let sig = |p: &PhysicsWorld, id| p.state(id).expect("state").voxel_signature;
+    let before = sig(&phys, a);
+    assert_eq!(before, sig(&phys, b), "same voxels, same signature");
+    assert_eq!(
+        before,
+        cw_physics::voxel_signature(phys.body_voxels(a).expect("voxels"))
+    );
+    // Falling and tumbling does not change it.
+    run(&mut phys, &world, &reg, 20);
+    assert_eq!(sig(&phys, a), before);
+    // A dig does; the shared voxels are replaced, not mutated.
+    let held = phys.shared_voxels(a).expect("voxels");
+    let dig = phys
+        .dig_sphere(a, Vec3::new(0.3, 0.3, 0.3), 0.12, &reg)
+        .expect("dig");
+    assert!(!dig.removed.is_empty());
+    assert_eq!(dig.pieces.len(), 1);
+    assert_ne!(sig(&phys, a), before);
+    assert_eq!(held.len(), 216, "the old snapshot is unchanged");
+}

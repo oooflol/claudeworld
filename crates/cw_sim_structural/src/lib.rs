@@ -43,12 +43,14 @@ pub fn displace_liquid(
 ) -> Option<Vec<(cw_core::coords::VoxelPos, cw_voxel::Voxel)>> {
     displace::plan_displacement(world, &Props::new(registry), cells)
 }
-pub use view::{BodyBox, BodyInfo, BodyPick, StructuralStats, StructuralView};
+pub use view::{
+    BodyBox, BodyInfo, BodyPick, BodyView, StructuralReport, StructuralStats, StructuralView,
+};
 
 use crate::connectivity::find_detached;
 use crate::load::{LoadLimits, find_failing_overhangs};
 use crate::terrain::{Class, NEIGHBOURS, Props, Terrain};
-use crate::view::{BodySnapshot, Snapshot};
+use crate::view::{BodySnapshot, Snapshot, material_counts};
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Vec3};
@@ -88,6 +90,9 @@ pub struct StructuralConfig {
     pub max_body_age_s: f32,
     /// Margin in metres around a body for which terrain colliders are kept.
     pub terrain_margin_m: f32,
+    /// Most bodies kept as objects (`SimEvent::KeepBody`); the oldest beyond return to the grid
+    /// when they rest (ADR 0009 budget: 64 tree bodies).
+    pub max_kept_bodies: usize,
 }
 
 impl Default for StructuralConfig {
@@ -100,6 +105,7 @@ impl Default for StructuralConfig {
             terrain_builds_per_tick: 6,
             max_body_age_s: 30.0,
             terrain_margin_m: 0.6,
+            max_kept_bodies: 64,
         }
     }
 }
@@ -109,6 +115,14 @@ struct PendingDig {
     body: BodyId,
     centre_m: Vec3,
     radius_m: f32,
+    request: u32,
+}
+
+/// A queued `TakeBody`.
+struct PendingTake {
+    body: BodyId,
+    request: u32,
+    max_mass_g: u32,
 }
 
 /// The structural subsystem. Register it with [`cw_sim::Sim::add_subsystem`] and keep the
@@ -125,6 +139,15 @@ pub struct Structural {
     pending_seeds: Vec<VoxelPos>,
     /// Events emitted by this subsystem last tick, to ignore when they come back.
     own_events: Vec<SimEvent>,
+    /// `KeepBody` requests waiting for the next tick.
+    pending_keeps: Vec<BodyId>,
+    /// `TakeBody` requests waiting for the next tick.
+    pending_takes: Vec<PendingTake>,
+    /// Bodies kept as objects, with the order in which they were kept.
+    kept: BTreeMap<BodyId, u64>,
+    kept_seq: u64,
+    /// Reports of this tick, published with the snapshot.
+    reports: Vec<StructuralReport>,
     /// Voxels detached minus voxels re-voxelised, per material id.
     ledger: BTreeMap<u16, i64>,
     stats: StructuralStats,
@@ -183,6 +206,11 @@ impl Structural {
                 pending_digs: Vec::new(),
                 pending_seeds: Vec::new(),
                 own_events: Vec::new(),
+                pending_keeps: Vec::new(),
+                pending_takes: Vec::new(),
+                kept: BTreeMap::new(),
+                kept_seq: 0,
+                reports: Vec::new(),
                 ledger: BTreeMap::new(),
                 stats: StructuralStats::default(),
                 view: view.clone(),
@@ -213,12 +241,26 @@ impl Structural {
                     y_mm,
                     z_mm,
                     radius_mm,
+                    request,
                 } => self.pending_digs.push(PendingDig {
                     body: BodyId(*body),
                     centre_m: Vec3::new(*x_mm as f32, *y_mm as f32, *z_mm as f32) * 0.001,
                     radius_m: *radius_mm as f32 * 0.001,
+                    request: *request,
                 }),
-                SimEvent::ClusterDetached { .. } | SimEvent::PourStream { .. } => {}
+                SimEvent::KeepBody { body } => self.pending_keeps.push(BodyId(*body)),
+                SimEvent::TakeBody {
+                    body,
+                    request,
+                    max_mass_g,
+                } => self.pending_takes.push(PendingTake {
+                    body: BodyId(*body),
+                    request: *request,
+                    max_mass_g: *max_mass_g,
+                }),
+                SimEvent::ClusterDetached { .. }
+                | SimEvent::BodyDetached { .. }
+                | SimEvent::PourStream { .. } => {}
             }
         }
     }
@@ -230,6 +272,7 @@ impl Structural {
         let digs = std::mem::take(&mut self.pending_digs);
         let mut replaced: BTreeMap<BodyId, Vec<(BodyId, Vec3)>> = BTreeMap::new();
         for d in digs {
+            let mut removed_all: Vec<Voxel> = Vec::new();
             let mut todo = vec![(d.body, d.centre_m)];
             while let Some((id, centre)) = todo.pop() {
                 if let Some(pieces) = replaced.get(&id) {
@@ -249,6 +292,7 @@ impl Structural {
                 if dig.removed.is_empty() {
                     continue;
                 }
+                removed_all.extend_from_slice(&dig.removed);
                 for v in &dig.removed {
                     *self.ledger.entry(v.material().0).or_insert(0) -= 1;
                 }
@@ -263,9 +307,74 @@ impl Structural {
                     );
                 }
                 if dig.pieces.len() != 1 || dig.pieces[0].id != id {
-                    replaced.insert(id, dig.pieces.iter().map(|p| (p.id, p.shift_m)).collect());
+                    let pieces: Vec<(BodyId, Vec3)> =
+                        dig.pieces.iter().map(|p| (p.id, p.shift_m)).collect();
+                    // Pieces of a kept body stay kept (they are the same object, cut).
+                    if let Some(seq) = self.kept.remove(&id) {
+                        for (pid, _) in &pieces {
+                            self.kept.insert(*pid, seq);
+                        }
+                    }
+                    self.reports.push(StructuralReport::Split {
+                        parent: id.0,
+                        pieces: pieces.iter().map(|(p, s)| (p.0, *s)).collect(),
+                    });
+                    replaced.insert(id, pieces);
                 }
             }
+            if d.request != 0 {
+                self.reports.push(StructuralReport::Dug {
+                    request: d.request,
+                    body: d.body.0,
+                    removed: material_counts(&removed_all),
+                });
+            }
+        }
+    }
+
+    /// Marks the requested bodies as kept objects (never re-voxelised), evicting the oldest
+    /// beyond [`StructuralConfig::max_kept_bodies`].
+    fn apply_keeps(&mut self) {
+        for id in std::mem::take(&mut self.pending_keeps) {
+            if self.physics.state(id).is_none() || self.kept.contains_key(&id) {
+                continue;
+            }
+            self.kept_seq += 1;
+            self.kept.insert(id, self.kept_seq);
+        }
+        while self.kept.len() > self.cfg.max_kept_bodies {
+            let Some((&oldest, _)) = self.kept.iter().min_by_key(|(id, seq)| (**seq, id.0)) else {
+                break;
+            };
+            self.kept.remove(&oldest);
+        }
+    }
+
+    /// Removes the requested bodies from the simulation if they are light enough (whole, with
+    /// every voxel accounted for in the report), in event order.
+    fn apply_takes(&mut self) {
+        for t in std::mem::take(&mut self.pending_takes) {
+            let light = self.physics.state(t.body).is_some_and(|s| {
+                (f64::from(s.mass_kg) * 1000.0).round() <= f64::from(t.max_mass_g)
+            });
+            let voxels = if light {
+                self.physics.remove_body(t.body)
+            } else {
+                None
+            };
+            let counts = voxels.map(|vs| {
+                for (_, v) in &vs {
+                    *self.ledger.entry(v.material().0).or_insert(0) -= 1;
+                }
+                self.stats.taken_voxels_total += vs.len() as u64;
+                self.kept.remove(&t.body);
+                material_counts(vs.iter().map(|(_, v)| v))
+            });
+            self.reports.push(StructuralReport::Taken {
+                request: t.request,
+                body: t.body.0,
+                voxels: counts,
+            });
         }
     }
 
@@ -429,10 +538,19 @@ impl Structural {
             region,
             voxel_count: voxels.len() as u32,
         };
-        ctx.emit(removed);
-        ctx.emit(detached);
-        self.own_events.push(removed);
-        self.own_events.push(detached);
+        let body = SimEvent::BodyDetached {
+            body: id.0,
+            source_cells: region,
+        };
+        for ev in [removed, detached, body] {
+            ctx.emit(ev);
+            self.own_events.push(ev);
+        }
+        self.reports.push(StructuralReport::Detached {
+            body: id.0,
+            source_cells: region,
+            voxel_count: voxels.len() as u32,
+        });
         true
     }
 
@@ -500,7 +618,7 @@ impl Structural {
         for st in self.physics.states() {
             let still = st.linvel_m_s.length() < 1.0 && st.angvel_rad_s.length() < 1.0;
             let forced = st.age_s > self.cfg.max_body_age_s && still;
-            if st.enabled && (st.sleeping || forced) {
+            if st.enabled && (st.sleeping || forced) && !self.kept.contains_key(&st.id) {
                 self.revoxelise(ctx, props, st.id);
             }
         }
@@ -617,6 +735,7 @@ impl Structural {
             "structure: body re-voxelised"
         );
         self.physics.remove_body(id);
+        self.reports.push(StructuralReport::Returned { body: id.0 });
         let cells: Vec<VoxelPos> = plan.cells.iter().map(|(c, _)| *c).collect();
         let added = SimEvent::VoxelsAdded {
             region: bounds_of(&cells),
@@ -631,11 +750,13 @@ impl Structural {
         self.stats.sleeping = ps.sleeping;
         self.stats.collider_chunks = ps.terrain_chunks;
         self.stats.collider_boxes = ps.terrain_boxes;
-        self.stats.in_flight_voxels = self
-            .stats
-            .detached_voxels_total
-            .saturating_sub(self.stats.revoxelised_voxels_total + self.stats.dug_voxels_total);
+        self.stats.in_flight_voxels = self.stats.detached_voxels_total.saturating_sub(
+            self.stats.revoxelised_voxels_total
+                + self.stats.dug_voxels_total
+                + self.stats.taken_voxels_total,
+        );
         self.stats.pending_seeds = self.pending_seeds.len();
+        self.stats.kept_bodies = self.kept.len();
         let bodies: Vec<BodySnapshot> = self
             .physics
             .states()
@@ -652,6 +773,9 @@ impl Structural {
                     boxes: self.physics.local_boxes(s.id)?,
                     mass_kg: s.mass_kg,
                     radius_m: s.radius_m,
+                    voxels: self.physics.shared_voxels(s.id)?,
+                    voxel_signature: s.voxel_signature,
+                    kept: self.kept.contains_key(&s.id),
                 })
             })
             .collect();
@@ -661,6 +785,7 @@ impl Structural {
                 stats: self.stats,
             };
         }
+        self.view.push_reports(std::mem::take(&mut self.reports));
     }
 }
 
@@ -686,6 +811,8 @@ impl Subsystem for Structural {
         self.ingest(ctx.events());
         let t1 = Instant::now();
         self.apply_digs(ctx);
+        self.apply_keeps();
+        self.apply_takes();
         self.detect(ctx, &props);
         self.stats.detect_ms = t1.elapsed().as_secs_f64() * 1e3;
         self.cumulative_detect_ms += self.stats.detect_ms;
@@ -741,6 +868,8 @@ impl Subsystem for Structural {
             self.pending_regions.len() as u64,
             self.stats.dug_voxels_total,
             self.stats.body_splits,
+            self.stats.taken_voxels_total,
+            self.kept.len() as u64,
         ] {
             h = (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
