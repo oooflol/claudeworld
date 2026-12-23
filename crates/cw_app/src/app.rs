@@ -2004,8 +2004,21 @@ impl App {
                 game.far_trees.append_boxes(&mut game.dyn_boxes);
             }
         }
-        if let Some(animals) = game.animals.as_ref() {
-            animals.append_boxes(game.camera.position_m, &mut game.dyn_boxes);
+        if let Some(animals) = game.animals.as_mut() {
+            if let Some(smooth) = game.renderer.smooth_mut() {
+                // Procedural quadrupeds; the boxes stay for machines and debris.
+                let world = lease.as_mut().map(|l| &*l.world());
+                let mut fauna = Vec::new();
+                let dt_s = animals.fauna_instances(
+                    game.camera.position_m,
+                    game.sim.display_tick(),
+                    world.map(|w| (w, &*game.registry)),
+                    &mut fauna,
+                );
+                smooth.set_fauna(animals.anatomy(), &fauna, dt_s);
+            } else {
+                animals.append_boxes(game.camera.position_m, &mut game.dyn_boxes);
+            }
         }
         if let Some(industry) = game.industry.as_ref() {
             industry.append_boxes(&mut game.dyn_boxes);
@@ -2716,6 +2729,9 @@ impl App {
                     water_triangles = st.water_triangles,
                     hydro_patches = st.hydro_patches,
                     dynamic_boxes = st.dynamic_boxes,
+                    fauna_animals = st.fauna_animals,
+                    fauna_drawn = st.fauna_drawn,
+                    fauna_triangles = st.fauna_triangles,
                     dynamic_drawn = st.dynamic_drawn,
                     point_lights = st.point_lights,
                     "smooth mesher stats at screenshot"

@@ -17,7 +17,8 @@ pub mod texture_set;
 pub mod tools;
 
 pub use animal::{
-    AnimalBody, AnimalId, AnimalRegistry, AnimalSpecies, AnimalsError, AnimalsFile, Diet,
+    AnimalBody, AnimalId, AnimalRegistry, AnimalSpecies, AnimalsError, AnimalsFile, Diet, GaitKind,
+    QuadrupedAnatomy,
 };
 pub use error::{DataError, ValidationKind};
 pub use gas::{

@@ -9,6 +9,7 @@ pub mod dynamic;
 mod exposure;
 pub mod far_mesh;
 pub mod far_surface;
+pub mod fauna;
 pub mod foliage_tex;
 pub mod frustum;
 pub mod ground_cover;
@@ -133,6 +134,12 @@ pub struct SmoothStats {
     pub dynamic_boxes: usize,
     /// Dynamic boxes drawn by the last frame's main pass (inside the view frustum).
     pub dynamic_drawn: usize,
+    /// Procedural animals handed to the renderer.
+    pub fauna_animals: usize,
+    /// Animals drawn by the last frame's main pass.
+    pub fauna_drawn: usize,
+    /// Triangles of the animals drawn by the last frame's main pass.
+    pub fauna_triangles: u64,
     /// Point lights in use.
     pub point_lights: usize,
 }

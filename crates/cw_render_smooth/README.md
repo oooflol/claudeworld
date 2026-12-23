@@ -7,9 +7,10 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, a
   main pass without MSAA, a physical atmosphere, auto exposure and AgX.
 - **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
-  `set_dynamic_boxes`, `set_water_grid`, `set_water_state`, `set_point_lights`, `render`,
+  `set_dynamic_boxes`, `set_fauna`, `set_water_grid`, `set_water_state`, `set_point_lights`, `render`,
   `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `MesherKind`, `SmoothStats`, `TreeDetailTier`,
-  `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`.
+  `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`, `fauna::{FaunaInstance,
+  Rig, pose, solve_2bone_ik, stride_m, mesh::build_mesh}`.
 - **Dependencies:** `cw_core`, `cw_data`, `cw_flora`, `cw_voxel`, `cw_render` (camera, settings, far terrain
   and timing types only), `wgpu`, `rayon`.
 - **Atmosphere (S1B):** `atmos.rs` + `smooth_atmos.wgsl` implement Hillaire 2020: transmittance and
@@ -58,6 +59,31 @@ hydro grid (`set_water_grid`), drawn vertex-pulled from the simulation's GPU buf
 readback, in a window of at most 512 x 512 patches around the camera. `DynamicBox`es are one
 instanced unit-cube draw (`dynamic.rs`), cast into cascades 0 and 1, and share the terrain's
 lighting (`shade_surface`). Up to 64 point lights add to terrain, trees and boxes.
+
+## Procedural fauna (`fauna.rs`, `fauna/mesh.rs`, `fauna/gpu.rs`)
+
+Animals are articulated quadrupeds built entirely from the `anatomy` group of `animals.ron`
+(no species is named in code). `Rig::new` derives bind-pose joints (18 bones: pelvis, chest,
+neck, head, two tail bones, and upper and lower segment and foot per leg), leg lengths that
+always reach the ground, and linear colours. `mesh::build_mesh` lofts closed parts with
+Catmull-Rom stations and rounded caps (torso with tucked waist and deep chest, neck, head with
+a tapered muzzle, eyes, cupped ears, tail, legs, feet, optional branching antlers). Every part
+is watertight, its winding is checked against its signed volume, and its normals are
+area-weighted face averages. Vertices carry countershaded colour (coat, belly, accent rump and
+tail markings, dark extremities), baked crease occlusion, two bones with a weight and a fur
+amount. There are near (about 5k triangles) and far (about 1.3k triangles) meshes. `pose`
+places the feet by footfall pattern (walk, trot, bound, hop by `GaitKind` and Froude speed,
+blended): each foot is planted during stance and lifted on a sine swing, the trunk drops as
+far as reach requires, and `solve_2bone_ik` bends each leg (front joints forward, hocks back).
+There is also spine flex, a body arc when bounding, a head nod, breathing, an idle head turn,
+a bisection-solved grazing neck and tail motion. Feet stand on the ground plane given by
+`FaunaInstance::ground_slope`. `FaunaGpu` keeps gait phase and the previous pose per animal
+(for motion vectors). It poses up to 256 animals that are visible in the view or in cascades 0
+and 1, writes their bone palettes (current and previous, 3 x 4 floats per bone) to one storage
+buffer, and draws one instanced draw per species mesh into the G-buffer (`smooth_fauna.wgsl`:
+fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 0 and 1
+(`smooth_fauna_shadow.wgsl`). Cascade 1 shares the dynamic-caster overlay with the boxes.
+`examples/fauna_preview.rs` renders a CPU contact sheet of every species and pose.
 
 ## Goal Stage 1 (performance)
 
