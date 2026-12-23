@@ -72,8 +72,12 @@ const DEBUG_DIG_RADIUS_M: f32 = 2.5;
 const DYN_DEMO_AHEAD_M: f64 = 12.0;
 /// Camera height above the terrain for the default start pose, in metres.
 const START_HEIGHT_ABOVE_GROUND_M: f64 = 18.0;
-/// Time per frame the renderer may spend uploading streamed chunks.
+/// Time per frame the renderer may spend uploading streamed chunks (the whole sync call, also
+/// after frames that went without the world).
 const SYNC_BUDGET: Duration = Duration::from_millis(4);
+/// Sync budget of a scripted run (screenshot, benchmark) until the world first settled: nobody
+/// watches those frames, and the measured ones should start from a fully meshed view.
+const SCRIPTED_SETTLE_SYNC_BUDGET: Duration = Duration::from_millis(50);
 /// Frames with nothing left to stream or upload before a world screenshot is taken.
 const SETTLE_FRAMES: u32 = 30;
 /// Frames past the requested one after which a world screenshot (and with streaming done, a
@@ -252,6 +256,8 @@ struct Session {
     idle_frames: u32,
     /// Consecutive frames with nothing left to stream (simulation edits may still be pending).
     loaded_frames: u32,
+    /// The world was settled at least once (see [`Session::settled`]).
+    settled_once: bool,
 }
 
 impl Session {
@@ -1181,6 +1187,7 @@ impl Game {
                 flight,
                 idle_frames: 0,
                 loaded_frames: 0,
+                settled_once: false,
             }),
         })
     }
@@ -1733,8 +1740,11 @@ impl App {
         if let Some(l) = lease.as_ref() {
             l.note_wait();
         }
-        let skip_run = self.world_skip_run;
-        self.world_skip_run = if lease.is_none() { skip_run + 1 } else { 0 };
+        self.world_skip_run = if lease.is_none() {
+            self.world_skip_run + 1
+        } else {
+            0
+        };
 
         // Player and editing.
         if let Some((frame, flight_frame)) = bench_info {
@@ -1907,8 +1917,13 @@ impl App {
         let sync_started = Instant::now();
         let mut sync_ms = 0.0;
         if let Some(lease) = lease.as_mut() {
-            // Frames that went without the world catch up with a larger budget.
-            let budget = SYNC_BUDGET * (skip_run.min(3) + 1);
+            let settling =
+                is_scripted(&self.opts) && game.session.as_ref().is_some_and(|s| !s.settled_once);
+            let budget = if settling {
+                SCRIPTED_SETTLE_SYNC_BUDGET
+            } else {
+                SYNC_BUDGET
+            };
             game.last_sync = if game.session.is_some() {
                 game.renderer
                     .sync_world_budgeted(&gfx.gpu.queue, lease.world(), budget)
@@ -2132,6 +2147,7 @@ impl App {
                 || lease.world().pending_dirty_chunks() > 0
                 || game.renderer.backlog_len() > 0;
             session.idle_frames = if busy { 0 } else { session.idle_frames + 1 };
+            session.settled_once |= session.settled();
             session.loaded_frames = if session.streamer.is_idle() {
                 session.loaded_frames + 1
             } else {

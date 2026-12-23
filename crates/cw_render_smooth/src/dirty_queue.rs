@@ -3,7 +3,8 @@
 //!
 //! Keys are `(distance bucket, chunk)` in a `BTreeSet`, with a `chunk -> (bucket, flags)` index.
 //! Buckets are [`BUCKET_M`] wide, so popping is nearest-first to within one bucket (ties in chunk
-//! order: deterministic). The buckets are recomputed only when the camera crossed a bucket-sized
+//! order: deterministic). The distance is the 3D one ([`chunk_distance_3d_m`]): the ground around
+//! the camera comes before the rock deep under it (the level of detail uses the horizontal one). The buckets are recomputed only when the camera crossed a bucket-sized
 //! cell since they were last computed, and then in slices ([`DirtyQueue::rebucket_some`]) so a
 //! large backlog never costs one frame `O(D log D)`.
 
@@ -20,12 +21,22 @@ pub const DIRTY_DATA: u8 = 1;
 /// The camera moved: mesh it if its level of detail changed.
 pub const DIRTY_LOD: u8 = 2;
 
+/// Centre of chunk `pos` in world metres.
+fn chunk_centre_m(pos: ChunkPos) -> DVec3 {
+    let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+    (pos.0.as_dvec3() + DVec3::splat(0.5)) * chunk_m
+}
+
 /// Horizontal distance from `cam` to the centre of chunk `pos` in metres (what the level of
 /// detail is chosen by).
 pub fn chunk_distance_m(pos: ChunkPos, cam: DVec3) -> f64 {
-    let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
-    let c = (pos.0.as_dvec3() + DVec3::splat(0.5)) * chunk_m;
+    let c = chunk_centre_m(pos);
     ((c.x - cam.x).powi(2) + (c.z - cam.z).powi(2)).sqrt()
+}
+
+/// Distance from `cam` to the centre of chunk `pos` in metres (what the queue is ordered by).
+pub fn chunk_distance_3d_m(pos: ChunkPos, cam: DVec3) -> f64 {
+    chunk_centre_m(pos).distance(cam)
 }
 
 /// Chunks waiting to be meshed with their [`DIRTY_DATA`] / [`DIRTY_LOD`] flags.
@@ -36,7 +47,7 @@ pub struct DirtyQueue {
     /// Camera the buckets are computed for.
     cam: DVec3,
     /// Bucket-sized camera cell of the last full re-bucket.
-    cell: Option<(i64, i64)>,
+    cell: Option<(i64, i64, i64)>,
     /// A re-bucket in progress: the next chunk to recompute (`None`: none in progress).
     rebucket_cursor: Option<ChunkPos>,
 }
@@ -60,7 +71,7 @@ impl DirtyQueue {
     }
 
     fn bucket(&self, pos: ChunkPos) -> u32 {
-        (chunk_distance_m(pos, self.cam) / BUCKET_M) as u32
+        (chunk_distance_3d_m(pos, self.cam) / BUCKET_M) as u32
     }
 
     /// Queues `pos` (or adds `flags` to its flags).
@@ -94,6 +105,7 @@ impl DirtyQueue {
         self.cam = cam;
         let cell = (
             (cam.x / BUCKET_M).floor() as i64,
+            (cam.y / BUCKET_M).floor() as i64,
             (cam.z / BUCKET_M).floor() as i64,
         );
         if self.cell != Some(cell) {
@@ -170,21 +182,21 @@ mod tests {
             for &p in &pos {
                 q.insert(p, DIRTY_DATA);
             }
-            let cam = DVec3::new(41.0 + seed as f64, 0.0, 17.0);
+            let cam = DVec3::new(41.0 + seed as f64, 9.0, 17.0);
             q.set_camera(cam);
             while q.rebucketing() {
                 q.rebucket_some(97);
             }
             let mut want: Vec<(u32, ChunkPos)> = pos
                 .iter()
-                .map(|&p| ((chunk_distance_m(p, cam) / BUCKET_M) as u32, p))
+                .map(|&p| ((chunk_distance_3d_m(p, cam) / BUCKET_M) as u32, p))
                 .collect();
             want.sort();
             want.dedup();
             let mut got = Vec::new();
             while let Some((p, f)) = q.pop_nearest() {
                 assert_eq!(f, DIRTY_DATA);
-                got.push(((chunk_distance_m(p, cam) / BUCKET_M) as u32, p));
+                got.push(((chunk_distance_3d_m(p, cam) / BUCKET_M) as u32, p));
             }
             assert_eq!(got, want, "seed {seed}");
         }
@@ -207,9 +219,9 @@ mod tests {
         let mut q = DirtyQueue::default();
         q.set_camera(DVec3::new(1.0, 0.0, 1.0));
         q.insert(ChunkPos(IVec3::new(5, 0, 5)), DIRTY_DATA);
-        q.set_camera(DVec3::new(6.0, 0.0, 6.0));
+        q.set_camera(DVec3::new(6.0, 7.0, 6.0));
         assert!(!q.rebucketing());
-        q.set_camera(DVec3::new(9.0, 0.0, 1.0));
+        q.set_camera(DVec3::new(6.0, 9.0, 6.0));
         assert!(q.rebucketing());
     }
 }
