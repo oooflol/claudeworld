@@ -3,7 +3,7 @@
 //! terrain, instanced trees; no MSAA) and the offscreen read-back.
 
 use crate::atmos::{AERIAL_FAR_M, AtmosGpu, AtmosUniform, SKY_SH_BYTES, altitude_km};
-use crate::cascade_cache::{self, CachedCascade};
+use crate::cascade_cache::{self, CachedCascade, ShadowChange};
 use crate::dynamic::{self, DynamicGpu};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
 use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
@@ -174,6 +174,22 @@ struct CpuChunk {
     water: WaterMesh,
     /// Level of detail the meshes were built at.
     lod: u8,
+}
+
+/// Vertex motion below which a re-meshed terrain chunk counts as unchanged for the shadow
+/// cascades, in metres. Settling sand and erosion jitter move vertices by millimetres; the finest
+/// cached cascade has decimetre texels.
+const SHADOW_GEOMETRY_EPSILON_M: f32 = 0.02;
+
+/// Whether two terrain meshes cast the same shadow: identical triangles (indices) and vertices
+/// within [`SHADOW_GEOMETRY_EPSILON_M`] of each other. Materials, normals and AO do not matter.
+fn same_terrain_geometry(a: &ChunkMesh, b: &ChunkMesh) -> bool {
+    a.indices == b.indices
+        && a.vertices.len() == b.vertices.len()
+        && a.vertices.iter().zip(&b.vertices).all(|(x, y)| {
+            (Vec3::from(x.pos) - Vec3::from(y.pos)).length_squared()
+                <= SHADOW_GEOMETRY_EPSILON_M * SHADOW_GEOMETRY_EPSILON_M
+        })
 }
 
 /// Concatenates the meshes of the chunks of region `rp` into one terrain and one water mesh with
@@ -428,8 +444,11 @@ pub struct SmoothRenderer {
     regions: BTreeMap<RegionPos, GpuRegion>,
     /// Regions whose merged GPU mesh is out of date.
     dirty_regions: BTreeSet<RegionPos>,
+    /// Dirty regions whose terrain *geometry* changed (what the shadow cascades draw). A re-mesh
+    /// that only moved water, materials or AO leaves the cached cascades valid.
+    shadow_dirty_regions: BTreeMap<RegionPos, ShadowChange>,
     /// World boxes (min, max) of regions rebuilt since the cascades were last prepared.
-    changed_boxes: Vec<(DVec3, DVec3)>,
+    changed_boxes: Vec<(DVec3, DVec3, ShadowChange)>,
     /// Chunks with a terrain mesh.
     terrain_chunks: usize,
     /// Every chunk position the world has handed us that is loaded (meshed or empty).
@@ -473,7 +492,7 @@ pub struct SmoothRenderer {
     cascade_cache: [Option<CachedCascade>; CASCADES],
     /// A cascade must be redrawn although its slice did not move (terrain or far clipmap changed
     /// inside it) but staggering has not reached it yet.
-    cascade_forced: [bool; CASCADES],
+    cascade_forced: [Option<ShadowChange>; CASCADES],
     /// Frames since each cascade was last re-rendered (saturating).
     cascade_age: [u32; CASCADES],
     /// Static-only depth map of cascade 1 (the cache); the live layer is a copy plus dynamic casters.
@@ -1088,6 +1107,7 @@ impl SmoothRenderer {
             cpu: BTreeMap::new(),
             regions: BTreeMap::new(),
             dirty_regions: BTreeSet::new(),
+            shadow_dirty_regions: BTreeMap::new(),
             changed_boxes: Vec::new(),
             terrain_chunks: 0,
             known: BTreeMap::new(),
@@ -1120,7 +1140,7 @@ impl SmoothRenderer {
             cascade_buffers,
             cascade_binds,
             cascade_cache: [None; CASCADES],
-            cascade_forced: [false; CASCADES],
+            cascade_forced: [None; CASCADES],
             cascade_age: [u32::MAX; CASCADES],
             cascade1_static_view,
             cascade1_static_tex: cascade1_static,
@@ -2073,6 +2093,8 @@ impl SmoothRenderer {
             self.forget_stats(&old);
             self.dirty_regions.insert(region_of(pos));
             if !old.terrain.is_empty() {
+                self.shadow_dirty_regions
+                    .insert(region_of(pos), ShadowChange::Structural);
                 self.bump_column(pos, false);
             }
             if !old.water.is_empty() {
@@ -2101,7 +2123,41 @@ impl SmoothRenderer {
 
     /// Replaces the meshes of a chunk (empty meshes are not kept) and marks its region dirty.
     fn store_chunk(&mut self, pos: ChunkPos, terrain: ChunkMesh, water: WaterMesh, lod: u8) {
+        // A re-mesh that reproduced the stored meshes changes nothing: no region re-merge, no
+        // re-upload (the simulation re-meshes settled chunks all the time).
+        if self
+            .cpu
+            .get(&pos)
+            .is_some_and(|old| old.lod == lod && old.terrain == terrain && old.water == water)
+        {
+            return;
+        }
+        let region = region_of(pos);
+        let previous = self.shadow_dirty_regions.get(&region).copied();
+        let old_terrain_empty = self.cpu.get(&pos).is_none_or(|old| old.terrain.is_empty());
+        let change = if old_terrain_empty && terrain.is_empty() {
+            None
+        } else if old_terrain_empty != terrain.is_empty() {
+            Some(ShadowChange::Structural)
+        } else if self
+            .cpu
+            .get(&pos)
+            .is_some_and(|old| same_terrain_geometry(&old.terrain, &terrain))
+        {
+            None
+        } else {
+            Some(ShadowChange::Edit)
+        };
         self.drop_chunk(pos);
+        // `drop_chunk` flags a vanished chunk as structural; this call knows better.
+        match previous {
+            Some(p) => self.shadow_dirty_regions.insert(region, p),
+            None => self.shadow_dirty_regions.remove(&region),
+        };
+        if let Some(c) = change {
+            let e = self.shadow_dirty_regions.entry(region).or_insert(c);
+            *e = (*e).max(c);
+        }
         if terrain.is_empty() && water.is_empty() {
             return;
         }
@@ -2129,10 +2185,16 @@ impl SmoothRenderer {
     /// vertices translated into region-local metres), dropping regions that became empty.
     fn flush_regions(&mut self) {
         let dirty = std::mem::take(&mut self.dirty_regions);
+        let shadow_dirty = std::mem::take(&mut self.shadow_dirty_regions);
         for rp in dirty {
             let origin = region_origin(rp);
-            self.changed_boxes
-                .push((origin, origin + DVec3::splat(f64::from(REGION_M))));
+            if let Some(&change) = shadow_dirty.get(&rp) {
+                self.changed_boxes.push((
+                    origin,
+                    origin + DVec3::splat(f64::from(REGION_M)),
+                    change,
+                ));
+            }
             let (terrain, water, terrain_chunks) = merge_region(&self.cpu, rp);
             let old = self.regions.remove(&rp);
             let slot = old.as_ref().map(|r| r.slot);
@@ -2513,16 +2575,24 @@ impl SmoothRenderer {
             // cached slice makes the map out of date.
             let frustum = Frustum::from_view_proj(cache.view_proj);
             let margin = Vec3::splat(REGION_MARGIN_M);
-            let region_changed = changed.iter().any(|(lo, hi)| {
-                frustum.intersects_aabb(
-                    (*lo - cache.cam).as_vec3() - margin,
-                    (*hi - cache.cam).as_vec3() + margin,
-                )
-            });
-            if region_changed || (far_changed && i == CASCADES - 1) {
-                self.cascade_forced[i] = true;
+            let region_change = changed
+                .iter()
+                .filter(|(lo, hi, _)| {
+                    frustum.intersects_aabb(
+                        (*lo - cache.cam).as_vec3() - margin,
+                        (*hi - cache.cam).as_vec3() + margin,
+                    )
+                })
+                .map(|&(_, _, change)| change)
+                .max();
+            let far_change = (far_changed && i == CASCADES - 1).then_some(ShadowChange::Structural);
+            if let Some(c) = region_change.max(far_change) {
+                let f = &mut self.cascade_forced[i];
+                *f = Some(f.map_or(c, |old| old.max(c)));
             }
-            if self.cascade_forced[i] && cascade_cache::forced_refresh_due(i, self.cascade_age[i]) {
+            if let Some(c) = self.cascade_forced[i]
+                && cascade_cache::forced_refresh_due(i, self.cascade_age[i], c)
+            {
                 stale[i] = f32::INFINITY;
             }
         }
@@ -2550,7 +2620,7 @@ impl SmoothRenderer {
                 self.cascade_age[i].saturating_add(1)
             };
             if render_cascade[i] {
-                self.cascade_forced[i] = false;
+                self.cascade_forced[i] = None;
                 if i > 0 {
                     self.cascade_cache[i] = Some(CachedCascade {
                         view_proj: live[i].view_proj,
@@ -3277,6 +3347,27 @@ impl SmoothRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tri_at(z: f32) -> ChunkMesh {
+        let v = |x: f32, y: f32| crate::mesher::Vertex {
+            pos: [x, y, z],
+            ..Default::default()
+        };
+        ChunkMesh {
+            vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)],
+            indices: vec![0, 1, 2],
+        }
+    }
+
+    #[test]
+    fn millimetre_jitter_does_not_invalidate_the_shadow_cascades() {
+        assert!(same_terrain_geometry(&tri_at(0.0), &tri_at(0.003)));
+        assert!(!same_terrain_geometry(&tri_at(0.0), &tri_at(0.1)));
+        let mut flipped = tri_at(0.0);
+        flipped.indices = vec![0, 2, 1];
+        assert!(!same_terrain_geometry(&tri_at(0.0), &flipped));
+        assert!(!same_terrain_geometry(&tri_at(0.0), &ChunkMesh::default()));
+    }
     use cw_core::coords::VoxelPos;
     use cw_core::ids::MaterialId;
     use cw_voxel::{Voxel, VoxelBounds};

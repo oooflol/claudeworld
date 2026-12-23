@@ -27,6 +27,22 @@ pub(crate) const LAST_CASCADE_COOLDOWN_FRAMES: u32 = 4;
 /// few frames late is invisible; redrawing the whole map for every chunk is not affordable.
 pub(crate) const REGION_REFRESH_COOLDOWN_FRAMES: [u32; 3] = [0, 40, 60];
 
+/// The same for in-place terrain edits (an existing chunk re-meshed with slightly different
+/// triangles: erosion and settling in a riverbed, small digs far from the player). They move
+/// the surface by centimetres, so the coarse cascades can show them late; a streaming chunk
+/// ([`ShadowChange::Structural`]) cannot wait that long.
+pub(crate) const EDIT_REFRESH_COOLDOWN_FRAMES: [u32; 3] = [0, 120, 600];
+
+/// How a re-meshed region changed what the shadow cascades draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ShadowChange {
+    /// An existing chunk's terrain triangles changed in place.
+    Edit,
+    /// A chunk with terrain appeared or vanished (streaming, large blasts), or the far
+    /// clipmap was rebuilt.
+    Structural,
+}
+
 /// What a cached cascade depth map was rendered for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CachedCascade {
@@ -129,8 +145,12 @@ pub(crate) fn plan_overlay(
 
 /// Whether a cascade that was forced by changed regions may be re-rendered now, `age` frames after
 /// its last render.
-pub(crate) fn forced_refresh_due(index: usize, age: u32) -> bool {
-    age >= REGION_REFRESH_COOLDOWN_FRAMES[index]
+pub(crate) fn forced_refresh_due(index: usize, age: u32, change: ShadowChange) -> bool {
+    let cooldown = match change {
+        ShadowChange::Edit => EDIT_REFRESH_COOLDOWN_FRAMES[index],
+        ShadowChange::Structural => REGION_REFRESH_COOLDOWN_FRAMES[index],
+    };
+    age >= cooldown
 }
 
 /// The cached matrix expressed for positions relative to the live camera `cam` (the matrix was
@@ -178,12 +198,26 @@ mod tests {
 
     #[test]
     fn region_driven_refreshes_wait_out_their_cooldown() {
-        assert!(forced_refresh_due(0, 0));
+        use ShadowChange::{Edit, Structural};
+        assert!(forced_refresh_due(0, 0, Structural));
         assert!(!forced_refresh_due(
             1,
-            REGION_REFRESH_COOLDOWN_FRAMES[1] - 1
+            REGION_REFRESH_COOLDOWN_FRAMES[1] - 1,
+            Structural
         ));
-        assert!(forced_refresh_due(1, REGION_REFRESH_COOLDOWN_FRAMES[1]));
+        assert!(forced_refresh_due(
+            1,
+            REGION_REFRESH_COOLDOWN_FRAMES[1],
+            Structural
+        ));
+        // In-place edits wait much longer than streaming chunks, most of all in the last cascade.
+        assert!(!forced_refresh_due(
+            2,
+            REGION_REFRESH_COOLDOWN_FRAMES[2],
+            Edit
+        ));
+        assert!(forced_refresh_due(2, EDIT_REFRESH_COOLDOWN_FRAMES[2], Edit));
+        assert!(EDIT_REFRESH_COOLDOWN_FRAMES[1] > REGION_REFRESH_COOLDOWN_FRAMES[1]);
     }
 
     #[test]

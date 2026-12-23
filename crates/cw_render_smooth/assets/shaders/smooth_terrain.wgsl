@@ -881,7 +881,7 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
 // hidden-surface removal for the (huge) near-chunk triangle load.
 @fragment
 fn fs_chunk(in: VsOut) -> Opaque {
-    return shade_ground(in, normalize(in.normal), in.mat_ids, in.mat_w, 0.0);
+    return shade_chunk(in);
 }
 
 // Far clipmap: dissolves into the voxel terrain over the seam band inside the loaded columns
@@ -1220,6 +1220,131 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     // The smooth geometric normal feeds the GTAO: the grain and crag micro-normals would only add noise.
     var lit = shade_surface(in.rel, n, n_geom, albedo, rough, in.ao);
     // Ashikhmin/Charlie-style grazing sheen of the grass carpet, lit by the sky.
+    lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao);
+    return make_opaque(lit, n_geom, vel);
+}
+
+// Lean near-chunk twin of `shade_ground` (`far_flag == 0`, no baked horizon, no canopy): with the
+// default `macro_p` every `far_mix` term of the shared body cancels, so this is the same image
+// without the far re-tiling, canopy and far-flag branches (fewer live registers on Metal).
+fn shade_chunk(in: VsOut) -> Opaque {
+    g_frag_xy = in.pos.xy;
+    let wp = frame.cam_pos.xyz + in.rel;
+    let dist = length(in.rel);
+    let d = in.rel / max(dist, 1.0e-4);
+    let n_geom = normalize(in.normal);
+    var n = n_geom;
+    let slope = 1.0 - abs(n_geom.y);
+    let steep = smoothstep(0.10, 0.48, slope);
+    let df = 1.0 - smoothstep(60.0, 220.0, dist);
+    let dwx = dpdx(in.rel);
+    let dwy = dpdy(in.rel);
+    let tw = projection_weights(n_geom);
+
+    var w4 = in.mat_w;
+    w4 = w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4);
+    var pat: array<vec4<f32>, 4>;
+    var hs = vec4<f32>(0.0);
+    var max_h = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        if (w4[i] < MIN_SLOT_W) {
+            continue;
+        }
+        let m = materials[(in.mat_ids >> (8u * i)) & 255u];
+        var h_val = 0.5;
+        if (SCAN_ENABLED && m.scan_layer != NO_SCAN) {
+            let ah = tri_scan_ah(m, wp, dwx, dwy, tw);
+            pat[i] = ah;
+            h_val = ah.a;
+        } else {
+            let p = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+            pat[i] = p;
+            h_val = p.x;
+        }
+        hs[i] = w4[i] * max(0.25 + h_val, 0.02);
+        max_h = max(max_h, hs[i]);
+    }
+    let blend_sharp = mix(0.18, 0.55, smoothstep(70.0, 160.0, dist));
+    var hw = vec4<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        if (w4[i] >= MIN_SLOT_W) {
+            hw[i] = max(hs[i] - (max_h - blend_sharp), 0.001);
+        }
+    }
+    var albedo = vec3<f32>(0.0);
+    var rough = 0.0;
+    var tilt = vec3<f32>(0.0);
+    var hsum = 0.0;
+    var grass_w = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        if (hw[i] < 0.02) {
+            continue;
+        }
+        let m = materials[(in.mat_ids >> (8u * i)) & 255u];
+        let p = pat[i];
+        if (SCAN_ENABLED && m.scan_layer != NO_SCAN) {
+            var scan_ao = 1.0;
+            var scan_r = m.roughness;
+            if (df > 0.01) {
+                let nr = tri_scan_nr(m, wp, dwx, dwy, tw);
+                scan_ao = mix(1.0, nr.ao, df);
+                scan_r = mix(m.roughness, nr.rough, df);
+                tilt += (hw[i] * df) * nr.tilt;
+            }
+            albedo += hw[i] * p.rgb * mix(0.45, 1.0, scan_ao);
+            rough += hw[i] * clamp(scan_r, 0.05, 1.0);
+        } else {
+            let cavity = mix(0.45, 1.0, p.z);
+            let contrast = 0.9 + 2.5 * m.contrast;
+            let shade = 1.0 + (p.y - 0.5) * contrast;
+            albedo += hw[i] * m.albedo * (shade * cavity);
+            rough += hw[i] * clamp(m.roughness + (p.w - 0.5) * 0.5, 0.05, 1.0);
+            if (df > 0.01) {
+                tilt += (hw[i] * df * clamp(0.6 + 2.5 * m.contrast, 0.6, 1.4))
+                    * tri_normal_delta(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
+            }
+        }
+        hsum += hw[i];
+        grass_w += hw[i] * f32(m.is_grass);
+    }
+    grass_w = grass_w / max(hsum, 1.0e-4);
+    albedo = albedo / max(hsum, 1.0e-4);
+    rough = rough / max(hsum, 1.0e-4);
+    tilt = tilt / max(hsum, 1.0e-4);
+    n = normalize(n + (tilt - n * dot(tilt, n)));
+
+    albedo *= mix(0.80, 1.0, smoothstep(0.35, 1.0, in.ao));
+    if (steep > 0.0 && df > 0.0) {
+        let su = vec2<f32>((wp.x + wp.z) * 0.35 + 1.7 * vnoise2(wp.xz / 5.0), wp.y * 0.045);
+        let sdx = vec2<f32>((dwx.x + dwx.z) * 0.35, dwx.y * 0.045);
+        let sdy = vec2<f32>((dwy.x + dwy.z) * 0.35, dwy.y * 0.045);
+        let streak = textureSampleGrad(terrain_pbr, terrain_sampler, su, 4u, sdx, sdy);
+        let stain_gate = smoothstep(0.45, 0.75, vnoise2(wp.xz / 7.0 + 3.7));
+        albedo *= 1.0 - 0.30 * steep * df * stain_gate * clamp((streak.y - 0.35) * 2.2, 0.0, 1.0);
+        rough = clamp(rough - 0.06 * steep * df * stain_gate * streak.y, 0.05, 1.0);
+    }
+    albedo *= macro_variation(wp);
+    let carpet = grass_w * smoothstep(30.0, 60.0, dist) * (1.0 - steep);
+    let ndv_c = clamp(dot(n, -d), 0.0, 1.0);
+    if (carpet > 0.0) {
+        let tuv = wp.xz * 0.55;
+        let turf = textureSampleGrad(terrain_pbr, terrain_sampler, tuv, 5u, dwx.xz * 0.55, dwy.xz * 0.55);
+        let streak = turf.y - 0.5;
+        let blade_root = mix(vec3<f32>(0.62, 0.78, 0.40), vec3<f32>(0.78, 0.74, 0.46), smoothstep(0.35, 0.75, turf.x));
+        albedo = mix(albedo, albedo * blade_root * 1.12, 0.40 * carpet);
+        albedo *= 1.0 + streak * 0.55 * carpet * (0.4 + 0.6 * ndv_c);
+        albedo *= 1.0 - 0.28 * carpet * pow(1.0 - ndv_c, 2.0) - 0.14 * carpet * (1.0 - turf.z);
+        rough = mix(rough, max(rough, 0.82), 0.6 * carpet);
+    }
+    let vel = motion_vector(in.pos, in.prev_clip);
+    let view = frame.misc.x;
+    if (view == 2u) {
+        return make_flat(n * 0.5 + 0.5, n, vel);
+    }
+    if (view == 1u) {
+        return make_flat(albedo, n, vel);
+    }
+    var lit = shade_surface(in.rel, n, n_geom, albedo, rough, in.ao);
     lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao);
     return make_opaque(lit, n_geom, vel);
 }
