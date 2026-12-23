@@ -7,7 +7,7 @@
 //! leaf-sprig cards (texture layer chosen by [`crate::foliage_tex::leaf_style`]) with canopy
 //! normals blended 60 % outward from the crown centre and inner-crown ambient darkening.
 
-use crate::foliage_tex::leaf_style;
+use crate::foliage_tex::{is_needle_style, leaf_style};
 use crate::trees::TreeDetailTier;
 use cw_core::glam::Vec3;
 use cw_core::rng::Pcg32;
@@ -50,7 +50,7 @@ pub struct BotVertex {
     pub normal: [i8; 4],
     /// Texture coordinates (cards: sprig texture; wood: around, along in metres).
     pub uv: [f32; 2],
-    /// unorm8: part (0 wood, 255 leaf card), style layer * 85, ambient tint, wind weight.
+    /// unorm8: part (0 wood, 255 leaf card), style layer * 64 (0..=4, 4 saturates at 255), ambient tint, wind weight.
     pub extra: [u8; 4],
 }
 
@@ -116,7 +116,7 @@ impl Mesher {
             uv,
             extra: [
                 if leaf { 255 } else { 0 },
-                self.style * 85,
+                (u32::from(self.style) * 64).min(255) as u8,
                 u(tint / 1.25),
                 u(wind),
             ],
@@ -476,7 +476,7 @@ pub fn build_botanical_mesh(
     } else if lod == 0 {
         let n = terminals.len().max(1);
         // Conifers get denser tiered needle fronds.
-        let per = if m.style == 2 {
+        let per = if is_needle_style(u32::from(m.style)) {
             (GAME_CARDS / n + 2).clamp(3, 6)
         } else {
             (GAME_CARDS / n).clamp(1, 4)
@@ -494,7 +494,11 @@ pub fn build_botanical_mesh(
         }
     } else {
         let stride = terminals.len().div_ceil(LOD1_CARDS / 2).max(1);
-        let needles = if m.style == 2 { 1.7 } else { 1.0 };
+        let needles = if is_needle_style(u32::from(m.style)) {
+            1.7
+        } else {
+            1.0
+        };
         let size = cluster_m * 1.5 * needles * (stride as f32).sqrt().clamp(1.0, 2.4);
         for &i in terminals.iter().step_by(stride) {
             m.cluster(segs[i].end_m, dir_of(i), 2, size, &mut rng, false);

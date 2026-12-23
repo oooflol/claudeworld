@@ -849,7 +849,7 @@ impl TreeGpu {
         tier: TreeDetailTier,
     ) {
         self.botanical.build(device, queue, species, tier);
-        self.impostors.bake(device, queue, &self.botanical);
+        self.impostors.reset(device, queue, &self.botanical);
     }
 
     pub(crate) fn set_tier(
@@ -861,8 +861,21 @@ impl TreeGpu {
         let before = self.botanical.tier();
         self.botanical.set_tier(device, queue, tier);
         if before != tier {
-            self.impostors.bake(device, queue, &self.botanical);
+            self.impostors.reset(device, queue, &self.botanical);
         }
+    }
+
+    /// Bakes the impostor of botanical species `slot` now (tests).
+    #[cfg(test)]
+    pub(crate) fn bake_impostor(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: usize,
+    ) -> bool {
+        self.impostors
+            .ensure_resident(device, queue, &self.botanical, slot)
+            .is_some()
     }
 
     /// Number of species with botanical meshes (and impostors).
@@ -899,6 +912,7 @@ impl TreeGpu {
         main: &Frustum,
         cascades: &[Frustum; CASCADES],
     ) {
+        self.impostors.begin_frame();
         let mut main_lists: Vec<Vec<TreeInstGpu>> = vec![Vec::new(); 2 * TREE_LODS];
         let mut shadow_lists: Vec<[Vec<TreeInstGpu>; CASCADES]> =
             (0..2 * SHADOW_LODS).map(|_| Default::default()).collect();
@@ -922,7 +936,7 @@ impl TreeGpu {
             let species_slot = self.botanical.slot(t.species_index);
             // Far species trees are impostors; the rest keep the silhouette meshes.
             if lod == 2
-                && let Some(slot) = species_slot.filter(|&s| self.impostors.has(s))
+                && let Some(slot) = species_slot.filter(|&s| self.impostors.request(s))
             {
                 let (min, max) = self.impostors.bounds(slot, rel, t.height_m);
                 let inst = TreeInstGpu::new(t, rel).with_slot(slot);
@@ -984,6 +998,7 @@ impl TreeGpu {
             }
             self.shadow[i].upload(device, queue, &all);
         }
+        self.impostors.bake_pending(device, queue, &self.botanical);
         self.botanical.upload(device, queue, &bot_main, &bot_shadow);
         self.impostors.upload(device, queue, &imp_main, &imp_shadow);
         stats.drawn[2] += self.impostors.drawn();

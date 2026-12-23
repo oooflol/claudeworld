@@ -20,7 +20,7 @@ use cw_data::{GrowthForm, PlantMorphology};
 use std::f32::consts::{PI, TAU};
 
 /// Number of leaf styles (layers of the texture array).
-pub const STYLE_COUNT: usize = 4;
+pub const STYLE_COUNT: usize = 5;
 /// Edge of a style layer for the game tier, texels.
 pub const GAME_TEX_SIZE: u32 = 256;
 /// Edge of a style layer for the hero tier, texels.
@@ -38,6 +38,14 @@ pub const STYLE_SLENDER: u32 = 1;
 pub const STYLE_NEEDLES: u32 = 2;
 /// Drooping style: narrow leaves hanging from a long stem.
 pub const STYLE_DROOPING: u32 = 3;
+/// Needle-spray style: a flat feathery spray, rows of fine needles radiating from short
+/// branchlets along a central stem (spruce and fir crowns).
+pub const STYLE_SPRAY: u32 = 4;
+
+/// Whether `style` paints conifer needles (fans or sprays) rather than leaf blades.
+pub fn is_needle_style(style: u32) -> bool {
+    style == STYLE_NEEDLES || style == STYLE_SPRAY
+}
 
 /// Picks the leaf style of a species from its morphology (never from a name).
 pub fn leaf_style(m: &PlantMorphology) -> u32 {
@@ -46,7 +54,9 @@ pub fn leaf_style(m: &PlantMorphology) -> u32 {
         m.branch_angle_deg >= 60.0 && m.foliage_density >= 0.8 && m.gravitropism > -0.6;
     if m.gravitropism <= -0.6 {
         STYLE_DROOPING
-    } else if columnar || bushy_needles {
+    } else if columnar {
+        STYLE_SPRAY
+    } else if bushy_needles {
         STYLE_NEEDLES
     } else if m.form == GrowthForm::Herb
         || (m.foliage_density <= 0.6
@@ -584,9 +594,67 @@ fn frond_spec(style: u32) -> Frond {
     }
 }
 
+/// Paints a needle spray: a gently curved central stem with alternating branchlets that shorten
+/// towards the tip (a flat fir-tree outline), each carrying two rows of fine forward-swept needles.
+fn paint_spray(c: &mut Canvas, hs: &dyn Fn(u32, u32) -> f32) {
+    let (a, ctrl, b) = (
+        Vec2::new(0.5, 0.99),
+        Vec2::new(0.47, 0.5),
+        Vec2::new(0.5, 0.04),
+    );
+    c.twig(a, ctrl, b, 0.011, 0.006);
+    let branchlets = 15usize;
+    for i in 0..branchlets {
+        let t = 0.07 + 0.88 * i as f32 / (branchlets - 1) as f32;
+        let side = if i % 2 == 0 { 1.0f32 } else { -1.0 };
+        let base = bez(a, ctrl, b, t);
+        let d = bez_dir(a, ctrl, b, t);
+        let stem_ang = d.y.atan2(d.x);
+        // Acute near the tip, wider at the base; the base branchlets are the longest.
+        let ang = stem_ang + side * (0.95 + 0.35 * t + (hs(i as u32, 70) - 0.5) * 0.16);
+        let len = (0.1 + 0.27 * t) * (0.92 + 0.16 * hs(i as u32, 71));
+        let dir = Vec2::new(ang.cos(), ang.sin());
+        let end = base + dir * len;
+        c.twig(base, base + dir * (len * 0.5), end, 0.0055, 0.0022);
+        // Rows of needles along the branchlet, swept forward on both flanks.
+        let needles = 12usize;
+        for k in 0..needles {
+            let s = 0.12 + 0.88 * k as f32 / (needles - 1) as f32;
+            let p = base + dir * (len * s);
+            let n_len = 0.085 * (1.0 - 0.45 * s) * (0.85 + 0.3 * hs(i as u32 * 16 + k as u32, 72));
+            for flank in [-1.0f32, 1.0] {
+                let nang = ang + flank * (0.78 - 0.25 * s);
+                let tip = p + Vec2::new(nang.cos(), nang.sin()) * n_len;
+                let tone = 0.7 + 0.3 * hs(i as u32 * 32 + k as u32, 73 + (flank > 0.0) as u32);
+                c.line(p, tip, 0.0085, 0.0016, move |t, _| {
+                    let v = tone * (0.88 + 0.12 * t);
+                    [v, v * 1.02, v * 0.97]
+                });
+            }
+        }
+        // A short terminal needle at the end of the branchlet.
+        let tip = end + dir * 0.04;
+        c.line(end, tip, 0.006, 0.0012, |t, _| {
+            let v = 0.85 + 0.1 * t;
+            [v, v, v * 0.96]
+        });
+    }
+    // The leader's terminal tuft.
+    for k in 0..7 {
+        let f = k as f32 / 6.0 - 0.5;
+        let ang = -std::f32::consts::FRAC_PI_2 + f * 1.4;
+        let tip = a + Vec2::new(ang.cos(), -ang.sin()) * 0.07;
+        c.line(a, tip, 0.006, 0.0012, |_, _| [0.9, 0.92, 0.88]);
+    }
+}
+
 fn paint_style(style: u32, size: u32) -> Canvas {
     let mut c = Canvas::new(size, style);
     let hs = |i: u32, j: u32| hash01(style * 1000 + i, j);
+    if style == STYLE_SPRAY {
+        paint_spray(&mut c, &hs);
+        return c;
+    }
     frond_spec(style).paint(&mut c, &hs);
     c
 }
@@ -967,7 +1035,10 @@ mod tests {
         };
         assert_eq!(style_of("oak"), STYLE_BROADLEAF);
         assert_eq!(style_of("birch"), STYLE_SLENDER);
-        assert_eq!(style_of("conifer"), STYLE_NEEDLES);
+        // The columnar conifer gets the feathery needle spray; every needle style is a conifer one.
+        assert_eq!(style_of("conifer"), STYLE_SPRAY);
+        assert!(is_needle_style(STYLE_SPRAY) && is_needle_style(STYLE_NEEDLES));
+        assert!(!is_needle_style(STYLE_BROADLEAF) && !is_needle_style(STYLE_DROOPING));
         assert_eq!(style_of("willow"), STYLE_DROOPING);
     }
 

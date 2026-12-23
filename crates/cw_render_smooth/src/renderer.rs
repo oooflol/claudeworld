@@ -3545,18 +3545,26 @@ mod tests {
         let started = std::time::Instant::now();
         renderer.init_species(&gpu.queue, &plants, &materials);
         let total_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let n = renderer
+            .trees
+            .species_count()
+            .min(crate::impostors::RESIDENT_SPECIES);
+        for slot in 0..n {
+            assert!(renderer.trees.bake_impostor(&gpu.device, &gpu.queue, slot));
+        }
         let imp = &renderer.trees.impostors;
         println!(
-            "impostor bake {:.1} ms (encode), init_species total {total_ms:.0} ms",
+            "impostor bake {:.1} ms (last species), init_species total {total_ms:.0} ms",
             imp.bake_ms
         );
         let tile = crate::impostors::TILE_PX;
         let mut species_checked = 0;
         let mut min_covered = usize::MAX;
-        for slot in 0..renderer.trees.species_count() {
+        for slot in 0..n {
             assert!(imp.has(slot));
-            let albedo = imp.read_layer(&gpu.device, &gpu.queue, 2 * slot as u32);
-            let normal = imp.read_layer(&gpu.device, &gpu.queue, 2 * slot as u32 + 1);
+            let layer = imp.layer_of(slot).expect("resident") as u32;
+            let albedo = imp.read_layer(&gpu.device, &gpu.queue, 2 * layer);
+            let normal = imp.read_layer(&gpu.device, &gpu.queue, 2 * layer + 1);
             let stride = crate::impostors::ATLAS_PX as usize * 4;
             for iy in 0..crate::impostors::TILES {
                 for ix in 0..crate::impostors::TILES {

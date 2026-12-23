@@ -155,7 +155,7 @@ fn vs_bot(v: BotIn) -> BotVs {
     out.uv = v.uv;
     out.bark = v.ic.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u));
     out.leaf = v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue);
-    out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 3.0));
+    out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 4.0));
     out.tint = v.extra.z * 1.25;
     // Exact wind motion: the same vertex one animation step ago, in this frame's camera space.
     let prev = bot_place(v, frame.extra.x - frame.taa_info.y);
