@@ -13,6 +13,7 @@ pub mod reaction;
 pub mod recipes;
 pub mod registry;
 pub mod scatter;
+pub mod stamp;
 pub mod texture_set;
 pub mod tools;
 
@@ -48,10 +49,15 @@ pub use recipes::{
     PartKind, RecipeDef, RecipeInput, RecipeOutput, RecipeTime, RecipesData, RecipesError,
 };
 pub use registry::{MaterialRegistry, voxel_mass_mg};
-pub use scatter::{ResolvedScatterRule, ScatterKind, ScatterRegistry, ScatterRule};
+pub use scatter::{
+    MIN_PHYSICAL_SCALE, PhysicalProp, ResolvedScatterRule, ScatterKind, ScatterRegistry,
+    ScatterRule,
+};
+pub use stamp::{FACETED_ROCK_VARIANTS, FacetedRock, PropStamp, StampShape};
 pub use texture_set::{TextureSetDef, TextureSetRegistry, TextureSource};
 pub use tools::{
-    HandDef, MAX_FOOTPRINT_VOXELS, MaterialRole, ToolAction, ToolDef, ToolsData, ToolsError,
+    HandDef, MAX_CHOP_RADIUS_M, MAX_FOOTPRINT_VOXELS, MIN_CHOP_RADIUS_M, MaterialRole, ToolAction,
+    ToolDef, ToolsData, ToolsError,
 };
 
 use std::path::PathBuf;

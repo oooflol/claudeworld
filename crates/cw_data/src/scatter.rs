@@ -3,9 +3,15 @@
 //!
 //! Rules name materials as strings (data keys); [`ScatterRegistry::resolve`] turns them into
 //! [`MaterialId`]s. Rust never matches on a rule or material name.
+//!
+//! A rule with [`ScatterRule::physical`] places *physical* props (ADR 0009): worldgen stamps them
+//! into the voxels and the renderer draws its faceted mesh only as a proxy of those voxels. Rules
+//! without it are render-only clutter.
 
 use crate::error::DataError;
+use crate::material::Phase;
 use crate::registry::MaterialRegistry;
+use crate::stamp::StampShape;
 use cw_core::ids::MaterialId;
 use serde::Deserialize;
 use std::path::Path;
@@ -21,6 +27,19 @@ pub enum ScatterKind {
     Snag,
     /// A compact multi-stem woody shrub.
     Shrub,
+}
+
+/// Smallest size multiplier a physical prop may have: a stamp below 0.5 m is a handful of voxels.
+pub const MIN_PHYSICAL_SCALE: f32 = 0.5;
+
+/// What makes a scatter prop physical: the voxels it is stamped as.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalProp {
+    /// Name of the material of the stamped voxels (must be a solid).
+    pub material: String,
+    /// The shape of the stamp.
+    pub stamp: StampShape,
 }
 
 /// One placement rule.
@@ -54,6 +73,9 @@ pub struct ScatterRule {
     pub tint_srgb: [u8; 3],
     /// Perceptual roughness in `[0, 1]`.
     pub roughness: f32,
+    /// Stamp the props into the voxels at generation (worldgen) instead of drawing them only.
+    #[serde(default)]
+    pub physical: Option<PhysicalProp>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +91,15 @@ pub struct ResolvedScatterRule {
     pub rule: ScatterRule,
     /// Surface materials by id.
     pub surfaces: Vec<MaterialId>,
+    /// Material of the stamped voxels of a physical rule.
+    pub physical_material: Option<MaterialId>,
+}
+
+impl ResolvedScatterRule {
+    /// Whether the rule places physical (voxel-stamped) props.
+    pub fn is_physical(&self) -> bool {
+        self.physical_material.is_some()
+    }
 }
 
 /// All scatter rules in file order (deterministic).
@@ -207,9 +238,43 @@ impl ScatterRegistry {
             }
             surfaces.sort_by_key(|id| id.index());
             surfaces.dedup();
+            let physical_material = match &r.physical {
+                None => None,
+                Some(p) => {
+                    let id = materials.id_of(&p.material).ok_or_else(|| {
+                        bad(
+                            &r.name,
+                            format!("unknown physical material `{}`", p.material),
+                        )
+                    })?;
+                    if materials.get(id).is_none_or(|m| m.phase != Phase::Solid) {
+                        return Err(bad(
+                            &r.name,
+                            format!("physical material `{}` is not a solid", p.material),
+                        ));
+                    }
+                    let fits = match p.stamp {
+                        StampShape::FacetedRock => r.kind == ScatterKind::Boulder,
+                    };
+                    if !fits {
+                        return Err(bad(&r.name, "a FacetedRock stamp needs kind Boulder"));
+                    }
+                    if r.scale_range.0 < MIN_PHYSICAL_SCALE {
+                        return Err(bad(
+                            &r.name,
+                            format!(
+                                "a physical prop must be at least {MIN_PHYSICAL_SCALE} m (scale_range min {})",
+                                r.scale_range.0
+                            ),
+                        ));
+                    }
+                    Some(id)
+                }
+            };
             out.push(ResolvedScatterRule {
                 rule: r.clone(),
                 surfaces,
+                physical_material,
             });
         }
         Ok(out)
@@ -246,6 +311,40 @@ mod tests {
         assert!(reg.iter().any(|r| r.near_steep_m.is_some()));
         assert!(reg.iter().any(|r| r.near_water_m.is_some()));
         assert!(resolved.iter().all(|r| !r.surfaces.is_empty()));
+        // Medium and large boulders are physical, the small clutter is not.
+        assert!(resolved.iter().any(|r| r.is_physical()));
+        assert!(resolved.iter().any(|r| !r.is_physical()));
+        for r in resolved.iter().filter(|r| r.is_physical()) {
+            assert!(r.rule.scale_range.0 >= MIN_PHYSICAL_SCALE);
+        }
+    }
+
+    #[test]
+    fn physical_props_need_a_solid_material_a_boulder_and_a_minimum_size() {
+        let mats = materials();
+        let with = |extra: &str| one(&format!("{GOOD}, {extra}"));
+        let ok = with("physical: Some((material: \"granite\", stamp: FacetedRock))");
+        let reg = parse(&ok).expect("parse");
+        let resolved = reg.resolve(&mats).expect("valid");
+        assert_eq!(resolved[0].physical_material, mats.id_of("granite"));
+        for bad_rule in [
+            with("physical: Some((material: \"no_such\", stamp: FacetedRock))"),
+            with("physical: Some((material: \"water\", stamp: FacetedRock))"),
+            with("physical: Some((material: \"sand\", stamp: FacetedRock))"),
+            one(&format!(
+                "{}, physical: Some((material: \"granite\", stamp: FacetedRock))",
+                GOOD.replace("(0.5, 1.0)", "(0.3, 1.0)")
+            )),
+            format!(
+                "(rules: [(name: \"r\", kind: Shrub, {GOOD}, physical: Some((material: \"granite\", stamp: FacetedRock)))])"
+            ),
+        ] {
+            let reg = parse(&bad_rule).expect("parse");
+            assert!(
+                reg.validate(&mats).is_err(),
+                "{bad_rule} should be rejected"
+            );
+        }
     }
 
     fn one(rule_fields: &str) -> String {

@@ -10,6 +10,11 @@
 // near_water_m        required distance to open water; near_steep_m: to a steep (> 50 degrees) face,
 //                     which makes the talus aprons of cliffs
 // align_to_normal     0 upright .. 1 follows the surface; sink_m is how far it sits in the ground
+// physical            (ADR 0009) the props are voxels: worldgen stamps them as `material` in the
+//                     `stamp` shape at generation (placed from the world plan, not the live
+//                     surface); the renderer draws the faceted mesh only while those voxels are
+//                     intact. Only boulders of at least 0.5 m (MIN_PHYSICAL_SCALE). The small
+//                     clutter stays render-only and vanishes when its support is dug away.
 // Visual references: forest-floor deadwood volumes (Harmon et al. 1986) and talus cone geometry
 // (angle of repose 30-38 degrees, Carson and Kirkby 1972) set the order of magnitude only; the
 // numbers are tuned by eye for a believable landscape, not measured.
@@ -26,6 +31,9 @@
             sink_m: 0.18,
             tint_srgb: (122, 116, 106),
             roughness: 0.92,
+            // Field boulders are mostly glacial erratics or weathered-out core stones of
+            // crystalline bedrock; granite stands for them (a data choice, not a survey).
+            physical: Some((material: "granite", stamp: FacetedRock)),
         ),
         (
             name: "cliff_foot_talus",

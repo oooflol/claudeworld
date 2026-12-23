@@ -90,6 +90,9 @@ pub struct CarryData {
     /// Total carried mass (materials and tools) above which walking slows, in kg. The speed
     /// falls linearly from full at this mass to zero at twice it.
     pub limit_kg: f32,
+    /// Heaviest single object (a log, a rock that came loose) the player can pick up whole, in
+    /// kg (ADR 0009). Heavier bodies must be cut smaller first.
+    pub max_carry_kg: f32,
 }
 
 impl CarryData {
@@ -167,6 +170,7 @@ impl PlayerData {
         positive("debris.max_push_mass_kg", d.max_push_mass_kg)?;
         positive("debris.capsule_max_speed_m_s", d.capsule_max_speed_m_s)?;
         positive("carry.limit_kg", self.carry.limit_kg)?;
+        positive("carry.max_carry_kg", self.carry.max_carry_kg)?;
         if i.impact_lethal_energy_j <= i.impact_injury_energy_j {
             return Err("injury.impact_lethal_energy_j must exceed the injury energy".into());
         }

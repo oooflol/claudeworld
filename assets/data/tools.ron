@@ -60,6 +60,10 @@
             handle_mass_kg: 0.3,
             dig_rate_kg_s: 0.1,
             reach_m: 2.2,
+            // Felling (ADR 0009): each stroke cuts the wood within 12 cm of the hit point (a stone
+            // axe takes chips a few cm deep and up to a hand wide; the radius sets how many strokes
+            // a kerf takes, the time per stroke still follows the dig rate). CHECK: a game value.
+            chop_radius_m: Some(0.12),
         ),
         (
             // A fire starter: a hearth board and a spindle of dry wood (the hand drill of many
