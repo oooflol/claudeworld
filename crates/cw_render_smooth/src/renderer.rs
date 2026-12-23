@@ -4,6 +4,7 @@
 
 use crate::atmos::{AERIAL_FAR_M, AtmosGpu, AtmosUniform, SKY_SH_BYTES, altitude_km};
 use crate::cascade_cache::{self, CachedCascade, ShadowChange};
+use crate::dirty_queue::{DIRTY_DATA, DIRTY_LOD, DirtyQueue, chunk_distance_m};
 use crate::dynamic::{self, DynamicGpu};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
 use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
@@ -35,6 +36,7 @@ use cw_render::{
 use cw_voxel::{ChunkDelta, ChunkSlot, VoxelWorld};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const TERRAIN_WGSL: &str = include_str!("../assets/shaders/smooth_terrain.wgsl");
@@ -100,16 +102,38 @@ const CASTER_REACH_M: f32 = 600.0;
 /// of a 26 ms frame in bandwidth and resolve, for edges the dense meshes barely show.
 const SAMPLES: u32 = 1;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// Chunks meshed per rayon batch; the time budget is checked between batches.
-const BATCH: usize = 128;
 /// Chunk offset slots at the start (grown on demand). Slot 0 is the far terrain.
 const INITIAL_SLOTS: usize = 4096;
 /// Horizontal camera distance (to the chunk centre) where level of detail 1, 2 and 3 start.
 const LOD_THRESHOLDS_M: [f32; 3] = [32.0, 64.0, 96.0];
 /// A meshed chunk keeps its level until the distance is this far past the threshold.
 const LOD_HYSTERESIS_M: f32 = 6.0;
-/// Chunks re-meshed per sync because the camera moved (nearest first).
-const MAX_LOD_REMESHES_PER_FRAME: usize = 64;
+/// A level-of-detail scan of the meshed chunks is spread over this many syncs.
+const LOD_SCAN_FRAMES: usize = 8;
+/// Queue entries re-bucketed between budget checks.
+const REBUCKET_SLICE: usize = 1024;
+/// Share of the sync budget re-bucketing the queue may take (the rest meshes).
+const REBUCKET_BUDGET_SHARE: u32 = 4;
+/// Starting guess for the wall time of one meshing job in ms.
+const DEFAULT_JOB_MS: f32 = 1.5;
+/// A job is started only if this many times its expected wall time fits in what is left of the
+/// budget (jobs vary; the deadline should hold on average).
+const JOB_EST_MARGIN: f32 = 1.5;
+/// Meshing jobs per batch, per rayon thread (the budget is also checked between batches).
+const BATCH_ROUNDS: usize = 4;
+
+/// Progress of the level-of-detail scan over the meshed chunks.
+#[derive(Debug, Default)]
+struct LodScan {
+    /// Chunk column of the camera the last scan was started for.
+    cell: Option<(i64, i64)>,
+    /// The camera changed column while a scan ran: scan again when it is done.
+    again: bool,
+    /// Next chunk to check (`None`: no scan in progress).
+    cursor: Option<ChunkPos>,
+    /// Chunks checked per sync.
+    slice: usize,
+}
 
 /// Level of detail for a chunk `distance_m` from the camera. A chunk that already has a mesh at
 /// level `current` keeps it while the distance stays within the hysteresis band around its
@@ -135,18 +159,21 @@ fn target_lod(distance_m: f32, current: Option<u8>) -> u8 {
         .count() as u8
 }
 
-/// Result of one meshing job: position, level of detail, and the terrain and water meshes with
-/// the time in ms.
-type MeshJob = (
-    ChunkPos,
-    u8,
-    Option<(
-        ChunkMesh,
-        WaterMesh,
-        f32,
-        Vec<CoverPoint>,
-        Vec<ScatterPoint>,
-    )>,
+/// What one meshing job produced.
+enum MeshOutcome {
+    /// Not started: it would have ended past the sync budget (queued again).
+    Deferred,
+    /// The meshes and the ground cover.
+    Meshed(Box<MeshedChunk>),
+}
+
+/// A meshed chunk: terrain and water meshes, the meshing time in ms, ground cover and scatter.
+type MeshedChunk = (
+    ChunkMesh,
+    WaterMesh,
+    f32,
+    Vec<CoverPoint>,
+    Vec<ScatterPoint>,
 );
 
 /// Position of a region of [`REGION_CHUNKS`]^3 chunks.
@@ -464,7 +491,8 @@ pub struct SmoothRenderer {
     terrain_chunks: usize,
     /// Every chunk position the world has handed us that is loaded (meshed or empty).
     known: BTreeMap<ChunkPos, u8>,
-    dirty: BTreeSet<ChunkPos>,
+    /// Chunks waiting to be meshed, nearest first.
+    dirty: DirtyQueue,
     centre: ChunkPos,
     free_slots: Vec<u32>,
     next_slot: u32,
@@ -562,9 +590,14 @@ pub struct SmoothRenderer {
     drawn_far_tiles: usize,
     /// Camera of the last prepared frame (level of detail is chosen relative to it).
     last_camera_pos: Option<DVec3>,
-    /// Camera position of the last level-of-detail scan, and chunks still waiting for a re-mesh.
-    lod_scan_pos: Option<DVec3>,
-    lod_pending: usize,
+    /// Level-of-detail scan of the meshed chunks (started when the camera changes chunk column).
+    lod_scan: LodScan,
+    /// Wall time of one meshing job in ms (moving average; a job that would end past the sync
+    /// budget is not started).
+    job_wall_ms: f32,
+    /// Time of rebuilding the dirty region buffers at the end of a sync in ms (moving average;
+    /// held back from the meshing budget).
+    flush_ms: f32,
     jobs: u64,
     job_ms_sum: f64,
     last_batch_ms: f32,
@@ -1153,7 +1186,7 @@ impl SmoothRenderer {
             changed_boxes: Vec::new(),
             terrain_chunks: 0,
             known: BTreeMap::new(),
-            dirty: BTreeSet::new(),
+            dirty: DirtyQueue::default(),
             centre: ChunkPos::new(0, 0, 0),
             free_slots: Vec::new(),
             next_slot: 1,
@@ -1236,8 +1269,9 @@ impl SmoothRenderer {
             drawn_triangles: 0,
             drawn_far_tiles: 0,
             last_camera_pos: None,
-            lod_scan_pos: None,
-            lod_pending: 0,
+            lod_scan: LodScan::default(),
+            job_wall_ms: DEFAULT_JOB_MS,
+            flush_ms: 0.0,
             jobs: 0,
             job_ms_sum: 0.0,
             last_batch_ms: 0.0,
@@ -1246,7 +1280,7 @@ impl SmoothRenderer {
         // Everything the world holds at creation (the lab scene) is meshed on the first sync.
         for pos in world.chunk_positions_sorted() {
             if !renderer.is_trivial(world, pos) {
-                renderer.dirty.insert(pos);
+                renderer.dirty.insert(pos, DIRTY_DATA);
             }
         }
         let _ = world.take_dirty_chunks(usize::MAX);
@@ -1556,7 +1590,7 @@ impl SmoothRenderer {
         }
         self.mesher = kind;
         self.drop_all_meshes();
-        self.dirty.extend(self.known.keys().copied());
+        self.requeue_known();
         self.jobs = 0;
         self.job_ms_sum = 0.0;
         self.last_batch_ms = 0.0;
@@ -1577,7 +1611,7 @@ impl SmoothRenderer {
         self.exclude_trees = exclude;
         self.table = MaterialTable::from_registry_opts(registry, exclude);
         self.drop_all_meshes();
-        self.dirty.extend(self.known.keys().copied());
+        self.requeue_known();
     }
 
     /// The material table the renderer meshes with (colours for tree instances).
@@ -1699,7 +1733,7 @@ impl SmoothRenderer {
             far_tiles: (self.far_tiles.len(), self.drawn_far_tiles),
             cascades_rendered: self.draw.render_cascade.iter().filter(|&&r| r).count(),
             lod_counts: self.lod_counts,
-            pending_chunks: self.dirty.len() + self.lod_pending,
+            pending_chunks: self.dirty.len(),
             mesh_jobs: self.jobs,
             last_ms_per_chunk: self.last_batch_ms,
             avg_ms_per_chunk: if self.jobs == 0 {
@@ -1922,57 +1956,70 @@ impl SmoothRenderer {
         budget: Option<Duration>,
     ) -> SyncStats {
         let started = Instant::now();
+        // What is left of the budget once the region buffers are rebuilt (after meshing).
+        let flush_est = Duration::from_secs_f32(self.flush_ms.max(0.0) / 1000.0);
+        let budget = budget.map(|b| b.saturating_sub(flush_est));
+        let over = |share: u32| budget.is_some_and(|b| started.elapsed() >= b / share);
         for delta in world.take_dirty_chunks(usize::MAX) {
             self.mark_dirty(world, &delta);
         }
         let mut stats = SyncStats::default();
         let cam = self.lod_camera();
-        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
-        let distance_m = |pos: ChunkPos| {
-            let c = (pos.0.as_dvec3() + DVec3::new(0.5, 0.5, 0.5)) * chunk_m;
-            ((c.x - cam.x).powi(2) + (c.z - cam.z).powi(2)).sqrt() as f32
-        };
-        // Combine new/edited chunks and camera-driven LOD changes into one queue ordered nearest
-        // to the live camera first, so chunks under the player's feet upgrade (and spawn ground
-        // cover) immediately instead of waiting behind newly-streamed horizon chunks.
-        let mut ranked: Vec<(f32, ChunkPos, u8)> = self
-            .dirty
-            .iter()
-            .copied()
-            .map(|p| {
-                let d = distance_m(p);
-                (d, p, target_lod(d, self.known.get(&p).copied()))
-            })
-            .collect();
-        if self.lod_scan_pos != Some(cam) || self.lod_pending > 0 {
-            self.lod_scan_pos = Some(cam);
-            let mut changes: Vec<(f32, ChunkPos, u8)> = self
-                .known
-                .iter()
-                .filter(|(p, _)| !self.dirty.contains(p))
-                .filter_map(|(&p, &lod)| {
-                    let d = distance_m(p);
-                    let t = target_lod(d, Some(lod));
-                    (t != lod).then_some((d, p, t))
-                })
-                .collect();
-            self.lod_pending = changes.len();
-            changes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            ranked.extend(changes.into_iter().take(MAX_LOD_REMESHES_PER_FRAME));
+        // One queue of new/edited chunks and camera-driven LOD changes, nearest to the live camera
+        // first, so chunks under the player's feet upgrade (and spawn ground cover) immediately
+        // instead of waiting behind newly-streamed horizon chunks. Re-bucketing it after the
+        // camera moved and the LOD scan are sliced so neither costs one frame O(backlog).
+        self.dirty.set_camera(cam);
+        while self.dirty.rebucketing() && !over(REBUCKET_BUDGET_SHARE) {
+            self.dirty.rebucket_some(REBUCKET_SLICE);
         }
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let jobs: Vec<(ChunkPos, u8)> = ranked.into_iter().map(|(_, p, t)| (p, t)).collect();
+        if !over(1) {
+            self.scan_lod(cam, budget.is_some());
+        }
         let world: &VoxelWorld = world;
-        for batch in jobs.chunks(BATCH) {
+        // Jobs check the deadline before they start (one that would end past it is queued again),
+        // so the sync overshoots its budget by at most the misestimate of one job.
+        let deadline = budget.map(|b| started + b);
+        let started_any = AtomicBool::new(false);
+        let batch = rayon::current_num_threads().max(1) * BATCH_ROUNDS;
+        while !over(1) {
+            let mut jobs: Vec<(ChunkPos, u8, u8)> = Vec::with_capacity(batch);
+            let mut popped = 0;
+            while jobs.len() < batch && popped < batch * 8 {
+                let Some((pos, flags)) = self.dirty.pop_nearest() else {
+                    break;
+                };
+                popped += 1;
+                if world.slot(pos).is_none() {
+                    stats.chunks_examined += 1;
+                    self.forget_chunk(pos);
+                    continue;
+                }
+                let current = self.known.get(&pos).copied();
+                let lod = target_lod(chunk_distance_m(pos, cam) as f32, current);
+                // A LOD-only entry whose level no longer changes (the camera came back) is done.
+                if flags & DIRTY_DATA == 0 && current.is_none_or(|c| c == lod) {
+                    continue;
+                }
+                jobs.push((pos, lod, flags));
+            }
+            if popped == 0 {
+                break;
+            }
+            let job_est =
+                Duration::from_secs_f32(self.job_wall_ms.max(0.0) * JOB_EST_MARGIN / 1000.0);
             let (table, kind) = (&self.table, self.mesher);
             let rules: &[cw_data::ResolvedScatterRule] = &self.scatter_rules;
-            let results: Vec<MeshJob> = batch
+            let results: Vec<(ChunkPos, u8, u8, MeshOutcome, f32)> = jobs
                 .par_iter()
-                .map(|&(pos, lod)| {
-                    if world.slot(pos).is_none() {
-                        return (pos, lod, None);
-                    }
+                .map(|&(pos, lod, flags)| {
                     let t = Instant::now();
+                    if deadline.is_some_and(|d| t + job_est > d)
+                        && started_any.swap(true, Ordering::Relaxed)
+                    {
+                        return (pos, lod, flags, MeshOutcome::Deferred, 0.0);
+                    }
+                    started_any.store(true, Ordering::Relaxed);
                     let mesh = mesh_chunk_lod(world, table, pos, kind, lod);
                     let water = mesh_chunk_water_lod(world, table, pos, lod);
                     let ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -1985,27 +2032,29 @@ impl SmoothRenderer {
                     } else {
                         (Vec::new(), Vec::new())
                     };
-                    (pos, lod, Some((mesh, water, ms, cover, scatter)))
+                    let wall_ms = t.elapsed().as_secs_f32() * 1000.0;
+                    let out = MeshOutcome::Meshed(Box::new((mesh, water, ms, cover, scatter)));
+                    (pos, lod, flags, out, wall_ms)
                 })
                 .collect();
             let mut batch_ms = 0.0;
             let mut meshed = 0u32;
-            for (pos, lod, result) in results {
-                self.dirty.remove(&pos);
-                stats.chunks_examined += 1;
-                match result {
-                    None => {
-                        self.cover.set_chunk(pos, Vec::new());
-                        self.scatter.set_chunk(pos, Vec::new());
-                        self.known.remove(&pos);
-                        self.drop_chunk(pos);
+            let mut deferred = false;
+            for (pos, lod, flags, outcome, wall_ms) in results {
+                match outcome {
+                    MeshOutcome::Deferred => {
+                        deferred = true;
+                        self.dirty.insert(pos, flags);
                     }
-                    Some((mesh, water, ms, cover, scatter)) => {
+                    MeshOutcome::Meshed(m) => {
+                        let (mesh, water, ms, cover, scatter) = *m;
+                        stats.chunks_examined += 1;
                         self.cover.set_chunk(pos, cover);
                         self.scatter.set_chunk(pos, scatter);
                         self.known.insert(pos, lod);
                         self.jobs += 1;
                         self.job_ms_sum += f64::from(ms);
+                        self.job_wall_ms = 0.9 * self.job_wall_ms + 0.1 * wall_ms;
                         batch_ms += ms;
                         meshed += 1;
                         self.store_chunk(pos, mesh, water, lod);
@@ -2015,14 +2064,73 @@ impl SmoothRenderer {
             if meshed > 0 {
                 self.last_batch_ms = batch_ms / meshed as f32;
             }
-            if budget.is_some_and(|b| started.elapsed() >= b) {
+            if deferred {
                 break;
             }
         }
+        let flush_started = Instant::now();
         self.flush_regions();
         self.flush_mask(queue);
+        let flush_ms = flush_started.elapsed().as_secs_f32() * 1000.0;
+        self.flush_ms = 0.8 * self.flush_ms + 0.2 * flush_ms;
         self.last_sync = started.elapsed();
         stats
+    }
+
+    /// Advances the level-of-detail scan: when the camera entered another chunk column, every
+    /// meshed chunk is checked once, `1 / LOD_SCAN_FRAMES` of them per sync in chunk order (all at
+    /// once when `sliced` is false), and those whose level changed are queued.
+    fn scan_lod(&mut self, cam: DVec3, sliced: bool) {
+        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+        let cell = (
+            (cam.x / chunk_m).floor() as i64,
+            (cam.z / chunk_m).floor() as i64,
+        );
+        let scan = &mut self.lod_scan;
+        if scan.cell != Some(cell) {
+            scan.cell = Some(cell);
+            scan.again = true;
+        }
+        if scan.cursor.is_none() && std::mem::take(&mut scan.again) {
+            scan.cursor = self.known.keys().next().copied();
+            scan.slice = if sliced {
+                self.known.len().div_ceil(LOD_SCAN_FRAMES).max(1)
+            } else {
+                usize::MAX
+            };
+        }
+        let Some(from) = scan.cursor else {
+            return;
+        };
+        let mut next = None;
+        for (checked, (&pos, &lod)) in self.known.range(from..).enumerate() {
+            if checked == scan.slice {
+                next = Some(pos);
+                break;
+            }
+            if target_lod(chunk_distance_m(pos, cam) as f32, Some(lod)) != lod {
+                self.dirty.insert(pos, DIRTY_LOD);
+            }
+        }
+        scan.cursor = next;
+    }
+
+    /// Queues every loaded chunk for re-meshing.
+    fn requeue_known(&mut self) {
+        for &pos in self.known.keys() {
+            self.dirty.insert(pos, DIRTY_DATA);
+        }
+    }
+
+    /// Forgets a chunk that left the world or holds no surface: frees its meshes and ground
+    /// cover and takes it out of the queue.
+    fn forget_chunk(&mut self, pos: ChunkPos) {
+        self.dirty.remove(pos);
+        if self.known.remove(&pos).is_some() {
+            self.cover.set_chunk(pos, Vec::new());
+            self.scatter.set_chunk(pos, Vec::new());
+        }
+        self.drop_chunk(pos);
     }
 
     /// Camera the level of detail is chosen for: the last rendered one, else the window centre.
@@ -2085,12 +2193,18 @@ impl SmoothRenderer {
     /// Queues the chunk of a delta and the neighbours whose halo it changes. Chunks that cannot
     /// hold a surface (deep rock, open sky) are not queued.
     fn mark_dirty(&mut self, world: &VoxelWorld, delta: &ChunkDelta) {
+        // An unloaded chunk (streamed out) is freed now: queued, it would sit at the far end of
+        // the nearest-first queue forever and its meshes would leak.
+        // Its neighbours keep the meshes they have (built with its halo): they are at the edge
+        // of the loaded area and leave next.
+        if world.slot(delta.pos).is_none() {
+            self.forget_chunk(delta.pos);
+            return;
+        }
         if self.is_trivial(world, delta.pos) {
-            self.dirty.remove(&delta.pos);
-            self.known.remove(&delta.pos);
-            self.drop_chunk(delta.pos);
+            self.forget_chunk(delta.pos);
         } else {
-            self.dirty.insert(delta.pos);
+            self.dirty.insert(delta.pos, DIRTY_DATA);
         }
         let mut dirs = [[false; 3]; 3];
         for axis in &mut dirs {
@@ -2119,8 +2233,11 @@ impl SmoothRenderer {
                     let p = ChunkPos(
                         delta.pos.0 + IVec3::new(dx as i32 - 1, dy as i32 - 1, dz as i32 - 1),
                     );
-                    if world.slot(p).is_some() && !self.same_uniform(world, delta.pos, p) {
-                        self.dirty.insert(p);
+                    if world.slot(p).is_some()
+                        && !self.same_uniform(world, delta.pos, p)
+                        && (self.known.contains_key(&p) || !self.is_trivial(world, p))
+                    {
+                        self.dirty.insert(p, DIRTY_DATA);
                     }
                 }
             }
@@ -3723,6 +3840,116 @@ mod tests {
     }
 
     /// Renders a rock slab with a block on it and checks the picture (skipped without a GPU).
+    /// A rock slab under air in 5 × 3 × 5 chunks, and a renderer that meshed it.
+    fn slab_scene(
+        gpu: &cw_gpu::HeadlessGpu,
+        registry: &MaterialRegistry,
+    ) -> (VoxelWorld, SmoothRenderer) {
+        let rock = registry
+            .iter()
+            .find(|(_, m)| {
+                matches!(m.phase, cw_data::Phase::Solid)
+                    && m.detail.micro_shape == cw_data::MicroShape::None
+            })
+            .map(|(id, _)| id)
+            .expect("a solid material");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(160, 96, 160),
+        ));
+        for z in 0..5 {
+            for y in 0..3 {
+                for x in 0..5 {
+                    world.mark_loaded_air(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+        let v = Voxel::from_material(rock);
+        world.fill_box(VoxelPos::new(0, 0, 0), VoxelPos::new(160, 40, 160), v);
+        let mut renderer = SmoothRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &mut world,
+            registry,
+            (64, 64),
+            (64, 64),
+            MesherKind::DualContouring,
+        );
+        renderer.sync_world(&gpu.queue, &mut world);
+        (world, renderer)
+    }
+
+    /// Streamed-out chunks free their meshes on the next sync (they used to queue at the far
+    /// end of the nearest-first queue and leak).
+    #[test]
+    fn unloaded_chunks_free_their_meshes() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let (mut world, mut renderer) = slab_scene(&gpu, &registry);
+        let before = renderer.stats();
+        assert!(before.total_chunks > 0, "{before:?}");
+        // Unload a whole column (as the streamer does), far from the camera.
+        renderer.last_camera_pos = Some(DVec3::ZERO);
+        for y in 0..3 {
+            world.remove_chunk(ChunkPos::new(4, y, 4));
+        }
+        renderer.sync_world_budgeted(&gpu.queue, &mut world, Duration::ZERO);
+        for y in 0..3 {
+            let p = ChunkPos::new(4, y, 4);
+            assert!(!renderer.cpu.contains_key(&p) && !renderer.known.contains_key(&p));
+            assert_eq!(renderer.dirty.flags(p), None);
+        }
+        renderer.sync_world(&gpu.queue, &mut world);
+        let after = renderer.stats();
+        assert!(after.total_chunks < before.total_chunks, "{after:?}");
+        assert_eq!(after.pending_chunks, 0);
+    }
+
+    /// A 200k-chunk backlog with the camera moving: the budgeted sync stays within its budget
+    /// (re-bucketing and the LOD scan are sliced, the batches sized to what is left).
+    #[test]
+    fn a_huge_backlog_sync_keeps_its_budget() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let (mut world, mut renderer) = slab_scene(&gpu, &registry);
+        // The camera stays beyond the last LOD threshold of the slab, so its chunks are re-meshed
+        // once here and the LOD scan finds nothing to do while timing.
+        let far = |frame: u32| Some(DVec3::new(-200.0 - f64::from(frame) * 20.0, 0.0, 0.0));
+        renderer.last_camera_pos = far(0);
+        renderer.sync_world(&gpu.queue, &mut world);
+        // Positions outside the world: popped, they are forgotten (no meshing cost), so what is
+        // measured is the queue overhead.
+        for i in 0..200_000 {
+            renderer
+                .dirty
+                .insert(ChunkPos::new(100 + i % 500, 0, 100 + i / 500), DIRTY_DATA);
+        }
+        let budget = Duration::from_millis(4);
+        let mut took: Vec<Duration> = (1..10)
+            .map(|frame| {
+                renderer.last_camera_pos = far(frame);
+                let t = Instant::now();
+                renderer.sync_world_budgeted(&gpu.queue, &mut world, budget);
+                t.elapsed()
+            })
+            .collect();
+        assert!(
+            !renderer.dirty.is_empty(),
+            "the backlog should not drain this fast"
+        );
+        // The median: a single frame can be preempted when the test runs beside many others.
+        took.sort();
+        let median = took[took.len() / 2];
+        assert!(median <= Duration::from_millis(5), "syncs {took:?}");
+    }
+
     #[test]
     fn renders_a_world_offscreen() {
         let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {

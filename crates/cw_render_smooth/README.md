@@ -35,10 +35,18 @@ density, so the blur does not erode convex corners.
 
 **Level of detail (Stage 2A):** `mesh_chunk_lod(.., lod)` meshes the same dual grid with cells of
 `2^lod` voxels (10/20/40/80 cm, box-averaged density, blurred only for lod 0 and 1). The renderer
-picks the level from the horizontal camera distance (36 / 76 / 132 m, +-8 m hysteresis), re-meshes
-at most 64 chunks per sync when the camera moves, and hides cracks between levels with boundary
-skirts (`append_boundary_skirts`, `0.65 * stride` voxels deep). The main pass and the three shadow
-cascades cull chunk boxes against `Frustum` planes (Gribb-Hartmann).
+picks the level from the horizontal camera distance (32 / 64 / 96 m, +-6 m hysteresis) and hides
+cracks between levels with boundary skirts (`append_boundary_skirts`, `0.65 * stride` voxels
+deep). The main pass and the three shadow cascades cull chunk boxes against `Frustum` planes
+(Gribb-Hartmann).
+
+**Sync:** chunks to mesh wait in a `DirtyQueue` (`dirty_queue.rs`): a `BTreeSet` of (8 m distance
+bucket, chunk) popped nearest first, re-bucketed in slices only when the camera crossed an 8 m
+cell. When the camera enters another chunk column the meshed chunks are checked for a level change
+over 8 syncs. A budgeted sync bounds the whole call: re-bucketing takes at most a quarter of it,
+meshing jobs are not started when they would end past the deadline (they stay queued), and the
+region rebuild after meshing is held back from the budget. Trivial chunks (no surface) are never
+queued, and chunks the streamer unloads free their meshes at once.
 
 **Instanced trees (Stage 2B):** `SmoothRenderer::set_trees(&[SmoothTreeInstance])` draws trees from
 0 to 900 m. Two archetypes (broadleaf, conifer) times three levels (under 90 m, 90 to 300 m, 300
