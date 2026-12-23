@@ -34,3 +34,10 @@ Deterministic world generation. Two stages: a **world plan** (coarse 2D maps of 
 - Not done (stretch): differential recess of weak beds.
 
 **Strata lenses and flexure (`chunk/strata.rs`):** `variation.lens_amplitude` moves every boundary on its own (non-cumulative) by up to that fraction of the thinner adjacent layer, driven by a third column noise (`ColumnVariation` is `[f32; 3]`; per-boundary weights come from their own rng stream); `variation.flexure_amplitude_m` adds a local bed tilt to `dip_m`, the single input of `fold_m` for both near chunks and the far surface. Zero amplitudes reproduce the old columns.
+
+## Round-5 Stage 3: physical scatter props (ADR 0009)
+
+- `PlanChunkSource::props_in_chunk(cx, cz) -> Vec<PropSpawn>`: the authoritative placement of the physical scatter rules (`scatter.ron` rules with `physical`), anchored in chunk column `(cx, cz)`. Placed from the plan alone (surface height and material, slope, water level, cliff mask, `near_water_m` / `near_steep_m` rings, a clearance from tree trunks) with a hash of `(seed, rule, 0.4 m cell)`: a pure function of the seed, so every chunk a prop overlaps stamps the same prop and the app can recompute it for drawing.
+- `PropSpawn { rule, stamp: cw_data::PropStamp, material, ground_j, seed }`. Stamping runs last in a chunk (after trees, ores and caves): inside cells above `ground_j` become the prop material, inside cells at or below it only where they are air. The renderer's proxy validity test checks exactly this state.
+- `WorldgenError::Scatter` for an invalid `scatter.ron`. Surface chunk hashes were re-recorded.
+- Tests: `tests/props.rs` (deterministic placement, every stamped cell intact in the generated voxels, props across chunk borders).

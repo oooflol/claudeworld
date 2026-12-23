@@ -13,11 +13,13 @@
 
 mod cliffs;
 mod ores;
+mod props;
 mod stability;
 mod strata;
 mod trees;
 
 pub use ores::{OreBody, OreTonnage};
+pub use props::PropSpawn;
 pub use stability::{Layer, SoilProps, factor_of_safety, stable_stack};
 pub use trees::TreeProxy;
 
@@ -168,6 +170,8 @@ struct ColumnSet {
     stride: usize,
     /// The trees that reach this chunk column, in stamping order.
     trees: Vec<Arc<trees::CachedTree>>,
+    /// The physical props that reach this chunk column, in stamping order.
+    props: Vec<PropSpawn>,
 }
 
 /// Deterministic generator of chunks from a [`WorldPlan`].
@@ -216,6 +220,8 @@ pub struct PlanChunkSource {
     max_tree_m: f32,
     /// Bounded cache of the grown trees (a pure function of their grid cell).
     tree_cache: Mutex<trees::TreeCache>,
+    /// The physical scatter rules (voxel-stamped boulders, ADR 0009).
+    props: props::PropsRt,
 }
 
 fn voxel_of(
@@ -283,6 +289,7 @@ impl PlanChunkSource {
             .collect();
 
         let plants = PlantRegistry::load_bundled(registry)?;
+        let scatter = cw_data::ScatterRegistry::load_bundled()?.resolve(registry)?;
         let biomes = data
             .biomes
             .biomes
@@ -444,6 +451,7 @@ impl PlanChunkSource {
             chunks_y: (cfg.height_m / (CHUNK_SIZE as f32 * VOXEL_SIZE_M)).floor() as i32,
             max_tree_m,
             tree_cache: Mutex::new(trees::TreeCache::default()),
+            props: props::PropsRt::new(scatter),
             plan,
         })
     }
@@ -1101,6 +1109,7 @@ impl PlanChunkSource {
             .map(|c| self.column(pos, c % CS, c / CS))
             .collect();
         let trees = self.trees_near(cx, cz);
+        let props = self.props_near(cx, cz);
         let stride = self.strata.max_bounds();
         let mut bounds = vec![0.0f32; CS * CS * stride];
         let mut scratch = Vec::with_capacity(stride);
@@ -1114,6 +1123,7 @@ impl PlanChunkSource {
             bounds,
             stride,
             trees,
+            props,
         }
     }
 
@@ -1141,7 +1151,13 @@ impl PlanChunkSource {
             .map(|t| t.max_vox.y)
             .max()
             .unwrap_or(i32::MIN);
-        if highest.max(bush_top).max(tree_top) < base_j {
+        let prop_top = set
+            .props
+            .iter()
+            .map(props::top_cell)
+            .max()
+            .unwrap_or(i32::MIN);
+        if highest.max(bush_top).max(tree_top).max(prop_top) < base_j {
             return None;
         }
         let max_ceiling = columns
@@ -1198,6 +1214,8 @@ impl PlanChunkSource {
         if base_j <= max_ceiling {
             self.carve_caves(pos, columns, &mut buf, max_ceiling.min(top_of_chunk_j));
         }
+        // Physical props last: nothing after them may change the voxels their proxy stands for.
+        props::stamp_props(&set.props, pos, &mut buf);
 
         let mut bricks: Vec<Brick> = Vec::with_capacity(cw_core::consts::CHUNK_BRICK_VOLUME);
         let mut arr: BrickArray = [Voxel::AIR; cw_core::consts::BRICK_VOLUME];

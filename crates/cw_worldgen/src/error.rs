@@ -49,6 +49,9 @@ pub enum WorldgenError {
     /// The plant data (`plants.ron`) could not be loaded.
     #[error("cannot load plants: {0}")]
     Plants(#[from] cw_data::PlantsError),
+    /// The scatter rules (`scatter.ron`) could not be loaded or resolved.
+    #[error("cannot load scatter rules: {0}")]
+    Scatter(#[from] cw_data::DataError),
     /// A cached plan file is corrupt, truncated or from another format version.
     #[error("bad plan file {}: {reason}", path.display())]
     BadPlanFile {
