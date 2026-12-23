@@ -24,7 +24,7 @@ use cw_voxel::{ChunkSlot, Voxel, VoxelBounds, VoxelWorld};
 /// Voxels per chunk edge.
 const N: i32 = CHUNK_SIZE;
 /// Halo of the sampled window on each side of the chunk, in cells.
-const HALO: i32 = 3;
+pub(crate) const HALO: i32 = 3;
 /// Finest levels that blur the density (coarser levels keep the box average, which is smooth
 /// enough and does not erode thin ridges).
 const BLUR_MAX_LOD: u8 = 1;
@@ -376,9 +376,48 @@ impl<'a> Sampler<'a> {
     }
 }
 
+/// World voxels the mesher reads as air (the cells of intact physical props, which draw as
+/// proxies; ADR 0009).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CellMask {
+    cells: std::collections::BTreeSet<[i32; 3]>,
+}
+
+impl CellMask {
+    /// A mask of these world voxels.
+    pub fn new(cells: impl IntoIterator<Item = IVec3>) -> Self {
+        Self {
+            cells: cells.into_iter().map(|c| c.to_array()).collect(),
+        }
+    }
+
+    /// Whether the voxel is masked.
+    pub fn contains(&self, cell: IVec3) -> bool {
+        self.cells.contains(&cell.to_array())
+    }
+
+    /// Whether nothing is masked.
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    /// Masked voxels.
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+}
+
 /// Reads the padded grid of cells (`stride^3` voxels each) around `pos`. A cell never straddles
-/// two chunks because the stride divides the chunk size.
-fn sample_window(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos, lod: u8) -> Window {
+/// two chunks because the stride divides the chunk size. Voxels in `mask` read as air.
+fn sample_window(
+    world: &VoxelWorld,
+    table: &MaterialTable,
+    pos: ChunkPos,
+    lod: u8,
+    mask: Option<&CellMask>,
+) -> Window {
+    let mask = mask.filter(|m| !m.is_empty());
+    let chunk_origin = pos.0 * N;
     let stride = 1i32 << lod;
     let n = N / stride;
     let g = (n + 2 * HALO) as usize;
@@ -407,6 +446,9 @@ fn sample_window(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos, lod: 
                     for dy in 0..stride {
                         for dx in 0..stride {
                             let l = origin + IVec3::new(dx, dy, dz);
+                            if mask.is_some_and(|m| m.contains(chunk_origin + l)) {
+                                continue;
+                            }
                             let Some(mut id) = sampler.material(l) else {
                                 continue;
                             };
@@ -918,15 +960,32 @@ pub(crate) fn unify_triangle_materials(mesh: &mut ChunkMesh) {
 }
 
 /// The chunk surface alone: neighbours of the same level share their seam vertices exactly.
-fn mesh_chunk_lod_no_skirts(
+pub(crate) fn mesh_chunk_lod_no_skirts(
     world: &VoxelWorld,
     table: &MaterialTable,
     pos: ChunkPos,
     kind: MesherKind,
     lod: u8,
 ) -> ChunkMesh {
-    let window = sample_window(world, table, pos, lod);
+    let window = sample_window(world, table, pos, lod, None);
     mesh_window(&window, kind, lod)
+}
+
+/// Like [`mesh_chunk_lod`], reading the voxels in `mask` as air.
+pub fn mesh_chunk_lod_masked(
+    world: &VoxelWorld,
+    table: &MaterialTable,
+    pos: ChunkPos,
+    kind: MesherKind,
+    lod: u8,
+    mask: &CellMask,
+) -> ChunkMesh {
+    let lod = lod.min(MAX_LOD);
+    let window = sample_window(world, table, pos, lod, Some(mask));
+    let mut mesh = mesh_window(&window, kind, lod);
+    append_boundary_skirts(&mut mesh, 1usize << lod);
+    unify_triangle_materials(&mut mesh);
+    mesh
 }
 
 /// Hangs a skirt under every boundary edge of the mesh (an edge of exactly one triangle: the

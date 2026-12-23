@@ -165,6 +165,11 @@ fn vs_bot(v: BotIn) -> BotVs {
 
 @fragment
 fn fs_bot(in: BotVs) -> Opaque {
+    return bot_frag(in, false);
+}
+
+// The shading of a botanical fragment; `clipped` discards it (outside a felled tree's kept span).
+fn bot_frag(in: BotVs, clipped: bool) -> Opaque {
     g_frag_xy = in.pos.xy;
     // Derivatives first: they need uniform control flow.
     let dp1 = dpdx(in.rel);
@@ -174,7 +179,7 @@ fn fs_bot(in: BotVs) -> Opaque {
     let t = textureSample(leaf_tex, leaf_samp, in.uv, i32(in.kind.y));
     let is_leaf = in.kind.x > 0.5;
     // TAA-dithered alpha threshold: leaf edges resolve smoothly under the temporal upscaler.
-    if (is_leaf && t.a < 0.5 + 0.12 * (ign(in.pos.xy) - 0.5)) {
+    if (clipped || (is_leaf && t.a < 0.5 + 0.12 * (ign(in.pos.xy) - 0.5))) {
         discard;
     }
     let dist = length(in.rel);
@@ -203,4 +208,58 @@ fn fs_bot(in: BotVs) -> Opaque {
         n = detail;
     }
     return tree_out(in.rel, n, albedo, is_leaf, in.tint, motion_vector(in.pos, in.prev_clip));
+}
+
+// ---- Felled-tree bodies (ADR 0009) ----
+
+struct BotBodyVs {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) bark: vec3<f32>,
+    @location(4) leaf: vec3<f32>,
+    @location(5) @interpolate(flat) kind: vec2<f32>,
+    @location(6) tint: f32,
+    @location(7) prev_clip: vec4<f32>,
+    @location(8) model_y: f32,
+    @location(9) @interpolate(flat) keep: vec2<f32>,
+}
+
+@vertex
+fn vs_bot_body(v: BotBodyIn) -> BotBodyVs {
+    let local = bot_body_local(v);
+    let rel = v.ba.xyz + body_rotate(v.bb, local);
+    let seed = bitcast<u32>(v.bg.w);
+    let bright = 0.82 + 0.36 * tree_hash(seed);
+    let hue = (tree_hash(seed ^ 0x68E31DA4u) - 0.5) * 0.22;
+    var out: BotBodyVs;
+    out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
+    out.rel = rel;
+    out.normal = body_rotate(v.bb, tree_rotate_y(normalize(v.normal.xyz), v.be.w));
+    out.uv = v.uv;
+    out.bark = v.bf.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u));
+    out.leaf = v.bg.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue);
+    out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 4.0));
+    out.tint = v.extra.z * 1.25;
+    // The body's own motion: the same vertex at the previous pose.
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(v.bc.xyz + body_rotate(v.bd, local), 1.0);
+    out.model_y = v.pos.y;
+    out.keep = vec2<f32>(v.bc.w, v.bf.w);
+    return out;
+}
+
+@fragment
+fn fs_bot_body(in: BotBodyVs) -> Opaque {
+    var b: BotVs;
+    b.pos = in.pos;
+    b.rel = in.rel;
+    b.normal = in.normal;
+    b.uv = in.uv;
+    b.bark = in.bark;
+    b.leaf = in.leaf;
+    b.kind = in.kind;
+    b.tint = in.tint;
+    b.prev_clip = in.prev_clip;
+    return bot_frag(b, in.model_y < in.keep.x || in.model_y > in.keep.y);
 }

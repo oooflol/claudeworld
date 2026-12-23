@@ -94,3 +94,32 @@ fn bot_place(v: BotIn, time_s: f32) -> vec3<f32> {
     }
     return p;
 }
+
+// ---- Felled-tree bodies (ADR 0009): a species mesh carried by a rigid body ----
+// Instance: `ba` = camera-relative body pivot and tree height (m), `bb` = body rotation,
+// `bc` = previous pivot (relative to this frame's camera) and the lower clip height (mesh space),
+// `bd` = previous rotation, `be` = tree base in body-local metres and yaw, `bf` = bark colour and
+// the upper clip height, `bg` = foliage colour and the seed (bits).
+
+struct BotBodyIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) extra: vec4<f32>,
+    @location(4) ba: vec4<f32>,
+    @location(5) bb: vec4<f32>,
+    @location(6) bc: vec4<f32>,
+    @location(7) bd: vec4<f32>,
+    @location(8) be: vec4<f32>,
+    @location(9) bf: vec4<f32>,
+    @location(10) bg: vec4<f32>,
+}
+
+fn body_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+// Body-local metres of a vertex of a felled tree.
+fn bot_body_local(v: BotBodyIn) -> vec3<f32> {
+    return v.be.xyz + tree_rotate_y(v.pos * v.ba.w, v.be.w);
+}

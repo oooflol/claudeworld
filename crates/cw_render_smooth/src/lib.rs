@@ -3,6 +3,7 @@
 //! marcher, a smooth far terrain and instanced multi-LOD trees, as a sibling of [`cw_render`] for side-by-side comparison.
 
 mod atmos;
+pub mod bodies;
 pub mod botanical;
 mod cascade_cache;
 mod dirty_queue;
@@ -18,6 +19,7 @@ pub mod ground_cover;
 mod gtao;
 pub mod impostors;
 pub mod mesher;
+pub mod physical;
 mod post;
 pub mod renderer;
 mod resolve;
@@ -29,10 +31,12 @@ pub mod terrain_tex;
 pub mod trees;
 pub mod water;
 
+pub use bodies::{BodyAppearance, BodyCell, BodyFrame, BodyInstance, TreeBody};
 pub use mesher::{
-    ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, WaterMesh, WaterVertex, mesh_chunk,
-    mesh_chunk_lod, mesh_chunk_water_lod,
+    CellMask, ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, WaterMesh, WaterVertex,
+    mesh_chunk, mesh_chunk_lod, mesh_chunk_lod_masked, mesh_chunk_water_lod,
 };
+pub use physical::{PhysicalProxy, prop_intact};
 pub use renderer::SmoothRenderer;
 pub use trees::{
     SmoothTreeInstance, TreeArchetype, TreeDetailTier, TreeMesh, TreeVertex, build_tree_mesh,
@@ -137,6 +141,16 @@ pub struct SmoothStats {
     pub dynamic_boxes: usize,
     /// Dynamic boxes drawn by the last frame's main pass (inside the view frustum).
     pub dynamic_drawn: usize,
+    /// Rigid bodies handed to the renderer (ADR 0009 proxies).
+    pub bodies: usize,
+    /// Bodies drawn by the last frame's main pass.
+    pub bodies_drawn: usize,
+    /// Voxel-body meshes cached.
+    pub body_meshes: usize,
+    /// Physical props tracked (ADR 0009).
+    pub physical_props: usize,
+    /// Physical props intact (drawn as proxies).
+    pub physical_intact: usize,
     /// Procedural animals handed to the renderer.
     pub fauna_animals: usize,
     /// Animals drawn by the last frame's main pass.

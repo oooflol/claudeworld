@@ -536,6 +536,10 @@ pub fn collect_scatter(
     let mut out = Vec::new();
     let mut surface_cache: BTreeMap<(i32, i32), Option<i32>> = BTreeMap::new();
     for (ri, resolved) in rules.iter().enumerate() {
+        // Physical props are voxels placed by worldgen; their proxies come from the plan.
+        if resolved.is_physical() {
+            continue;
+        }
         let rule = &resolved.rule;
         let chance = (rule.density_per_100m2 * CELL_AREA_M2 / 100.0).min(1.0);
         let salt = 0x5CA7 + ri as u32 * 131;
@@ -718,6 +722,8 @@ pub(crate) struct ScatterGpu {
     main_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     chunks: BTreeMap<ChunkPos, Vec<ScatterPoint>>,
+    /// Proxies of the intact physical props (ADR 0009).
+    physical: Vec<ScatterPoint>,
     dirty: bool,
     built_for: Option<(Mat4, DVec3)>,
     stats: ScatterStats,
@@ -846,9 +852,18 @@ impl ScatterGpu {
             main_pipeline,
             shadow_pipeline,
             chunks: BTreeMap::new(),
+            physical: Vec::new(),
             dirty: false,
             built_for: None,
             stats: ScatterStats::default(),
+        }
+    }
+
+    /// Sets the proxies of the intact physical props (ADR 0009), drawn like boulder items.
+    pub(crate) fn set_physical(&mut self, points: Vec<ScatterPoint>) {
+        if points != self.physical {
+            self.physical = points;
+            self.dirty = true;
         }
     }
 
@@ -893,24 +908,44 @@ impl ScatterGpu {
         let mut main: [Vec<ScatterInstGpu>; MESH_COUNT] = Default::default();
         let mut shadow: [Vec<ScatterInstGpu>; MESH_COUNT] = Default::default();
         let mut total = 0usize;
-        for (pos, points) in &self.chunks {
-            let lo = pos.0.as_dvec3() * chunk_m - cam;
-            let hi = lo + DVec3::splat(chunk_m);
-            let nearest = DVec3::new(
-                0.0f64.clamp(lo.x, hi.x),
-                0.0f64.clamp(lo.y, hi.y),
-                0.0f64.clamp(lo.z, hi.z),
-            )
-            .length() as f32;
-            if nearest > CULL_DISTANCE_M + reach {
-                continue;
+        let groups = self
+            .chunks
+            .iter()
+            .map(|(pos, points)| (Some(*pos), points.as_slice()))
+            .chain(std::iter::once((None, self.physical.as_slice())));
+        for (pos, points) in groups {
+            // A chunk is culled as a whole; physical proxies one by one.
+            let mut visible = true;
+            if let Some(pos) = pos {
+                let lo = pos.0.as_dvec3() * chunk_m - cam;
+                let hi = lo + DVec3::splat(chunk_m);
+                let nearest = DVec3::new(
+                    0.0f64.clamp(lo.x, hi.x),
+                    0.0f64.clamp(lo.y, hi.y),
+                    0.0f64.clamp(lo.z, hi.z),
+                )
+                .length() as f32;
+                if nearest > CULL_DISTANCE_M + reach {
+                    continue;
+                }
+                let (min, max) = (
+                    lo.as_vec3() - Vec3::splat(reach),
+                    hi.as_vec3() + Vec3::splat(reach),
+                );
+                visible = frustum.intersects_aabb(min, max);
             }
-            let (min, max) = (
-                lo.as_vec3() - Vec3::splat(reach),
-                hi.as_vec3() + Vec3::splat(reach),
-            );
-            let visible = frustum.intersects_aabb(min, max);
             for p in points {
+                let visible = visible
+                    && (pos.is_some() || {
+                        let c = (DVec3::new(
+                            f64::from(p.pos_m[0]),
+                            f64::from(p.pos_m[1]),
+                            f64::from(p.pos_m[2]),
+                        ) - cam)
+                            .as_vec3();
+                        let r = Vec3::splat(p.scale * 1.2 + 0.2);
+                        frustum.intersects_aabb(c - r, c + r)
+                    });
                 let d = (DVec3::new(
                     f64::from(p.pos_m[0]),
                     f64::from(p.pos_m[1]),

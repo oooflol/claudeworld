@@ -201,3 +201,20 @@ the mean colour. `smooth_terrain.wgsl` samples scans with hex tiling (Mikkelsen 
 - Impostors (`impostors.rs`): 96 px tiles, 768^2 per species, full CPU-built mip chain with coverage-preserving alpha (`coverage_scale`), 8 resident species in an LRU (`ResidentSet`) baked on demand (at most 2 per frame). The atlas dropped from ~144 MiB to ~50 MiB. The shader picks the mip from the screen footprint.
 - Conifer cards: `foliage_tex::STYLE_SPRAY` (feathery needle spray) selected by the species' leaf layout data (`columnar`), not by name.
 - Perf: `fs_chunk` is a lean copy of `shade_ground` (no horizon or canopy term); shadow cascades classify changes (`cascade_cache::ShadowChange`: edits wait longer than structural changes) and `store_chunk` skips bit-identical or sub-2 cm re-meshes so sim jitter no longer forces cascade redraws.
+
+## Round-5 Stage 3: voxel-backed proxies (ADR 0009)
+
+Voxels stay the truth; meshes here are proxies of them.
+
+- **Bodies** (`bodies.rs`, `SmoothRenderer::set_bodies(&[BodyInstance]) -> BodyFrame`). Each body has a pose, the previous frame's pose (motion vectors) and a `BodyAppearance`:
+  - `Tree(TreeBody)`: a felled tree or a log of it. The species' botanical mesh (level 0, or 1 beyond `LOD1_START_M`) is placed in body-local metres: mesh space × height, yaw, `base_m`. Two model-space clip planes keep `keep_m`, a span of the tree's height (`vs_bot_body`/`fs_bot_body` share `bot_frag` with the standing trees). Every cut end gets a procedural end-grain disc (`fs_cap`: rings, heartwood, checks, pith, bark rim), centred and sized from the species' trunk profile (`botanical::trunk_profile`, `trunk_at`, `tree_caps`). Drawn into the G-buffer and shadow cascades 0 and 1. Cascade 1 goes through the dynamic overlay; the signature includes the bodies.
+  - `Voxels { signature, pivot_cells, cells }`: the body's voxels are meshed by the terrain mesher in a scratch world (`mesh_body_voxels`: full resolution, no skirts, trees included in the table, vertex colour from the material blend), moved to body-local metres and cached by `signature` (the physics voxel signature). Unused meshes are evicted after 240 frames. Rebuilds take at most `MESH_BUDGET_MS` (2 ms) per call, nearest first and always at least one; `BodyFrame::pending` lists bodies not drawable yet, so the app can draw a box for them meanwhile.
+- **Physical props** (`physical.rs`, `SmoothRenderer::set_physical_props(world, &[PhysicalProxy])`). The app hands over the plan's physical props near the camera.
+  - A prop is *intact* while every cell of its polytope is solid and every cell above its ground row holds its material (`prop_intact`). While intact, its faceted proxy is drawn with the boulder meshes of the scatter, coloured by the material. Its cells are read as air by the chunk meshes (`CellMask`, `mesh_chunk_lod_masked`), so nothing is drawn twice.
+  - When a chunk holding a prop cell changes, the prop is checked again. A change of state re-meshes every chunk whose mesh window reaches the prop, so once a boulder is dug, the chunk mesh shows its voxels. `collect_scatter` skips physical rules: their placement is worldgen's.
+- **Tests**:
+  - `a_voxel_body_mesh_is_closed_around_its_pivot_in_body_metres`: the mesh is watertight, centred, and has the material colour.
+  - `caps_sit_on_the_cut_ends_of_the_trunk`
+  - `the_cap_disc_is_a_fan_facing_its_normal`
+  - `body_shaders_validate`
+  - `digging_half_a_physical_boulder_swaps_the_proxy_for_voxels`: the proxy shows while intact and the chunk mesh leaves the boulder out. After half is dug, the proxy goes, nothing is masked, and the rest is drawn from its voxels.

@@ -574,6 +574,22 @@ pub(crate) fn upload_mesh(
 }
 
 impl GpuMesh {
+    /// Draws `range` of the instances in `instances` (slot 1) with this mesh (slot 0).
+    pub(crate) fn draw_with(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        instances: &wgpu::Buffer,
+        range: std::ops::Range<u32>,
+    ) {
+        if range.is_empty() || self.index_count == 0 {
+            return;
+        }
+        pass.set_vertex_buffer(0, self.vertex.slice(..));
+        pass.set_vertex_buffer(1, instances.slice(..));
+        pass.set_index_buffer(self.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, range);
+    }
+
     /// Draws the mesh once, with the vertex buffer in slot 0 and no instance buffer.
     pub(crate) fn draw_single(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_vertex_buffer(0, self.vertex.slice(..));
@@ -878,6 +894,11 @@ impl TreeGpu {
     }
 
     /// Bind group layout of the leaf and bark textures (group 1 of the tree-like pipelines).
+    /// The species meshes (for the felled-tree bodies, ADR 0009).
+    pub(crate) fn botanical(&self) -> &BotanicalGpu {
+        &self.botanical
+    }
+
     pub(crate) fn leaf_layout(&self) -> &wgpu::BindGroupLayout {
         self.botanical.leaf_layout()
     }

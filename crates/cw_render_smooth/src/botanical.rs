@@ -552,6 +552,41 @@ pub struct SpeciesMeshes {
     pub style: u32,
     /// Meshes per variation and level of detail.
     pub meshes: [[BotMesh; BOT_LODS]; VARIATIONS],
+    /// Trunk profile per variation (ADR 0009 end-grain caps): `(y, x, z, radius)` in mesh space
+    /// (metres over the skeleton height) at the ends of the trunk segments, ascending in `y`.
+    pub trunks: [Vec<[f32; 4]>; VARIATIONS],
+}
+
+/// The trunk (order 0) of a skeleton as `(y, x, z, radius)` samples in mesh space, ascending.
+pub fn trunk_profile(skeleton: &PlantSkeleton) -> Vec<[f32; 4]> {
+    let inv_h = 1.0 / skeleton.height_m.max(0.05);
+    let mut out: Vec<[f32; 4]> = Vec::new();
+    for s in skeleton.segments.iter().filter(|s| s.order == 0) {
+        for (p, r) in [(s.start_m, s.r0_m), (s.end_m, s.r1_m)] {
+            out.push([p.y * inv_h, p.x * inv_h, p.z * inv_h, r * inv_h]);
+        }
+    }
+    out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    out.dedup_by(|a, b| (a[0] - b[0]).abs() < 1.0e-6);
+    out
+}
+
+/// The trunk's centre `(x, z)` and radius at mesh height `y` (clamped to the profile), by
+/// linear interpolation; `None` for an empty profile.
+pub fn trunk_at(profile: &[[f32; 4]], y: f32) -> Option<([f32; 2], f32)> {
+    let first = profile.first()?;
+    let last = profile.last()?;
+    if y <= first[0] {
+        return Some(([first[1], first[2]], first[3]));
+    }
+    if y >= last[0] {
+        return Some(([last[1], last[2]], last[3]));
+    }
+    let k = profile.partition_point(|p| p[0] <= y).max(1);
+    let (a, b) = (profile[k - 1], profile[k]);
+    let t = ((y - a[0]) / (b[0] - a[0]).max(1.0e-6)).clamp(0.0, 1.0);
+    let l = |i: usize| a[i] + (b[i] - a[i]) * t;
+    Some(([l(1), l(2)], l(3)))
 }
 
 /// Grows [`VARIATIONS`] skeletons of the species and meshes them.
@@ -560,15 +595,19 @@ pub fn build_species(
     morph: &PlantMorphology,
     tier: TreeDetailTier,
 ) -> SpeciesMeshes {
-    let meshes = std::array::from_fn(|var| {
+    let built: [_; VARIATIONS] = std::array::from_fn(|var| {
         let seed = 0xB07A_0000u64 ^ (u64::from(species_index) << 8) ^ var as u64;
         let sk = generate_skeleton(morph, seed, GROWTH_T, EnvFactors::default());
-        std::array::from_fn(|lod| build_botanical_mesh(&sk, morph, tier, lod, seed as u32))
+        let meshes: [BotMesh; BOT_LODS] =
+            std::array::from_fn(|lod| build_botanical_mesh(&sk, morph, tier, lod, seed as u32));
+        (meshes, trunk_profile(&sk))
     });
+    let [(m0, t0), (m1, t1)] = built;
     SpeciesMeshes {
         species_index,
         style: leaf_style(morph),
-        meshes,
+        meshes: [m0, m1],
+        trunks: [t0, t1],
     }
 }
 
@@ -647,6 +686,8 @@ pub(crate) struct BotanicalGpu {
     meshes: Vec<Vec<GpuMesh>>,
     /// Bounding box (min, max) of the variation 0, level 0 mesh per slot, in tree space.
     bounds: Vec<([f32; 3], [f32; 3])>,
+    /// Trunk profiles `[slot][variation]` (see [`SpeciesMeshes::trunks`]).
+    trunks: Vec<[Vec<[f32; 4]>; VARIATIONS]>,
     main: Vec<Bucket>,
     shadow: Vec<Bucket>,
     shadow_ranges: Vec<[(u32, u32); 3]>,
@@ -935,6 +976,7 @@ impl BotanicalGpu {
             slots: Vec::new(),
             meshes: Vec::new(),
             bounds: Vec::new(),
+            trunks: Vec::new(),
             main: Vec::new(),
             shadow: Vec::new(),
             shadow_ranges: Vec::new(),
@@ -1026,6 +1068,7 @@ impl BotanicalGpu {
         self.slots.clear();
         self.meshes.clear();
         self.bounds.clear();
+        self.trunks = built.iter().map(|sm| sm.trunks.clone()).collect();
         for (slot, sm) in built.iter().enumerate() {
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
             for v in &sm.meshes[0][0].vertices {
@@ -1110,6 +1153,20 @@ impl BotanicalGpu {
     /// Bounding box (min, max) of that mesh in tree space (unit height).
     pub(crate) fn bounds(&self, slot: usize) -> ([f32; 3], [f32; 3]) {
         self.bounds[slot]
+    }
+
+    /// The mesh of `slot` for the variation picked by `seed` and level `lod` (0 or 1).
+    pub(crate) fn mesh(&self, slot: usize, seed: u32, lod: usize) -> Option<&GpuMesh> {
+        self.meshes
+            .get(slot)?
+            .get((seed as usize & (VARIATIONS - 1)) * BOT_LODS + lod.min(BOT_LODS - 1))
+    }
+
+    /// The trunk profile of `slot` for the variation picked by `seed`.
+    pub(crate) fn trunk(&self, slot: usize, seed: u32) -> &[[f32; 4]] {
+        self.trunks
+            .get(slot)
+            .map_or(&[], |t| t[seed as usize & (VARIATIONS - 1)].as_slice())
     }
 
     /// Layout and bind group of the leaf and bark textures.
