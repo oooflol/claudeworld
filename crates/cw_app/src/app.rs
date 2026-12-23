@@ -7,7 +7,7 @@ use crate::bench::{
 use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
-use crate::gpu_bench::{GPU_WARMUP_FRAMES, GpuBench, report_line};
+use crate::gpu_bench::{GPU_WARMUP_FRAMES, GpuBench, report_line, sample_lines};
 use crate::lab::{self, LabState};
 use crate::lab_reload;
 use crate::render_backend::{BackendInfo, RenderBackend, RendererKind};
@@ -714,6 +714,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == sim_granular::DEMO_KEY
             || key == FPS_CAP_KEY
             || key == SIM_THREAD_KEY
+            || key == crate::gpu_bench::DUMP_KEY
             || key == PERF_FROM_TICK_KEY
             || key == PERF_TO_TICK_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
@@ -2666,6 +2667,16 @@ impl App {
                 }
                 if b.done() {
                     let samples = game.renderer.flush_gpu_timings(device);
+                    if self
+                        .opts
+                        .overrides
+                        .iter()
+                        .any(|(k, v)| k == crate::gpu_bench::DUMP_KEY && *v >= 0.5)
+                    {
+                        for line in sample_lines(&samples) {
+                            tracing::info!("{line}");
+                        }
+                    }
                     tracing::info!("{}", report_line(&samples));
                     self.screenshot_done = true;
                 }

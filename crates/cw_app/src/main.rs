@@ -72,7 +72,7 @@ claudeworld [options]
   --tree-tier TIER           smooth renderer botanical trees: game (default, ~2-5k tris) | hero (~25-50k tris)
   --mesher KIND              smooth renderer vertex placement: surface_nets (default) | dual_contouring
                              (switchable live in the Debug panel)
-  --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5)
+  --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5; smooth renderer 0.70)
   --sun az,el                sun azimuth and elevation in degrees
   --set key=value            render setting override (lod, lod_fade, lod_mid, lod_mid_fade, shadow_lod, taa, taa_history,
                              shadow_half, checker, ao, ambient, exposure, sun_intensity, fog, water); repeatable.
@@ -112,7 +112,9 @@ claudeworld [options]
                              demo_snapshot, demo_shots, demo_perf_from_s, demo_perf_to_s, burn_rate_scale, cave_*)
   --bench-gpu-headless       settle the view (--camera, --sun, --set), render 20 warm-up + 120 measured frames
                              offscreen (no present, no vsync) and log gpu_bench p50/p95 ms of total, primary,
-                             shadow, lighting, taa and atmos (atmosphere LUTs + auto exposure); exits 0
+                             shadow, lighting, taa, atmos (atmosphere LUTs + auto exposure), ao and gap
+                             (idle time between passes, where foreign queue work lands); exits 0.
+                             --set gpu_bench_dump=1 also logs one gpu_bench_sample line per frame
   --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
   --help                     this text";
 

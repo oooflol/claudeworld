@@ -61,6 +61,10 @@ pub struct GpuTimings {
     pub atmos_ms: f32,
     /// Smooth renderer: GTAO plus the contact shadow and fog composite; 0 for the ray marcher.
     pub ao_ms: f32,
+    /// Smooth renderer: idle time between timed passes (`total_ms` minus the passes). Foreign
+    /// queue work submitted between the frame's passes (a GPU simulation tick) lands here
+    /// instead of in the next pass; 0 for the ray marcher.
+    pub gap_ms: f32,
 }
 
 struct Slot {
@@ -201,6 +205,7 @@ impl GpuTimer {
                     taa_ms: (ms(0, 7) - ms(0, 1) - ms(2, 3) - ms(4, 5) - smoke_ms).max(0.0),
                     atmos_ms: 0.0,
                     ao_ms: 0.0,
+                    gap_ms: 0.0,
                 };
                 self.latest = Some(timings);
                 self.fresh.push(timings);
@@ -224,10 +229,12 @@ impl GpuTimer {
 /// Folds the timestamps of one smooth frame into [`GpuTimings`]. Only passes whose bits are set in
 /// `written` count, so a cached shadow cascade never adds a stale interval.
 ///
-/// On a tile-based GPU a pass's begin stamp can precede the end of the pass before it (vertex work
-/// overlaps the previous fragment work), so each pass is charged the time from the end of the
-/// previous written pass to its own end (the first pass from its own begin). The parts then add
-/// up to the total.
+/// Each pass is billed its own interval `e - b`. On a tile-based GPU a pass's begin stamp can
+/// precede the end of the pass before it (vertex work overlaps the previous fragment work); the
+/// overlap is billed once, to the earlier pass, so a pass is charged from `max(b, prev_end)`.
+/// Idle time between passes (`b - prev_end > 0`) is not any pass's cost: it goes to `gap_ms`,
+/// where queue work submitted between the frame's passes shows up. Parts plus gap add up to the
+/// total.
 fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
     let ms = |ticks: u64| ticks as f32 * period_ns * 1e-6;
     // Passes in submission order: (first query slot, bucket).
@@ -245,6 +252,7 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         (smooth_slots::RESOLVE, 4),
     ];
     let mut parts = [0u64; 7];
+    let mut gap = 0u64;
     let mut first: Option<u64> = None;
     let mut prev_end = 0u64;
     for (begin, bucket) in order {
@@ -253,7 +261,12 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
             continue;
         }
         let (b, e) = (ts[begin as usize], ts[begin as usize + 1]);
-        let from = if first.is_none() { b } else { prev_end };
+        let from = if first.is_none() {
+            b
+        } else {
+            gap += b.saturating_sub(prev_end);
+            b.max(prev_end)
+        };
         first.get_or_insert(b);
         parts[bucket] += e.saturating_sub(from);
         prev_end = prev_end.max(e);
@@ -267,5 +280,52 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         taa_ms: ms(parts[4]),
         atmos_ms: ms(parts[5]),
         ao_ms: ms(parts[6]),
+        gap_ms: ms(gap),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Timestamps (ticks = ns with period 1e6, so 1 tick = 1 ms) for the given (slot, b, e).
+    fn stamps(passes: &[(u32, u64, u64)]) -> (Vec<u64>, u32) {
+        let mut ts = vec![0u64; QUERY_COUNT as usize];
+        let mut written = 0u32;
+        for &(slot, b, e) in passes {
+            ts[slot as usize] = b;
+            ts[slot as usize + 1] = e;
+            written |= 0b11 << slot;
+        }
+        (ts, written)
+    }
+
+    #[test]
+    fn idle_time_between_passes_is_billed_to_the_gap() {
+        // Shadow 0-2, a foreign 5 ms submission, main 7-17, resolve 17-19.
+        let (ts, w) = stamps(&[
+            (smooth_slots::cascade(0), 0, 2),
+            (smooth_slots::MAIN, 7, 17),
+            (smooth_slots::RESOLVE, 17, 19),
+        ]);
+        let t = smooth_timings(&ts, w, 1.0e6);
+        assert_eq!(t.total_ms, 19.0);
+        assert_eq!(t.shadow_ms, 2.0);
+        assert_eq!(t.primary_ms, 10.0);
+        assert_eq!(t.taa_ms, 2.0);
+        assert_eq!(t.gap_ms, 5.0);
+    }
+
+    #[test]
+    fn overlapping_passes_are_billed_once() {
+        // Main begins (vertex work) 1 ms before the shadow ends.
+        let (ts, w) = stamps(&[
+            (smooth_slots::cascade(0), 0, 3),
+            (smooth_slots::MAIN, 2, 10),
+        ]);
+        let t = smooth_timings(&ts, w, 1.0e6);
+        assert_eq!((t.shadow_ms, t.primary_ms, t.gap_ms), (3.0, 7.0, 0.0));
+        let sum = t.shadow_ms + t.primary_ms + t.gap_ms;
+        assert_eq!(sum, t.total_ms);
     }
 }
