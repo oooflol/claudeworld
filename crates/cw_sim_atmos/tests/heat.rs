@@ -168,10 +168,31 @@ fn matter_and_gas_at_the_ambient_profile_rest_bit_for_bit() {
 /// Two identical runs with heat give identical states (hash of the whole GPU state).
 #[test]
 fn heat_runs_are_deterministic() {
-    let run = || -> Option<u64> {
+    let (Some(a), Some(b)) = (heat_run(false), heat_run(false)) else {
+        return;
+    };
+    assert_eq!(a, b, "two runs differ");
+}
+
+/// A deferred submit queue (0 to 3 buffers submitted between step and finish, the rest by the
+/// finish) gives exactly the state of immediate submission, substeps and heat passes included.
+#[test]
+fn a_deferred_submit_queue_changes_nothing() {
+    let (Some(a), Some(b)) = (heat_run(false), heat_run(true)) else {
+        return;
+    };
+    assert_eq!(a, b, "deferred submission changed the state");
+}
+
+/// Hash of a conducting, convecting scene after 1500 ticks (heat every 20th).
+fn heat_run(deferred: bool) -> Option<u64> {
+    {
         let gpu = headless()?;
         let (rock, _, _) = matter("granite");
         let mut rig = Rig::new(gpu, [16, 16, 16], 0.0, 0.0);
+        if deferred {
+            rig.defer(|tick| (tick % 4) as usize);
+        }
         let amb: Vec<CellState> = (0..16).map(|y| rig.ambient_state(y, 512)).collect();
         rig.init_scene(|c| {
             if (5..11).contains(&c[0]) && (5..11).contains(&c[1]) && (5..11).contains(&c[2]) {
@@ -187,9 +208,5 @@ fn heat_runs_are_deterministic() {
             rig.step(false);
         }
         Some(rig.snapshot().hash())
-    };
-    let (Some(a), Some(b)) = (run(), run()) else {
-        return;
-    };
-    assert_eq!(a, b, "two runs differ");
+    }
 }

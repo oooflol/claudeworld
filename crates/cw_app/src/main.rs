@@ -85,6 +85,10 @@ claudeworld [options]
                              hydro: storm_at=F starts a storm F frames after start (storm_mm_h=80,
                              storm_s=600), rain_mm_h=R constant rain, hydro_map=M minimap mode,
                              hydro_off=1, hydro_cells=N window size, sim_speed=X simulation speed,
+                             sim_gpu_defer=0 submits the GPU simulation ticks at once instead of spreading them over
+                             the next frames; sim_gpu_budget_ms=B estimated GPU ms of them per frame (default 1.5;
+                             grows to a third of the backlog); sim_gpu_max_age_ms=A submits ticks waiting that long
+                             (default 20 with the simulation thread, none in scripted runs)
                              fps_cap=N limits the frame rate to N (0 = off: the display paces the frames),
                              sim_thread=0|1 runs the simulation inline or on its own thread (default: its own thread in
                              interactive play)

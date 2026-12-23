@@ -4,6 +4,11 @@
 
 use thiserror::Error;
 
+mod sim_queue;
+pub use sim_queue::{
+    AfterSubmit, BYPASS_FOR, DrainReport, LATE_WAIT, LastSubmission, SimSubmitQueue,
+};
+
 /// Errors from GPU setup and frame acquisition.
 #[derive(Debug, Error)]
 pub enum GpuError {

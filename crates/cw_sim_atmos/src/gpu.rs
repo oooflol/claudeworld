@@ -12,6 +12,7 @@
 use crate::config::{AtmosConfig, ConfigError};
 use crate::gas::{AmbientLevel, GasTables, SLOTS};
 use bytemuck::{Pod, Zeroable};
+use cw_gpu::{AfterSubmit, LastSubmission, SimSubmitQueue};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -48,8 +49,22 @@ pub const PROBE_CAPACITY: usize = 65_536;
 const TSUM_WORDS: usize = QUANTITIES * 2;
 /// Scalars at the end of the tile buffer.
 const SCALARS: usize = 16;
+/// Substeps with their own timestamp pair (the most `AtmosConfig::max_substeps` allows).
+const TIMED_SUBSTEPS: u32 = 64;
+/// Command buffers per substep: one per axis of the pair exchange (the first also ages the
+/// tiles and lists the awake runs).
+const SUBSTEP_PARTS: u32 = 3;
+/// Timestamp queries: a begin/end pair per part of each substep (part `k` of substep `s` at
+/// `2 (3 s + k)`), then the heat pass ([`Q_HEAT`]).
+const TIMESTAMP_QUERIES: u32 = 2 * SUBSTEP_PARTS * TIMED_SUBSTEPS + 2;
+/// First query of the heat pass.
+const Q_HEAT: u32 = 2 * SUBSTEP_PARTS * TIMED_SUBSTEPS;
 /// Bytes of the timestamp resolve buffer (the queries are 8 bytes each).
-const TIMESTAMP_BYTES: u64 = 256;
+const TIMESTAMP_BYTES: u64 = TIMESTAMP_QUERIES as u64 * 8;
+/// GPU time estimate of one substep or the heat pass before the first measurement (ms).
+const DEFAULT_PASS_EST_MS: f32 = 1.0;
+/// GPU time estimate of the tick's last command buffer (probes, ledger sums, copies; untimed).
+const TAIL_EST_MS: f32 = 0.2;
 /// Threads per workgroup of the 1D kernels.
 const GROUP_1D: u32 = 64;
 
@@ -299,6 +314,7 @@ pub struct PendingTick {
     probes: Option<(Arc<AtomicU8>, usize)>,
     has_timer: bool,
     heat_ran: bool,
+    substeps: u32,
 }
 
 /// A blocking copy of the whole state, for tests and hashing.
@@ -439,7 +455,15 @@ struct Timer {
 
 /// The atmosphere window on the GPU.
 pub struct AtmosGpu {
-    last_submission: Option<wgpu::SubmissionIndex>,
+    /// Last submission of atmosphere work (what `wait_for` waits for).
+    last_submission: LastSubmission,
+    /// Where the tick's command buffers go (immediate unless the application defers them).
+    submit: SimSubmitQueue,
+    /// Last measured GPU time of one substep part and of the heat pass (ms): the estimates of
+    /// their command buffers.
+    est_ms: (f32, f32),
+    /// Wall time spent waiting in `wait_for` since the last `finish` reported it.
+    waited: std::cell::Cell<std::time::Duration>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     dims: [u32; 3],
@@ -544,16 +568,21 @@ fn bind(
 
 fn map_read(buffer: &wgpu::Buffer, bytes: u64) -> Arc<AtomicU8> {
     let state = Arc::new(AtomicU8::new(MM_MAPPING));
-    let s2 = state.clone();
+    map_state(buffer, bytes, state.clone());
+    state
+}
+
+/// Maps the first `bytes` of `buffer` for reading; `state` turns `MM_READY` (or `MM_IDLE` on
+/// failure) when done.
+fn map_state(buffer: &wgpu::Buffer, bytes: u64, state: Arc<AtomicU8>) {
     buffer
         .slice(0..bytes)
         .map_async(wgpu::MapMode::Read, move |r| {
-            s2.store(
+            state.store(
                 if r.is_ok() { MM_READY } else { MM_IDLE },
                 Ordering::Release,
             );
         });
-    state
 }
 
 // Bindings of the shader.
@@ -895,7 +924,7 @@ impl AtmosGpu {
                 query_set: device.create_query_set(&wgpu::QuerySetDescriptor {
                     label: Some("atmos timestamps"),
                     ty: wgpu::QueryType::Timestamp,
-                    count: 4,
+                    count: TIMESTAMP_QUERIES,
                 }),
                 resolve: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("atmos timestamp resolve"),
@@ -905,7 +934,11 @@ impl AtmosGpu {
                 }),
                 period_ns: queue.get_timestamp_period(),
             });
-        let small_staging = staging(&device, "atmos readback", (SCALARS * 4 + 32) as u64);
+        let small_staging = staging(
+            &device,
+            "atmos readback",
+            SCALARS as u64 * 4 + TIMESTAMP_BYTES,
+        );
         let ledger_staging = staging(
             &device,
             "atmos ledger readback",
@@ -932,7 +965,10 @@ impl AtmosGpu {
             (cells * (44 + 36)) >> 20
         );
         Ok(Self {
-            last_submission: None,
+            last_submission: LastSubmission::default(),
+            submit: SimSubmitQueue::immediate(),
+            est_ms: (DEFAULT_PASS_EST_MS, DEFAULT_PASS_EST_MS),
+            waited: std::cell::Cell::new(std::time::Duration::ZERO),
             device,
             queue,
             dims,
@@ -1001,6 +1037,7 @@ impl AtmosGpu {
     /// recent past (see [`AtmosGpu::set_ambient_band`]) is reset to this table.
     pub fn set_ambient(&mut self, levels: &[AmbientLevel]) {
         debug_assert_eq!(levels.len(), self.dims[1] as usize + 2);
+        self.flush();
         let table_bytes = (levels.len() * 64) as u64;
         for k in 0..3 {
             self.queue
@@ -1014,6 +1051,7 @@ impl AtmosGpu {
     pub fn set_ambient_band(&mut self, cool: &[AmbientLevel], warm: &[AmbientLevel]) {
         debug_assert_eq!(cool.len(), self.dims[1] as usize + 2);
         debug_assert_eq!(warm.len(), cool.len());
+        self.flush();
         let table_bytes = (cool.len() * 64) as u64;
         self.queue
             .write_buffer(&self.buf.amb, table_bytes, bytemuck::cast_slice(cool));
@@ -1083,17 +1121,41 @@ impl AtmosGpu {
         }
     }
 
+    /// Routes the tick's command buffers through `queue` (see [`SimSubmitQueue`]); the default
+    /// submits them at once. Work already waiting in the old queue is submitted first.
+    pub fn set_submit_queue(&mut self, queue: SimSubmitQueue) {
+        self.flush();
+        self.submit = queue;
+    }
+
+    /// Submits the atmosphere buffers still waiting in a deferred queue. Everything that must be
+    /// ordered after the last tick (a `write_buffer`, a direct submit, a wait) calls this first.
+    fn flush(&self) {
+        self.submit.flush(&self.queue);
+    }
+
+    /// Submits `commands` now, after anything still waiting.
+    fn submit_now(&self, commands: wgpu::CommandBuffer) {
+        self.flush();
+        let index = self.queue.submit([commands]);
+        self.last_submission.set(&index);
+    }
+
     fn wait_for(&self, state: &AtomicU8) -> Result<(), AtmosError> {
+        // The buffer may still wait in a deferred queue (its `map_async` runs on submit).
+        self.flush();
+        let started = std::time::Instant::now();
         while state.load(Ordering::Acquire) == MM_MAPPING {
             // Wait for the atmosphere work only: a plain wait would also wait for the render
             // frames the application submitted after it.
             self.device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: self.last_submission.clone(),
+                    submission_index: self.last_submission.get(),
                     timeout: None,
                 })
                 .map_err(|e| AtmosError::Readback(format!("{e:?}")))?;
         }
+        self.waited.set(self.waited.get() + started.elapsed());
         if state.load(Ordering::Acquire) == MM_READY {
             Ok(())
         } else {
@@ -1110,6 +1172,7 @@ impl AtmosGpu {
         origin_slot: [u32; 3],
         want_gathered: bool,
     ) -> Result<Vec<GatheredCell>, AtmosError> {
+        self.flush();
         let mut out = Vec::new();
         for batch in records.chunks(self.update_capacity) {
             let mut p = self.params(origin_slot, 0);
@@ -1150,7 +1213,7 @@ impl AtmosGpu {
                 pass.set_bind_group(0, &self.binds.scatter, &[]);
                 pass.dispatch_workgroups(groups, 1, 1);
             }
-            self.last_submission = Some(self.queue.submit([enc.finish()]));
+            self.submit_now(enc.finish());
             if want_gathered {
                 let bytes = (batch.len() * GATHER_WORDS * 4) as u64;
                 let state = map_read(&self.gather_staging, bytes);
@@ -1177,7 +1240,12 @@ impl AtmosGpu {
     }
 
     /// Records and submits one tick. Read the results with [`AtmosGpu::finish`].
+    ///
+    /// The tick is three command buffers per substep (one per axis), one for the heat pass and one for the probes,
+    /// ledger sums and readback copies, handed to the [`SimSubmitQueue`] in that order with their
+    /// last measured GPU times. The readbacks are mapped when the last one is submitted.
     pub fn step(&mut self, t: &StepInput) -> PendingTick {
+        self.flush();
         let substeps = t.substeps.max(1);
         let mut params = self.params(t.origin_slot, t.tick);
         params.a[0] = (crate::units::TICK_DT_S / f64::from(substeps)) as f32;
@@ -1214,45 +1282,52 @@ impl AtmosGpu {
             bytemuck::cast_slice(&[0u32; SCALARS]),
         );
 
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("atmos tick"),
-            });
+        let new_encoder = |label| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+        };
         let tile_groups = self.n_tiles.div_ceil(GROUP_1D);
-        {
-            let timestamp_writes = self
-                .timer
-                .as_ref()
-                .map(|tm| wgpu::ComputePassTimestampWrites {
-                    query_set: &tm.query_set,
-                    beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: Some(1),
-                });
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("atmos substeps"),
-                timestamp_writes,
-            });
-            for s in 0..substeps {
-                pass.set_pipeline(&self.pipes.age);
-                pass.set_bind_group(0, &self.binds.age, &[]);
-                pass.dispatch_workgroups(tile_groups, 1, 1);
-                pass.set_pipeline(&self.pipes.list_run);
-                pass.set_bind_group(0, &self.binds.list_run, &[]);
-                pass.dispatch_workgroups(tile_groups, 1, 1);
-                pass.set_pipeline(&self.pipes.args);
-                pass.set_bind_group(0, &self.binds.args, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-                let axes: [usize; 3] = if s % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] };
-                for axis in axes {
+        for s in 0..substeps {
+            let axes: [usize; 3] = if s % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] };
+            for (part, axis) in axes.into_iter().enumerate() {
+                let mut enc = new_encoder("atmos substep");
+                {
+                    let q = 2 * (SUBSTEP_PARTS * s + part as u32);
+                    let timestamp_writes =
+                        self.timer
+                            .as_ref()
+                            .filter(|_| s < TIMED_SUBSTEPS)
+                            .map(|tm| wgpu::ComputePassTimestampWrites {
+                                query_set: &tm.query_set,
+                                beginning_of_pass_write_index: Some(q),
+                                end_of_pass_write_index: Some(q + 1),
+                            });
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("atmos substep"),
+                        timestamp_writes,
+                    });
+                    if part == 0 {
+                        pass.set_pipeline(&self.pipes.age);
+                        pass.set_bind_group(0, &self.binds.age, &[]);
+                        pass.dispatch_workgroups(tile_groups, 1, 1);
+                        pass.set_pipeline(&self.pipes.list_run);
+                        pass.set_bind_group(0, &self.binds.list_run, &[]);
+                        pass.dispatch_workgroups(tile_groups, 1, 1);
+                        pass.set_pipeline(&self.pipes.args);
+                        pass.set_bind_group(0, &self.binds.args, &[]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
                     for parity in 0..2 {
                         pass.set_pipeline(&self.pipes.pair[axis][parity]);
                         pass.set_bind_group(0, &self.binds.pair[axis][parity], &[]);
                         pass.dispatch_workgroups_indirect(&self.buf.indirect, 0);
                     }
                 }
+                self.submit
+                    .push(&self.queue, enc.finish(), self.est_ms.0, None);
             }
         }
+        let mut enc = new_encoder("atmos tick tail");
         if t.heat_dt_s.is_some() {
             enc.clear_buffer(&self.buf.events, 0, Some(8));
             let heat_stamps = self
@@ -1260,8 +1335,8 @@ impl AtmosGpu {
                 .as_ref()
                 .map(|tm| wgpu::ComputePassTimestampWrites {
                     query_set: &tm.query_set,
-                    beginning_of_pass_write_index: Some(2),
-                    end_of_pass_write_index: Some(3),
+                    beginning_of_pass_write_index: Some(Q_HEAT),
+                    end_of_pass_write_index: Some(Q_HEAT + 1),
                 });
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("atmos heat"),
@@ -1301,6 +1376,9 @@ impl AtmosGpu {
                 0,
                 (EVENT_WORDS * 4) as u64,
             );
+            let heat = std::mem::replace(&mut enc, new_encoder("atmos tick tail"));
+            self.submit
+                .push(&self.queue, heat.finish(), self.est_ms.1, None);
         }
         if n_probes > 0 {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1367,42 +1445,52 @@ impl AtmosGpu {
             (SCALARS * 4) as u64,
         );
         if let Some(tm) = &self.timer {
-            enc.resolve_query_set(&tm.query_set, 0..4, &tm.resolve, 0);
+            enc.resolve_query_set(&tm.query_set, 0..TIMESTAMP_QUERIES, &tm.resolve, 0);
             enc.copy_buffer_to_buffer(
                 &tm.resolve,
                 0,
                 &self.small_staging,
                 (SCALARS * 4) as u64,
-                32,
+                TIMESTAMP_BYTES,
             );
         }
-        self.last_submission = Some(self.queue.submit([enc.finish()]));
-
+        // The readbacks are mapped once the buffer that copies them is submitted.
+        let mut reads: Vec<(wgpu::Buffer, u64, Arc<AtomicU8>)> = Vec::new();
+        let mut read = |buffer: &wgpu::Buffer, bytes: u64| {
+            let state = Arc::new(AtomicU8::new(MM_MAPPING));
+            reads.push((buffer.clone(), bytes, state.clone()));
+            state
+        };
         let ledger = t.with_ledger.then(|| {
             let bytes = nt * (TSUM_WORDS + BORDER_WORDS) as u64 * 4;
-            map_read(&self.ledger_staging, bytes)
+            read(&self.ledger_staging, bytes)
         });
         let events = t
             .heat_dt_s
-            .map(|_| map_read(&self.events_staging, (EVENT_WORDS * 4) as u64));
+            .map(|_| read(&self.events_staging, (EVENT_WORDS * 4) as u64));
         let probes = (n_probes > 0).then(|| {
             (
-                map_read(&self.probe_staging, (n_probes * GATHER_WORDS * 4) as u64),
+                read(&self.probe_staging, (n_probes * GATHER_WORDS * 4) as u64),
                 n_probes,
             )
         });
-        let small = map_read(&self.small_staging, (SCALARS * 4 + 32) as u64);
+        let small = read(&self.small_staging, SCALARS as u64 * 4 + TIMESTAMP_BYTES);
         if want_minimap {
-            let state = self.minimap_state.clone();
-            self.minimap_staging
-                .slice(0..mm_bytes)
-                .map_async(wgpu::MapMode::Read, move |r| {
-                    state.store(
-                        if r.is_ok() { MM_READY } else { MM_IDLE },
-                        Ordering::Release,
-                    );
-                });
+            reads.push((
+                self.minimap_staging.clone(),
+                mm_bytes,
+                self.minimap_state.clone(),
+            ));
         }
+        let last = self.last_submission.clone();
+        let after: AfterSubmit = Box::new(move |index: &wgpu::SubmissionIndex| {
+            last.set(index);
+            for (buffer, bytes, state) in reads {
+                map_state(&buffer, bytes, state);
+            }
+        });
+        self.submit
+            .push(&self.queue, enc.finish(), TAIL_EST_MS, Some(after));
         PendingTick {
             small,
             ledger,
@@ -1410,11 +1498,20 @@ impl AtmosGpu {
             probes,
             has_timer: self.timer.is_some(),
             heat_ran: t.heat_dt_s.is_some(),
+            substeps,
         }
     }
 
     /// Waits for a tick's results and decodes them. Call this one tick after [`AtmosGpu::step`].
     pub fn finish(&mut self, pending: PendingTick) -> Result<TickOutput, AtmosError> {
+        self.waited.set(std::time::Duration::ZERO);
+        let out = self.finish_inner(pending);
+        // Tells a deferred queue whether the GPU had the tick ready (see `SimSubmitQueue`).
+        self.submit.note_wait(self.waited.get());
+        out
+    }
+
+    fn finish_inner(&mut self, pending: PendingTick) -> Result<TickOutput, AtmosError> {
         self.wait_for(&pending.small)?;
         let mut out = TickOutput::default();
         {
@@ -1425,13 +1522,23 @@ impl AtmosGpu {
             out.awake_tiles = words[3];
             out.heat_tiles = words[4];
             if let (Some(tm), true) = (&self.timer, pending.has_timer) {
-                let t0 = u64::from(words[SCALARS]) | (u64::from(words[SCALARS + 1]) << 32);
-                let t1 = u64::from(words[SCALARS + 2]) | (u64::from(words[SCALARS + 3]) << 32);
-                out.gpu_ms = Some(t1.saturating_sub(t0) as f32 * tm.period_ns * 1.0e-6);
+                let stamp = |q: u32| {
+                    let at = SCALARS + 2 * q as usize;
+                    u64::from(words[at]) | (u64::from(words[at + 1]) << 32)
+                };
+                let ms =
+                    |q: u32| stamp(q + 1).saturating_sub(stamp(q)) as f32 * tm.period_ns * 1.0e-6;
+                // The sum of the substep passes: a deferred queue may leave render frames
+                // between them, which are not atmosphere time.
+                let timed = pending.substeps.min(TIMED_SUBSTEPS);
+                let substeps_ms: f32 = (0..SUBSTEP_PARTS * timed).map(|k| ms(2 * k)).sum();
+                let gpu_ms = substeps_ms * pending.substeps as f32 / timed.max(1) as f32;
+                out.gpu_ms = Some(gpu_ms);
+                self.est_ms.0 = gpu_ms / (SUBSTEP_PARTS * pending.substeps.max(1)) as f32;
                 if pending.heat_ran {
-                    let h0 = u64::from(words[SCALARS + 4]) | (u64::from(words[SCALARS + 5]) << 32);
-                    let h1 = u64::from(words[SCALARS + 6]) | (u64::from(words[SCALARS + 7]) << 32);
-                    out.heat_gpu_ms = Some(h1.saturating_sub(h0) as f32 * tm.period_ns * 1.0e-6);
+                    let heat_ms = ms(Q_HEAT);
+                    out.heat_gpu_ms = Some(heat_ms);
+                    self.est_ms.1 = heat_ms;
                 }
             }
         }
@@ -1546,6 +1653,7 @@ impl AtmosGpu {
         &mut self,
         origin_slot: [u32; 3],
     ) -> Result<(Vec<NonAmbientCell>, bool), AtmosError> {
+        self.flush();
         let p = self.params(origin_slot, 0);
         self.queue
             .write_buffer(&self.params_upd, 0, bytemuck::bytes_of(&p));
@@ -1567,7 +1675,7 @@ impl AtmosGpu {
         }
         let bytes = self.nonamb_staging.size();
         enc.copy_buffer_to_buffer(&self.buf.nonamb, 0, &self.nonamb_staging, 0, bytes);
-        self.last_submission = Some(self.queue.submit([enc.finish()]));
+        self.submit_now(enc.finish());
         let state = map_read(&self.nonamb_staging, bytes);
         self.wait_for(&state)?;
         let mut cells = Vec::new();
@@ -1605,6 +1713,7 @@ impl AtmosGpu {
         SnapshotParts {
             device: self.device.clone(),
             queue: self.queue.clone(),
+            submit: self.submit.clone(),
             buffers: [
                 self.buf.moles.clone(),
                 self.buf.energy.clone(),
@@ -1622,6 +1731,8 @@ impl AtmosGpu {
 pub struct SnapshotParts {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Flushed first, so the snapshot follows the last tick.
+    submit: SimSubmitQueue,
     buffers: [wgpu::Buffer; 5],
     cells: u64,
 }
@@ -1629,6 +1740,7 @@ pub struct SnapshotParts {
 impl SnapshotParts {
     /// A blocking copy of the grid state.
     pub fn snapshot(&self) -> Result<GridSnapshot, AtmosError> {
+        self.submit.flush(&self.queue);
         snapshot_grid(&self.device, &self.queue, &self.buffers, self.cells)
     }
 }

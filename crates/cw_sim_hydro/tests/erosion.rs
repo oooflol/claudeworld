@@ -337,6 +337,11 @@ fn config() -> HydroConfig {
 /// A tilted (3 %) plateau of granite under 7 to 15 voxels of sand with a channel 2 m wide and
 /// 0.8 m deep cut along x through the middle of the window, fed by a river at the west border.
 fn scene() -> Option<Scene> {
+    scene_with(cw_gpu::SimSubmitQueue::immediate())
+}
+
+/// [`scene`] with the hydro tick routed through `submit`.
+fn scene_with(submit: cw_gpu::SimSubmitQueue) -> Option<Scene> {
     let gpu = headless()?;
     let reg = registry();
     let mut world = VoxelWorld::new(VoxelBounds::new(
@@ -366,6 +371,7 @@ fn scene() -> Option<Scene> {
     let (mut hydro, handle) =
         Hydro::new(gpu.device.clone(), gpu.queue.clone(), config(), 7).expect("hydro");
     hydro.set_inflow_source(Arc::new(River));
+    hydro.set_submit_queue(submit);
     let mut sim = Sim::new(7);
     sim.add_subsystem(Box::new(hydro), 1);
     handle.set_focus(24.0, 24.0);
@@ -402,6 +408,21 @@ impl Scene {
     }
 }
 
+/// Sediment of channel `c` unaccounted for by the books (0 when conserved, bu).
+fn sediment_identity(l: &cw_sim_hydro::SedimentLedger, c: usize) -> i128 {
+    let voxel_bu = 6250i128;
+    i128::from(l.grid_suspended_bu[c])
+        + i128::from(l.grid_pending_bu[c])
+        + voxel_bu
+            * (i128::from(l.debt_voxels[c]) + i128::from(l.added_voxels[c])
+                - i128::from(l.removed_voxels[c]))
+        + i128::from(l.border_out_bu[c])
+        - i128::from(l.border_in_bu[c])
+        + i128::from(l.exited_suspended_bu[c])
+        + i128::from(l.exited_pending_bu[c])
+        + i128::from(l.abandoned_bu[c])
+}
+
 /// Every sediment material is conserved exactly through erosion, transport, deposition and the
 /// edits of the voxel world: suspended plus pending sediment in the grid, voxels owed, voxels
 /// added minus removed, sediment that left through the border and what cells took with them
@@ -421,19 +442,7 @@ fn every_sediment_material_is_conserved_through_the_voxels() {
     let ch = params
         .channel_of(reg.id_of("sand").expect("sand"))
         .expect("channel");
-    let voxel_bu = 6250i128;
-    let identity = |c: usize| -> i128 {
-        i128::from(l.grid_suspended_bu[c])
-            + i128::from(l.grid_pending_bu[c])
-            + voxel_bu
-                * (i128::from(l.debt_voxels[c]) + i128::from(l.added_voxels[c])
-                    - i128::from(l.removed_voxels[c]))
-            + i128::from(l.border_out_bu[c])
-            - i128::from(l.border_in_bu[c])
-            + i128::from(l.exited_suspended_bu[c])
-            + i128::from(l.exited_pending_bu[c])
-            + i128::from(l.abandoned_bu[c])
-    };
+    let identity = |c: usize| sediment_identity(&l, c);
     eprintln!(
         "sand: suspended {} pending {} debt {} added {} removed {} out {} abandoned {}",
         l.grid_suspended_bu[ch],
@@ -483,6 +492,41 @@ fn erosion_is_deterministic() {
         return;
     };
     assert_eq!(a, b);
+}
+
+/// A deferred submit queue that the "render thread" drains one buffer at a time, some ticks
+/// not at all, gives exactly the state of immediate submission, and the books still close.
+#[test]
+fn a_deferred_submit_queue_changes_nothing() {
+    let run = |deferred: bool| -> Option<(u64, u64, bool)> {
+        let submit = if deferred {
+            cw_gpu::SimSubmitQueue::deferred()
+        } else {
+            cw_gpu::SimSubmitQueue::immediate()
+        };
+        let mut s = scene_with(submit.clone())?;
+        let queue = s._gpu.queue.clone();
+        for tick in 0..300u32 {
+            s.run(1);
+            // 0, 1 or 2 render frames between ticks, each draining one buffer (budget 0).
+            for _ in 0..tick % 3 {
+                submit.drain(&queue, 0.0, std::time::Duration::MAX);
+            }
+        }
+        s.hydro.request_sediment_totals();
+        s.run(1);
+        let closed = (0..MAX_CHANNELS).all(|c| sediment_identity(&s.hydro.sediment(), c) == 0);
+        Some((
+            s.sim.state_hash(&s.world),
+            s.world.content_hash(),
+            s.hydro.stats().ledger_ok && closed,
+        ))
+    };
+    let (Some(a), Some(b)) = (run(false), run(true)) else {
+        return;
+    };
+    assert!(a.2 && b.2, "ledgers: {a:?} {b:?}");
+    assert_eq!((a.0, a.1), (b.0, b.1));
 }
 
 // ------------------------------------------------------------------------------------------
