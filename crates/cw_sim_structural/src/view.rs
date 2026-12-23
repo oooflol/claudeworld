@@ -7,7 +7,7 @@ use cw_physics::{
 };
 use cw_sim::VoxelBox;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Something the structural subsystem did that the application may need to follow up (draw a
 /// proxy, credit an inventory). Published in tick order; see [`StructuralView::take_reports`].
@@ -58,6 +58,35 @@ pub enum StructuralReport {
 
 /// Reports kept while nobody takes them; the oldest beyond this are dropped.
 const MAX_PENDING_REPORTS: usize = 4096;
+
+type ReportBuffer = Arc<Mutex<VecDeque<StructuralReport>>>;
+/// The subscribers' queues, held weakly so that dropping a [`ReportQueue`] unsubscribes.
+type Subscribers = Arc<Mutex<Vec<Weak<Mutex<VecDeque<StructuralReport>>>>>>;
+
+fn push_bounded(q: &Mutex<VecDeque<StructuralReport>>, new: &[StructuralReport]) {
+    if let Ok(mut q) = q.lock() {
+        q.extend(new.iter().cloned());
+        while q.len() > MAX_PENDING_REPORTS {
+            q.pop_front();
+        }
+    }
+}
+
+/// A consumer's own queue of the structural reports (see [`StructuralView::subscribe_reports`]):
+/// every subscriber sees every report published after it subscribed, in tick order.
+pub struct ReportQueue {
+    queue: ReportBuffer,
+}
+
+impl ReportQueue {
+    /// The reports published since the last call, in tick order.
+    pub fn take(&self) -> Vec<StructuralReport> {
+        self.queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
 
 /// Voxel counts per material of `voxels`, ascending by material id.
 pub(crate) fn material_counts<'a>(
@@ -241,7 +270,8 @@ pub(crate) struct Snapshot {
 pub struct StructuralView {
     pub(crate) shared: Arc<Mutex<Snapshot>>,
     pub(crate) player: Arc<Mutex<PlayerLink>>,
-    pub(crate) reports: Arc<Mutex<VecDeque<StructuralReport>>>,
+    pub(crate) reports: ReportBuffer,
+    pub(crate) subscribers: Subscribers,
 }
 
 impl StructuralView {
@@ -250,12 +280,49 @@ impl StructuralView {
         if new.is_empty() {
             return;
         }
-        if let Ok(mut q) = self.reports.lock() {
-            q.extend(new);
-            while q.len() > MAX_PENDING_REPORTS {
-                q.pop_front();
-            }
+        push_bounded(&self.reports, &new);
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.retain(|w| match w.upgrade() {
+                Some(q) => {
+                    push_bounded(&q, &new);
+                    true
+                }
+                None => false,
+            });
         }
+    }
+
+    /// A queue of its own for one more consumer of the reports (the player's inventory, the
+    /// renderer's proxies), independent of [`StructuralView::take_reports`] and of the other
+    /// subscribers. Dropping it unsubscribes.
+    pub fn subscribe_reports(&self) -> ReportQueue {
+        let queue: ReportBuffer = Arc::default();
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.push(Arc::downgrade(&queue));
+        }
+        ReportQueue { queue }
+    }
+
+    /// The material of the body voxel at body-local `local_m` (a pick's entry point, nudged
+    /// `0.02 m` along `local_dir` into the body).
+    pub fn material_at(&self, body: u32, local_m: Vec3, local_dir: Vec3) -> Option<MaterialId> {
+        let snap = self.shared.lock().ok()?;
+        let b = snap.bodies.iter().find(|b| b.id.0 == body)?;
+        let p = (local_m + local_dir * 0.02) / cw_core::consts::VOXEL_SIZE_M + b.grid.pivot_cells();
+        let cell = p.floor().as_ivec3();
+        b.voxels
+            .iter()
+            .find(|v| v.cell == cell)
+            .map(|v| v.voxel.material())
+    }
+
+    /// The mass of a body in kg.
+    pub fn body_mass_kg(&self, body: u32) -> Option<f32> {
+        let snap = self.shared.lock().ok()?;
+        snap.bodies
+            .iter()
+            .find(|b| b.id.0 == body)
+            .map(|b| b.mass_kg)
     }
 
     /// The reports published since the last call, in tick order.

@@ -44,7 +44,8 @@ pub fn displace_liquid(
     displace::plan_displacement(world, &Props::new(registry), cells)
 }
 pub use view::{
-    BodyBox, BodyInfo, BodyPick, BodyView, StructuralReport, StructuralStats, StructuralView,
+    BodyBox, BodyInfo, BodyPick, BodyView, ReportQueue, StructuralReport, StructuralStats,
+    StructuralView,
 };
 
 use crate::connectivity::find_detached;
@@ -72,8 +73,9 @@ const VOXEL_VOLUME_M3: f32 = VOXEL_SIZE_M * VOXEL_SIZE_M * VOXEL_SIZE_M;
 /// Limits and budgets of [`Structural`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StructuralConfig {
-    /// Connectivity: clusters with more voxels than this count as anchored. Also the largest
-    /// body that connectivity can produce (200 m^3 of rock by default).
+    /// Connectivity: clusters with more voxels than this count as anchored, so it is the
+    /// largest load-bearing cluster that can detach; the canopy that falls with it may take the
+    /// body up to `MAX_BODY_VOXELS`.
     pub max_cluster_voxels: usize,
     /// Load model: overhangs with more columns than this are assumed stable.
     pub max_overhang_runs: usize,
@@ -426,6 +428,7 @@ impl Structural {
                 &t,
                 &seeds,
                 self.cfg.max_cluster_voxels,
+                MAX_BODY_VOXELS,
                 self.cfg.visit_budget_per_tick,
             );
             self.pending_seeds = seeds[det.seeds_consumed..].to_vec();
@@ -585,7 +588,13 @@ impl Structural {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let is_solid = |v: Voxel| matches!(props.class(v), Class::Rigid | Class::Granular);
+        // Canopy (`canopy_permeable` solids: foliage, grass) does not stop a body: a felled
+        // crown falls through its neighbours' leaves and comes to rest on wood, rock and soil.
+        let is_solid = |v: Voxel| match props.class(v) {
+            Class::Rigid => props.is_load_bearing(v),
+            Class::Granular => true,
+            _ => false,
+        };
         let deferred = self.physics.sync_terrain(
             ctx.world,
             &is_solid,

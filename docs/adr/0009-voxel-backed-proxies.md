@@ -70,6 +70,11 @@ it by another material, breaks it).
   pieces). Renderer caches key on it.
 - `cw_sim_structural` emits `SimEvent::BodyDetached { body, source_cells }` when a cluster becomes a
   body, and publishes it in the view's report queue. It never knows about trees.
+  A severed wooden cluster takes the canopy that hangs only from it, up to `MAX_BODY_VOXELS` in
+  all, so a big tree (a 15 m oak is ~170 k voxels) detaches as one body. Canopy-permeable solids
+  are not terrain colliders for bodies (leaves cannot hold up a branch, nor stop a falling crown):
+  a felled tree comes to rest on wood, rock and soil, not hung up in its neighbours' leaves.
+  Each consumer of the reports (inventory, proxy resolver) subscribes its own queue.
 - Two generic ports on the event bus, both handled by the structural subsystem:
   `KeepBody { body }` (the body is an object, not debris: it is not re-voxelised when it sleeps;
   at most `StructuralConfig::max_kept_bodies` = 64, the oldest beyond the cap return to the voxel

@@ -31,10 +31,14 @@ pub(crate) struct Detached {
 /// `max_cluster` is the size above which a cluster counts as anchored (a "large anchored
 /// region"); `visit_budget` bounds the work: no new search starts once that many voxels have
 /// been visited (an ongoing search always finishes, it is bounded by `max_cluster`).
+/// `max_body` bounds a detached load-bearing cluster together with the canopy that goes with
+/// it (what one body can hold): a big tree's crown may well outweigh `max_cluster` minus its
+/// wood and must still fall with it.
 pub(crate) fn find_detached(
     t: &Terrain<'_>,
     seeds: &[VoxelPos],
     max_cluster: usize,
+    max_body: usize,
     visit_budget: usize,
 ) -> Detached {
     let mut out = Detached::default();
@@ -125,7 +129,7 @@ pub(crate) fn find_detached(
                     &wood_set,
                     &mut visited,
                     sid,
-                    max_cluster.saturating_sub(mine.len()),
+                    max_body.saturating_sub(mine.len()),
                 );
                 out.visited += attached.len();
                 mine.extend(attached);

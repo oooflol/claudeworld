@@ -34,6 +34,11 @@ fn p(x: i32, y: i32, z: i32) -> VoxelPos {
 impl Scene {
     /// Loam ground with an oak: a round bole and an off-centre crown (it leans towards +x).
     fn new() -> Scene {
+        Scene::with_config(StructuralConfig::default())
+    }
+
+    /// The same scene with a structural configuration of its own.
+    fn with_config(cfg: StructuralConfig) -> Scene {
         let reg = MaterialRegistry::load_bundled().expect("materials");
         let mut world = VoxelWorld::new(VoxelBounds::new(p(-128, 0, -128), p(128, 256, 128)));
         let loam = Voxel::from_material(reg.id_of("loam").expect("loam"));
@@ -60,7 +65,7 @@ impl Scene {
                 }
             }
         }
-        let (structural, view) = Structural::with_config(StructuralConfig::default());
+        let (structural, view) = Structural::with_config(cfg);
         let mut sim = Sim::new(11);
         sim.add_subsystem(Box::new(structural), 1);
         Scene {
@@ -352,6 +357,33 @@ fn felling_script() -> Trace {
 fn felling_cutting_and_carrying_a_tree_conserves_every_voxel() {
     let trace = felling_script();
     assert_eq!(trace.len(), 4);
+}
+
+/// A crown that outweighs `max_cluster_voxels` minus the bole still falls with it: canopy
+/// attachment is bounded by what one body holds, not by the anchored-search cap.
+#[test]
+fn a_crown_larger_than_the_cluster_cap_falls_with_its_bole() {
+    let cfg = StructuralConfig {
+        max_cluster_voxels: 2_000,
+        ..StructuralConfig::default()
+    };
+    let mut s = Scene::with_config(cfg);
+    let (_, leaves0) = s.world_counts();
+    assert!(
+        leaves0 > 2_000,
+        "the crown alone exceeds the cap: {leaves0}"
+    );
+    s.fell();
+    s.tick(3);
+    let detached = s
+        .reports
+        .iter()
+        .filter(|r| matches!(r, StructuralReport::Detached { .. }))
+        .count();
+    assert_eq!(detached, 1, "{:?}", s.reports);
+    assert_eq!(s.view.bodies().len(), 1);
+    assert_eq!(s.world_counts().1, 0, "no foliage left in the grid");
+    assert_eq!(s.body_counts().1, leaves0, "the whole crown is on the body");
 }
 
 #[test]
