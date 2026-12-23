@@ -142,3 +142,11 @@ top-projection pair) point a material at its set, with the set's mean albedo div
 the mean colour. `smooth_terrain.wgsl` samples scans with hex tiling (Mikkelsen 2022) on the dominant slot within
 80 m. Missing or broken files disable only that set (procedural fallback). Fetch and pack with
 `scripts/fetch_cc0_textures.sh` (`examples/pack_texture_set.rs`); see `docs/adr/0008-cc0-texture-sets.md`.
+
+## Round-4 #5: scatter props, reeds, impostor LRU, perf
+
+- `scatter.rs`: procedural meshes (3 faceted boulder variants x 2 LODs cut from an icosphere by random planes; logs, snags and shrubs built with the `botanical.rs` tube and leaf-card `Mesher`) and `collect_scatter`, a deterministic per-chunk placement driven by the data-only `ScatterRule`s (`cw_data::scatter`). Placement reads the live `VoxelWorld` on the mesh job, next to `collect_cover`; each item's roll depends on its support voxel height, so digging the support removes it. `ScatterGpu` culls at 120 m plus frustum; boulders and logs cast shadows in cascades 0 and 1 (distance <= 90 m), shrubs do not. Shaders: `smooth_scatter.wgsl`, `smooth_scatter_shadow.wgsl`.
+- Reeds (`ground_cover.rs`, `CoverKind::Reed`): tall wind-swaying blades with cattail heads on granular (sand, gravel, soil) shore voxels within 2 voxels of open water; vanish when the bank is dug away.
+- Impostors (`impostors.rs`): 96 px tiles, 768^2 per species, full CPU-built mip chain with coverage-preserving alpha (`coverage_scale`), 8 resident species in an LRU (`ResidentSet`) baked on demand (at most 2 per frame). The atlas dropped from ~144 MiB to ~50 MiB. The shader picks the mip from the screen footprint.
+- Conifer cards: `foliage_tex::STYLE_SPRAY` (feathery needle spray) selected by the species' leaf layout data (`columnar`), not by name.
+- Perf: `fs_chunk` is a lean copy of `shade_ground` (no horizon or canopy term); shadow cascades classify changes (`cascade_cache::ShadowChange`: edits wait longer than structural changes) and `store_chunk` skips bit-identical or sub-2 cm re-meshes so sim jitter no longer forces cascade redraws.

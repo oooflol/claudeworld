@@ -1,4 +1,4 @@
-//! Instanced, wind-swaying ground cover: grass tufts, wildflowers and ferns.
+//! Instanced, wind-swaying ground cover: grass tufts, wildflowers, ferns and shoreline reeds.
 //!
 //! While a chunk within reach is meshed, [`collect_cover`] looks for herbaceous cover voxels
 //! (`MicroShape::Grass`, `Flower`, `Frond`) standing on solid ground and keeps one deterministic
@@ -45,10 +45,12 @@ pub enum CoverKind {
     Flower = 1,
     /// Fern.
     Fern = 2,
+    /// Tall wetland reed with cattail heads (placed on wet shorelines, see [`collect_cover`]).
+    Reed = 3,
 }
 
 /// Kinds of cover.
-pub const COVER_KINDS: usize = 3;
+pub const COVER_KINDS: usize = 4;
 
 /// The thinning rank of a tuft in `[0, 1)`, derived from its yaw (the shader computes the same).
 fn thin_rank(yaw: f32) -> f32 {
@@ -142,7 +144,104 @@ pub fn collect_cover(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos) -
             );
         }
     }
-    best.into_values().map(|(_, p)| p).collect()
+    let mut points: Vec<CoverPoint> = best.into_values().map(|(_, p)| p).collect();
+    collect_reeds(world, table, pos, &mut points);
+    points
+}
+
+/// Reeds and cattails on wet shorelines: loose-ground voxels (soil, sand, gravel; the granular
+/// phase, never a material name) of this chunk with open air above, within two voxels of the open
+/// surface of water. Like every cover point they are collected while the chunk meshes, so digging
+/// the bank away re-meshes the chunk and the reeds go with it. One reed clump per 0.4 m cell at
+/// most, thinned to about half, preferring the water's edge.
+fn collect_reeds(
+    world: &VoxelWorld,
+    table: &MaterialTable,
+    pos: ChunkPos,
+    out: &mut Vec<CoverPoint>,
+) {
+    let Some(ChunkSlot::Mixed(chunk)) = world.slot(pos) else {
+        return;
+    };
+    let liquid = |v: cw_voxel::Voxel| table.entry(v.material().index()).liquid;
+    let mut best: BTreeMap<(i32, i32), (u32, CoverPoint)> = BTreeMap::new();
+    for (bi, brick) in chunk.bricks() {
+        let any = match brick {
+            Brick::Uniform(v) => liquid(*v),
+            Brick::Palette(p) => p.entries().iter().any(|&v| liquid(v)),
+            Brick::Dense(_) => true,
+        };
+        if !any {
+            continue;
+        }
+        let bo = cw_core::coords::chunk_brick_coords(bi).as_ivec3() * 8;
+        for (local, v) in brick.iter() {
+            if !liquid(v) {
+                continue;
+            }
+            let w = pos.0 * CHUNK_SIZE + bo + local.as_ivec3();
+            // Only the open surface of the water: air (neither ground nor water) above.
+            let above = world.get(VoxelPos::new(w.x, w.y + 1, w.z));
+            if liquid(above) || table.entry(above.material().index()).solid {
+                continue;
+            }
+            for dz in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let dist = dx.abs().max(dz.abs());
+                    if dist == 0 {
+                        continue;
+                    }
+                    for dy in -1i32..=1 {
+                        let q = w + cw_core::glam::IVec3::new(dx, dy, dz);
+                        // The ground voxel must belong to this chunk (it owns its reeds).
+                        if q.x.div_euclid(CHUNK_SIZE) != pos.0.x
+                            || q.y.div_euclid(CHUNK_SIZE) != pos.0.y
+                            || q.z.div_euclid(CHUNK_SIZE) != pos.0.z
+                        {
+                            continue;
+                        }
+                        let ground = world.get(VoxelPos::new(q.x, q.y, q.z)).material().index();
+                        if !table.entry(ground).solid || !table.is_granular(ground) {
+                            continue;
+                        }
+                        let up = world.get(VoxelPos::new(q.x, q.y + 1, q.z));
+                        if table.entry(up.material().index()).solid || liquid(up) {
+                            continue;
+                        }
+                        if unit(hash(q.x, q.y, q.z, 33)) >= 0.55 {
+                            continue;
+                        }
+                        // Closer to the water wins the cell.
+                        let rank = (hash(q.x, q.y, q.z, 31) >> 2) + ((dist as u32) << 29);
+                        let cell = (q.x.div_euclid(CELL_VOXELS), q.z.div_euclid(CELL_VOXELS));
+                        if best.get(&cell).is_some_and(|(r, _)| *r <= rank) {
+                            continue;
+                        }
+                        let var = 0.85 + 0.3 * unit(hash(q.x, q.y, q.z, 35));
+                        let jitter = |salt| (unit(hash(q.x, q.y, q.z, salt)) - 0.5) * 0.3;
+                        best.insert(
+                            cell,
+                            (
+                                rank,
+                                CoverPoint {
+                                    pos_m: [
+                                        (q.x as f32 + 0.5) * VOXEL_SIZE_M + jitter(37),
+                                        (q.y + 1) as f32 * VOXEL_SIZE_M,
+                                        (q.z as f32 + 0.5) * VOXEL_SIZE_M + jitter(39),
+                                    ],
+                                    scale: 0.85 + 0.5 * unit(hash(q.x, q.y, q.z, 41)),
+                                    yaw: unit(hash(q.x, q.y, q.z, 43)) * std::f32::consts::TAU,
+                                    color: [0.17 * var, 0.27 * var, 0.07 * var],
+                                    kind: CoverKind::Reed,
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    out.extend(best.into_values().map(|(_, p)| p));
 }
 
 /// One vertex of a cover mesh.
@@ -185,11 +284,16 @@ impl CoverMesh {
 
     /// A strip along `path` (points, half widths) in the plane spanned by `side`.
     fn strip(&mut self, path: &[(Vec3, f32)], side: Vec3, part: f32, top: f32) {
+        self.strip_h(path, side, part, 0.0, top);
+    }
+
+    /// Like [`Self::strip`] with the height fraction running from `h0` to `h1` along the path.
+    fn strip_h(&mut self, path: &[(Vec3, f32)], side: Vec3, part: f32, h0: f32, h1: f32) {
         let n = side.cross(Vec3::Y).normalize_or(Vec3::X);
         let last = path.len() - 1;
         let mut prev: Option<(u32, u32)> = None;
         for (k, &(p, w)) in path.iter().enumerate() {
-            let h = k as f32 / last as f32 * top;
+            let h = h0 + k as f32 / last as f32 * (h1 - h0);
             let l = self.vert(p - side * w, n, h, part, [-1.0, 0.0]);
             let r = self.vert(p + side * w, n, h, part, [1.0, 0.0]);
             if let Some((pl, pr)) = prev {
@@ -308,6 +412,68 @@ pub fn fern_mesh() -> CoverMesh {
     m
 }
 
+/// A reed clump: nine slender arching blades 0.9 to 1.5 m tall (two to three times the meadow
+/// grass) and three straight stalks that end in dark brown cattail heads (crossed strips, part 2).
+pub fn reed_mesh() -> CoverMesh {
+    let mut m = CoverMesh::default();
+    // (height, lean) per blade.
+    const BLADES: [(f32, f32); 9] = [
+        (0.95, 0.18),
+        (1.05, 0.24),
+        (0.9, 0.16),
+        (1.2, 0.3),
+        (1.1, 0.26),
+        (1.35, 0.34),
+        (1.25, 0.3),
+        (1.5, 0.4),
+        (1.0, 0.2),
+    ];
+    for (k, &(height, lean)) in BLADES.iter().enumerate() {
+        let a = k as f32 * 2.399_963;
+        let (dir, side) = (
+            Vec3::new(a.cos(), 0.0, a.sin()),
+            Vec3::new(-a.sin(), 0.0, a.cos()),
+        );
+        let base = dir * (0.02 * (k % 3) as f32);
+        let path: Vec<(Vec3, f32)> = (0..4)
+            .map(|i| {
+                let t = i as f32 / 3.0;
+                (
+                    base + dir * (lean * t * t * t) + Vec3::Y * (height * t),
+                    0.0075 * (1.0 - 0.9 * t * t) + 0.0006,
+                )
+            })
+            .collect();
+        m.strip(&path, side, 0.0, 1.0);
+    }
+    // Cattails: a stiff stalk with a sausage-shaped head near the top.
+    for (k, &(height, a)) in [(1.35f32, 0.5f32), (1.5, 2.4), (1.25, 4.3)]
+        .iter()
+        .enumerate()
+    {
+        let lean = Vec3::new(a.cos(), 0.0, a.sin()) * (0.05 + 0.03 * k as f32);
+        let at = |t: f32| lean * t * t + Vec3::Y * (height * t);
+        let stalk: Vec<(Vec3, f32)> = (0..4)
+            .map(|i| (at(i as f32 / 3.0), 0.0055 - 0.0025 * i as f32 / 3.0))
+            .collect();
+        m.strip(&stalk, Vec3::new(-a.sin(), 0.0, a.cos()), 0.0, 0.9);
+        // Head: two crossed strips from 66 % to 88 % of the stalk, fattest in the middle.
+        let head: Vec<(Vec3, f32)> = [
+            (0.66f32, 0.012f32),
+            (0.72, 0.019),
+            (0.8, 0.019),
+            (0.88, 0.008),
+        ]
+        .iter()
+        .map(|&(t, w)| (at(t), w))
+        .collect();
+        for side in [Vec3::X, Vec3::Z] {
+            m.strip_h(&head, side, 2.0, 0.66, 0.88);
+        }
+    }
+    m
+}
+
 /// Per-instance data: position and scale, colour and yaw.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -411,8 +577,8 @@ impl CoverGpu {
             multiview_mask: None,
             cache: None,
         });
-        let built = [grass_mesh(), flower_mesh(), fern_mesh()];
-        let tri_counts = [0, 1, 2].map(|i| built[i].triangle_count() as u64);
+        let built = [grass_mesh(), flower_mesh(), fern_mesh(), reed_mesh()];
+        let tri_counts = [0, 1, 2, 3].map(|i| built[i].triangle_count() as u64);
         let meshes = built
             .iter()
             .map(|m| {
@@ -556,6 +722,7 @@ mod tests {
             (grass_mesh(), 30, 40),
             (flower_mesh(), 12, 16),
             (fern_mesh(), 20, 26),
+            (reed_mesh(), 90, 120),
         ] {
             let t = m.triangle_count();
             assert!((lo..=hi).contains(&t), "{t}");
@@ -619,6 +786,77 @@ mod tests {
         world.set(VoxelPos::new(1, 9, 1), Voxel::AIR);
         let fewer = collect_cover(&world, &table, ChunkPos::new(0, 0, 0));
         assert!(fewer.len() <= 4);
+    }
+
+    #[test]
+    fn reeds_grow_on_wet_shores_and_vanish_with_the_bank() {
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        let table = MaterialTable::from_registry(&reg);
+        let (sand, water) = (
+            reg.id_of("sand").expect("sand"),
+            reg.id_of("water").expect("water"),
+        );
+        let rock = reg.id_of("granite").expect("granite");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(64, 64, 64),
+        ));
+        world.mark_loaded_air(ChunkPos::new(0, 0, 0));
+        // Sand to y = 9; the left half (x < 16) is a pond filled to y = 9 (water at row 9 over
+        // a sand bed at 8), the right half dry sand. Granite strip at x = 22..26 for contrast.
+        for x in 0..32 {
+            for z in 0..32 {
+                let ground = if (22..26).contains(&x) { rock } else { sand };
+                for y in 0..9 {
+                    world.set(VoxelPos::new(x, y, z), Voxel::from_material(ground));
+                }
+                if x < 16 {
+                    world.set(VoxelPos::new(x, 9, z), Voxel::from_material(water));
+                } else if !(22..26).contains(&x) {
+                    world.set(VoxelPos::new(x, 9, z), Voxel::from_material(sand));
+                }
+            }
+        }
+        let reeds = |w: &VoxelWorld| -> Vec<CoverPoint> {
+            collect_cover(w, &table, ChunkPos::new(0, 0, 0))
+                .into_iter()
+                .filter(|p| p.kind == CoverKind::Reed)
+                .collect()
+        };
+        let found = reeds(&world);
+        assert!(!found.is_empty(), "no reeds on the shore");
+        // Deterministic, and only on the first two sand voxels of the shore (x = 1.6 to 1.8 m,
+        // jitter included); none over the granite or far inland.
+        assert_eq!(found, reeds(&world));
+        for p in &found {
+            assert!((1.45..=1.95).contains(&p.pos_m[0]), "{p:?}");
+        }
+        // Dig the whole shore strip away: the reeds go with it.
+        for x in 0..32 {
+            for z in 0..32 {
+                if x >= 16 {
+                    for y in 5..10 {
+                        world.set(VoxelPos::new(x, y, z), Voxel::AIR);
+                    }
+                }
+            }
+        }
+        for p in reeds(&world) {
+            // Whatever remains must stand on ground that still exists.
+            let (vx, vz) = (
+                (p.pos_m[0] / VOXEL_SIZE_M) as i32,
+                (p.pos_m[2] / VOXEL_SIZE_M) as i32,
+            );
+            let top = (0..16).rev().find(|&y| {
+                table
+                    .entry(world.get(VoxelPos::new(vx, y, vz)).material().index())
+                    .solid
+            });
+            assert!(
+                top.is_some_and(|y| p.pos_m[1] < (y + 1) as f32 * VOXEL_SIZE_M + 0.15),
+                "{p:?}"
+            );
+        }
     }
 
     #[test]

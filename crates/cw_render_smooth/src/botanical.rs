@@ -7,7 +7,7 @@
 //! leaf-sprig cards (texture layer chosen by [`crate::foliage_tex::leaf_style`]) with canopy
 //! normals blended 60 % outward from the crown centre and inner-crown ambient darkening.
 
-use crate::foliage_tex::leaf_style;
+use crate::foliage_tex::{is_needle_style, leaf_style};
 use crate::trees::TreeDetailTier;
 use cw_core::glam::Vec3;
 use cw_core::rng::Pcg32;
@@ -50,7 +50,7 @@ pub struct BotVertex {
     pub normal: [i8; 4],
     /// Texture coordinates (cards: sprig texture; wood: around, along in metres).
     pub uv: [f32; 2],
-    /// unorm8: part (0 wood, 255 leaf card), style layer * 85, ambient tint, wind weight.
+    /// unorm8: part (0 wood, 255 leaf card), style layer * 64 (0..=4, 4 saturates at 255), ambient tint, wind weight.
     pub extra: [u8; 4],
 }
 
@@ -80,7 +80,7 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-struct Mesher {
+pub(crate) struct Mesher {
     v: Vec<BotVertex>,
     i: Vec<u32>,
     inv_h: f32,
@@ -106,6 +106,31 @@ struct Joint {
 }
 
 impl Mesher {
+    /// A mesher for landscape props (logs, snags, shrubs): positions stay in metres, wood tubes
+    /// take no crown tint, leaf cards are tinted by their distance from `crown_c` (radius
+    /// `crown_r`) with the leaf texture layer `style`.
+    pub(crate) fn for_props(style: u8, crown_c: Vec3, crown_r: f32, height_m: f32) -> Self {
+        Self {
+            v: Vec::new(),
+            i: Vec::new(),
+            inv_h: 1.0,
+            height_m,
+            crown_base_m: f32::MAX,
+            crown_c,
+            crown_r,
+            style,
+            joints: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The finished mesh.
+    pub(crate) fn into_mesh(self) -> BotMesh {
+        BotMesh {
+            vertices: self.v,
+            indices: self.i,
+        }
+    }
+
     fn push(&mut self, p: Vec3, n: Vec3, uv: [f32; 2], leaf: bool, tint: f32, wind: f32) -> u32 {
         let n = n.normalize_or(Vec3::Y);
         let q = |x: f32| (x.clamp(-1.0, 1.0) * 127.0).round() as i8;
@@ -116,7 +141,7 @@ impl Mesher {
             uv,
             extra: [
                 if leaf { 255 } else { 0 },
-                self.style * 85,
+                (u32::from(self.style) * 64).min(255) as u8,
                 u(tint / 1.25),
                 u(wind),
             ],
@@ -144,7 +169,16 @@ impl Mesher {
     /// that end ring and keeps its angular frame, so chained segments read as one continuous
     /// organic cylinder instead of stepping at every joint.
     #[allow(clippy::too_many_arguments)]
-    fn tube(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, sides: usize, order: u8, ridged: bool) {
+    pub(crate) fn tube(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        ra: f32,
+        rb: f32,
+        sides: usize,
+        order: u8,
+        ridged: bool,
+    ) {
         let dir = (b - a).normalize_or(Vec3::Y);
         let key = |p: Vec3| [0, 1, 2].map(|k| (p[k] * 1000.0).round() as i32);
         let prev = self.joints.get(&key(a)).filter(|j| {
@@ -285,7 +319,7 @@ impl Mesher {
     }
 
     /// `count` crossed, tilted cards around the sprig end `end` growing along `dir`.
-    fn cluster(
+    pub(crate) fn cluster(
         &mut self,
         end: Vec3,
         dir: Vec3,
@@ -476,7 +510,7 @@ pub fn build_botanical_mesh(
     } else if lod == 0 {
         let n = terminals.len().max(1);
         // Conifers get denser tiered needle fronds.
-        let per = if m.style == 2 {
+        let per = if is_needle_style(u32::from(m.style)) {
             (GAME_CARDS / n + 2).clamp(3, 6)
         } else {
             (GAME_CARDS / n).clamp(1, 4)
@@ -494,7 +528,11 @@ pub fn build_botanical_mesh(
         }
     } else {
         let stride = terminals.len().div_ceil(LOD1_CARDS / 2).max(1);
-        let needles = if m.style == 2 { 1.7 } else { 1.0 };
+        let needles = if is_needle_style(u32::from(m.style)) {
+            1.7
+        } else {
+            1.0
+        };
         let size = cluster_m * 1.5 * needles * (stride as f32).sqrt().clamp(1.0, 2.4);
         for &i in terminals.iter().step_by(stride) {
             m.cluster(segs[i].end_m, dir_of(i), 2, size, &mut rng, false);

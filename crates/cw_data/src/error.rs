@@ -124,6 +124,14 @@ pub enum DataError {
         /// What is wrong.
         message: String,
     },
+    /// A scatter rule is invalid (see `scatter.ron`).
+    #[error("scatter rule `{rule}`: {message}")]
+    BadScatter {
+        /// Name of the rule.
+        rule: String,
+        /// What is wrong.
+        message: String,
+    },
     /// The required `air` material is not defined.
     #[error("material `air` is required but was not found in {}", dir.display())]
     MissingAir {
