@@ -62,7 +62,7 @@ pub mod stream {
     pub const SOIL_PATCH: u64 = 22;
     /// Bending of the cliff riser lines.
     pub const CLIFF_WARP: u64 = 23;
-    /// Step height variation of the cliffs.
+    /// Retired (was the step height variation of the cliffs, which grew fins); never reuse 24.
     pub const CLIFF_STEP: u64 = 24;
     /// Notch depth and height of the overhangs.
     pub const CLIFF_NOTCH: u64 = 25;
