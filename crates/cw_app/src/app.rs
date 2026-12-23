@@ -580,7 +580,17 @@ fn perf_span(overrides: &[(String, f32)]) -> Option<PerfSpan> {
 
 /// Runs the application until the window closes (or the smoke test / benchmark completes).
 pub fn run(opts: Options) -> Result<()> {
-    let event_loop = EventLoop::new().context("cannot create event loop")?;
+    let scripted = opts.smoke_test
+        || opts.bench_render
+        || opts.bench_gpu_headless
+        || opts.screenshot.is_some();
+    let mut builder = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    if scripted {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder.with_activation_policy(ActivationPolicy::Prohibited);
+    }
+    let event_loop = builder.build().context("cannot create event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let (smoke_test, bench_render) = (opts.smoke_test, opts.bench_render);
     let opts_gpu_bench = opts.bench_gpu_headless;
