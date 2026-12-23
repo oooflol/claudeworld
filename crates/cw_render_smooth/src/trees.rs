@@ -589,16 +589,28 @@ pub(crate) fn draw_instanced(
     bucket: &Bucket,
     range: std::ops::Range<u32>,
 ) {
+    draw_instanced_prefix(pass, mesh, mesh.index_count, bucket, range);
+}
+
+/// Like [`draw_instanced`], drawing only the first `index_count` indices of the mesh (a level of
+/// detail whose index buffer is sorted by importance).
+pub(crate) fn draw_instanced_prefix(
+    pass: &mut wgpu::RenderPass<'_>,
+    mesh: &GpuMesh,
+    index_count: u32,
+    bucket: &Bucket,
+    range: std::ops::Range<u32>,
+) {
     let Some(buffer) = &bucket.buffer else {
         return;
     };
-    if range.is_empty() {
+    if range.is_empty() || index_count == 0 {
         return;
     }
     pass.set_vertex_buffer(0, mesh.vertex.slice(..));
     pass.set_vertex_buffer(1, buffer.slice(..));
     pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-    pass.draw_indexed(0..mesh.index_count, 0, range);
+    pass.draw_indexed(0..index_count.min(mesh.index_count), 0, range);
 }
 
 /// A growable instance buffer.

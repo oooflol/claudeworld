@@ -58,6 +58,7 @@ fastnoise-lite = "1.1.1"
 zstd = "0.13.3"
 lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 png = "0.18.1"
+texpresso = { version = "2.0.2", features = ["rayon"] }
 # Rigid bodies. `enhanced-determinism` for cross-platform reproducible results; the `parallel`
 # feature is deliberately off (single-threaded stepping keeps the simulation deterministic).
 rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std", "enhanced-determinism"] }

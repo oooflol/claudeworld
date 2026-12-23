@@ -7,9 +7,15 @@
 //! thins and scales them between [`FADE_START_M`] and [`FADE_END_M`], so nothing pops: from
 //! [`THIN_START_M`] only about a quarter of the tufts stay, grown by 1.3x into sparse mid-distance
 //! clumps that hand over to the terrain's grass-carpet shading.
+//!
+//! Closer in, the plants themselves lose detail: every grass blade and flower leaf carries a rank, and
+//! past [`LOD_HALF_M`] only the better half of them, past [`LOD_QUARTER_M`] the best quarter are
+//! drawn (the rest shrink to their base over each band, the survivors widen to keep the
+//! coverage). The index buffers are sorted by rank, so the instances that are surely past a band
+//! are drawn with a shorter index range.
 
 use crate::mesher::MaterialTable;
-use crate::trees::{Bucket, GpuMesh, draw_instanced, upload_mesh};
+use crate::trees::{Bucket, GpuMesh, draw_instanced_prefix, upload_mesh};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{DVec3, Vec3};
@@ -27,6 +33,15 @@ pub const THIN_KEEP: f32 = 0.25;
 /// Beyond this distance a tuft the shader has already thinned away is not even uploaded, m.
 const CULL_THINNED_M: f32 = 58.0;
 const _: () = assert!(FADE_START_M < CULL_THINNED_M && CULL_THINNED_M < FADE_END_M);
+/// Distance band (m) over which a plant drops to half of its blades (keep in sync with
+/// `smooth_cover.wgsl`).
+pub const LOD_HALF_M: (f32, f32) = (8.0, 10.0);
+/// Distance band (m) over which a plant drops to a quarter of its blades.
+pub const LOD_QUARTER_M: (f32, f32) = (16.0, 18.0);
+/// Shares of the blades drawn at the three levels of detail.
+const LOD_SHARE: [f32; 3] = [1.0, 0.5, 0.25];
+/// Largest widening of the surviving blades.
+const LOD_MAX_GAIN: f32 = 2.0;
 /// Most tufts alive at once.
 pub const MAX_COVER_INSTANCES: usize = 40_000;
 /// Edge of the spawn cell in voxels (0.4 m).
@@ -51,6 +66,20 @@ pub enum CoverKind {
 
 /// Kinds of cover.
 pub const COVER_KINDS: usize = 4;
+
+/// Level of detail an instance at distance `d_m` (when the set is built) is drawn with: the
+/// shorter index ranges only once the camera cannot get back inside the band before the next
+/// rebuild.
+fn lod_level(d_m: f32) -> usize {
+    let slack = REBUILD_MOVE_M as f32;
+    if d_m >= LOD_QUARTER_M.1 + slack {
+        2
+    } else if d_m >= LOD_HALF_M.1 + slack {
+        1
+    } else {
+        0
+    }
+}
 
 /// The thinning rank of a tuft in `[0, 1)`, derived from its yaw (the shader computes the same).
 fn thin_rank(yaw: f32) -> f32 {
@@ -256,6 +285,10 @@ pub struct CoverVertex {
     /// across the blade width (-1 left edge .. 1 right edge), w: unused for blades; for blossom
     /// cards z and w are the card coordinates in `[-1, 1]`.
     pub data: [f32; 4],
+    /// Level of detail: x: rank in `[0, 1)` (the part is drawn while the share of blades kept at
+    /// the distance exceeds it), y: half width of the strip here (m, 0 for cards), z and w: width
+    /// gain of the survivors at the half and the quarter level.
+    pub lod: [f32; 4],
 }
 
 /// A cover mesh.
@@ -263,8 +296,13 @@ pub struct CoverVertex {
 pub struct CoverMesh {
     /// Vertices.
     pub vertices: Vec<CoverVertex>,
-    /// Triangle list.
+    /// Triangle list, sorted by rank (see [`CoverVertex::lod`]).
     pub indices: Vec<u32>,
+    /// Indices drawn at each level of detail (all, half, quarter of the blades): prefixes of
+    /// `indices`.
+    pub lod_indices: [usize; 3],
+    /// Rank given to the vertices being added.
+    rank: f32,
 }
 
 impl CoverMesh {
@@ -273,13 +311,47 @@ impl CoverMesh {
         self.indices.len() / 3
     }
 
-    fn vert(&mut self, p: Vec3, n: Vec3, h: f32, part: f32, uv: [f32; 2]) -> u32 {
+    fn vert(&mut self, p: Vec3, n: Vec3, h: f32, part: f32, uv: [f32; 2], half_w: f32) -> u32 {
         self.vertices.push(CoverVertex {
             pos: p.to_array(),
             normal: n.normalize_or(Vec3::Y).to_array(),
             data: [h, part, uv[0], uv[1]],
+            lod: [self.rank, half_w, 1.0, 1.0],
         });
         (self.vertices.len() - 1) as u32
+    }
+
+    /// Sorts the triangles by rank (stable) and fills in the level-of-detail index counts and the
+    /// width gains: the survivors of a level widen by the square root of the area lost, at most
+    /// [`LOD_MAX_GAIN`], which keeps most of the coverage without turning blades into ribbons.
+    fn finish_lod(mut self) -> Self {
+        let mut tris: Vec<[u32; 3]> = self
+            .indices
+            .chunks_exact(3)
+            .map(|t| [t[0], t[1], t[2]])
+            .collect();
+        let rank = |t: &[u32; 3]| self.vertices[t[0] as usize].lod[0];
+        tris.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
+        let area = |t: &[u32; 3]| {
+            let p = |i: u32| Vec3::from_array(self.vertices[i as usize].pos);
+            0.5 * (p(t[1]) - p(t[0])).cross(p(t[2]) - p(t[0])).length()
+        };
+        let total: f32 = tris.iter().map(area).sum();
+        let mut gains = [1.0f32; 3];
+        for (level, &share) in LOD_SHARE.iter().enumerate() {
+            let kept: Vec<&[u32; 3]> = tris.iter().filter(|t| rank(t) < share).collect();
+            self.lod_indices[level] = kept.len() * 3;
+            let kept_area: f32 = kept.iter().map(|t| area(t)).sum();
+            gains[level] = (total / kept_area.max(1.0e-9))
+                .sqrt()
+                .clamp(1.0, LOD_MAX_GAIN);
+        }
+        for v in &mut self.vertices {
+            v.lod[2] = gains[1];
+            v.lod[3] = gains[2];
+        }
+        self.indices = tris.into_iter().flatten().collect();
+        self
     }
 
     /// A strip along `path` (points, half widths) in the plane spanned by `side`.
@@ -294,8 +366,8 @@ impl CoverMesh {
         let mut prev: Option<(u32, u32)> = None;
         for (k, &(p, w)) in path.iter().enumerate() {
             let h = h0 + k as f32 / last as f32 * (h1 - h0);
-            let l = self.vert(p - side * w, n, h, part, [-1.0, 0.0]);
-            let r = self.vert(p + side * w, n, h, part, [1.0, 0.0]);
+            let l = self.vert(p - side * w, n, h, part, [-1.0, 0.0], w);
+            let r = self.vert(p + side * w, n, h, part, [1.0, 0.0], w);
             if let Some((pl, pr)) = prev {
                 self.indices.extend([pl, pr, l, pr, r, l]);
             }
@@ -305,9 +377,12 @@ impl CoverMesh {
 }
 
 /// A grass tuft: eight slender, curved blades in three height tiers (short dense base blades,
-/// mid blades, two tall arching blades), 32 triangles.
+/// mid blades, two tall arching blades), 32 triangles. The level of detail keeps the tall blades
+/// longest (16 triangles at half, 8 at a quarter).
 pub fn grass_mesh() -> CoverMesh {
     let mut m = CoverMesh::default();
+    // Blades from the tallest down: the rank order of the level of detail.
+    const RANK_ORDER: [usize; 8] = [7, 6, 4, 5, 3, 1, 0, 2];
     // (height, lean) per blade; the yaw spreads the blades with the golden angle.
     const BLADES: [(f32, f32); 8] = [
         (0.13, 0.04),
@@ -320,6 +395,7 @@ pub fn grass_mesh() -> CoverMesh {
         (0.46, 0.20),
     ];
     for (k, &(height, lean)) in BLADES.iter().enumerate() {
+        m.rank = RANK_ORDER.iter().position(|&r| r == k).unwrap_or(0) as f32 / BLADES.len() as f32;
         let a = k as f32 * 2.399_963;
         let (dir, side) = (
             Vec3::new(a.cos(), 0.0, a.sin()),
@@ -338,10 +414,11 @@ pub fn grass_mesh() -> CoverMesh {
             .collect();
         m.strip(&path, side, 0.0, 1.0);
     }
-    m
+    m.finish_lod()
 }
 
-/// A wildflower: stem, two leaves and a petal-card blossom (14 triangles).
+/// A wildflower: stem, two leaves and a petal-card blossom (16 triangles). The level of detail
+/// drops the leaves (one at half, both at a quarter); the stem and the blossom stay.
 pub fn flower_mesh() -> CoverMesh {
     let mut m = CoverMesh::default();
     let stem: Vec<(Vec3, f32)> = (0..4)
@@ -351,7 +428,11 @@ pub fn flower_mesh() -> CoverMesh {
         })
         .collect();
     m.strip(&stem, Vec3::Z, 0.0, 0.9);
-    for (a, h) in [(0.0f32, 0.09f32), (std::f32::consts::PI, 0.15)] {
+    for (a, h, rank) in [
+        (0.0f32, 0.09f32, 0.5f32),
+        (std::f32::consts::PI, 0.15, 0.25),
+    ] {
+        m.rank = rank;
         let dir = Vec3::new(a.cos(), 0.0, a.sin());
         let side = Vec3::new(-a.sin(), 0.0, a.cos());
         let path = [
@@ -363,6 +444,7 @@ pub fn flower_mesh() -> CoverMesh {
     }
     // Blossom: an alpha-tested petal card (the shader cuts 5 to 8 radial petals and a pollen
     // centre out of it), tilted outward on top of the stem.
+    m.rank = 0.0;
     let c = Vec3::new(0.02, 0.35, 0.0);
     let tilt = 0.55f32;
     let right = Vec3::Z;
@@ -380,15 +462,17 @@ pub fn flower_mesh() -> CoverMesh {
                 1.0,
                 1.0,
                 [u, v],
+                0.0,
             )
         })
         .collect();
     m.indices
         .extend([quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
-    m
+    m.finish_lod()
 }
 
-/// A fern: four arched, radiating fronds (24 triangles).
+/// A fern: four arched, radiating fronds (24 triangles). It keeps all of them at every level of
+/// detail: a two-frond fern no longer reads as a rosette.
 pub fn fern_mesh() -> CoverMesh {
     let mut m = CoverMesh::default();
     for k in 0..4 {
@@ -409,7 +493,7 @@ pub fn fern_mesh() -> CoverMesh {
             .collect();
         m.strip(&path, side, 0.0, 1.0);
     }
-    m
+    m.finish_lod()
 }
 
 /// A reed clump: nine slender arching blades 0.9 to 1.5 m tall (two to three times the meadow
@@ -471,7 +555,8 @@ pub fn reed_mesh() -> CoverMesh {
             m.strip_h(&head, side, 2.0, 0.66, 0.88);
         }
     }
-    m
+    // Reeds are few and tall: every part is kept at every level.
+    m.finish_lod()
 }
 
 /// Per-instance data: position and scale, colour and yaw.
@@ -482,8 +567,8 @@ struct CoverInstGpu {
     color_yaw: [f32; 4],
 }
 
-const VERTEX_ATTRS: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
+const VERTEX_ATTRS: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 5 => Float32x4];
 const INSTANCE_ATTRS: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4];
 
@@ -501,8 +586,11 @@ pub(crate) struct CoverStats {
 /// The ground cover renderer.
 pub(crate) struct CoverGpu {
     meshes: Vec<GpuMesh>,
-    tri_counts: [u64; COVER_KINDS],
+    /// Indices of each kind's mesh at the three levels of detail.
+    lod_indices: [[u32; 3]; COVER_KINDS],
     buckets: [Bucket; COVER_KINDS],
+    /// Instances of each kind at each level of detail (consecutive ranges of its bucket).
+    lod_instances: [[u32; 3]; COVER_KINDS],
     pipeline: wgpu::RenderPipeline,
     points: BTreeMap<ChunkPos, Vec<CoverPoint>>,
     dirty: bool,
@@ -578,7 +666,7 @@ impl CoverGpu {
             cache: None,
         });
         let built = [grass_mesh(), flower_mesh(), fern_mesh(), reed_mesh()];
-        let tri_counts = [0, 1, 2, 3].map(|i| built[i].triangle_count() as u64);
+        let lod_indices = [0, 1, 2, 3].map(|i| built[i].lod_indices.map(|n| n as u32));
         let meshes = built
             .iter()
             .map(|m| {
@@ -594,8 +682,9 @@ impl CoverGpu {
             .collect();
         Self {
             meshes,
-            tri_counts,
+            lod_indices,
             buckets: Default::default(),
+            lod_instances: [[0; 3]; COVER_KINDS],
             pipeline,
             points: BTreeMap::new(),
             dirty: false,
@@ -656,24 +745,32 @@ impl CoverGpu {
             found.select_nth_unstable_by(MAX_COVER_INSTANCES, |a, b| a.0.total_cmp(&b.0));
             found.truncate(MAX_COVER_INSTANCES);
         }
-        // Sort for a deterministic order (the select above is not stable).
+        // Group by level of detail, then sort for a deterministic order (the select above is not
+        // stable).
         found.sort_by(|a, b| {
-            a.1.pos_m
-                .partial_cmp(&b.1.pos_m)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            lod_level(a.0).cmp(&lod_level(b.0)).then(
+                a.1.pos_m
+                    .partial_cmp(&b.1.pos_m)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
         });
         let mut lists: [Vec<CoverInstGpu>; COVER_KINDS] = Default::default();
-        for (_, p) in &found {
+        let mut lod_instances = [[0u32; 3]; COVER_KINDS];
+        for (d, p) in &found {
             lists[p.kind as usize].push(CoverInstGpu {
                 pos_scale: [p.pos_m[0], p.pos_m[1], p.pos_m[2], p.scale],
                 color_yaw: [p.color[0], p.color[1], p.color[2], p.yaw],
             });
+            lod_instances[p.kind as usize][lod_level(*d)] += 1;
         }
+        self.lod_instances = lod_instances;
         let mut stats = CoverStats::default();
         for (k, list) in lists.iter().enumerate() {
             self.upload(device, queue, k, list);
             stats.instances[k] = list.len();
-            stats.triangles += list.len() as u64 * self.tri_counts[k];
+            for (&n, &indices) in lod_instances[k].iter().zip(&self.lod_indices[k]) {
+                stats.triangles += u64::from(n) * u64::from(indices / 3);
+            }
         }
         stats.bytes = self.meshes.iter().map(|m| m.bytes).sum::<u64>()
             + self.buckets.iter().map(Bucket::bytes).sum::<u64>();
@@ -705,7 +802,13 @@ impl CoverGpu {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, frame_bind, &[]);
         for (k, bucket) in self.buckets.iter().enumerate() {
-            draw_instanced(pass, &self.meshes[k], bucket, 0..bucket.len);
+            let mut start = 0;
+            for level in 0..3 {
+                let n = self.lod_instances[k][level];
+                let indices = self.lod_indices[k][level];
+                draw_instanced_prefix(pass, &self.meshes[k], indices, bucket, start..start + n);
+                start += n;
+            }
         }
     }
 }
@@ -857,6 +960,50 @@ mod tests {
                 "{p:?}"
             );
         }
+    }
+
+    #[test]
+    fn levels_of_detail_are_rank_sorted_prefixes() {
+        for (m, half, quarter) in [
+            (grass_mesh(), 16, 8),
+            (flower_mesh(), 12, 8),
+            (fern_mesh(), 24, 24),
+        ] {
+            let tris = m.triangle_count();
+            assert_eq!(m.lod_indices, [tris * 3, half * 3, quarter * 3]);
+            // Ranks never decrease along the index buffer, so every level is a prefix.
+            let ranks: Vec<f32> = m
+                .indices
+                .chunks_exact(3)
+                .map(|t| m.vertices[t[0] as usize].lod[0])
+                .collect();
+            assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{ranks:?}");
+            for v in &m.vertices {
+                assert!((1.0..=LOD_MAX_GAIN).contains(&v.lod[2]) && v.lod[2] <= v.lod[3]);
+            }
+        }
+        // The tufts keep their tallest blades longest.
+        let g = grass_mesh();
+        let tallest = |n: usize| {
+            g.indices[..n]
+                .iter()
+                .map(|&i| g.vertices[i as usize].pos[1])
+                .fold(0.0f32, f32::max)
+        };
+        assert!(tallest(g.lod_indices[2]) > 0.4);
+        // Ferns and reeds keep everything.
+        for r in [fern_mesh(), reed_mesh()] {
+            assert_eq!(r.lod_indices, [r.indices.len(); 3]);
+            assert!(
+                r.vertices
+                    .iter()
+                    .all(|v| v.lod[2] == 1.0 && v.lod[3] == 1.0)
+            );
+        }
+        // Instances switch to the short ranges only beyond the band plus the rebuild slack.
+        assert_eq!(lod_level(LOD_HALF_M.1 + REBUILD_MOVE_M as f32 - 0.1), 0);
+        assert_eq!(lod_level(LOD_HALF_M.1 + REBUILD_MOVE_M as f32), 1);
+        assert_eq!(lod_level(LOD_QUARTER_M.1 + REBUILD_MOVE_M as f32), 2);
     }
 
     #[test]

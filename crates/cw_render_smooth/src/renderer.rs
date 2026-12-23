@@ -898,7 +898,8 @@ impl SmoothRenderer {
                     },
                     count: None,
                 },
-                // Photoscan sets (scan_tex.rs): albedo + height, normal + roughness + AO, per-layer uniform.
+                // Photoscan sets (scan_tex.rs): albedo + height, normal XY, per-layer uniform and
+                // roughness + AO (binding 20).
                 wgpu::BindGroupLayoutEntry {
                     binding: 17,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -926,6 +927,16 @@ impl SmoothRenderer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 20,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -1447,6 +1458,10 @@ impl SmoothRenderer {
                 wgpu::BindGroupEntry {
                     binding: 19,
                     resource: scan.sets_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: wgpu::BindingResource::TextureView(&scan.rao_view),
                 },
             ],
         })

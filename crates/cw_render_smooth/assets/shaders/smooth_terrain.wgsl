@@ -94,11 +94,12 @@ struct Mat {
 @group(0) @binding(14) var far_normal_tex: texture_2d_array<f32>;
 @group(0) @binding(15) var far_material_tex: texture_2d_array<u32>;
 @group(0) @binding(16) var<uniform> far_rings: array<vec4<f32>, 8>;
-// Photoscan sets (scan_tex.rs): albedo (sRGB) + height, normal xy + roughness + AO, and per layer
-// (1 / tile_m, hex rotation range in radians, 0, 0).
+// Photoscan sets (scan_tex.rs; BC3 / BC5 / BC5 where the device has BC): albedo (sRGB) + height,
+// normal xy, per layer (1 / tile_m, hex rotation range in radians, 0, 0), and roughness + AO.
 @group(0) @binding(17) var scan_albedo_h: texture_2d_array<f32>;
 @group(0) @binding(18) var scan_nrm: texture_2d_array<f32>;
 @group(0) @binding(19) var<uniform> scan_sets: array<vec4<f32>, 8>;
+@group(0) @binding(20) var scan_rao: texture_2d_array<f32>;
 
 const NO_SCAN: u32 = 0xffffffffu;
 // Patched to `false` by the renderer when no photoscan set loaded: the scan code then never reaches
@@ -576,6 +577,8 @@ fn tri_normal_delta(layer: u32, inv_scale: f32, wp: vec3<f32>, dx: vec3<f32>, dy
 }
 
 // ---- photoscan sets (1-tap triplanar; keeps register pressure low on Apple GPUs) ----
+// (A biplanar variant, the two dominant projections only, measured 0.2 to 0.4 ms slower on Apple
+// GPUs in S2.7 although it never adds a fetch: keep the triplanar loop.)
 
 // Photoscan albedo+height (1 fetch per active projection) for the first height-blend pass.
 fn tri_scan_ah(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>) -> vec4<f32> {
@@ -619,11 +622,12 @@ fn tri_scan_nr(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32
         let uv = select(select(wp.xy, wp.zy, p == 1u), wp.xz, top);
         let du = select(select(dx.xy, dx.zy, p == 1u), dx.xz, top);
         let dv = select(select(dy.xy, dy.zy, p == 1u), dy.xz, top);
-        let nr = textureSampleGrad(scan_nrm, terrain_sampler, uv * k, layer, du * k, dv * k);
+        let nr = textureSampleGrad(scan_nrm, terrain_sampler, uv * k, layer, du * k, dv * k).xy;
+        let rao = textureSampleGrad(scan_rao, terrain_sampler, uv * k, layer, du * k, dv * k).xy;
         let tx = nr.x * 2.0 - 1.0;
         let ty = 1.0 - nr.y * 2.0;
-        o.rough += w * nr.z;
-        o.ao += w * nr.w;
+        o.rough += w * rao.x;
+        o.ao += w * rao.y;
         o.tilt += w * select(select(vec3<f32>(tx, ty, 0.0), vec3<f32>(0.0, ty, tx), p == 1u),
             vec3<f32>(tx, 0.0, ty), top);
     }

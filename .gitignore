@@ -4,3 +4,4 @@ target/
 saves/
 .claude/worktrees/
 assets/textures/cc0/**/*.png
+assets/textures/cc0/**/*.bc*

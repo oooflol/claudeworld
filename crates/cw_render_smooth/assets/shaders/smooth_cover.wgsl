@@ -13,6 +13,8 @@ struct CoverIn {
     @location(3) ip: vec4<f32>,
     // linear colour, yaw
     @location(4) ic: vec4<f32>,
+    // level of detail: rank, strip half width (m), width gain at the half and the quarter level
+    @location(5) lod: vec4<f32>,
 }
 
 struct CoverVs {
@@ -32,6 +34,9 @@ const COVER_FADE_START_M: f32 = 66.0;
 const COVER_FADE_END_M: f32 = 80.0;
 const COVER_THIN_KEEP: f32 = 0.25;
 const COVER_FAR_GROWTH: f32 = 1.3;
+// Distance bands (m) over which a plant drops to half and to a quarter of its blades.
+const COVER_LOD_HALF_M: vec2<f32> = vec2<f32>(8.0, 10.0);
+const COVER_LOD_QUARTER_M: vec2<f32> = vec2<f32>(16.0, 18.0);
 
 // Camera-relative position of a vertex at animation time `t`.
 fn cover_place(v: CoverIn, t: f32) -> vec3<f32> {
@@ -45,7 +50,16 @@ fn cover_place(v: CoverIn, t: f32) -> vec3<f32> {
     let grow = mix(1.0, COVER_FAR_GROWTH, smoothstep(COVER_THIN_START_M, COVER_THIN_FULL_M, dist));
     let fade = thin * grow * (1.0 - smoothstep(COVER_FADE_START_M, COVER_FADE_END_M, dist));
     let scale = v.ip.w * fade;
-    var local = tree_rotate_y(v.pos * scale, v.ic.w);
+    // Level of detail: as the kept share of blades drops past a blade's rank it shrinks to the
+    // base; the survivors widen across their width (the strip side is up x normal).
+    let t_half = smoothstep(COVER_LOD_HALF_M.x, COVER_LOD_HALF_M.y, dist);
+    let t_quarter = smoothstep(COVER_LOD_QUARTER_M.x, COVER_LOD_QUARTER_M.y, dist);
+    let share = mix(mix(1.0, 0.5, t_half), 0.25, t_quarter);
+    let blade = clamp((share - v.lod.x) * 8.0, 0.0, 1.0);
+    let gain = mix(mix(1.0, v.lod.z, t_half), v.lod.w, t_quarter);
+    let side = cross(vec3<f32>(0.0, 1.0, 0.0), v.normal);
+    let p = (v.pos + side * (v.data.z * v.lod.y * (gain - 1.0))) * blade;
+    var local = tree_rotate_y(p * scale, v.ic.w);
     // Wind: a slow gust field plus a quicker flutter, growing with the square of the height.
     let h = v.data.x;
     let ph = dot(v.ip.xz, vec2<f32>(0.71, 0.43));

@@ -1573,7 +1573,8 @@ impl App {
                 optional_features: wgpu::Features::TIMESTAMP_QUERY
                     | wgpu::Features::RG11B10UFLOAT_RENDERABLE
                     | wgpu::Features::BGRA8UNORM_STORAGE
-                    | wgpu::Features::SHADER_F16,
+                    | wgpu::Features::SHADER_F16
+                    | wgpu::Features::TEXTURE_COMPRESSION_BC,
                 max_buffer_limits: true,
                 // The smooth renderer's fused resolve writes the surface directly.
                 storage_surface: self.opts.renderer == RendererKind::Smooth
