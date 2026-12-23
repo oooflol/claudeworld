@@ -76,6 +76,7 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 - `AnimalRegistry` (mirrors `PlantRegistry`: `load_bundled`, `parse`, `get`, `id_of`, `iter`), `AnimalSpecies`, `AnimalBody` (box size and two sRGB colours), `Diet` (`Herbivore`, `Predator`, `Omnivore`), `AnimalId`. All structs are `deny_unknown_fields`; every value is range-checked (masses, speeds, metabolism, efficiency and reproduction in (0, 1), `prey_max_mass_kg` 0 for herbivores and positive for hunters, element fractions summing to at most 1, snake_case and unique names).
 - `animals.ron` has `rabbit`, `deer`, `wolf` with literature sources quoted in comments (Kleiber for metabolism, Nagy for intake, Garland for speeds; `CHECK` marks assumed values such as the detection ranges). Metabolism, hunger, reproduction and ageing are per game day; speeds are physical.
 - `PlantSpecies::edible_fraction` (new in `plants.ron`): the share of the standing biomass grazers can take (grass and wildflowers 0.8, the berry bush 0.25, trees 0).
+- `QuadrupedAnatomy` (`#[serde(default)]` field `anatomy` of a species): proportions relative to the trunk length and shoulder height, ear, tail and leg shape, `antler_scale`, four sRGB coat colours (`coat`, `belly`, `accent`, `extremity`), tail and rump markings, `coat_roughness` and a `GaitKind` (`Bound`, `Trot`, `BoundHop`). The smooth renderer builds and animates the animals from it; `validate` range-checks every field.
 - Tests: `tests/animals.rs`.
 
 ## M8 task A: industry data

@@ -53,6 +53,37 @@
                 body_color_srgb: (140, 116, 90),
                 accent_color_srgb: (235, 230, 220),
             ),
+            anatomy: (
+                // Hunched, egg-shaped trunk on long folded hind legs; long ears, white scut.
+                body_length_m: 0.24,
+                shoulder_height_m: 0.17,
+                torso_radius_ratio: 0.26,
+                chest_depth_ratio: 0.27,
+                neck_length_ratio: 0.14,
+                neck_pitch_deg: 55.0,
+                head_length_ratio: 0.31,
+                snout_taper: 0.8,
+                ear_length_ratio: 1.25,
+                ear_width_ratio: 0.38,
+                ear_pitch_deg: 28.0,
+                ear_spread_deg: 10.0,
+                tail_length_ratio: 0.2,
+                tail_radius_ratio: 0.085,
+                tail_pitch_deg: 22.0,
+                leg_upper_ratio: 0.28,
+                leg_lower_ratio: 0.27,
+                leg_thickness_ratio: 0.13,
+                hind_leg_scale: 2.2,
+                antler_scale: 0.0,
+                coat_srgb: (132, 110, 86), // agouti grey-brown
+                belly_srgb: (212, 202, 186),
+                accent_srgb: (244, 240, 232), // the white scut
+                extremity_srgb: (58, 48, 40), // dark ear rims and nose
+                tail_accent: 1.0,
+                rump_patch: 0.0,
+                coat_roughness: 0.9,
+                gait: BoundHop,
+            ),
         ),
         (
             // Red / fallow deer sized grazer and browser (a 70 kg hind or buck).
@@ -85,6 +116,37 @@
                 body_color_srgb: (150, 104, 66),
                 accent_color_srgb: (226, 214, 190),
             ),
+            anatomy: (
+                // Deep chest, slim legs, long neck carried high; white rump patch and tail.
+                body_length_m: 1.0,
+                shoulder_height_m: 0.95,
+                torso_radius_ratio: 0.155,
+                chest_depth_ratio: 0.2,
+                neck_length_ratio: 0.5,
+                neck_pitch_deg: 52.0,
+                head_length_ratio: 0.36,
+                snout_taper: 0.42,
+                ear_length_ratio: 0.45,
+                ear_width_ratio: 0.5,
+                ear_pitch_deg: 12.0,
+                ear_spread_deg: 52.0,
+                tail_length_ratio: 0.15,
+                tail_radius_ratio: 0.032,
+                tail_pitch_deg: -62.0,
+                leg_upper_ratio: 0.39,
+                leg_lower_ratio: 0.38,
+                leg_thickness_ratio: 0.045,
+                hind_leg_scale: 1.08,
+                antler_scale: 1.5, // branching antlers on the bucks
+                coat_srgb: (136, 96, 64), // red-brown summer coat
+                belly_srgb: (216, 198, 172),
+                accent_srgb: (240, 234, 222), // rump patch and tail underside
+                extremity_srgb: (42, 34, 30), // hooves, nose, ear rims
+                tail_accent: 0.25,
+                rump_patch: 0.65,
+                coat_roughness: 0.8,
+                gait: Bound,
+            ),
         ),
         (
             // Grey wolf, Canis lupus: hunts herbivores up to the size of a deer.
@@ -116,6 +178,37 @@
                 height_m: 0.8,
                 body_color_srgb: (110, 108, 104),
                 accent_color_srgb: (200, 196, 186),
+            ),
+            anatomy: (
+                // Narrow deep chest, long legs, wedge-shaped head with upright ears, bushy tail.
+                body_length_m: 0.95,
+                shoulder_height_m: 0.78,
+                torso_radius_ratio: 0.135,
+                chest_depth_ratio: 0.18,
+                neck_length_ratio: 0.3,
+                neck_pitch_deg: 30.0,
+                head_length_ratio: 0.32,
+                snout_taper: 0.4,
+                ear_length_ratio: 0.42,
+                ear_width_ratio: 0.62,
+                ear_pitch_deg: 2.0,
+                ear_spread_deg: 16.0,
+                tail_length_ratio: 0.48,
+                tail_radius_ratio: 0.05,
+                tail_pitch_deg: -55.0,
+                leg_upper_ratio: 0.38,
+                leg_lower_ratio: 0.37,
+                leg_thickness_ratio: 0.052,
+                hind_leg_scale: 1.0,
+                antler_scale: 0.0,
+                coat_srgb: (122, 116, 106), // grizzled grey
+                belly_srgb: (212, 204, 188),
+                accent_srgb: (214, 206, 190), // pale tail underside
+                extremity_srgb: (50, 46, 42), // nose, dark tail tip and ear backs
+                tail_accent: 0.0,
+                rump_patch: 0.0,
+                coat_roughness: 0.88,
+                gait: Trot,
             ),
         ),
     ],

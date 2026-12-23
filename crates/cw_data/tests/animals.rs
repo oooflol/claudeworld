@@ -92,3 +92,76 @@ fn unknown_fields_are_rejected() {
     let m = message(parse_with("height_m: 0.22,", "height_m: 0.22, wings: 2,"));
     assert!(m.contains("wings"), "{m}");
 }
+
+#[test]
+fn every_species_has_its_own_valid_anatomy() {
+    use cw_data::{GaitKind, QuadrupedAnatomy};
+    let reg = AnimalRegistry::load_bundled().expect("bundled animals.ron");
+    let get = |n: &str| &reg.get(reg.id_of(n).expect(n)).expect("species").anatomy;
+    let (rabbit, deer, wolf) = (get("rabbit"), get("deer"), get("wolf"));
+    for a in [rabbit, deer, wolf] {
+        assert_ne!(
+            *a,
+            QuadrupedAnatomy::default(),
+            "anatomy left at the default"
+        );
+        assert!(a.coat_roughness > 0.0 && a.coat_roughness <= 1.0);
+    }
+    assert_eq!(rabbit.gait, GaitKind::BoundHop);
+    assert_eq!(deer.gait, GaitKind::Bound);
+    assert_eq!(wolf.gait, GaitKind::Trot);
+    // Proportions that make them read as what they are.
+    assert!(rabbit.ear_length_ratio > 2.0 * wolf.ear_length_ratio);
+    assert!(rabbit.hind_leg_scale > deer.hind_leg_scale);
+    assert!(deer.antler_scale > 0.0 && rabbit.antler_scale == 0.0 && wolf.antler_scale == 0.0);
+    assert!(wolf.tail_length_ratio > 2.0 * deer.tail_length_ratio);
+    assert!(deer.shoulder_height_m > wolf.shoulder_height_m);
+    assert!(wolf.shoulder_height_m > 3.0 * rabbit.shoulder_height_m);
+    // Countershading: bellies are lighter than the backs.
+    let luma = |c: [u8; 3]| u32::from(c[0]) * 3 + u32::from(c[1]) * 6 + u32::from(c[2]);
+    for a in [rabbit, deer, wolf] {
+        assert!(luma(a.belly_srgb) > luma(a.coat_srgb));
+        assert!(luma(a.extremity_srgb) < luma(a.coat_srgb));
+    }
+}
+
+#[test]
+fn anatomy_defaults_apply_and_bad_anatomy_is_rejected() {
+    use cw_data::QuadrupedAnatomy;
+    assert!(QuadrupedAnatomy::default().validate("test").is_ok());
+    // A species without an `anatomy` group falls back to the default.
+    let text = bundled_text();
+    let start = text.find("            anatomy: (").expect("anatomy group");
+    let end = start
+        + text[start..]
+            .find("gait: BoundHop,\n            ),\n")
+            .expect("end")
+        + "gait: BoundHop,\n            ),\n".len();
+    let stripped = format!("{}{}", &text[..start], &text[end..]);
+    let reg = AnimalRegistry::parse(&stripped, Path::new("animals.ron")).expect("parses");
+    let rabbit = reg
+        .get(reg.id_of("rabbit").expect("rabbit"))
+        .expect("species");
+    assert_eq!(rabbit.anatomy, QuadrupedAnatomy::default());
+    let m = message(parse_with("body_length_m: 0.24,", "body_length_m: -0.24,"));
+    assert!(m.contains("anatomy.body_length_m"), "{m}");
+    let m = message(parse_with("coat_roughness: 0.9,", "coat_roughness: 1.5,"));
+    assert!(m.contains("coat_roughness"), "{m}");
+    let m = message(parse_with(
+        "ear_spread_deg: 10.0,",
+        "ear_spread_deg: 120.0,",
+    ));
+    assert!(m.contains("ear_spread_deg"), "{m}");
+    let m = message(parse_with(
+        "leg_lower_ratio: 0.27,",
+        "leg_lower_ratio: 0.99,",
+    ));
+    assert!(m.contains("leg_upper_ratio + leg_lower_ratio"), "{m}");
+    let m = message(parse_with(
+        "tail_accent: 1.0,",
+        "tail_accent: 1.0, horns: 2,",
+    ));
+    assert!(m.contains("horns"), "{m}");
+    let m = message(parse_with("gait: BoundHop,", "gait: Slither,"));
+    assert!(m.contains("Slither"), "{m}");
+}
