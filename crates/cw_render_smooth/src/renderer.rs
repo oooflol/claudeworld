@@ -20,6 +20,7 @@ use crate::mesher::{
 };
 use crate::post::PostPass;
 use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform, jitter_px};
+use crate::resolve_fused::FusedTarget;
 use crate::scan_tex::ScanTextures;
 use crate::scatter::{ScatterGpu, ScatterPoint, collect_scatter};
 use crate::terrain_tex::{MATERIAL_SLOTS, MaterialGpu, TerrainTextures, material_gpu_table};
@@ -430,6 +431,8 @@ struct Targets {
     /// Tone mapped colour of the last resolve, input of the present pass.
     _display_texture: wgpu::Texture,
     display: wgpu::TextureView,
+    /// Whether `history` and `display` were created with `STORAGE_BINDING` (for `cs_resolve`).
+    fused_storage: bool,
 }
 
 /// Temporal state carried from frame to frame.
@@ -444,6 +447,17 @@ struct TemporalState {
     latest: usize,
     /// History index the last frame read.
     source: usize,
+}
+
+/// How the last frame was resolved into the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolveMode {
+    /// `fs_resolve` into the history and display texture, `fs_present` into the target.
+    TwoPass,
+    /// `cs_resolve` into the display texture, `fs_blit` into the target.
+    FusedBlit,
+    /// `cs_resolve` straight into the storage target.
+    FusedDirect(FusedTarget),
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -491,6 +505,11 @@ fn storage_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
 pub struct SmoothRenderer {
     device: wgpu::Device,
     format: wgpu::TextureFormat,
+    /// The render target can be bound as a storage texture (see
+    /// [`SmoothRenderer::set_storage_target`]).
+    storage_target: bool,
+    /// How the last frame was resolved.
+    resolve_mode: ResolveMode,
     table: MaterialTable,
     exclude_trees: bool,
     trees: TreeGpu,
@@ -1187,7 +1206,7 @@ impl SmoothRenderer {
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| GpuTimer::new(device, queue));
-        let targets = Self::create_targets(device, hdr_format, internal_size, output_size);
+        let targets = Self::create_targets(device, hdr_format, internal_size, output_size, false);
         let mut resolve = ResolvePass::new(device, format);
         let mut exposure = exposure;
         let mut post = post;
@@ -1203,6 +1222,8 @@ impl SmoothRenderer {
         let mut renderer = Self {
             device: device.clone(),
             format,
+            storage_target: false,
+            resolve_mode: ResolveMode::TwoPass,
             table: MaterialTable::from_registry(registry),
             exclude_trees: false,
             trees,
@@ -1451,6 +1472,7 @@ impl SmoothRenderer {
         hdr_format: wgpu::TextureFormat,
         internal: (u32, u32),
         output: (u32, u32),
+        fused_storage: bool,
     ) -> Targets {
         let size = (internal.0.max(1), internal.1.max(1));
         let output = (output.0.max(1), output.1.max(1));
@@ -1476,6 +1498,13 @@ impl SmoothRenderer {
         };
         let attach_sample =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        // Only add STORAGE_BINDING to history/display when the fused compute resolve is enabled:
+        // on Apple GPUs `MTLTextureUsageShaderWrite` disables lossless framebuffer compression.
+        let attach_storage = if fused_storage {
+            attach_sample | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC
+        } else {
+            attach_sample | wgpu::TextureUsages::COPY_SRC
+        };
         let depth_texture = texture(
             "smooth depth",
             size,
@@ -1514,12 +1543,12 @@ impl SmoothRenderer {
         let velocity_texture = texture("smooth velocity", size, VELOCITY_FORMAT, attach_sample);
         let velocity = velocity_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let history_textures: [wgpu::Texture; 2] = std::array::from_fn(|_| {
-            texture("smooth history", output, HISTORY_FORMAT, attach_sample)
+            texture("smooth history", output, HISTORY_FORMAT, attach_storage)
         });
         let history = std::array::from_fn(|i| {
             history_textures[i].create_view(&wgpu::TextureViewDescriptor::default())
         });
-        let display_texture = texture("smooth display", output, DISPLAY_FORMAT, attach_sample);
+        let display_texture = texture("smooth display", output, DISPLAY_FORMAT, attach_storage);
         let display = display_texture.create_view(&wgpu::TextureViewDescriptor::default());
         Targets {
             size,
@@ -1545,6 +1574,7 @@ impl SmoothRenderer {
             history,
             _display_texture: display_texture,
             display,
+            fused_storage,
         }
     }
 
@@ -1586,6 +1616,7 @@ impl SmoothRenderer {
                 exposure.state(),
                 bloom,
                 shafts,
+                targets.fused_storage,
             );
         }
         exposure.bind(device, &targets.hdr, targets.size);
@@ -1593,7 +1624,13 @@ impl SmoothRenderer {
 
     /// Re-creates the render targets at the given sizes and rebinds everything that reads them.
     fn rebuild_targets(&mut self, device: &wgpu::Device, internal: (u32, u32), output: (u32, u32)) {
-        self.targets = Self::create_targets(device, self.hdr_format, internal, output);
+        self.targets = Self::create_targets(
+            device,
+            self.hdr_format,
+            internal,
+            output,
+            self.targets.fused_storage,
+        );
         Self::bind_resolve(
             device,
             &mut self.resolve,
@@ -2847,6 +2884,13 @@ impl SmoothRenderer {
             ],
         };
         self.resolve.write(queue, &resolve);
+        if settings.taa_fused && !self.targets.fused_storage && self.resolve.fused_supports(None) {
+            let device = self.device.clone();
+            let (internal, output) = (self.targets.size, self.targets.output);
+            self.targets.fused_storage = true;
+            self.rebuild_targets(&device, internal, output);
+        }
+        self.resolve_mode = self.pick_resolve_mode(settings.taa_fused);
         let now = Instant::now();
         let frame_dt_s = self
             .last_frame_at
@@ -3492,18 +3536,83 @@ impl SmoothRenderer {
         self.exposure
             .encode(encoder, compute_stamps(smooth_slots::EXPOSURE));
         let (src, dst) = (self.temporal.source, self.temporal.latest);
-        self.resolve.encode_resolve(
-            encoder,
-            src,
-            &self.targets.history[dst],
-            &self.targets.display,
-            stamps(Some(smooth_slots::RESOLVE), None),
-        );
-        self.resolve.encode_present(
-            encoder,
-            target,
-            stamps(None, Some(smooth_slots::RESOLVE + 1)),
-        );
+        let fused_stamps = |end: bool| {
+            self.timer
+                .as_ref()
+                .filter(|_| timed)
+                .map(|t| wgpu::ComputePassTimestampWrites {
+                    query_set: &t.query_set,
+                    beginning_of_pass_write_index: Some(smooth_slots::RESOLVE),
+                    end_of_pass_write_index: end.then_some(smooth_slots::RESOLVE + 1),
+                })
+        };
+        let output = self.targets.output;
+        match self.resolve_mode {
+            ResolveMode::FusedDirect(kind) => self.resolve.encode_fused(
+                &self.device,
+                encoder,
+                src,
+                Some((kind, target)),
+                output,
+                fused_stamps(true),
+            ),
+            ResolveMode::FusedBlit => {
+                self.resolve.encode_fused(
+                    &self.device,
+                    encoder,
+                    src,
+                    None,
+                    output,
+                    fused_stamps(false),
+                );
+                self.resolve.encode_blit(
+                    encoder,
+                    target,
+                    stamps(None, Some(smooth_slots::RESOLVE + 1)),
+                );
+            }
+            ResolveMode::TwoPass => {
+                self.resolve.encode_resolve(
+                    encoder,
+                    src,
+                    &self.targets.history[dst],
+                    &self.targets.display,
+                    stamps(Some(smooth_slots::RESOLVE), None),
+                );
+                self.resolve.encode_present(
+                    encoder,
+                    target,
+                    stamps(None, Some(smooth_slots::RESOLVE + 1)),
+                );
+            }
+        }
+    }
+
+    /// Declares whether the targets given to [`SmoothRenderer::render`] have
+    /// `TextureUsages::STORAGE_BINDING`: then the fused resolve writes them directly (for an
+    /// `Rgba8Unorm` target, or `Bgra8Unorm` with `Features::BGRA8UNORM_STORAGE`) instead of
+    /// copying its output with one more pass.
+    pub fn set_storage_target(&mut self, on: bool) {
+        self.storage_target = on;
+        if on && !self.targets.fused_storage && self.resolve.fused_supports(None) {
+            let device = self.device.clone();
+            let (internal, output) = (self.targets.size, self.targets.output);
+            self.targets.fused_storage = true;
+            self.rebuild_targets(&device, internal, output);
+        }
+    }
+
+    fn pick_resolve_mode(&self, fused: bool) -> ResolveMode {
+        let direct = self
+            .storage_target
+            .then(|| FusedTarget::for_format(&self.device, self.format))
+            .flatten()
+            .filter(|&t| self.resolve.fused_supports(Some(t)));
+        match direct {
+            _ if !fused || !self.resolve.fused_supports(None) => ResolveMode::TwoPass,
+            Some(t) => ResolveMode::FusedDirect(t),
+            None => ResolveMode::FusedBlit,
+        }
     }
 
     /// Copies the opaque depth so the water and smoke shaders can read it.
@@ -3656,7 +3765,8 @@ impl SmoothRenderer {
     }
 
     /// Returns the last frame as tightly packed RGBA8 with sRGB encoding, exactly what the
-    /// surface shows (the resolved history is run through the present pass again). Blocking; for screenshots and tests. Returns
+    /// surface shows (the resolved history is run through the present pass again, or the fused
+    /// resolve into the display texture). Blocking; for screenshots and tests. Returns
     /// `(width, height, pixels)`.
     pub fn read_lit_image_srgb8(
         &self,
@@ -3683,9 +3793,23 @@ impl SmoothRenderer {
             label: Some("smooth readback"),
         });
         // The last frame is already resolved in the history: only the display transform runs.
+        // The fused resolve has no separate display transform: it runs again (same inputs, same
+        // output) into the display texture, which is then read.
+        let fused = self.resolve_mode != ResolveMode::TwoPass;
         if self.last_view.is_some() {
-            self.resolve.encode_present(&mut encoder, &view, None);
+            if fused {
+                let (src, output) = (self.temporal.source, self.targets.output);
+                self.resolve
+                    .encode_fused(device, &mut encoder, src, None, output, None);
+            } else {
+                self.resolve.encode_present(&mut encoder, &view, None);
+            }
         }
+        let source = if fused {
+            &self.targets._display_texture
+        } else {
+            &texture
+        };
         let padded = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smooth readback"),
@@ -3694,7 +3818,7 @@ impl SmoothRenderer {
             mapped_at_creation: false,
         });
         encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
+            source.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -3713,10 +3837,11 @@ impl SmoothRenderer {
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let data = buffer.slice(..).get_mapped_range();
-        let bgra = matches!(
-            self.format,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-        );
+        let bgra = !fused
+            && matches!(
+                self.format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            );
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for row in data.chunks(padded as usize) {
             for px in row[..(w * 4) as usize].chunks_exact(4) {
@@ -4581,5 +4706,124 @@ mod tests {
             brighter > 50,
             "the fire lights the ground: {brighter} pixels"
         );
+    }
+
+    /// The fused compute resolve (`cs_resolve`) and the two-pass fragment resolve (`fs_resolve` +
+    /// `fs_present`) match within the S2.6 parity gate (mean |Δ| <= 0.5/255, max <= 8/255) across
+    /// lit and debug views (skipped without a GPU).
+    #[test]
+    fn fused_and_two_pass_resolve_match() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig {
+            optional_features: wgpu::Features::BGRA8UNORM_STORAGE | wgpu::Features::SHADER_F16,
+            ..Default::default()
+        }) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let rock = registry
+            .iter()
+            .find(|(_, m)| {
+                m.phase == cw_data::Phase::Solid
+                    && m.detail.micro_shape == cw_data::MicroShape::None
+            })
+            .map(|(id, _)| id)
+            .expect("solid rock");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(96, 64, 96),
+        ));
+        for z in 0..3 {
+            for y in 0..2 {
+                for x in 0..3 {
+                    world.mark_loaded_air(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+        world.fill_box(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(96, 28, 96),
+            Voxel::from_material(rock),
+        );
+        world.fill_box(
+            VoxelPos::new(40, 28, 40),
+            VoxelPos::new(72, 42, 72),
+            Voxel::from_material(rock),
+        );
+        let out_size = (320, 200);
+        let in_size = (224, 140);
+        let camera = CameraView {
+            position_m: DVec3::new(4.8, 5.2, 1.2),
+            forward: Vec3::new(0.0, -0.22, 1.0).normalize(),
+        };
+        let mut render_seq = |fused: bool, view_mode: ViewMode| {
+            let format = if fused {
+                wgpu::TextureFormat::Rgba8Unorm
+            } else {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            };
+            let mut renderer = SmoothRenderer::new(
+                &gpu.device,
+                &gpu.queue,
+                format,
+                &mut world,
+                &registry,
+                out_size,
+                in_size,
+                MesherKind::SurfaceNets,
+            );
+            renderer.set_storage_target(fused);
+            renderer.sync_world(&gpu.queue, &mut world);
+            let usage = if fused {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            };
+            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("parity target"),
+                size: wgpu::Extent3d {
+                    width: out_size.0,
+                    height: out_size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            });
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let settings = RenderSettings {
+                taa: true,
+                taa_fused: fused,
+                view_mode,
+                ..RenderSettings::default()
+            };
+            for _ in 0..8 {
+                let mut encoder = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                renderer.render(&gpu.queue, &mut encoder, &view, &camera, &settings);
+                gpu.queue.submit(Some(encoder.finish()));
+                renderer.end_frame(&gpu.device);
+            }
+            renderer.read_lit_image_srgb8(&gpu.device, &gpu.queue).2
+        };
+        for mode in [ViewMode::Lit, ViewMode::Albedo, ViewMode::Normals] {
+            let a = render_seq(false, mode);
+            let b = render_seq(true, mode);
+            let (mut sum, mut max_d) = (0u64, 0u8);
+            for (x, y) in a.iter().zip(&b) {
+                let d = x.abs_diff(*y);
+                sum += u64::from(d);
+                max_d = max_d.max(d);
+            }
+            let mean = sum as f64 / a.len() as f64;
+            assert!(
+                mean <= 0.5 && max_d <= 8,
+                "{mode:?}: fused vs two-pass mean={mean:.4}/255 max={max_d}/255"
+            );
+        }
     }
 }

@@ -112,7 +112,7 @@ impl RenderBackend {
         mesher: MesherKind,
         internal: (u32, u32),
     ) -> Self {
-        Self::Smooth(Box::new(SmoothRenderer::new(
+        let mut renderer = SmoothRenderer::new(
             &gpu.device,
             &gpu.queue,
             gpu.config.format,
@@ -121,7 +121,13 @@ impl RenderBackend {
             (gpu.config.width, gpu.config.height),
             internal,
             mesher,
-        )))
+        );
+        renderer.set_storage_target(
+            gpu.config
+                .usage
+                .contains(wgpu::TextureUsages::STORAGE_BINDING),
+        );
+        Self::Smooth(Box::new(renderer))
     }
 
     /// The ray marcher, if that is the backend (shader and material reload).

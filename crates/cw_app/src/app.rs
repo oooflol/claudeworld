@@ -404,6 +404,18 @@ fn dyn_demo_count(opts: &Options) -> usize {
         })
 }
 
+/// `--set taa_fused=1` enables the single-pass compute resolve + CAS (and storage surface).
+const TAA_FUSED_KEY: &str = "taa_fused";
+
+/// Whether the fused compute resolve was requested via `--set taa_fused=1`.
+fn taa_fused(opts: &Options) -> bool {
+    opts.overrides
+        .iter()
+        .rev()
+        .find(|(k, _)| k == TAA_FUSED_KEY)
+        .is_some_and(|(_, v)| *v > 0.5)
+}
+
 /// Applies one `--set key=value` override to the render settings. Returns whether the key is
 /// known. Booleans are 0 or 1.
 fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
@@ -415,6 +427,7 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
         "shadow_lod" => settings.shadow_lod_distance_m = value,
         "taa" => settings.taa = value > 0.5,
         "taa_history" => settings.taa_history_weight = value,
+        TAA_FUSED_KEY => settings.taa_fused = value > 0.5,
         "render_scale" => settings.render_scale = value.clamp(0.25, 1.0),
         "shadow_half" => settings.shadow_half_res = value > 0.5,
         "checker" => settings.checkerboard = value > 0.5,
@@ -1558,8 +1571,13 @@ impl App {
             GpuConfig {
                 vsync: !(self.opts.bench_render || self.opts.bench_gpu_headless),
                 optional_features: wgpu::Features::TIMESTAMP_QUERY
-                    | wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+                    | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+                    | wgpu::Features::BGRA8UNORM_STORAGE
+                    | wgpu::Features::SHADER_F16,
                 max_buffer_limits: true,
+                // The smooth renderer's fused resolve writes the surface directly.
+                storage_surface: self.opts.renderer == RendererKind::Smooth
+                    && taa_fused(&self.opts),
             },
         ))
         .context("cannot initialise GPU")?;
@@ -2660,7 +2678,7 @@ impl App {
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: gfx.gpu.config.format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        usage: gfx.gpu.config.usage,
                         view_formats: &[],
                     });
                     gfx.offscreen = Some((texture, size));

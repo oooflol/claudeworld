@@ -21,6 +21,7 @@ pub mod mesher;
 mod post;
 pub mod renderer;
 mod resolve;
+mod resolve_fused;
 pub mod scan_tex;
 pub mod scatter;
 mod smoke;
