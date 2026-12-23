@@ -8,6 +8,7 @@ use crate::dynamic::{self, DynamicGpu};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
 use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
 use crate::far_surface::FarSurfaceGpu;
+use crate::fauna::{FaunaInstance, gpu::FaunaGpu};
 use crate::frustum::Frustum;
 use crate::ground_cover::{CoverGpu, CoverPoint, collect_cover};
 use crate::gtao::{AO_FORMAT, GtaoInputs, GtaoPass, half_size};
@@ -486,6 +487,8 @@ pub struct SmoothRenderer {
     water: WaterGpu,
     smoke: crate::smoke::SmokeGpu,
     dynamic: DynamicGpu,
+    /// Procedural quadruped animals.
+    fauna: FaunaGpu,
     point_lights: Vec<PointLight>,
     /// The last prepared frame has water to draw (opaque depth is copied and the water drawn).
     water_active: bool,
@@ -1104,6 +1107,15 @@ impl SmoothRenderer {
             &frame_bgl,
             &cascade_bgl,
         );
+        let fauna = FaunaGpu::new(
+            device,
+            hdr_format,
+            DEPTH_FORMAT,
+            SAMPLES,
+            TERRAIN_WGSL,
+            &frame_bgl,
+            &cascade_bgl,
+        );
         let gtao = GtaoPass::new(device, hdr_format, TERRAIN_WGSL, &frame_bgl);
         let mut water = WaterGpu::new(device, hdr_format, DEPTH_FORMAT, SAMPLES, &frame_bgl);
         let mut smoke = crate::smoke::SmokeGpu::new(device, hdr_format, &frame_bgl);
@@ -1160,6 +1172,7 @@ impl SmoothRenderer {
             water_bytes: 0,
             water,
             dynamic,
+            fauna,
             point_lights: Vec::new(),
             water_active: false,
             smoke_active: false,
@@ -1623,6 +1636,21 @@ impl SmoothRenderer {
         self.dynamic.set_boxes(boxes);
     }
 
+    /// Replaces the animals drawn this frame as procedural quadrupeds. `species` holds the
+    /// anatomy of every species (indexed by [`FaunaInstance::species`]); the meshes are rebuilt
+    /// only when it changes. `dt_s` is the simulated time since the previous call (0 while
+    /// paused): it advances the gaits and the idle motion. The nearest
+    /// [`crate::fauna::gpu::MAX_FAUNA`] animals are posed, frustum culled, drawn into the
+    /// G-buffer and cast into the two nearest shadow cascades.
+    pub fn set_fauna(
+        &mut self,
+        species: &[cw_data::QuadrupedAnatomy],
+        animals: &[FaunaInstance],
+        dt_s: f32,
+    ) {
+        self.fauna.set(&self.device, species, animals, dt_s);
+    }
+
     /// Binds (or unbinds with `None`) the hydro shallow-water grid. The simulation's GPU buffers
     /// are read directly by the water pass; nothing is copied.
     pub fn set_water_grid(&mut self, device: &wgpu::Device, grid: Option<WaterGrid>) {
@@ -1658,6 +1686,7 @@ impl SmoothRenderer {
         let tree = self.trees.stats();
         let cover = self.cover.stats();
         let scatter = self.scatter.stats();
+        let fauna = self.fauna.stats();
         SmoothStats {
             mesher: self.mesher,
             total_chunks: self.terrain_chunks,
@@ -1696,6 +1725,9 @@ impl SmoothRenderer {
             hydro_patches: u64::from(self.water.patches()),
             dynamic_boxes: self.dynamic.total(),
             dynamic_drawn: self.dynamic.drawn(),
+            fauna_animals: fauna.total,
+            fauna_drawn: fauna.drawn,
+            fauna_triangles: fauna.triangles,
             point_lights: self.point_lights.len(),
         }
     }
@@ -2336,6 +2368,7 @@ impl SmoothRenderer {
                 .map(|t| t.terrain.bytes + t.water.as_ref().map_or(0, |w| w.bytes))
                 .sum::<u64>()
             + self.dynamic.bytes()
+            + self.fauna.stats().bytes
             + self.trees.stats().bytes
             + self.cover.stats().bytes
             + self.scatter.stats().bytes
@@ -2607,6 +2640,13 @@ impl SmoothRenderer {
             &main_frustum,
             &live_frustums[..dynamic::SHADOW_CASCADES],
         );
+        self.fauna.prepare(
+            &self.device,
+            queue,
+            cam,
+            &main_frustum,
+            &live_frustums[..crate::fauna::gpu::SHADOW_CASCADES],
+        );
 
         // Which cascades to re-render. Cascade 0 is cheap and always drawn; 1 and 2 keep their
         // depth maps while the sun, their slice, what they draw and the terrain inside stay put,
@@ -2654,10 +2694,12 @@ impl SmoothRenderer {
             // Never rendered: nothing to reuse.
             *render |= cache.is_none();
         }
+        // Moving boxes and animals share the overlay of cascade 1.
         let plan = cascade_cache::plan_overlay(
             render_cascade[1],
-            self.dynamic.shadow_count(1),
-            self.dynamic.shadow_signature(1),
+            self.dynamic.shadow_count(1) + self.fauna.shadow_count(1),
+            (self.dynamic.shadow_signature(1) ^ self.fauna.shadow_signature(1).rotate_left(17))
+                .wrapping_add(self.fauna.shadow_count(1) as u64),
             self.layer1_dynamic,
         );
         self.layer1_dynamic = plan.applied;
@@ -2998,6 +3040,9 @@ impl SmoothRenderer {
             if i != 1 {
                 self.dynamic
                     .draw_shadow(&mut pass, i, &self.cascade_binds[i]);
+                if !self.skip("fauna") {
+                    self.fauna.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
+                }
             }
         }
         // Cascade 1: the live layer is the cached static map plus this frame's moving boxes.
@@ -3042,6 +3087,9 @@ impl SmoothRenderer {
                 multiview_mask: None,
             });
             self.dynamic.draw_shadow(&mut pass, 1, &self.overlay_bind);
+            if !self.skip("fauna") {
+                self.fauna.draw_shadow(&mut pass, 1, &self.overlay_bind);
+            }
         }
         let attachment = |view| wgpu::RenderPassColorAttachment {
             view,
@@ -3116,6 +3164,9 @@ impl SmoothRenderer {
             self.cover.draw(&mut pass, &self.frame_bind);
         }
         self.dynamic.draw_main(&mut pass, &self.frame_bind);
+        if !self.skip("fauna") {
+            self.fauna.draw_main(&mut pass, &self.frame_bind);
+        }
         drop(pass);
         // Half-resolution GTAO of the ambient light, then the full-resolution composite: contact
         // shadows on the direct light, `direct + ambient`, aerial perspective.

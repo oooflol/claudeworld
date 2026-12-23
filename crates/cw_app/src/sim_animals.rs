@@ -1,12 +1,18 @@
 //! App side of the animals (`cw_sim_animals`): registration, the initial fauna of the lab and
-//! of the world, `DynamicBox` bodies (torso, head, tail and four swinging legs), the player's
-//! hunting hook and the "Animals" section of the Lab panel.
+//! of the world, how they are drawn (procedural quadrupeds for the smooth renderer, see
+//! [`AnimalsTool::fauna_instances`]; `DynamicBox` bodies of torso, head, tail and four swinging
+//! legs for the voxel renderer), the player's hunting hook and the "Animals" section of the Lab
+//! panel.
 
 use anyhow::{Context, Result};
 use cw_core::glam::{DVec3, Quat, Vec3};
 use cw_core::ids::MaterialId;
-use cw_data::{AnimalBody, AnimalRegistry, AnimalSpecies, Diet, MaterialRegistry, Phase};
+use cw_core::time::TICK_DT_S;
+use cw_data::{
+    AnimalBody, AnimalRegistry, AnimalSpecies, Diet, MaterialRegistry, Phase, QuadrupedAnatomy,
+};
 use cw_render::DynamicBox;
+use cw_render_smooth::fauna::FaunaInstance;
 use cw_sim::ForagePort;
 use cw_sim_animals::locomotion::Terrain;
 use cw_sim_animals::{
@@ -16,6 +22,7 @@ use cw_sim_animals::{
 use cw_ui::{AnimalsPanelData, AnimalsSpeciesRow};
 use cw_voxel::VoxelWorld;
 use cw_worldgen::{LabTerrain, WorldPlan};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// `--set` key: 1 turns the animals off (default 0, on).
@@ -37,6 +44,15 @@ const LEG_SWING_WALK_RAD: f32 = 0.5;
 const LEG_SWING_RUN_RAD: f32 = 0.85;
 /// Smallest scale of a newborn relative to the adult body.
 const MIN_BODY_SCALE: f32 = 0.3;
+/// Ground under animals closer than this to the camera is fitted with a plane (feet follow
+/// slopes); farther ones stand on flat ground, m.
+const GROUND_FIT_DISTANCE_M: f64 = 90.0;
+/// An animal that moved farther than this since its ground was fitted is fitted again, m.
+const GROUND_REFIT_M: f64 = 0.15;
+/// Steepest slope the fitted ground plane may report (rise per metre).
+const MAX_GROUND_SLOPE: f32 = 1.0;
+/// Snapshot positions further apart than this are a teleport, not a step, m.
+const TELEPORT_M: f64 = 5.0;
 
 /// A group of animals placed at the start: the `rank`-th species of `diet` in the data.
 struct FaunaGroup {
@@ -469,6 +485,89 @@ pub struct AnimalsTool {
     spawned_by_buttons: u32,
     harvested_kg: f64,
     reload_error: Option<String>,
+    /// The anatomy of every species, in id order (for the smooth renderer).
+    anatomy: Vec<QuadrupedAnatomy>,
+    /// What [`AnimalsTool::fauna_instances`] keeps between frames.
+    track: FaunaTrack,
+}
+
+/// Position and heading of every animal in one snapshot.
+type Placements = BTreeMap<AnimalId, (DVec3, f32)>;
+
+/// A ground plane fitted under an animal: where it was fitted, the height at that point and the
+/// slope (rise per metre along world `x` and `z`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GroundFit {
+    at_m: DVec3,
+    height_m: f64,
+    slope: [f32; 2],
+}
+
+/// The two newest snapshots (to interpolate between ticks), the last display time and the
+/// fitted ground planes.
+#[derive(Debug, Default)]
+struct FaunaTrack {
+    older: Option<(u64, Placements)>,
+    newer: Option<(u64, Placements)>,
+    last_display_tick: Option<f64>,
+    ground: BTreeMap<AnimalId, GroundFit>,
+}
+
+/// Angle from `a` to `b` by the short way, scaled by `t`.
+fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
+    let d = (b - a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    a + d * t
+}
+
+/// Fits a plane to the standable ground around `pos_m` within `half_m` (a 3 x 3 grid of voxel
+/// columns). `None` when fewer than five columns have footing.
+fn fit_ground(terrain: &Terrain<'_>, pos_m: DVec3, half_m: f64) -> Option<GroundFit> {
+    use cw_sim_animals::locomotion::{ground_of, voxel_of};
+    let voxel_m = f64::from(cw_core::consts::VOXEL_SIZE_M);
+    let ref_y = ground_of(pos_m.y);
+    let mut samples: Vec<(f64, f64, f64)> = Vec::with_capacity(9);
+    for i in -1..=1 {
+        for k in -1..=1 {
+            let (dx, dz) = (f64::from(i) * half_m, f64::from(k) * half_m);
+            let (vx, vz) = (voxel_of(pos_m.x + dx), voxel_of(pos_m.z + dz));
+            if let Some(f) = terrain.footing(vx, vz, ref_y, 2) {
+                // The top of the voxel, measured from the middle of its column.
+                let cx = (f64::from(vx) + 0.5) * voxel_m - pos_m.x;
+                let cz = (f64::from(vz) + 0.5) * voxel_m - pos_m.z;
+                samples.push((cx, cz, f64::from(f.ground_y + 1) * voxel_m));
+            }
+        }
+    }
+    if samples.len() < 5 {
+        return None;
+    }
+    let n = samples.len() as f64;
+    let (mx, mz, mh) = samples.iter().fold((0.0, 0.0, 0.0), |(a, b, c), s| {
+        (a + s.0 / n, b + s.1 / n, c + s.2 / n)
+    });
+    let (mut sxx, mut szz, mut sxz, mut sxh, mut szh) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for &(x, z, h) in &samples {
+        let (x, z, h) = (x - mx, z - mz, h - mh);
+        sxx += x * x;
+        szz += z * z;
+        sxz += x * z;
+        sxh += x * h;
+        szh += z * h;
+    }
+    let det = sxx * szz - sxz * sxz;
+    if det.abs() < 1.0e-9 {
+        return None;
+    }
+    let gx = (sxh * szz - szh * sxz) / det;
+    let gz = (szh * sxx - sxh * sxz) / det;
+    let clamp = |g: f64| (g as f32).clamp(-MAX_GROUND_SLOPE, MAX_GROUND_SLOPE);
+    // Height of the plane under the animal, kept within a voxel and a half of its feet.
+    let height = (mh - gx * mx - gz * mz).clamp(pos_m.y - 0.15, pos_m.y + 0.15);
+    Some(GroundFit {
+        at_m: pos_m,
+        height_m: height,
+        slope: [clamp(gx), clamp(gz)],
+    })
 }
 
 /// Creates the animal subsystem, or `None` when `--set animals_off=1`. Its forage port is
@@ -487,12 +586,18 @@ pub fn create(
         skins_for(&registry, materials).context("no solid material to draw the animals with")?;
     let tool = AnimalsTool {
         handle,
-        registry,
         skins,
         spawn_site_m: None,
         spawned_by_buttons: 0,
         harvested_kg: 0.0,
         reload_error: None,
+        anatomy: registry
+            .species()
+            .iter()
+            .map(|s| s.anatomy.clone())
+            .collect(),
+        track: FaunaTrack::default(),
+        registry,
     };
     Ok(Some((animals, tool)))
 }
@@ -534,6 +639,124 @@ impl AnimalsTool {
             let scale = body_scale(view.mass_kg, spec.adult_mass_kg);
             append_animal_boxes(view, &spec.body, scale, (skin.body, skin.accent), out);
         }
+    }
+
+    /// The anatomy of every species in id order (what [`FaunaInstance::species`] indexes).
+    pub fn anatomy(&self) -> &[QuadrupedAnatomy] {
+        &self.anatomy
+    }
+
+    /// Fills `out` with the animals near `camera_m` for the smooth renderer's procedural fauna:
+    /// at most [`MAX_DRAWN_ANIMALS`], nearest first, within [`DRAW_DISTANCE_M`]. Positions and
+    /// headings are interpolated between the two newest snapshots at `display_tick` (the
+    /// simulation's fractional tick to draw), speeds come from the distance between them, and
+    /// with `ground` (the world and its materials) a plane fitted to the voxel ground under
+    /// each nearby animal gives its slope. Returns the simulated time since the previous call
+    /// in seconds (0 while paused), which drives the gaits.
+    pub fn fauna_instances(
+        &mut self,
+        camera_m: DVec3,
+        display_tick: f64,
+        ground: Option<(&VoxelWorld, &MaterialRegistry)>,
+        out: &mut Vec<FaunaInstance>,
+    ) -> f32 {
+        out.clear();
+        let snap = self.handle.snapshot();
+        let track = &mut self.track;
+        if track.newer.as_ref().is_none_or(|(t, _)| *t != snap.tick) {
+            let placed: Placements = snap
+                .animals
+                .iter()
+                .map(|a| (a.id, (a.pos_m, a.yaw_rad)))
+                .collect();
+            track.older = track.newer.replace((snap.tick, placed));
+        }
+        let dt_s = track.last_display_tick.map_or(0.0, |last| {
+            ((display_tick - last) * TICK_DT_S).clamp(0.0, 0.25)
+        });
+        track.last_display_tick = Some(display_tick);
+        // The state after tick `n` is drawn at display time `n + 1`.
+        let (older_tick, older) = match &track.older {
+            Some((t, p)) => (Some(*t), Some(p)),
+            None => (None, None),
+        };
+        let span_ticks = older_tick.map_or(1, |t| snap.tick.saturating_sub(t).max(1));
+        let f = older_tick.map_or(1.0, |t| {
+            ((display_tick - (t as f64 + 1.0)) / span_ticks as f64).clamp(0.0, 1.0)
+        });
+        let terrain = ground.map(|(world, registry)| Terrain {
+            world,
+            registry,
+            moisture: None,
+            step_voxels: 3,
+            max_wade_depth_m: 0.3,
+        });
+        let mut near: Vec<(f64, &AnimalView)> = snap
+            .animals
+            .iter()
+            .map(|a| (a.pos_m.distance_squared(camera_m), a))
+            .filter(|(d, _)| *d <= DRAW_DISTANCE_M * DRAW_DISTANCE_M)
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+        near.truncate(MAX_DRAWN_ANIMALS);
+        for (dist2, view) in near {
+            let Some(spec) = self.registry.get(view.species) else {
+                continue;
+            };
+            let (mut pos, mut yaw, mut speed) = (view.pos_m, view.yaw_rad, 0.0);
+            if let Some(&(p0, y0)) = older.and_then(|o| o.get(&view.id)) {
+                let step = view.pos_m - p0;
+                if step.length() < TELEPORT_M {
+                    pos = p0 + step * f;
+                    yaw = lerp_angle(y0, view.yaw_rad, f as f32);
+                    speed = (step.x.hypot(step.z) / (span_ticks as f64 * TICK_DT_S)) as f32;
+                }
+            }
+            let scale = body_scale(view.mass_kg, spec.adult_mass_kg);
+            let mut slope = [0.0, 0.0];
+            if dist2 <= GROUND_FIT_DISTANCE_M * GROUND_FIT_DISTANCE_M {
+                let cached = track.ground.get(&view.id).copied();
+                let stale = cached.is_none_or(|g| g.at_m.distance(pos) > GROUND_REFIT_M);
+                let fit = match (&terrain, stale) {
+                    (Some(t), true) => {
+                        let half = (0.5 * f64::from(spec.anatomy.body_length_m * scale)).max(0.3);
+                        let fit = fit_ground(t, pos, half);
+                        match fit {
+                            Some(g) => {
+                                track.ground.insert(view.id, g);
+                            }
+                            None => {
+                                track.ground.remove(&view.id);
+                            }
+                        }
+                        fit
+                    }
+                    _ => cached,
+                };
+                if let Some(g) = fit {
+                    slope = g.slope;
+                    // The fitted height follows the animal between refits along the slope.
+                    let d = pos - g.at_m;
+                    let plane = g.height_m + f64::from(slope[0]) * d.x + f64::from(slope[1]) * d.z;
+                    pos.y = plane.clamp(pos.y - 0.15, pos.y + 0.15);
+                }
+            }
+            out.push(FaunaInstance {
+                id: view.id.0,
+                species: view.species.index() as u32,
+                pos_m: pos,
+                yaw_rad: yaw,
+                speed_m_s: speed,
+                scale,
+                ground_slope: slope,
+                head_down: matches!(view.state, BehaviorState::Graze | BehaviorState::Drink),
+            });
+        }
+        // Forget the ground of animals that died or left.
+        let alive: std::collections::BTreeSet<AnimalId> =
+            snap.animals.iter().map(|a| a.id).collect();
+        track.ground.retain(|id, _| alive.contains(id));
+        dt_s as f32
     }
 
     /// The nearest animal on the ray from `eye_m` along `forward` within [`HARVEST_REACH_M`]
@@ -600,6 +823,11 @@ impl AnimalsTool {
                 .all(|(a, b)| a.name == b.name);
         if same && let Some(skins) = skins_for(&registry, materials) {
             self.skins = skins;
+            self.anatomy = registry
+                .species()
+                .iter()
+                .map(|s| s.anatomy.clone())
+                .collect();
             self.registry = Arc::clone(&registry);
         }
         self.handle.reload(registry);
