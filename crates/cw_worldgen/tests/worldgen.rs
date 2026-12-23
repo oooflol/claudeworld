@@ -427,12 +427,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// 0.22): cliff faces are blockier and less jagged (both samples contain cliffs).
 /// Re-recorded for Round-5 S2.1: stair input uses the province step: fins removed (the step
 /// height no longer varies with a noise field; `face_shift_m` 1.1 and `step_jitter` 0.30 again).
+/// Re-recorded for Round-5 Stage 3 (ADR 0009): `scattered_boulders` are physical props, stamped
+/// into the voxels as granite faceted rocks on the surface (surface sample only; the underground
+/// sample keeps its value).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0xf1a833f7dd52d90d, 0xbaf65c48df5432d6];
+    let expected: [u64; 2] = [0xf1a833f7dd52d90d, 0x33aa5c21aab2ca96];
     assert_eq!(got, expected);
 }
 

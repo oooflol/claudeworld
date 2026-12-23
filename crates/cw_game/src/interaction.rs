@@ -103,6 +103,10 @@ pub struct ActiveTool {
     pub footprint_voxels: (u8, u8, u8),
     /// What the dig button does with it: dig, or light the voxel under the crosshair.
     pub action: ToolAction,
+    /// Radius of the chop sphere in metres for a tool that chops (an axe, ADR 0009): a stroke
+    /// on a solid takes the voxels of the hit material within this radius of the hit voxel
+    /// instead of the footprint.
+    pub chop_radius_m: Option<f32>,
 }
 
 impl ActiveTool {
@@ -114,6 +118,7 @@ impl ActiveTool {
             reach_m: tools.hand.reach_m,
             footprint_voxels: (1, 1, 1),
             action: ToolAction::Dig,
+            chop_radius_m: None,
         }
     }
 
@@ -132,6 +137,7 @@ impl ActiveTool {
             reach_m: def.reach_m,
             footprint_voxels: def.footprint_voxels,
             action: def.action,
+            chop_radius_m: def.chop_radius_m,
         })
     }
 }
@@ -352,9 +358,19 @@ pub fn plan_dig(
         return Err(DigBlock::NotLoaded);
     }
     let point = aim.eye_m + aim.forward.as_dvec3() * f64::from(hit.distance_m);
+    let target_material = world.get(hit.voxel).material();
+    let chop = tool.chop_radius_m.filter(|_| {
+        env.registry
+            .get(target_material)
+            .is_some_and(|m| m.phase == Phase::Solid)
+    });
+    let cells = match chop {
+        Some(r) => crate::felling::chop_cells(world, hit.voxel, r),
+        None => footprint_cells(&hit, point, tool.footprint_voxels),
+    };
     let mut voxels = Vec::new();
     let mut time_s = 0.0;
-    for pos in footprint_cells(&hit, point, tool.footprint_voxels) {
+    for pos in cells {
         let is_target = pos == hit.voxel;
         if !editable(world, pos) {
             continue;

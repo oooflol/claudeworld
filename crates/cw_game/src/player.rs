@@ -354,6 +354,11 @@ impl Player {
         self.interaction.last_place()
     }
 
+    /// The carry limits of the data (the walking-speed limit and the heaviest liftable body).
+    pub fn carry(&self) -> &CarryData {
+        &self.carry
+    }
+
     /// The factor on the walking speed that the carried mass gives: 1 up to the carry limit of
     /// the data, falling linearly to 0 at twice the limit.
     pub fn carry_speed_factor(&self) -> f32 {

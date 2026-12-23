@@ -482,9 +482,22 @@ fn cliff_columns_are_seamless_across_chunk_borders() {
             lo.0.z.max((site.cz - R) * 32),
             hi.0.z.min((site.cz + R + 1) * 32),
         );
+        // Columns under a physical boulder (ADR 0009) have the boulder on top of the ground.
+        let mut under_props = std::collections::BTreeSet::new();
+        for cz in site.cz - R - 1..=site.cz + R + 1 {
+            for cx in site.cx - R - 1..=site.cx + R + 1 {
+                for p in f.source.props_in_chunk(cx, cz) {
+                    under_props.extend(p.stamp.cells().iter().map(|c| (c.x, c.z)));
+                }
+            }
+        }
         for vz in z0..z1 {
             let mut prev: Option<i32> = None;
             for vx in x0..x1 {
+                if under_props.contains(&(vx, vz)) {
+                    prev = None;
+                    continue;
+                }
                 let h = f
                     .source
                     .surface_height_m((vx as f32 + 0.5) * 0.1, (vz as f32 + 0.5) * 0.1);

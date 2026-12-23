@@ -3,6 +3,7 @@
 //! terrain, instanced trees; no MSAA) and the offscreen read-back.
 
 use crate::atmos::{AERIAL_FAR_M, AtmosGpu, AtmosUniform, SKY_SH_BYTES, altitude_km};
+use crate::bodies::{BodiesGpu, BodyFrame, BodyInstance};
 use crate::cascade_cache::{self, CachedCascade, ShadowChange};
 use crate::dirty_queue::{DIRTY_DATA, DIRTY_LOD, DirtyQueue, chunk_distance_m};
 use crate::dynamic::{self, DynamicGpu};
@@ -18,6 +19,7 @@ use crate::gtao::{AO_FORMAT, GtaoInputs, GtaoPass, half_size};
 use crate::mesher::{
     ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh, mesh_chunk_lod, mesh_chunk_water_lod,
 };
+use crate::physical::{PhysicalProxy, PropTracker};
 use crate::post::PostPass;
 use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform, jitter_px};
 use crate::resolve_fused::FusedTarget;
@@ -565,6 +567,14 @@ pub struct SmoothRenderer {
     water: WaterGpu,
     smoke: crate::smoke::SmokeGpu,
     dynamic: DynamicGpu,
+    /// Rigid bodies drawn as trees or from their voxels (ADR 0009).
+    bodies: BodiesGpu,
+    /// The table voxel bodies are meshed with: every solid, trees included.
+    body_table: MaterialTable,
+    /// Physical props and their intact states (proxy while intact, ADR 0009).
+    props: PropTracker,
+    /// Revision of `props` the scatter proxies were built for.
+    props_revision: u64,
     /// Procedural quadruped animals.
     fauna: FaunaGpu,
     point_lights: Vec<PointLight>,
@@ -1201,6 +1211,16 @@ impl SmoothRenderer {
             &frame_bgl,
             &cascade_bgl,
         );
+        let bodies = BodiesGpu::new(
+            device,
+            hdr_format,
+            DEPTH_FORMAT,
+            SAMPLES,
+            TERRAIN_WGSL,
+            &frame_bgl,
+            &cascade_bgl,
+            trees.leaf_layout(),
+        );
         let fauna = FaunaGpu::new(
             device,
             hdr_format,
@@ -1273,6 +1293,10 @@ impl SmoothRenderer {
             water_bytes: 0,
             water,
             dynamic,
+            bodies,
+            body_table: MaterialTable::from_registry(registry),
+            props: PropTracker::default(),
+            props_revision: 0,
             fauna,
             point_lights: Vec::new(),
             water_active: false,
@@ -1758,6 +1782,52 @@ impl SmoothRenderer {
         self.dynamic.set_boxes(boxes);
     }
 
+    /// Replaces the rigid bodies drawn this frame (ADR 0009): felled trees and logs with their
+    /// species mesh, clip planes and end-grain caps; anything else meshed from its voxels and
+    /// cached by the voxel signature, rebuilding at most [`crate::bodies::MESH_BUDGET_MS`] per
+    /// call. Bodies that cannot be drawn yet are returned so the caller can draw a stand-in.
+    pub fn set_bodies(&mut self, bodies: &[BodyInstance]) -> BodyFrame {
+        let cam = self.last_camera_pos.unwrap_or(DVec3::ZERO);
+        self.bodies.set_bodies(
+            &self.device,
+            bodies,
+            &self.body_table,
+            self.mesher,
+            self.trees.botanical(),
+            cam,
+        )
+    }
+
+    /// Replaces the physical props near the camera (ADR 0009). An intact prop is drawn as its
+    /// faceted proxy and its cells are left out of the chunk meshes; once its voxels change it
+    /// is drawn from them. Chunks whose mask changes are meshed again.
+    pub fn set_physical_props(&mut self, world: &VoxelWorld, props: &[PhysicalProxy]) {
+        for pos in self.props.set(props, world, &self.body_table) {
+            if self.known.contains_key(&pos) {
+                self.dirty.insert(pos, DIRTY_DATA);
+            }
+        }
+        self.sync_prop_proxies();
+    }
+
+    /// Whether the physical prop with this key is drawn as a proxy (`None`: not tracked).
+    pub fn physical_prop_intact(&self, key: u64) -> Option<bool> {
+        self.props.is_intact(key)
+    }
+
+    fn sync_prop_proxies(&mut self) {
+        if self.props.revision != self.props_revision {
+            self.props_revision = self.props.revision;
+            self.scatter
+                .set_physical(self.props.proxy_points(&self.body_table));
+        }
+    }
+
+    /// Whether the voxel mesh of a body signature is cached (drawn without a stand-in).
+    pub fn has_body_mesh(&self, signature: u64) -> bool {
+        self.bodies.has_mesh(signature)
+    }
+
     /// Replaces the animals drawn this frame as procedural quadrupeds. `species` holds the
     /// anatomy of every species (indexed by [`FaunaInstance::species`]); the meshes are rebuilt
     /// only when it changes. `dt_s` is the simulated time since the previous call (0 while
@@ -1847,6 +1917,11 @@ impl SmoothRenderer {
             hydro_patches: u64::from(self.water.patches()),
             dynamic_boxes: self.dynamic.total(),
             dynamic_drawn: self.dynamic.drawn(),
+            bodies: self.bodies.total(),
+            bodies_drawn: self.bodies.drawn(),
+            body_meshes: self.bodies.cached_meshes(),
+            physical_props: self.props.counts().0,
+            physical_intact: self.props.counts().1,
             fauna_animals: fauna.total,
             fauna_drawn: fauna.drawn,
             fauna_triangles: fauna.triangles,
@@ -2177,8 +2252,18 @@ impl SmoothRenderer {
         let flush_est = Duration::from_secs_f32(self.flush_ms.max(0.0) / 1000.0);
         let budget = budget.map(|b| b.saturating_sub(flush_est));
         let over = |share: u32| budget.is_some_and(|b| started.elapsed() >= b / share);
+        let mut changed: Vec<ChunkPos> = Vec::new();
         for delta in world.take_dirty_chunks(usize::MAX) {
             self.mark_dirty(world, &delta);
+            changed.push(delta.pos);
+        }
+        if !changed.is_empty() {
+            for pos in self.props.on_changed(&changed, world, &self.body_table) {
+                if self.known.contains_key(&pos) {
+                    self.dirty.insert(pos, DIRTY_DATA);
+                }
+            }
+            self.sync_prop_proxies();
         }
         let mut stats = SyncStats::default();
         let cam = self.lod_camera();
@@ -2227,9 +2312,12 @@ impl SmoothRenderer {
                 Duration::from_secs_f32(self.job_wall_ms.max(0.0) * JOB_EST_MARGIN / 1000.0);
             let (table, kind) = (&self.table, self.mesher);
             let rules: &[cw_data::ResolvedScatterRule] = &self.scatter_rules;
+            let masks: Vec<Option<crate::mesher::CellMask>> =
+                jobs.iter().map(|j| self.props.mask_for(j.0)).collect();
             let results: Vec<(ChunkPos, u8, u8, MeshOutcome, f32)> = jobs
                 .par_iter()
-                .map(|&(pos, lod, flags)| {
+                .zip(masks.par_iter())
+                .map(|(&(pos, lod, flags), mask)| {
                     let t = Instant::now();
                     if deadline.is_some_and(|d| t + job_est > d)
                         && started_any.swap(true, Ordering::Relaxed)
@@ -2237,7 +2325,12 @@ impl SmoothRenderer {
                         return (pos, lod, flags, MeshOutcome::Deferred, 0.0);
                     }
                     started_any.store(true, Ordering::Relaxed);
-                    let mesh = mesh_chunk_lod(world, table, pos, kind, lod);
+                    let mesh = match mask {
+                        Some(m) => {
+                            crate::mesher::mesh_chunk_lod_masked(world, table, pos, kind, lod, m)
+                        }
+                        None => mesh_chunk_lod(world, table, pos, kind, lod),
+                    };
                     let water = mesh_chunk_water_lod(world, table, pos, lod);
                     let ms = t.elapsed().as_secs_f32() * 1000.0;
                     // Ground cover only exists within reach of the fade distance.
@@ -2702,6 +2795,7 @@ impl SmoothRenderer {
                 .map(|t| t.terrain.bytes + t.water.as_ref().map_or(0, |w| w.bytes))
                 .sum::<u64>()
             + self.dynamic.bytes()
+            + self.bodies.bytes()
             + self.fauna.stats().bytes
             + self.trees.stats().bytes
             + self.cover.stats().bytes
@@ -2975,6 +3069,14 @@ impl SmoothRenderer {
             &main_frustum,
             &live_frustums[..dynamic::SHADOW_CASCADES],
         );
+        self.bodies.prepare(
+            &self.device,
+            queue,
+            cam,
+            &main_frustum,
+            &live_frustums[..crate::bodies::SHADOW_CASCADES],
+            self.trees.botanical(),
+        );
         self.fauna.prepare(
             &self.device,
             queue,
@@ -3032,9 +3134,12 @@ impl SmoothRenderer {
         // Moving boxes and animals share the overlay of cascade 1.
         let plan = cascade_cache::plan_overlay(
             render_cascade[1],
-            self.dynamic.shadow_count(1) + self.fauna.shadow_count(1),
-            (self.dynamic.shadow_signature(1) ^ self.fauna.shadow_signature(1).rotate_left(17))
-                .wrapping_add(self.fauna.shadow_count(1) as u64),
+            self.dynamic.shadow_count(1) + self.fauna.shadow_count(1) + self.bodies.shadow_count(1),
+            (self.dynamic.shadow_signature(1)
+                ^ self.fauna.shadow_signature(1).rotate_left(17)
+                ^ self.bodies.shadow_signature(1).rotate_left(41))
+            .wrapping_add(self.fauna.shadow_count(1) as u64)
+            .wrapping_add((self.bodies.shadow_count(1) as u64) << 20),
             self.layer1_dynamic,
         );
         self.layer1_dynamic = plan.applied;
@@ -3375,6 +3480,12 @@ impl SmoothRenderer {
             if i != 1 {
                 self.dynamic
                     .draw_shadow(&mut pass, i, &self.cascade_binds[i]);
+                self.bodies.draw_shadow(
+                    &mut pass,
+                    i,
+                    &self.cascade_binds[i],
+                    self.trees.botanical(),
+                );
                 if !self.skip("fauna") {
                     self.fauna.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
                 }
@@ -3422,6 +3533,8 @@ impl SmoothRenderer {
                 multiview_mask: None,
             });
             self.dynamic.draw_shadow(&mut pass, 1, &self.overlay_bind);
+            self.bodies
+                .draw_shadow(&mut pass, 1, &self.overlay_bind, self.trees.botanical());
             if !self.skip("fauna") {
                 self.fauna.draw_shadow(&mut pass, 1, &self.overlay_bind);
             }
@@ -3499,6 +3612,8 @@ impl SmoothRenderer {
             self.cover.draw(&mut pass, &self.frame_bind);
         }
         self.dynamic.draw_main(&mut pass, &self.frame_bind);
+        self.bodies
+            .draw_main(&mut pass, &self.frame_bind, self.trees.botanical());
         if !self.skip("fauna") {
             self.fauna.draw_main(&mut pass, &self.frame_bind);
         }

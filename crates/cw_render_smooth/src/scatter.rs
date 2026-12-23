@@ -277,46 +277,19 @@ fn icosphere(level: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     (v, f)
 }
 
-/// One boulder: an icosphere shrunk onto a convex polytope cut by random planes (flat rock
-/// faces, sharp edges), squashed per variant, with a little chip noise and crevice shading at
-/// the edges between faces. `variant` picks the planes; the base rests on y = 0, about 1 m wide.
+/// One boulder: an icosphere shrunk onto the convex polytope of [`cw_data::FacetedRock`] (flat
+/// rock faces, sharp edges), with a little chip noise and crevice shading at the edges between
+/// faces. `variant` picks the rock; the base rests on y = 0, about 1 m wide. The same polytope is
+/// what worldgen stamps for physical boulders (ADR 0009), so proxy and voxels agree.
 pub fn boulder_mesh(variant: usize, lod: u32) -> ScatterMesh {
-    let (plane_count, squash, seed) = match variant % BOULDER_VARIANTS {
-        0 => (11usize, Vec3::new(1.0, 0.72, 0.86), 11u32),
-        1 => (14, Vec3::new(0.92, 0.55, 1.0), 23),
-        _ => (8, Vec3::new(1.0, 0.86, 0.8), 37),
-    };
-    let mut rng = Pcg32::from_seed(u64::from(seed) * 7919);
-    // Planes spread over the sphere (Fibonacci lattice, jittered), at varying distances.
-    let planes: Vec<(Vec3, f32)> = (0..plane_count)
-        .map(|i| {
-            let y = 1.0 - 2.0 * (i as f32 + 0.5) / plane_count as f32;
-            let r = (1.0 - y * y).max(0.0).sqrt();
-            let a = i as f32 * 2.399_963 + (rng.next_f32() - 0.5) * 0.7;
-            let n =
-                Vec3::new(r * a.cos(), y + (rng.next_f32() - 0.5) * 0.25, r * a.sin()).normalize();
-            (n, 0.62 + 0.28 * rng.next_f32())
-        })
-        .collect();
+    let rock = cw_data::FacetedRock::variant(variant);
+    let (squash, seed) = (rock.squash(), rock.seed());
     let (dirs, faces) = icosphere(if lod == 0 { 3 } else { 1 });
     // Radius along each direction, and the gap to the second-nearest plane (small at edges).
     let shaped: Vec<(Vec3, f32)> = dirs
         .iter()
         .map(|&p| {
-            let (mut t1, mut t2) = (f32::MAX, f32::MAX);
-            for &(n, d) in &planes {
-                let c = n.dot(p);
-                if c > 1.0e-3 {
-                    let t = d / c;
-                    if t < t1 {
-                        t2 = t1;
-                        t1 = t;
-                    } else if t < t2 {
-                        t2 = t;
-                    }
-                }
-            }
-            let r = t1.min(1.1);
+            let (r, gap) = rock.radial(p);
             let chip = 1.0
                 + 0.012
                     * (unit(hash(
@@ -325,10 +298,11 @@ pub fn boulder_mesh(variant: usize, lod: u32) -> ScatterMesh {
                         (p.z * 977.0) as i32,
                         seed,
                     )) - 0.5);
-            (p * r * chip * squash * 0.5, (t2 - t1).clamp(0.0, 1.0))
+            (p * r * chip * squash * 0.5, gap)
         })
         .collect();
-    let min_y = shaped.iter().map(|s| s.0.y).fold(f32::MAX, f32::min);
+    // Both levels rest on the polytope's own lowest point, so they sit where the stamp sits.
+    let min_y = -rock.lift_m();
     let mut m = ScatterMesh::default();
     for [a, b, c] in faces {
         let lift = Vec3::new(0.0, -min_y, 0.0);
@@ -562,6 +536,10 @@ pub fn collect_scatter(
     let mut out = Vec::new();
     let mut surface_cache: BTreeMap<(i32, i32), Option<i32>> = BTreeMap::new();
     for (ri, resolved) in rules.iter().enumerate() {
+        // Physical props are voxels placed by worldgen; their proxies come from the plan.
+        if resolved.is_physical() {
+            continue;
+        }
         let rule = &resolved.rule;
         let chance = (rule.density_per_100m2 * CELL_AREA_M2 / 100.0).min(1.0);
         let salt = 0x5CA7 + ri as u32 * 131;
@@ -744,6 +722,8 @@ pub(crate) struct ScatterGpu {
     main_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     chunks: BTreeMap<ChunkPos, Vec<ScatterPoint>>,
+    /// Proxies of the intact physical props (ADR 0009).
+    physical: Vec<ScatterPoint>,
     dirty: bool,
     built_for: Option<(Mat4, DVec3)>,
     stats: ScatterStats,
@@ -872,9 +852,18 @@ impl ScatterGpu {
             main_pipeline,
             shadow_pipeline,
             chunks: BTreeMap::new(),
+            physical: Vec::new(),
             dirty: false,
             built_for: None,
             stats: ScatterStats::default(),
+        }
+    }
+
+    /// Sets the proxies of the intact physical props (ADR 0009), drawn like boulder items.
+    pub(crate) fn set_physical(&mut self, points: Vec<ScatterPoint>) {
+        if points != self.physical {
+            self.physical = points;
+            self.dirty = true;
         }
     }
 
@@ -919,24 +908,44 @@ impl ScatterGpu {
         let mut main: [Vec<ScatterInstGpu>; MESH_COUNT] = Default::default();
         let mut shadow: [Vec<ScatterInstGpu>; MESH_COUNT] = Default::default();
         let mut total = 0usize;
-        for (pos, points) in &self.chunks {
-            let lo = pos.0.as_dvec3() * chunk_m - cam;
-            let hi = lo + DVec3::splat(chunk_m);
-            let nearest = DVec3::new(
-                0.0f64.clamp(lo.x, hi.x),
-                0.0f64.clamp(lo.y, hi.y),
-                0.0f64.clamp(lo.z, hi.z),
-            )
-            .length() as f32;
-            if nearest > CULL_DISTANCE_M + reach {
-                continue;
+        let groups = self
+            .chunks
+            .iter()
+            .map(|(pos, points)| (Some(*pos), points.as_slice()))
+            .chain(std::iter::once((None, self.physical.as_slice())));
+        for (pos, points) in groups {
+            // A chunk is culled as a whole; physical proxies one by one.
+            let mut visible = true;
+            if let Some(pos) = pos {
+                let lo = pos.0.as_dvec3() * chunk_m - cam;
+                let hi = lo + DVec3::splat(chunk_m);
+                let nearest = DVec3::new(
+                    0.0f64.clamp(lo.x, hi.x),
+                    0.0f64.clamp(lo.y, hi.y),
+                    0.0f64.clamp(lo.z, hi.z),
+                )
+                .length() as f32;
+                if nearest > CULL_DISTANCE_M + reach {
+                    continue;
+                }
+                let (min, max) = (
+                    lo.as_vec3() - Vec3::splat(reach),
+                    hi.as_vec3() + Vec3::splat(reach),
+                );
+                visible = frustum.intersects_aabb(min, max);
             }
-            let (min, max) = (
-                lo.as_vec3() - Vec3::splat(reach),
-                hi.as_vec3() + Vec3::splat(reach),
-            );
-            let visible = frustum.intersects_aabb(min, max);
             for p in points {
+                let visible = visible
+                    && (pos.is_some() || {
+                        let c = (DVec3::new(
+                            f64::from(p.pos_m[0]),
+                            f64::from(p.pos_m[1]),
+                            f64::from(p.pos_m[2]),
+                        ) - cam)
+                            .as_vec3();
+                        let r = Vec3::splat(p.scale * 1.2 + 0.2);
+                        frustum.intersects_aabb(c - r, c + r)
+                    });
                 let d = (DVec3::new(
                     f64::from(p.pos_m[0]),
                     f64::from(p.pos_m[1]),

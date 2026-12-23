@@ -58,6 +58,11 @@ impl BodyGrid {
         self.dims
     }
 
+    /// The body's pivot (origin of body-local metres) in cells of the bounding box.
+    pub fn pivot_cells(&self) -> Vec3 {
+        self.pivot_cells
+    }
+
     /// Casts a ray given in body-local metres (origin at the pivot, unit `dir`) and returns the
     /// first voxel it enters within `max_m`.
     pub fn raycast_local(&self, origin_m: Vec3, dir: Vec3, max_m: f32) -> Option<BodyRayHit> {

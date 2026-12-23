@@ -32,4 +32,5 @@ pub use world::{
     FRICTION_COEFFICIENT, GRAVITY_M_S2, Impact, LocalBox, MAX_BODY_EXTENT_VOXELS, MAX_BODY_VOXELS,
     MAX_COLLIDER_BOXES, PhysicsStats, PhysicsWorld, PlayerCapsule, PlayerHit,
     RESTITUTION_COEFFICIENT, SLEEP_AFTER_S, SLEEP_SPEED_M_S, SUBSTEPS_PER_TICK, TERRAIN_KEEP_TICKS,
+    voxel_signature,
 };

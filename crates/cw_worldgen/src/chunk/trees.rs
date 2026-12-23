@@ -541,6 +541,31 @@ impl PlanChunkSource {
         out
     }
 
+    /// Whether a tree that can stand has its trunk within `radius_m` (horizontally) of
+    /// `(x_m, z_m)`: the same hash, anchor and site checks as [`Self::grow_tree`], no growing.
+    pub(super) fn tree_trunk_near(&self, x_m: f32, z_m: f32, radius_m: f32) -> bool {
+        for (bi, b) in self.biomes.iter().enumerate() {
+            let Some(t) = &b.trees else { continue };
+            let cell_m = t.cell_voxels as f32 * VOXEL_SIZE_M;
+            let range = |c: f32| {
+                ((c - radius_m) / cell_m).floor() as i32..=((c + radius_m) / cell_m).floor() as i32
+            };
+            for gz in range(z_m) {
+                for gx in range(x_m) {
+                    let Some(anchor) = self.tree_anchor(bi, t, gx, gz) else {
+                        continue;
+                    };
+                    if (anchor.xm - x_m).hypot(anchor.zm - z_m) <= radius_m
+                        && self.tree_site(bi, t, &anchor).is_some()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// The tree of cell `(gx, gz)` from the cache, grown on a miss. Cheap hash + anchor-distance
     /// checks run before touching the cache or growing, and only actual trees are cached.
     fn cached_tree(

@@ -84,6 +84,9 @@ pub enum SimEvent {
         z_mm: i32,
         /// Sphere radius in millimetres.
         radius_mm: u32,
+        /// Id under which the removed voxels are reported back (0: no report). The structural
+        /// subsystem publishes them so the digger's inventory receives exactly that mass.
+        request: u32,
     },
     /// A connected rigid cluster lost its support and was cut out of the world.
     ClusterDetached {
@@ -91,5 +94,32 @@ pub enum SimEvent {
         region: VoxelBox,
         /// Number of voxels in the cluster.
         voxel_count: u32,
+    },
+    /// A detached cluster became a rigid body (emitted right after `ClusterDetached`). Render
+    /// proxies map bodies to what they stood for through it (ADR 0009); no subsystem needs to
+    /// know what the voxels were.
+    BodyDetached {
+        /// Id of the new body (`cw_physics::BodyId`).
+        body: u32,
+        /// The world cells the body's voxels came from (its bounds at detach time).
+        source_cells: VoxelBox,
+    },
+    /// The body is an object, not debris: it is not written back into the voxel grid when it
+    /// comes to rest (a felled log). Pieces of it split by a dig stay kept. The structural
+    /// subsystem keeps a bounded number of such bodies; the oldest beyond it return to the grid.
+    KeepBody {
+        /// Id of the body.
+        body: u32,
+    },
+    /// Takes a whole body out of the simulation (the player picks up a log) if its mass is at
+    /// most `max_mass_g`. The voxels taken are reported under `request` so the taker receives
+    /// exactly their mass.
+    TakeBody {
+        /// Id of the body.
+        body: u32,
+        /// Id of the report.
+        request: u32,
+        /// Heaviest body that may be taken, grams.
+        max_mass_g: u32,
     },
 }

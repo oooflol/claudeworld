@@ -91,6 +91,12 @@
         // is the figure of the M6 spec, between the two: a heavy hiking pack. All of this is
         // recalled from memory and not looked up again, so check it before a release.
         limit_kg: 40.0,
+        // Heaviest single object picked up whole (ADR 0009: a log or loose rock body). The NIOSH
+        // lifting equation puts the recommended limit of a two-handed lift at 23 kg under ideal
+        // conditions; strong adults shoulder 50-60 kg logs for short carries (forestry and
+        // strongman practice). 50 kg is a game value between the two; recalled from memory,
+        // check before a release. A 2 m log of 20 cm oak (about 750 kg/m3) is about 47 kg.
+        max_carry_kg: 50.0,
     ),
     // Needs, health and death (M6 task C, ADR 0006). Every source below is recalled from memory
     // of the literature and was not looked up again: check them before a release (the values

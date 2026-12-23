@@ -90,3 +90,10 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 
 - `ScatterRegistry` (`load_bundled`, `load_file`, `parse`, `len`, `iter`, `validate(&MaterialRegistry)`, `resolve(&MaterialRegistry)` -> `Vec<ResolvedScatterRule>` with material indices). `ScatterRule` (`deny_unknown_fields`): `name`, `kind` (`Boulder`, `FallenLog`, `Snag`, `Shrub`), `surface_materials`, `slope_range_deg`, `near_water_m`, `near_steep_m`, `density_per_100m2`, `scale_range`, `align_to_normal`, `sink_m`, `tint_srgb`, `roughness`. Unknown materials, inverted ranges, duplicate or non-snake_case names are `DataError::BadScatter`. The renderer never names a rule or material; everything comes from this file.
 - Bundled: `scattered_boulders`, `cliff_foot_talus`, `riverside_cobbles`, `fallen_logs`, `snags`, `woody_shrubs`.
+
+## Round-5 Stage 3: physical props, carrying and chopping (ADR 0009)
+
+- `stamp.rs`: `StampShape` (`FacetedRock`), `FacetedRock::variant(i)` (the three faceted rock polytopes the smooth renderer draws: `radial(dir)`, `contains_mesh(p)`, `lift_m()`, `mesh_bounds()`), and `PropStamp { shape, variant, pos_m, rot, scale }` with `contains_m`, `contains_cell`, `cell_bounds` and `cells`. Worldgen stamps and the renderer's proxies read the same geometry.
+- `ScatterRule::physical: Option<PhysicalProp { material, stamp }>`: the rule's props are stamped into voxels at generation. Validation (`BadScatter`): the material exists and is `Solid`, a `FacetedRock` stamp needs kind `Boulder`, and `scale_range.0 >= MIN_PHYSICAL_SCALE` (0.5). `ResolvedScatterRule::physical_material` / `is_physical()`. Bundled: `scattered_boulders` are granite stamps; talus, cobbles, logs, snags and shrubs stay render-only.
+- `CarryData::max_carry_kg` (`player.ron`, 50 kg): heaviest body picked up whole.
+- `ToolDef::chop_radius_m` (optional, `MIN_CHOP_RADIUS_M..=MAX_CHOP_RADIUS_M`): a chopping tool cuts a sphere of the hit material per stroke. The stone axe has 0.12 m.

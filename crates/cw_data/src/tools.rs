@@ -90,6 +90,11 @@ pub struct ToolDef {
     /// What the dig button does with the tool in hand.
     #[serde(default)]
     pub action: ToolAction,
+    /// A chopping tool (ADR 0009): instead of its footprint, one stroke cuts the voxels of the
+    /// hit voxel's material whose centres lie within this radius of the hit point (an axe on a
+    /// trunk); on a rigid body it digs the same sphere out of the body. Metres.
+    #[serde(default)]
+    pub chop_radius_m: Option<f32>,
 }
 
 /// Contents of `tools.ron`.
@@ -131,6 +136,10 @@ fn positive(name: &str, v: f32) -> Result<(), String> {
 
 /// Largest footprint side or depth in voxels (a shovel is 2).
 pub const MAX_FOOTPRINT_VOXELS: u8 = 8;
+/// Smallest chop radius in metres (half a voxel: one voxel per stroke at least).
+pub const MIN_CHOP_RADIUS_M: f32 = 0.05;
+/// Largest chop radius in metres.
+pub const MAX_CHOP_RADIUS_M: f32 = 0.5;
 
 impl ToolsData {
     /// Checks every value, and that each role matches at least one material of `materials`.
@@ -161,6 +170,13 @@ impl ToolsData {
             {
                 return Err(format!(
                     "{n}.footprint_voxels must be within 1..={MAX_FOOTPRINT_VOXELS}"
+                ));
+            }
+            if let Some(r) = t.chop_radius_m
+                && !(r.is_finite() && (MIN_CHOP_RADIUS_M..=MAX_CHOP_RADIUS_M).contains(&r))
+            {
+                return Err(format!(
+                    "{n}.chop_radius_m must be within {MIN_CHOP_RADIUS_M}..={MAX_CHOP_RADIUS_M} m, got {r}"
                 ));
             }
             for (part, role) in [("head", &t.head), ("handle", &t.handle)] {

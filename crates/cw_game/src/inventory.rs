@@ -147,6 +147,23 @@ impl MachineItem {
     }
 }
 
+/// A log (or any body small enough to lift, ADR 0009) carried whole: the exact masses of the
+/// voxels of the body that was picked up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogItem {
+    /// Material masses of the body's voxels in milligrams, ascending by material id.
+    pub parts: Vec<(MaterialId, u64)>,
+    /// Voxels the body held.
+    pub voxels: u32,
+}
+
+impl LogItem {
+    /// Total mass in milligrams.
+    pub fn mass_mg(&self) -> u64 {
+        self.parts.iter().map(|&(_, mg)| mg).sum()
+    }
+}
+
 /// An input a crafting job holds: a mass of a material taken from the inventory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeldInput {
@@ -215,6 +232,7 @@ pub struct Inventory {
     materials: BTreeMap<MaterialId, u64>,
     tools: Vec<ToolItem>,
     machines: Vec<MachineItem>,
+    logs: Vec<LogItem>,
     job: Option<CraftJob>,
 }
 
@@ -242,6 +260,21 @@ impl Inventory {
     /// The crafted, unplaced machines held.
     pub fn machines(&self) -> &[MachineItem] {
         &self.machines
+    }
+
+    /// The logs carried whole.
+    pub fn logs(&self) -> &[LogItem] {
+        &self.logs
+    }
+
+    /// Adds a log.
+    pub fn add_log(&mut self, log: LogItem) {
+        self.logs.push(log);
+    }
+
+    /// Removes and returns the log at `index`.
+    pub fn take_log(&mut self, index: usize) -> Option<LogItem> {
+        (index < self.logs.len()).then(|| self.logs.remove(index))
     }
 
     /// Adds a crafted machine item.
@@ -391,6 +424,11 @@ impl Inventory {
         for (material, mass_mg) in std::mem::take(&mut self.machines)
             .into_iter()
             .flat_map(|m| m.parts)
+            .chain(
+                std::mem::take(&mut self.logs)
+                    .into_iter()
+                    .flat_map(|l| l.parts),
+            )
         {
             *all.entry(material).or_insert(0) += mass_mg;
         }
@@ -409,11 +447,12 @@ impl Inventory {
     }
 
     /// Total mass in milligrams: loose materials, the parts of the tools, carried machines and
-    /// the inputs of a crafting job.
+    /// logs, and the inputs of a crafting job.
     pub fn mass_mg(&self) -> u64 {
         self.loose_mass_mg()
             + self.tools.iter().map(ToolItem::mass_mg).sum::<u64>()
             + self.machines.iter().map(MachineItem::mass_mg).sum::<u64>()
+            + self.logs.iter().map(LogItem::mass_mg).sum::<u64>()
             + self.job.as_ref().map_or(0, CraftJob::mass_mg)
     }
 
@@ -444,6 +483,7 @@ impl Inventory {
                 .machines
                 .iter()
                 .flat_map(|m| m.parts.iter())
+                .chain(self.logs.iter().flat_map(|l| l.parts.iter()))
                 .filter(|&&(mat, _)| mat == id)
                 .map(|&(_, mg)| mg)
                 .sum::<u64>()
@@ -495,6 +535,14 @@ impl Inventory {
                     parts: m.parts.iter().map(|&(id, mg)| (name(id), mg)).collect(),
                 })
                 .collect(),
+            logs: self
+                .logs
+                .iter()
+                .map(|l| LogSave {
+                    voxels: l.voxels,
+                    parts: l.parts.iter().map(|&(id, mg)| (name(id), mg)).collect(),
+                })
+                .collect(),
         }
     }
 
@@ -544,6 +592,17 @@ impl Inventory {
             inv.machines.push(MachineItem {
                 machine: m.machine.clone(),
                 parts,
+            });
+        }
+        for l in &save.logs {
+            let parts = l
+                .parts
+                .iter()
+                .map(|(name, mass_mg)| Ok((id_of(name)?, *mass_mg)))
+                .collect::<Result<Vec<_>, InventoryError>>()?;
+            inv.logs.push(LogItem {
+                parts,
+                voxels: l.voxels,
             });
         }
         if let Some(j) = &save.job {
@@ -619,6 +678,16 @@ pub struct MachineSave {
     pub parts: Vec<(String, u64)>,
 }
 
+/// A carried log in the player file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogSave {
+    /// Voxels of the body it was.
+    pub voxels: u32,
+    /// Material name and mass in milligrams of each part.
+    pub parts: Vec<(String, u64)>,
+}
+
 /// The inventory in the player file (version 2). Materials are named, not numbered.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -635,6 +704,9 @@ pub struct InventorySave {
     /// The crafting job in progress (version 4; older files have none).
     #[serde(default)]
     pub job: Option<JobSave>,
+    /// Logs carried whole (Round-5 Stage 3; older files have none).
+    #[serde(default)]
+    pub logs: Vec<LogSave>,
 }
 
 #[cfg(test)]

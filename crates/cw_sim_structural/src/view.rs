@@ -2,8 +2,125 @@
 
 use cw_core::glam::{DVec3, Quat, Vec3};
 use cw_core::ids::MaterialId;
-use cw_physics::{BodyGrid, BodyId, BodyObstacle, BodyPose, LocalBox, PlayerCapsule, PlayerHit};
-use std::sync::{Arc, Mutex};
+use cw_physics::{
+    BodyGrid, BodyId, BodyObstacle, BodyPose, BodyVoxel, LocalBox, PlayerCapsule, PlayerHit,
+};
+use cw_sim::VoxelBox;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
+
+/// Something the structural subsystem did that the application may need to follow up (draw a
+/// proxy, credit an inventory). Published in tick order; see [`StructuralView::take_reports`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum StructuralReport {
+    /// A cluster was cut out of the world and became a body (as `SimEvent::BodyDetached`).
+    Detached {
+        /// The new body.
+        body: u32,
+        /// The world cells its voxels came from (bounds, max exclusive).
+        source_cells: VoxelBox,
+        /// Voxels in the body.
+        voxel_count: u32,
+    },
+    /// A dig cut a body into pieces (or replaced it by one piece with a new id).
+    Split {
+        /// The body that no longer exists.
+        parent: u32,
+        /// The pieces with their shift (`cw_physics::BodyPiece::shift_m`): a body-local point
+        /// `p` of the parent is `p - shift` in the piece.
+        pieces: Vec<(u32, Vec3)>,
+    },
+    /// The voxels a `DigBody` with a non-zero `request` removed (empty when it hit nothing).
+    Dug {
+        /// The request id of the event.
+        request: u32,
+        /// The body it was aimed at.
+        body: u32,
+        /// Removed voxels per material, ascending by material id.
+        removed: Vec<(MaterialId, u32)>,
+    },
+    /// The outcome of a `TakeBody`.
+    Taken {
+        /// The request id of the event.
+        request: u32,
+        /// The body.
+        body: u32,
+        /// Its voxels per material (ascending by id), or `None` when it was not taken (gone, or
+        /// heavier than the limit).
+        voxels: Option<Vec<(MaterialId, u32)>>,
+    },
+    /// The body came to rest and was written back into the voxel grid.
+    Returned {
+        /// The body.
+        body: u32,
+    },
+}
+
+/// Reports kept while nobody takes them; the oldest beyond this are dropped.
+const MAX_PENDING_REPORTS: usize = 4096;
+
+type ReportBuffer = Arc<Mutex<VecDeque<StructuralReport>>>;
+/// The subscribers' queues, held weakly so that dropping a [`ReportQueue`] unsubscribes.
+type Subscribers = Arc<Mutex<Vec<Weak<Mutex<VecDeque<StructuralReport>>>>>>;
+
+fn push_bounded(q: &Mutex<VecDeque<StructuralReport>>, new: &[StructuralReport]) {
+    if let Ok(mut q) = q.lock() {
+        q.extend(new.iter().cloned());
+        while q.len() > MAX_PENDING_REPORTS {
+            q.pop_front();
+        }
+    }
+}
+
+/// A consumer's own queue of the structural reports (see [`StructuralView::subscribe_reports`]):
+/// every subscriber sees every report published after it subscribed, in tick order.
+pub struct ReportQueue {
+    queue: ReportBuffer,
+}
+
+impl ReportQueue {
+    /// The reports published since the last call, in tick order.
+    pub fn take(&self) -> Vec<StructuralReport> {
+        self.queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Voxel counts per material of `voxels`, ascending by material id.
+pub(crate) fn material_counts<'a>(
+    voxels: impl IntoIterator<Item = &'a cw_voxel::Voxel>,
+) -> Vec<(MaterialId, u32)> {
+    let mut m: BTreeMap<u16, u32> = BTreeMap::new();
+    for v in voxels {
+        *m.entry(v.material().0).or_insert(0) += 1;
+    }
+    m.into_iter().map(|(k, n)| (MaterialId(k), n)).collect()
+}
+
+/// A body as the application draws it: pose interpolated between the last two ticks, its
+/// voxels (shared) and their signature.
+#[derive(Clone, Debug)]
+pub struct BodyView {
+    /// The body id.
+    pub id: u32,
+    /// Pose interpolated by the `alpha` given to [`StructuralView::body_views`].
+    pub pose: BodyPose,
+    /// The body's voxels in body-local cells (origin at the bounding box's minimum corner).
+    pub voxels: Arc<[BodyVoxel]>,
+    /// Occupancy and pivot of the body (body-local metres are cells minus the pivot, times the
+    /// voxel size).
+    pub grid: Arc<BodyGrid>,
+    /// Fingerprint of the voxels (ADR 0009).
+    pub voxel_signature: u64,
+    /// Total mass in kg.
+    pub mass_kg: f32,
+    /// Greedy boxes in body-local metres (a fallback drawing).
+    pub boxes: Arc<[LocalBox]>,
+    /// Whether the body is kept as an object (`SimEvent::KeepBody`).
+    pub kept: bool,
+}
 
 /// One axis-aligned (in body space) box of a debris body, in world space, ready to draw.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +208,10 @@ pub struct StructuralStats {
     pub body_splits: u64,
     /// Digs aimed at a body that no longer existed.
     pub dropped_digs: u64,
+    /// Voxels taken out of the simulation with whole bodies (`SimEvent::TakeBody`).
+    pub taken_voxels_total: u64,
+    /// Bodies kept as objects (`SimEvent::KeepBody`), never re-voxelised while kept.
+    pub kept_bodies: usize,
     /// Seeds waiting for the per-tick analysis budget.
     pub pending_seeds: usize,
     /// Wall time of the last tick's detection phase in milliseconds.
@@ -112,6 +233,9 @@ pub(crate) struct BodySnapshot {
     pub boxes: Arc<[LocalBox]>,
     pub mass_kg: f32,
     pub radius_m: f32,
+    pub voxels: Arc<[BodyVoxel]>,
+    pub voxel_signature: u64,
+    pub kept: bool,
 }
 
 /// Most hits of bodies on the player kept while nobody takes them.
@@ -146,9 +270,107 @@ pub(crate) struct Snapshot {
 pub struct StructuralView {
     pub(crate) shared: Arc<Mutex<Snapshot>>,
     pub(crate) player: Arc<Mutex<PlayerLink>>,
+    pub(crate) reports: ReportBuffer,
+    pub(crate) subscribers: Subscribers,
 }
 
 impl StructuralView {
+    /// Appends reports, dropping the oldest beyond the bound.
+    pub(crate) fn push_reports(&self, new: Vec<StructuralReport>) {
+        if new.is_empty() {
+            return;
+        }
+        push_bounded(&self.reports, &new);
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.retain(|w| match w.upgrade() {
+                Some(q) => {
+                    push_bounded(&q, &new);
+                    true
+                }
+                None => false,
+            });
+        }
+    }
+
+    /// A queue of its own for one more consumer of the reports (the player's inventory, the
+    /// renderer's proxies), independent of [`StructuralView::take_reports`] and of the other
+    /// subscribers. Dropping it unsubscribes.
+    pub fn subscribe_reports(&self) -> ReportQueue {
+        let queue: ReportBuffer = Arc::default();
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.push(Arc::downgrade(&queue));
+        }
+        ReportQueue { queue }
+    }
+
+    /// The material of the body voxel at body-local `local_m` (a pick's entry point, nudged
+    /// `0.02 m` along `local_dir` into the body).
+    pub fn material_at(&self, body: u32, local_m: Vec3, local_dir: Vec3) -> Option<MaterialId> {
+        let snap = self.shared.lock().ok()?;
+        let b = snap.bodies.iter().find(|b| b.id.0 == body)?;
+        let p = (local_m + local_dir * 0.02) / cw_core::consts::VOXEL_SIZE_M + b.grid.pivot_cells();
+        let cell = p.floor().as_ivec3();
+        b.voxels
+            .iter()
+            .find(|v| v.cell == cell)
+            .map(|v| v.voxel.material())
+    }
+
+    /// The mass of a body in kg.
+    pub fn body_mass_kg(&self, body: u32) -> Option<f32> {
+        let snap = self.shared.lock().ok()?;
+        snap.bodies
+            .iter()
+            .find(|b| b.id.0 == body)
+            .map(|b| b.mass_kg)
+    }
+
+    /// The reports published since the last call, in tick order.
+    pub fn take_reports(&self) -> Vec<StructuralReport> {
+        self.reports
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// The voxels per material of a body (ascending by id; empty if it does not exist).
+    pub fn body_materials(&self, body: u32) -> Vec<(MaterialId, u32)> {
+        let Ok(snap) = self.shared.lock() else {
+            return Vec::new();
+        };
+        snap.bodies
+            .iter()
+            .find(|b| b.id.0 == body)
+            .map(|b| material_counts(b.voxels.iter().map(|v| &v.voxel)))
+            .unwrap_or_default()
+    }
+
+    /// The pose of a body after the last tick.
+    pub fn body_pose(&self, body: u32) -> Option<BodyPose> {
+        let snap = self.shared.lock().ok()?;
+        snap.bodies.iter().find(|b| b.id.0 == body).map(|b| b.pose)
+    }
+
+    /// Replaces the contents of `out` with every body as drawn (ascending by id), poses
+    /// interpolated by `alpha` as in [`StructuralView::boxes`].
+    pub fn body_views(&self, alpha: f32, out: &mut Vec<BodyView>) {
+        out.clear();
+        let Ok(snap) = self.shared.lock() else {
+            return;
+        };
+        let alpha = alpha.clamp(0.0, 1.0);
+        out.extend(snap.bodies.iter().map(|b| BodyView {
+            id: b.id.0,
+            pose: b.prev_pose.lerp(&b.pose, alpha),
+            voxels: Arc::clone(&b.voxels),
+            grid: Arc::clone(&b.grid),
+            voxel_signature: b.voxel_signature,
+            mass_kg: b.mass_kg,
+            boxes: Arc::clone(&b.boxes),
+            kept: b.kept,
+        }));
+    }
+
     /// Publishes the player's capsule (or, with `None`, takes it away: fly mode). The physics
     /// world puts it into rapier in its next tick: the pose resolved at the end of tick N
     /// collides with the bodies in tick N + 1, one tick late (M6 task A2, ADR 0006).
