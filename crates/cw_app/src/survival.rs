@@ -23,7 +23,7 @@ use cw_game::{
 };
 use cw_physics::{BodyObstacle, MaterialClasses};
 use cw_sim::{AirPort, CouplingPort, SimEvent, SoilMoisture};
-use cw_sim_structural::StructuralView;
+use cw_sim_structural::{ReportQueue, StructuralReport, StructuralView};
 use cw_voxel::{UnloadedPolicy, Voxel, VoxelWorld};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,8 @@ use winit::keyboard::KeyCode;
 
 /// Key that switches between survival and fly mode.
 pub const TOGGLE_KEY: KeyCode = KeyCode::KeyV;
+/// Key that picks up the body under the crosshair whole (a log, a loose rock; ADR 0009).
+pub const LIFT_KEY: KeyCode = KeyCode::KeyG;
 /// Height above the ground of a new player at the spawn point, in metres (the body settles).
 const SPAWN_CLEARANCE_M: f64 = 1.0;
 /// Frames between saves of the player file while playing (a save is a small file).
@@ -73,6 +75,15 @@ pub struct PlayerTool {
     /// The physics world of the structural subsystem, through its view: the bodies near the
     /// player in, the player's capsule out and the hits on it back (see [`PlayerTool::tick`]).
     structural: Option<StructuralView>,
+    /// This player's own queue of the structural reports (body digs and lifts to credit).
+    reports: Option<ReportQueue>,
+    /// Axe strokes into bodies and lifts in flight (ADR 0009).
+    felling: cw_game::Felling,
+    /// The lift key went down since the last tick, and whether it was down at the last sample.
+    lift_pressed: bool,
+    lift_down: bool,
+    /// The outcome of the last lift, for the HUD.
+    last_lift: Option<String>,
     /// Scratch for the bodies near the player.
     bodies: Vec<BodyObstacle>,
     /// The atmosphere's port: the air at the head in, breath and body heat out.
@@ -217,6 +228,11 @@ impl PlayerTool {
                 script_hold: false,
                 eye_history: VecDeque::with_capacity(EYE_HISTORY),
                 structural: None,
+                reports: None,
+                felling: cw_game::Felling::new(),
+                lift_pressed: false,
+                lift_down: false,
+                last_lift: None,
                 bodies: Vec::new(),
                 air: AirPort::new(),
                 hydro: None,
@@ -313,9 +329,109 @@ impl PlayerTool {
         sample
     }
 
+    /// The hands on bodies (ADR 0009): credits the structural reports of this player's earlier
+    /// strokes and lifts, then, when a body is nearer than the voxels under the crosshair,
+    /// chops it while the dig button is held (the world dig is suppressed) and lifts it on the
+    /// lift key. Returns the events for the simulation.
+    fn bodies_tick(
+        &mut self,
+        world: &VoxelWorld,
+        unloaded: UnloadedPolicy,
+        input: &mut PlayerInput,
+    ) -> Vec<SimEvent> {
+        let lift = std::mem::take(&mut self.lift_pressed);
+        let Some(view) = self.structural.as_ref() else {
+            return Vec::new();
+        };
+        let registry = &*self.registry;
+        if let Some(reports) = &self.reports {
+            for r in reports.take() {
+                match r {
+                    StructuralReport::Dug {
+                        request, removed, ..
+                    } => {
+                        if let Err(e) = self.felling.on_dug(
+                            request,
+                            &removed,
+                            self.player.inventory_mut(),
+                            registry,
+                        ) {
+                            tracing::warn!(%e, "chips of a body stroke not credited");
+                        }
+                    }
+                    StructuralReport::Taken {
+                        request, voxels, ..
+                    } => {
+                        let log = self.felling.on_taken(
+                            request,
+                            voxels.as_deref(),
+                            self.player.inventory_mut(),
+                            registry,
+                        );
+                        if let Some(log) = log {
+                            tracing::info!(
+                                voxels = log.voxels,
+                                mass_kg = log.mass_mg() as f64 / 1.0e6,
+                                "picked up a log"
+                            );
+                            self.last_lift = Some(format!(
+                                "Carrying a log of {:.1} kg",
+                                log.mass_mg() as f64 / 1.0e6
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self.player.mode() != Mode::Survival {
+            self.felling.reset();
+            return Vec::new();
+        }
+        let tool = self.player.resolved_tool(registry, &self.tools);
+        let aim = cw_game::Aim::from_view(self.player.eye_m(), input.yaw_rad, input.pitch_rad);
+        let voxel_m = cw_game::pick(world, registry, &aim, tool.reach_m, unloaded)
+            .map_or(f32::MAX, |h| h.distance_m);
+        let target = view
+            .pick(aim.eye_m, aim.forward, tool.reach_m, 1.0)
+            .filter(|p| p.distance_m < voxel_m)
+            .and_then(|p| {
+                Some(cw_game::BodyTarget {
+                    body: p.body,
+                    local_m: p.local_point_m,
+                    material: view.material_at(p.body, p.local_point_m, p.local_dir)?,
+                    mass_kg: view.body_mass_kg(p.body)?,
+                })
+            });
+        let mut events = Vec::new();
+        if target.is_some() && input.dig {
+            input.dig = false;
+        }
+        match self
+            .felling
+            .chop_tick(registry, &tool, target.as_ref(), self.input.dig, TICK_DT_S)
+        {
+            Ok(Some(e)) => events.push(e),
+            Ok(None) => {}
+            Err(block) => tracing::debug!(?block, "the tool does not cut this body"),
+        }
+        if lift && let Some(t) = &target {
+            match self.felling.lift(self.player.carry(), t) {
+                Ok(e) => events.push(e),
+                Err(cw_game::LiftBlock::TooHeavy { mass_kg, max_kg }) => {
+                    self.last_lift = Some(format!(
+                        "Too heavy to lift: {mass_kg:.0} kg (at most {max_kg:.0} kg); cut it smaller"
+                    ));
+                }
+            }
+        }
+        events
+    }
+
     /// Connects the player to the physics world of the structural subsystem: debris blocks,
     /// carries and hurts the player from now on.
     pub fn attach_structural(&mut self, view: StructuralView) {
+        self.reports = Some(view.subscribe_reports());
         self.structural = Some(view);
     }
 
@@ -355,6 +471,9 @@ impl PlayerTool {
         if self.script.is_some() {
             return;
         }
+        let lift = grabbed && keys.contains(&LIFT_KEY);
+        self.lift_pressed |= lift && !self.lift_down;
+        self.lift_down = lift;
         let axis = |pos: &[KeyCode], neg: &[KeyCode]| {
             let held = |ks: &[KeyCode]| ks.iter().any(|k| keys.contains(k));
             f32::from(u8::from(held(pos))) - f32::from(u8::from(held(neg)))
@@ -439,7 +558,8 @@ impl PlayerTool {
                 TICK_DT_S as f32,
             );
         }
-        let registry = &*self.registry;
+        let registry_arc = Arc::clone(&self.registry);
+        let registry = &*registry_arc;
         // Needs, health, drinking and death, before the hands (a dead player digs nothing).
         let mut life_events = {
             let env = LiveEnv {
@@ -462,6 +582,8 @@ impl PlayerTool {
             },
             TICK_DT_S as f32,
         );
+        let mut input = self.input;
+        let mut body_events = self.bodies_tick(world, unloaded, &mut input);
         let displace = |w: &VoxelWorld, cells: &[VoxelPos]| -> Option<Vec<(VoxelPos, Voxel)>> {
             cw_sim_structural::displace_liquid(w, registry, cells)
         };
@@ -472,9 +594,8 @@ impl PlayerTool {
             unloaded,
             displace: Some(&displace),
         };
-        let mut edits = self
-            .player
-            .interact(&self.input, world, env, TICK_DT_S as f32);
+        let mut edits = self.player.interact(&input, world, env, TICK_DT_S as f32);
+        edits.append(&mut body_events);
         edits.append(&mut life_events);
         edits.append(&mut build_events);
         if let Some(view) = &self.structural {

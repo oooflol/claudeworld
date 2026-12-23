@@ -2,10 +2,12 @@
 
 mod app;
 mod bench;
+mod body_proxies;
 mod camera;
 mod dyn_demo;
 mod editing;
 mod far_trees;
+mod fell_demo;
 mod gpu_bench;
 mod lab;
 mod lab_reload;

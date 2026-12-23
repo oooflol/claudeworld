@@ -215,6 +215,8 @@ struct Game {
     smooth_trees: crate::smooth_trees::SmoothTreeFeed,
     /// `--set collapse_demo=N`: the scripted cliff collapse.
     collapse_demo: Option<CollapseDemo>,
+    /// `--set fell_demo=N`: the scripted felling in the Lab (ADR 0009).
+    fell_demo: Option<crate::fell_demo::FellDemo>,
     /// `--set trench_at=N`: the scripted trench of the diversion demo.
     trench: Option<Trench>,
     /// The climate (persistent worlds only).
@@ -237,6 +239,19 @@ struct Game {
     demo6: Option<crate::m6_demo::M6Demo>,
     /// Scratch for the structural subsystem's boxes.
     body_boxes: Vec<cw_sim_structural::BodyBox>,
+    /// Which proxy draws each rigid body (smooth renderer, ADR 0009).
+    proxies: Option<crate::body_proxies::ProxyResolver>,
+    /// The resolver's events (`KeepBody`) waiting for a frame with the world.
+    proxy_events: Vec<SimEvent>,
+    /// The Lab's standing trees and their fell targets.
+    lab_trees: Vec<cw_render_smooth::SmoothTreeInstance>,
+    lab_targets: Vec<crate::smooth_trees::FellTarget>,
+    /// Revision of the felled trees that the standing trees were last drawn for, and of the
+    /// tree feed the fell targets were taken from.
+    felled_drawn: u64,
+    standing_rev: Option<u64>,
+    /// Where the physical props were last gathered (world mode, smooth renderer).
+    props_at: Option<DVec3>,
     /// `--lab`: presets, clock, reload and the Lab panel.
     lab: Option<LabState>,
     /// The GPU simulation ticks (hydro, atmosphere) waiting to be submitted after a frame.
@@ -246,6 +261,9 @@ struct Game {
     /// Simulation work waiting this long is submitted after the next frame whatever the budget.
     sim_gpu_max_age: Duration,
 }
+
+/// Camera movement that gathers the physical props near it again, metres.
+const PROP_RESCAN_M: f64 = 24.0;
 
 /// A persistent world: its save, plan and streamer.
 struct Session {
@@ -451,7 +469,8 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
 /// smoke tests), which need the world every frame.
 const SIM_THREAD_KEY: &str = "sim_thread";
 /// `--set` keys of the scripted scenes that edit the world from the frame.
-const SCRIPTED_KEYS: [&str; 7] = [
+const SCRIPTED_KEYS: [&str; 8] = [
+    "fell_demo",
     "m6_demo",
     "dyn_demo",
     "collapse_demo",
@@ -809,6 +828,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || crate::m6_demo::KEYS.contains(&key.as_str())
             || sim_fluid3d::KEYS.contains(&key.as_str())
             || sim_erosion::KEYS.contains(&key.as_str())
+            || key == crate::fell_demo::FELL_DEMO_KEY
         {
             continue;
         }
@@ -1174,6 +1194,7 @@ impl Game {
             sim: Arc::new(sim),
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
+            fell_demo: crate::fell_demo::FellDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
             climate,
             plants,
@@ -1185,6 +1206,13 @@ impl Game {
             demo: crate::m5_demo::from_overrides(&opts.overrides, opts.demo_out.as_deref())?,
             demo6,
             body_boxes: Vec::new(),
+            proxies: None,
+            proxy_events: Vec::new(),
+            lab_trees: Vec::new(),
+            lab_targets: Vec::new(),
+            felled_drawn: 0,
+            standing_rev: None,
+            props_at: None,
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
             dyn_demo_time_s: 0.0,
@@ -1244,6 +1272,7 @@ impl Game {
         // Botanical trees: the smooth renderer draws the plants of the lab (and their species
         // meshes in a test scene) as `cw_flora` skeleton meshes instead of voxel blobs.
         let mut resync = false;
+        let (mut lab_trees, mut lab_targets) = (Vec::new(), Vec::new());
         if let Some(smooth) = renderer.smooth_mut() {
             let plants = PlantRegistry::load_bundled(&registry).context("cannot load plants")?;
             crate::smooth_trees::init_botanical(
@@ -1257,6 +1286,8 @@ impl Game {
                 smooth.set_exclude_trees(&registry, true);
                 let instances = crate::smooth_trees::lab_instances(&plants, &registry, &tree_table);
                 smooth.set_trees(&instances);
+                lab_targets = crate::smooth_trees::lab_targets(&plants, &registry, &tree_table);
+                lab_trees = instances;
                 resync = true;
             }
         }
@@ -1408,6 +1439,7 @@ impl Game {
             sim: Arc::new(sim),
             granular,
             collapse_demo: CollapseDemo::from_overrides(&opts.overrides),
+            fell_demo: crate::fell_demo::FellDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
             climate: None,
             plants,
@@ -1419,6 +1451,13 @@ impl Game {
             demo: None,
             demo6: None,
             body_boxes: Vec::new(),
+            proxies: None,
+            proxy_events: Vec::new(),
+            lab_trees,
+            lab_targets,
+            felled_drawn: 0,
+            standing_rev: None,
+            props_at: None,
             dyn_demo: None,
             dyn_demo_count: dyn_demo_count(opts),
             dyn_demo_time_s: 0.0,
@@ -2089,23 +2128,114 @@ impl App {
         {
             self.span = Some(PerfSpan::new(from, to));
         }
-        sim_structural::append_boxes(
-            game.sim.structural(),
-            game.sim.alpha(),
-            &mut game.body_boxes,
-            &mut game.dyn_boxes,
-        );
+        if let Some(smooth) = game.renderer.smooth_mut() {
+            // Bodies draw as their trees or from their voxels; boxes only while a mesh waits.
+            let resolver = game.proxies.get_or_insert_with(|| {
+                crate::body_proxies::ProxyResolver::new(game.sim.structural())
+            });
+            if game.lab.is_some() && game.standing_rev.is_none() {
+                resolver.set_standing(game.lab_targets.clone());
+                game.standing_rev = Some(0);
+            }
+            let (bodies, events) = resolver.update(
+                game.sim.structural(),
+                smooth.material_table(),
+                game.sim.alpha(),
+            );
+            // The reports are taken already: without the world this frame, the events wait.
+            game.proxy_events.extend(events);
+            if let Some(lease) = lease.as_mut() {
+                for e in game.proxy_events.drain(..) {
+                    lease.emit(e);
+                }
+            }
+            let frame = smooth.set_bodies(&bodies);
+            if !frame.pending.is_empty() {
+                let mut boxes = Vec::new();
+                sim_structural::append_boxes(
+                    game.sim.structural(),
+                    game.sim.alpha(),
+                    &mut game.body_boxes,
+                    &mut boxes,
+                );
+                game.dyn_boxes.extend(
+                    boxes
+                        .into_iter()
+                        .filter(|b| frame.pending.binary_search(&b.id).is_ok()),
+                );
+            }
+            if let Some(demo) = game.fell_demo.as_mut()
+                && let Some(lease) = lease.as_mut()
+            {
+                let tick = game.sim.tick_index().0;
+                let (world, mut events) = lease.parts();
+                let r: &crate::body_proxies::ProxyResolver = resolver;
+                demo.update(
+                    world,
+                    &game.registry,
+                    &mut events,
+                    &game.lab_targets,
+                    &|b| r.tree_body(b),
+                    game.sim.structural(),
+                    tick,
+                    &mut game.camera,
+                );
+                if let Some(boulders) = demo.take_boulders() {
+                    smooth.set_physical_props(world, &boulders);
+                }
+            }
+            if game.lab.is_some() && resolver.revision() != game.felled_drawn {
+                game.felled_drawn = resolver.revision();
+                let felled = resolver.felled();
+                let standing: Vec<cw_render_smooth::SmoothTreeInstance> = game
+                    .lab_trees
+                    .iter()
+                    .filter(|t| {
+                        !felled.contains(&crate::smooth_trees::tree_key(t.seed, t.anchor_m))
+                    })
+                    .copied()
+                    .collect();
+                smooth.set_trees(&standing);
+            }
+        } else {
+            sim_structural::append_boxes(
+                game.sim.structural(),
+                game.sim.alpha(),
+                &mut game.body_boxes,
+                &mut game.dyn_boxes,
+            );
+        }
         if game.lab.is_none()
             && let Some(session) = game.session.as_ref()
         {
             if let Some(smooth) = game.renderer.smooth_mut() {
                 if let Some(lease) = lease.as_mut() {
+                    if let Some(resolver) = game.proxies.as_mut() {
+                        game.smooth_trees.set_hidden(resolver.felled());
+                    }
                     game.smooth_trees.update(
                         game.camera.position_m,
                         &session.setup.source,
                         lease.world(),
                         smooth,
                     );
+                    if let Some(resolver) = game.proxies.as_mut()
+                        && game.standing_rev != Some(game.smooth_trees.revision)
+                    {
+                        game.standing_rev = Some(game.smooth_trees.revision);
+                        resolver.set_standing(game.smooth_trees.targets());
+                    }
+                    let moved = game.props_at.is_none_or(|at| {
+                        (game.camera.position_m - at).with_y(0.0).length() > PROP_RESCAN_M
+                    });
+                    if moved {
+                        game.props_at = Some(game.camera.position_m);
+                        let props = crate::body_proxies::physical_props_near(
+                            &session.setup.source,
+                            game.camera.position_m,
+                        );
+                        smooth.set_physical_props(lease.world(), &props);
+                    }
                 }
             } else {
                 if let Some(lease) = lease.as_mut() {
@@ -2311,7 +2441,13 @@ impl App {
         if let Some(lab) = game.lab.as_mut() {
             lab.advance(demo_dt_s, &mut game.settings);
             if std::mem::take(&mut lab.speed_dirty) {
-                game.sim.set_speed(lab.speed().max(0.0));
+                // The fell demo needs the fall in real time even with the Lab clock stopped.
+                let speed = if game.fell_demo.is_some() {
+                    1.0
+                } else {
+                    lab.speed().max(0.0)
+                };
+                game.sim.set_speed(speed);
             }
             lab_reload::process(
                 lab,
@@ -2762,6 +2898,11 @@ impl App {
             .as_ref()
             .is_none_or(CollapseDemo::shot_ready);
         let demo_ready = demo_ready && game.fluid.as_ref().is_none_or(FluidTool::shot_ready);
+        let demo_ready = demo_ready
+            && game
+                .fell_demo
+                .as_ref()
+                .is_none_or(crate::fell_demo::FellDemo::shot_ready);
         let screenshot_ready = demo_ready
             && match (self.bench.as_ref(), game.session.as_ref()) {
                 // World benchmark: a frame of the flight (counted from the start of the flight).

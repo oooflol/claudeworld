@@ -9,11 +9,13 @@
 
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
-use cw_core::glam::DVec3;
+use cw_core::glam::{DVec3, Vec3};
+use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, PlantRegistry};
 use cw_render_smooth::{MaterialTable, SmoothRenderer, SmoothTreeInstance, TreeDetailTier};
 use cw_voxel::VoxelWorld;
 use cw_worldgen::{PlanChunkSource, TreeProxy};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 /// Radius around the camera in which trees are drawn, metres.
@@ -25,12 +27,64 @@ const REBUILD_MOVE_M: f64 = 24.0;
 /// Time between checks for chopped trees.
 const CHOP_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 
+/// A standing tree that a detached body may turn out to be (ADR 0009).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FellTarget {
+    /// Stable key of the tree (its seed and anchor).
+    pub key: u64,
+    /// Ground anchor, world metres.
+    pub anchor_m: Vec3,
+    /// Height.
+    pub height_m: f32,
+    /// Yaw of the drawn tree.
+    pub yaw: f32,
+    /// Trunk radius at the base.
+    pub trunk_radius_m: f32,
+    /// Trunk and foliage materials.
+    pub materials: [MaterialId; 2],
+    /// Species index (botanical mesh).
+    pub species_index: u16,
+    /// The tree's seed.
+    pub seed: u32,
+    /// Linear RGB of the trunk and of the foliage.
+    pub trunk_color: [f32; 3],
+    /// Linear RGB of the foliage.
+    pub foliage_color: [f32; 3],
+}
+
+/// Key of a tree: its seed and its anchor column.
+pub fn tree_key(seed: u32, anchor_m: [f32; 3]) -> u64 {
+    let col = |m: f32| ((m / VOXEL_SIZE_M).floor() as i32 as u32) as u64;
+    (u64::from(seed) << 32) ^ (col(anchor_m[0]) << 16) ^ col(anchor_m[2]).rotate_left(40)
+}
+
+impl FellTarget {
+    fn of(i: &SmoothTreeInstance, trunk: MaterialId, foliage: MaterialId) -> Self {
+        Self {
+            key: tree_key(i.seed, i.anchor_m),
+            anchor_m: Vec3::from(i.anchor_m),
+            height_m: i.height_m,
+            yaw: i.yaw,
+            trunk_radius_m: i.trunk_radius_m,
+            materials: [trunk, foliage],
+            species_index: i.species_index,
+            seed: i.seed,
+            trunk_color: i.trunk_color,
+            foliage_color: i.foliage_color,
+        }
+    }
+}
+
 /// The cached tree list and what was last handed to the renderer.
 pub struct SmoothTreeFeed {
     table: MaterialTable,
     proxies: Vec<TreeProxy>,
     /// Per proxy: still standing.
     alive: Vec<bool>,
+    /// Felled trees (drawn as bodies and stumps instead).
+    hidden: BTreeSet<u64>,
+    /// Bumped by a rescan: the fell targets changed.
+    pub revision: u64,
     scanned_at: Option<DVec3>,
     checked_at: Instant,
     /// Milliseconds the last scan took.
@@ -53,6 +107,8 @@ impl SmoothTreeFeed {
             table,
             proxies: Vec::new(),
             alive: Vec::new(),
+            hidden: BTreeSet::new(),
+            revision: 0,
             scanned_at: None,
             checked_at: Instant::now(),
             last_scan_ms: 0.0,
@@ -96,6 +152,7 @@ impl SmoothTreeFeed {
             );
             self.proxies = proxies;
             self.alive.clear();
+            self.revision += 1;
             self.scanned_at = Some(camera_m);
         } else if self.checked_at.elapsed() < CHOP_CHECK_INTERVAL {
             return;
@@ -104,7 +161,9 @@ impl SmoothTreeFeed {
         let alive: Vec<bool> = self
             .proxies
             .iter()
-            .map(|p| !self.chopped(p, world))
+            .map(|p| {
+                !self.chopped(p, world) && !self.hidden.contains(&tree_key(p.seed, p.anchor_m))
+            })
             .collect();
         if alive == self.alive {
             return;
@@ -118,6 +177,24 @@ impl SmoothTreeFeed {
             .map(|(p, _)| self.instance(p))
             .collect();
         renderer.set_trees(&instances);
+    }
+
+    /// Hides the felled trees (they are drawn as bodies and stumps).
+    pub fn set_hidden(&mut self, hidden: &BTreeSet<u64>) {
+        if *hidden != self.hidden {
+            self.hidden = hidden.clone();
+            // Forces the next update to push the list.
+            self.alive.clear();
+            self.checked_at = Instant::now() - CHOP_CHECK_INTERVAL;
+        }
+    }
+
+    /// The standing trees as fell targets.
+    pub fn targets(&self) -> Vec<FellTarget> {
+        self.proxies
+            .iter()
+            .map(|p| FellTarget::of(&self.instance(p), p.trunk_material, p.foliage_material))
+            .collect()
     }
 
     /// Whether the voxels at the base of the tree's trunk are loaded and hold no tree material.
@@ -173,6 +250,23 @@ pub fn init_botanical(
 ) {
     renderer.set_tree_tier(queue, tier);
     renderer.init_species(queue, plants, materials);
+}
+
+/// The Lab's showcase plants as fell targets (trees with a trunk material only).
+pub fn lab_targets(
+    plants: &PlantRegistry,
+    materials: &MaterialRegistry,
+    table: &MaterialTable,
+) -> Vec<FellTarget> {
+    lab_instances(plants, materials, table)
+        .iter()
+        .filter_map(|i| {
+            let sp = plants.get(cw_data::SpeciesId(i.species_index))?;
+            let trunk = materials.id_of(sp.trunk_material.as_deref()?)?;
+            let foliage = materials.id_of(&sp.foliage_material)?;
+            Some(FellTarget::of(i, trunk, foliage))
+        })
+        .collect()
 }
 
 /// The Lab's showcase plants as smooth tree instances, coloured from their species materials.
