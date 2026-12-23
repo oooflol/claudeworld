@@ -7,8 +7,10 @@ use crate::cascade_cache::{self, CachedCascade, ShadowChange};
 use crate::dirty_queue::{DIRTY_DATA, DIRTY_LOD, DirtyQueue, chunk_distance_m};
 use crate::dynamic::{self, DynamicGpu};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
-use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
+use crate::far_mesh::{FarClipmap, FarTile, REBUILD_DISTANCE_M, clipmap_centre};
 use crate::far_surface::FarSurfaceGpu;
+use crate::far_surface::SURFACE_SETS;
+use crate::far_worker::{FarJob, FarPoll, FarWorker};
 use crate::fauna::{FaunaInstance, gpu::FaunaGpu};
 use crate::frustum::Frustum;
 use crate::ground_cover::{CoverGpu, CoverPoint, collect_cover};
@@ -36,6 +38,7 @@ use cw_render::{
 use cw_voxel::{ChunkDelta, ChunkSlot, VoxelWorld};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -294,6 +297,25 @@ struct GpuRegion {
     terrain_chunks: u32,
 }
 
+/// A clipmap rebuild is requested when the camera is this share of [`REBUILD_DISTANCE_M`] from the
+/// camera the current one was built for, centred one rebuild distance ahead in the direction of
+/// travel (so it is ready when the camera gets there).
+const FAR_PREFETCH_SHARE: f64 = 0.75;
+/// Bytes of a finished clipmap uploaded per frame (tiles as new buffers, the surface into the
+/// set not drawn); the whole clipmap swaps in at once when all is there.
+const FAR_UPLOAD_BYTES_PER_FRAME: u64 = 8 << 20;
+
+/// A finished clipmap being uploaded over a few frames.
+struct FarIncoming {
+    map: FarClipmap,
+    /// Camera `(x, z)` it was built for (where the next rebuild distance is measured from).
+    at: (f64, f64),
+    tiles: Vec<FarTileGpu>,
+    surface_done: bool,
+    /// Frames the upload took so far.
+    frames: u32,
+}
+
 /// One far clipmap tile on the GPU, with its world-space box.
 struct FarTileGpu {
     terrain: GpuBuf,
@@ -334,7 +356,7 @@ struct FrameUniform {
     misc: [u32; 4],
     /// x: animation time (s), y: rain, z: camera under water 0..1.
     extra: [f32; 4],
-    /// x: number of point lights.
+    /// x: number of point lights, y: far surface set drawn (see `far_surface::SURFACE_SETS`).
     lights_info: [u32; 4],
     /// Previous frame's unjittered view-projection for this frame's camera-relative positions.
     prev_view_proj: [[f32; 4]; 4],
@@ -503,8 +525,17 @@ pub struct SmoothRenderer {
     column_counts: Vec<u16>,
     mask_dirty: bool,
     // Far clipmap: the plan data (kept for rebuilding), the camera it was built for, its tiles.
-    far_data: Option<FarTerrainData>,
+    far_data: Option<Arc<FarTerrainData>>,
+    /// Camera `(x, z)` the drawn clipmap was built for, and its centre.
     far_built_at: Option<(f64, f64)>,
+    far_centre: Option<(f32, f32)>,
+    /// The clipmap build thread (`None`: built in place, e.g. when the thread could not start).
+    far_worker: Option<FarWorker>,
+    /// Camera `(x, z)` of the build in flight on the worker.
+    far_requested: Option<(f64, f64)>,
+    far_incoming: Option<FarIncoming>,
+    /// Far surface set the frames draw (the other one receives the next rebuild).
+    far_set: u32,
     far_tiles: Vec<FarTileGpu>,
     far_triangles: u64,
     far_water_triangles: u64,
@@ -1198,6 +1229,11 @@ impl SmoothRenderer {
             smoke,
             far_data: None,
             far_built_at: None,
+            far_centre: None,
+            far_worker: None,
+            far_requested: None,
+            far_incoming: None,
+            far_set: 0,
             far_tiles: Vec::new(),
             far_triangles: 0,
             far_water_triangles: 0,
@@ -1812,63 +1848,192 @@ impl SmoothRenderer {
                 "the height field needs at least 2 x 2 cells and matching maps".to_owned(),
             ));
         }
-        self.far_data = Some(data.clone());
+        let data = Arc::new(data.clone());
+        // A new thread for new data: a build of the old data still in flight is never seen.
+        self.far_worker = None;
+        self.far_requested = None;
+        self.far_incoming = None;
+        self.far_worker = FarWorker::spawn()
+            .map_err(|e| tracing::warn!("far clipmap thread did not start, building in place: {e}"))
+            .ok();
+        self.far_data = Some(Arc::clone(&data));
+        // The first clipmap is built in place: it is there from the first frame on.
         let cam = self.lod_camera();
-        self.rebuild_clipmap(device, queue, cam);
+        let job = FarJob {
+            centre_m: clipmap_centre(cam.x, cam.z),
+            data,
+        };
+        self.begin_far_upload(job.build(), (cam.x, cam.z));
+        self.upload_far(device, queue, None);
         Ok(())
     }
 
-    /// Meshes the clipmap around `cam` and replaces the GPU tiles.
-    fn rebuild_clipmap(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: DVec3) {
-        let Some(data) = &self.far_data else {
+    /// Keeps the far clipmap following the camera: takes a finished build from the worker,
+    /// uploads part of it (swapping it in when complete) and requests the next one ahead of the
+    /// camera. Without a worker the clipmap is rebuilt in place.
+    fn update_far(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: DVec3) {
+        let Some(data) = self.far_data.clone() else {
             return;
         };
-        let map: FarClipmap = build_clipmap(data, clipmap_centre(cam.x, cam.z));
-        self.far_surface.upload(queue, &map.surface);
-        self.far_triangles = map.terrain_triangles() as u64;
-        self.far_water_triangles = map.water_triangles() as u64;
-        self.far_tiles = map
-            .tiles
-            .iter()
-            .map(|t| {
-                let (vertex, index) = Self::upload_mesh(device, &t.terrain, "smooth far");
-                let terrain = GpuBuf {
-                    vertex,
-                    index,
-                    index_count: t.terrain.indices.len() as u32,
-                    bytes: Self::mesh_bytes(&t.terrain),
-                };
-                let water = (!t.water.is_empty()).then(|| {
-                    let (vertex, index) = Self::upload_water(device, &t.water, "smooth far water");
-                    GpuBuf {
-                        vertex,
-                        index,
-                        index_count: t.water.indices.len() as u32,
-                        bytes: Self::water_mesh_bytes(&t.water),
-                    }
-                });
-                let horizon = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("smooth far horizon"),
-                    size: (t.horizon.len() * 8) as u64,
-                    usage: wgpu::BufferUsages::VERTEX,
-                    mapped_at_creation: true,
-                });
-                horizon
-                    .slice(..)
-                    .get_mapped_range_mut()
-                    .copy_from_slice(bytemuck::cast_slice(&t.horizon));
-                horizon.unmap();
-                FarTileGpu {
-                    terrain,
-                    horizon,
-                    water,
-                    min: t.min,
-                    max: t.max,
+        if self.far_incoming.is_none()
+            && let Some(worker) = &self.far_worker
+        {
+            match worker.try_recv() {
+                FarPoll::Ready(map) => {
+                    let at = self.far_requested.take().unwrap_or((cam.x, cam.z));
+                    self.begin_far_upload(map, at);
                 }
-            })
-            .collect();
-        self.far_built_at = Some((cam.x, cam.z));
+                FarPoll::Pending => {}
+                FarPoll::Gone => {
+                    tracing::warn!("far clipmap thread is gone, building in place");
+                    self.far_worker = None;
+                    self.far_requested = None;
+                }
+            }
+        }
+        if self.far_incoming.is_some() {
+            self.upload_far(device, queue, Some(FAR_UPLOAD_BYTES_PER_FRAME));
+        }
+        if self.far_requested.is_some() || self.far_incoming.is_some() {
+            return;
+        }
+        let Some(at) = self.next_far_position(cam) else {
+            return;
+        };
+        let centre_m = clipmap_centre(at.0, at.1);
+        if self.far_centre == Some(centre_m) {
+            // The snapped centre did not move: the drawn clipmap is the one that would be built.
+            self.far_built_at = Some(at);
+            return;
+        }
+        let job = FarJob { centre_m, data };
+        match &self.far_worker {
+            Some(worker) => {
+                worker.request(job);
+                self.far_requested = Some(at);
+            }
+            None => {
+                self.begin_far_upload(job.build(), at);
+                self.upload_far(device, queue, None);
+            }
+        }
+    }
+
+    /// Where the next clipmap should be built for, once the camera is far enough from where the
+    /// drawn one was: one rebuild distance past the build point in the direction of travel (with
+    /// a worker, requested early), or the camera itself after a jump.
+    fn next_far_position(&self, cam: DVec3) -> Option<(f64, f64)> {
+        let Some(built) = self.far_built_at else {
+            return Some((cam.x, cam.z));
+        };
+        let r = f64::from(REBUILD_DISTANCE_M);
+        let (dx, dz) = (cam.x - built.0, cam.z - built.1);
+        let d = (dx * dx + dz * dz).sqrt();
+        let start = if self.far_worker.is_some() {
+            FAR_PREFETCH_SHARE * r
+        } else {
+            r
+        };
+        if d <= start {
+            return None;
+        }
+        if d > r {
+            return Some((cam.x, cam.z));
+        }
+        Some((built.0 + dx / d * r, built.1 + dz / d * r))
+    }
+
+    fn begin_far_upload(&mut self, map: FarClipmap, at: (f64, f64)) {
+        self.far_incoming = Some(FarIncoming {
+            tiles: Vec::with_capacity(map.tiles.len()),
+            map,
+            at,
+            surface_done: false,
+            frames: 0,
+        });
+    }
+
+    /// Uploads the incoming clipmap (at least one step, then up to `budget` bytes; all of it for
+    /// `None`) and swaps it in when it is complete.
+    fn upload_far(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<u64>) {
+        let Some(mut inc) = self.far_incoming.take() else {
+            return;
+        };
+        inc.frames += 1;
+        let next_set = (self.far_set as usize + 1) % SURFACE_SETS;
+        let mut used = 0u64;
+        loop {
+            if budget.is_some_and(|b| used >= b) {
+                break;
+            }
+            if !inc.surface_done {
+                used += self.far_surface.upload(queue, &inc.map.surface, next_set);
+                inc.surface_done = true;
+            } else if let Some(t) = inc.map.tiles.get(inc.tiles.len()) {
+                let (tile, bytes) = Self::upload_far_tile(device, t);
+                inc.tiles.push(tile);
+                used += bytes;
+            } else {
+                break;
+            }
+        }
+        if !inc.surface_done || inc.tiles.len() < inc.map.tiles.len() {
+            self.far_incoming = Some(inc);
+            return;
+        }
+        // Complete: tiles, surface set and the rebuild point switch together.
+        self.far_triangles = inc.map.terrain_triangles() as u64;
+        self.far_water_triangles = inc.map.water_triangles() as u64;
+        self.far_tiles = inc.tiles;
+        self.far_set = next_set as u32;
+        self.far_built_at = Some(inc.at);
+        self.far_centre = Some(inc.map.centre_m);
         self.far_changed = true;
+        tracing::debug!(
+            centre_m = ?inc.map.centre_m,
+            upload_frames = inc.frames,
+            "far clipmap swapped in"
+        );
+    }
+
+    /// Uploads one clipmap tile; returns it with the bytes written.
+    fn upload_far_tile(device: &wgpu::Device, t: &FarTile) -> (FarTileGpu, u64) {
+        let (vertex, index) = Self::upload_mesh(device, &t.terrain, "smooth far");
+        let terrain = GpuBuf {
+            vertex,
+            index,
+            index_count: t.terrain.indices.len() as u32,
+            bytes: Self::mesh_bytes(&t.terrain),
+        };
+        let water = (!t.water.is_empty()).then(|| {
+            let (vertex, index) = Self::upload_water(device, &t.water, "smooth far water");
+            GpuBuf {
+                vertex,
+                index,
+                index_count: t.water.indices.len() as u32,
+                bytes: Self::water_mesh_bytes(&t.water),
+            }
+        });
+        let horizon = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smooth far horizon"),
+            size: (t.horizon.len() * 8) as u64,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: true,
+        });
+        horizon
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&t.horizon));
+        horizon.unmap();
+        let bytes = terrain.bytes + water.as_ref().map_or(0, |w| w.bytes) + horizon.size();
+        let tile = FarTileGpu {
+            terrain,
+            horizon,
+            water,
+            min: t.min,
+            max: t.max,
+        };
+        (tile, bytes)
     }
 
     fn mesh_bytes(mesh: &ChunkMesh) -> u64 {
@@ -2718,14 +2883,8 @@ impl SmoothRenderer {
         let live = Self::build_cascades(camera.position_m, forward, tan_y, aspect, sun);
 
         let cam = camera.position_m;
-        if self.far_data.is_some()
-            && self
-                .far_built_at
-                .is_none_or(|at| needs_rebuild(at, (cam.x, cam.z)))
-        {
-            let device = self.device.clone();
-            self.rebuild_clipmap(&device, queue, cam);
-        }
+        let device = self.device.clone();
+        self.update_far(&device, queue, cam);
         // Camera-relative region offsets (the f64 subtraction keeps far-away worlds jitter free).
         self.offsets[0] = [(-cam.x) as f32, (-cam.y) as f32, (-cam.z) as f32, 1.0];
         self.last_camera_pos = Some(cam);
@@ -3019,7 +3178,7 @@ impl SmoothRenderer {
                 underwater,
                 0.0,
             ],
-            lights_info: [self.point_lights.len() as u32, 0, 0, 0],
+            lights_info: [self.point_lights.len() as u32, self.far_set, 0, 0],
             prev_view_proj: prev_view_proj.to_cols_array_2d(),
             jitter: [jitter_ndc[0], jitter_ndc[1], w as f32, h as f32],
             taa_info: [frame_index, anim_dt_s, 0.0, 0.0],
@@ -3878,6 +4037,47 @@ mod tests {
         );
         renderer.sync_world(&gpu.queue, &mut world);
         (world, renderer)
+    }
+
+    /// A camera move past the prefetch distance builds the next clipmap on the worker and swaps it
+    /// in whole (tiles, surface set and rebuild point together), centred ahead of the camera.
+    #[test]
+    fn the_far_clipmap_follows_the_camera_from_the_worker() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let (_world, mut renderer) = slab_scene(&gpu, &registry);
+        let (w, h) = (256usize, 256usize);
+        let data = FarTerrainData {
+            cells: (w, h),
+            cell_m: 4.0,
+            height_m: (0..w * h).map(|k| 20.0 + 0.05 * (k % w) as f32).collect(),
+            water_level_m: Vec::new(),
+            surface_material: vec![1; w * h],
+            water_material: 0,
+            canopy_height_m: Vec::new(),
+        };
+        renderer.last_camera_pos = Some(DVec3::new(400.0, 50.0, 400.0));
+        renderer
+            .set_far_terrain(&gpu.device, &gpu.queue, &data)
+            .expect("far terrain");
+        assert!(renderer.far_worker.is_some() && !renderer.far_tiles.is_empty());
+        let first_set = renderer.far_set;
+        assert_eq!(renderer.far_centre, Some((416.0, 416.0)));
+        // 30 m along +x: past the prefetch share, inside the rebuild distance.
+        let cam = DVec3::new(430.0, 50.0, 400.0);
+        let until = Instant::now() + Duration::from_secs(60);
+        while renderer.far_set == first_set {
+            assert!(Instant::now() < until, "the clipmap was never swapped in");
+            renderer.update_far(&gpu.device, &gpu.queue, cam);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Built one rebuild distance past the old build point: x 432 snaps to 448.
+        assert_eq!(renderer.far_built_at, Some((432.0, 400.0)));
+        assert_eq!(renderer.far_centre, Some((448.0, 416.0)));
+        assert!(renderer.far_changed && renderer.far_requested.is_none());
     }
 
     /// Streamed-out chunks free their meshes on the next sync (they used to queue at the far

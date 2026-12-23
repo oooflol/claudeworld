@@ -12,7 +12,9 @@
 //!   texel and the weight of the second (0..255), with the lookup position warped by noise so
 //!   material borders are organic instead of following the plan grid.
 //!
-//! Two textures of 256 x 256 x 4 rings, 4 bytes a texel: 2 MiB in total.
+//! Two textures of 256 x 256 x 4 rings, 4 bytes a texel: 2 MiB per set. The GPU holds two sets
+//! ([`SURFACE_SETS`]): a rebuild is uploaded into the one not drawn and the frame uniform switches
+//! to it in the frame the new clipmap tiles are swapped in.
 
 use crate::far_mesh::{RING_EXTENTS_M, RING_STEPS_M};
 use cw_render::FarTerrainData;
@@ -22,6 +24,8 @@ use rayon::prelude::*;
 pub const SURFACE_SIZE: usize = 256;
 /// Number of rings (one texture layer each).
 pub const SURFACE_RINGS: usize = RING_STEPS_M.len();
+/// Surface sets on the GPU (double buffered: `SURFACE_SETS * SURFACE_RINGS` layers).
+pub const SURFACE_SETS: usize = 2;
 /// Canopy height (m) at which the baked canopy density starts and where it saturates.
 const CANOPY_DENSITY_M: (f32, f32) = (1.5, 12.0);
 /// Relative strength of the erosion gradient added to the plan gradient (before the slope weight).
@@ -302,7 +306,8 @@ pub fn bake_far_surface(data: &FarTerrainData, centre_m: (f32, f32)) -> FarSurfa
     }
 }
 
-/// The GPU side of [`FarSurface`]: two texture arrays (one layer per ring) and the ring windows.
+/// The GPU side of [`FarSurface`]: two texture arrays (one layer per ring and set) and the ring
+/// windows of both sets.
 pub struct FarSurfaceGpu {
     normal: wgpu::Texture,
     material: wgpu::Texture,
@@ -310,7 +315,8 @@ pub struct FarSurfaceGpu {
     pub normal_view: wgpu::TextureView,
     /// Array view of the material texture (`Rgba8Uint`).
     pub material_view: wgpu::TextureView,
-    /// Uniform: per ring `(origin x, origin z, 1 / size, texel size)`; all zero until baked.
+    /// Uniform: per set and ring `(origin x, origin z, 1 / size, texel size)`; all zero until
+    /// baked.
     pub rings: wgpu::Buffer,
 }
 
@@ -325,7 +331,7 @@ impl FarSurfaceGpu {
             size: wgpu::Extent3d {
                 width: SURFACE_SIZE as u32,
                 height: SURFACE_SIZE as u32,
-                depth_or_array_layers: SURFACE_RINGS as u32,
+                depth_or_array_layers: (SURFACE_SETS * SURFACE_RINGS) as u32,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -361,15 +367,18 @@ impl FarSurfaceGpu {
             material,
             rings: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("smooth far surface rings"),
-                size: (SURFACE_RINGS * 16) as u64,
+                size: (SURFACE_SETS * SURFACE_RINGS * 16) as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
         }
     }
 
-    /// Uploads a freshly baked surface (does nothing for an empty one).
-    pub fn upload(&self, queue: &wgpu::Queue, surface: &FarSurface) {
+    /// Uploads a freshly baked surface into set `set` (does nothing for an empty one). Returns the
+    /// bytes written.
+    pub fn upload(&self, queue: &wgpu::Queue, surface: &FarSurface, set: usize) -> u64 {
+        let set = set % SURFACE_SETS;
+        let mut bytes_written = 0u64;
         let mut windows = [[0.0f32; 4]; SURFACE_RINGS];
         for (r, ring) in surface.rings.iter().enumerate().take(SURFACE_RINGS) {
             for (texture, bytes) in [
@@ -389,7 +398,7 @@ impl FarSurfaceGpu {
                         origin: wgpu::Origin3d {
                             x: 0,
                             y: 0,
-                            z: r as u32,
+                            z: (set * SURFACE_RINGS + r) as u32,
                         },
                         aspect: wgpu::TextureAspect::All,
                     },
@@ -405,6 +414,7 @@ impl FarSurfaceGpu {
                         depth_or_array_layers: 1,
                     },
                 );
+                bytes_written += bytes.len() as u64;
             }
             windows[r] = [
                 ring.origin_m.0,
@@ -414,8 +424,10 @@ impl FarSurfaceGpu {
             ];
         }
         if !surface.rings.is_empty() {
-            queue.write_buffer(&self.rings, 0, bytemuck::cast_slice(&windows));
+            let offset = (set * SURFACE_RINGS * 16) as u64;
+            queue.write_buffer(&self.rings, offset, bytemuck::cast_slice(&windows));
         }
+        bytes_written
     }
 }
 

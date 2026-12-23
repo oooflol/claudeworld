@@ -9,7 +9,7 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
 - **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
   `set_dynamic_boxes`, `set_fauna`, `set_water_grid`, `set_water_state`, `set_point_lights`, `render`,
   `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `MesherKind`, `SmoothStats`, `TreeDetailTier`,
-  `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`, `fauna::{FaunaInstance,
+  `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`, `far_worker::{FarJob, FarWorker, FarPoll}`, `fauna::{FaunaInstance,
   Rig, pose, solve_2bone_ik, stride_m, mesh::build_mesh}`.
 - **Dependencies:** `cw_core`, `cw_data`, `cw_flora`, `cw_voxel`, `cw_render` (camera, settings, far terrain
   and timing types only), `wgpu`, `rayon`.
@@ -100,8 +100,12 @@ fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 
 - The far terrain is a 4-ring clipmap (`far_mesh`: 4/8/16/32 m cells out to 256/640/1536 m/world
   edge) in 4 quadrant tiles per ring, rebuilt when the camera moves 32 m; ring borders are stitched.
   Each rebuild also bakes per-ring 256 x 256 surface textures (`far_surface`: baked normals with
-  erosion detail, a material pair per texel, forest canopy density; 2 MiB) that `fs_far` samples;
-  `fs_far` dither-fades over a 7 m band inside the loaded columns instead of a hard `discard`
+  erosion detail, a material pair per texel, forest canopy density; 2 MiB) that `fs_far` samples.
+  Rebuilds run on a dedicated thread (`far_worker`: a pure `FarJob { centre_m, data }` ->
+  `FarClipmap`, one-slot latest-wins), requested at 0.75 x 32 m one rebuild distance ahead in the
+  direction of travel; the result is uploaded at most 8 MB a frame (tiles as new buffers, the
+  surface into the set not drawn of the double-buffered textures) and swapped in whole: tiles,
+  `far_set` (frame uniform `lights_info.y`) and `far_changed` in one frame. `fs_far` dither-fades over a 7 m band inside the loaded columns instead of a hard `discard`
   (`fs_chunk` stays discard-free).
 - Shadow cascades 1 and 2 are cached (`cascade_cache`): re-rendered when the sun, their slice,
   trees/boxes or terrain inside change, at most one per frame; cascade 0 is drawn every frame.
