@@ -425,12 +425,14 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// the rock at depth moved in every sedimentary column.
 /// Re-recorded for Round-4 #5 cliff polish (`face_shift_m` 1.1 -> 0.65, `step_jitter` 0.30 ->
 /// 0.22): cliff faces are blockier and less jagged (both samples contain cliffs).
+/// Re-recorded for Round-5 S2.1: stair input uses the province step: fins removed (the step
+/// height no longer varies with a noise field; `face_shift_m` 1.1 and `step_jitter` 0.30 again).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x3e6232f83b45936f, 0xba0979ec0868690d];
+    let expected: [u64; 2] = [0xf1a833f7dd52d90d, 0xbaf65c48df5432d6];
     assert_eq!(got, expected);
 }
 

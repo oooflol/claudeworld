@@ -4,6 +4,11 @@
 
 use thiserror::Error;
 
+mod sim_queue;
+pub use sim_queue::{
+    AfterSubmit, BYPASS_FOR, DrainReport, LATE_WAIT, LastSubmission, SimSubmitQueue,
+};
+
 /// Errors from GPU setup and frame acquisition.
 #[derive(Debug, Error)]
 pub enum GpuError {
@@ -52,6 +57,11 @@ pub struct GpuConfig {
     /// Request the adapter's maximum `max_storage_buffer_binding_size` and `max_buffer_size`
     /// instead of the conservative defaults (needed for the multi-GB voxel brick pool).
     pub max_buffer_limits: bool,
+    /// Configure the surface as `Bgra8Unorm` with `STORAGE_BINDING` (compute shaders write it
+    /// directly) when the device has `Features::BGRA8UNORM_STORAGE` (request it in
+    /// `optional_features`) and the surface supports it. The colours are then written sRGB
+    /// encoded by the shaders; otherwise an sRGB format is chosen as usual.
+    pub storage_surface: bool,
 }
 
 impl Default for GpuConfig {
@@ -60,6 +70,7 @@ impl Default for GpuConfig {
             vsync: true,
             optional_features: wgpu::Features::empty(),
             max_buffer_limits: false,
+            storage_surface: false,
         }
     }
 }
@@ -144,13 +155,30 @@ impl GpuContext {
         );
 
         let caps = surface.get_capabilities(&adapter);
+        let storage = options.storage_surface
+            && device
+                .features()
+                .contains(wgpu::Features::BGRA8UNORM_STORAGE)
+            && caps.usages.contains(wgpu::TextureUsages::STORAGE_BINDING)
+            && caps.formats.contains(&wgpu::TextureFormat::Bgra8Unorm);
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(wgpu::TextureFormat::is_srgb)
+            .find(|f| {
+                if storage {
+                    *f == wgpu::TextureFormat::Bgra8Unorm
+                } else {
+                    f.is_srgb()
+                }
+            })
             .or_else(|| caps.formats.first().copied())
             .ok_or(GpuError::IncompatibleSurface)?;
+        let usage = if storage {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        };
         let alpha_mode = caps
             .alpha_modes
             .first()
@@ -162,7 +190,7 @@ impl GpuContext {
             wgpu::PresentMode::AutoNoVsync
         };
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format,
             width: width.max(1),
             height: height.max(1),

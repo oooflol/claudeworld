@@ -31,7 +31,8 @@ struct Frame {
     misc: vec4<u32>,
     // x = animation time (s), y = rain 0..1, z = camera under water 0..1
     extra: vec4<f32>,
-    // x = number of point lights
+    // x = number of point lights, y = far surface set drawn (0 or 1: layers and `far_rings` of
+    // that set)
     lights_info: vec4<u32>,
     // Previous frame's unjittered view-projection applied to this frame's camera-relative
     // positions (it includes the camera translation between the two frames).
@@ -88,15 +89,17 @@ struct Mat {
 // Far clipmap surface baked per ring on the CPU (far_surface.rs): r,g = world normal x and z,
 // b = forest canopy density, a = share of the second material; the material texture holds the two strongest
 // material ids and the weight of the second. `far_rings[r]`: xy = world position of the lower
-// corner of ring r's texture, z = 1 / size (m), w = texel size (m); all zero until baked.
+// corner of ring r's texture, z = 1 / size (m), w = texel size (m); all zero until baked. Two sets
+// (double buffered, see far_surface.rs): set s holds layers and windows 4 s .. 4 s + 3.
 @group(0) @binding(14) var far_normal_tex: texture_2d_array<f32>;
 @group(0) @binding(15) var far_material_tex: texture_2d_array<u32>;
-@group(0) @binding(16) var<uniform> far_rings: array<vec4<f32>, 4>;
-// Photoscan sets (scan_tex.rs): albedo (sRGB) + height, normal xy + roughness + AO, and per layer
-// (1 / tile_m, hex rotation range in radians, 0, 0).
+@group(0) @binding(16) var<uniform> far_rings: array<vec4<f32>, 8>;
+// Photoscan sets (scan_tex.rs; BC3 / BC5 / BC5 where the device has BC): albedo (sRGB) + height,
+// normal xy, per layer (1 / tile_m, hex rotation range in radians, 0, 0), and roughness + AO.
 @group(0) @binding(17) var scan_albedo_h: texture_2d_array<f32>;
 @group(0) @binding(18) var scan_nrm: texture_2d_array<f32>;
 @group(0) @binding(19) var<uniform> scan_sets: array<vec4<f32>, 8>;
+@group(0) @binding(20) var scan_rao: texture_2d_array<f32>;
 
 const NO_SCAN: u32 = 0xffffffffu;
 // Patched to `false` by the renderer when no photoscan set loaded: the scan code then never reaches
@@ -574,6 +577,8 @@ fn tri_normal_delta(layer: u32, inv_scale: f32, wp: vec3<f32>, dx: vec3<f32>, dy
 }
 
 // ---- photoscan sets (1-tap triplanar; keeps register pressure low on Apple GPUs) ----
+// (A biplanar variant, the two dominant projections only, measured 0.2 to 0.4 ms slower on Apple
+// GPUs in S2.7 although it never adds a fetch: keep the triplanar loop.)
 
 // Photoscan albedo+height (1 fetch per active projection) for the first height-blend pass.
 fn tri_scan_ah(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32>) -> vec4<f32> {
@@ -617,11 +622,12 @@ fn tri_scan_nr(m: Mat, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, tw: vec3<f32
         let uv = select(select(wp.xy, wp.zy, p == 1u), wp.xz, top);
         let du = select(select(dx.xy, dx.zy, p == 1u), dx.xz, top);
         let dv = select(select(dy.xy, dy.zy, p == 1u), dy.xz, top);
-        let nr = textureSampleGrad(scan_nrm, terrain_sampler, uv * k, layer, du * k, dv * k);
+        let nr = textureSampleGrad(scan_nrm, terrain_sampler, uv * k, layer, du * k, dv * k).xy;
+        let rao = textureSampleGrad(scan_rao, terrain_sampler, uv * k, layer, du * k, dv * k).xy;
         let tx = nr.x * 2.0 - 1.0;
         let ty = 1.0 - nr.y * 2.0;
-        o.rough += w * nr.z;
-        o.ao += w * nr.w;
+        o.rough += w * rao.x;
+        o.ao += w * rao.y;
         o.tilt += w * select(select(vec3<f32>(tx, ty, 0.0), vec3<f32>(0.0, ty, tx), p == 1u),
             vec3<f32>(tx, 0.0, ty), top);
     }
@@ -910,13 +916,19 @@ struct FarSurf {
 
 // Texture coordinate of `xz` in ring `ring`'s texture.
 fn far_ring_uv(ring: u32, xz: vec2<f32>) -> vec2<f32> {
-    return (xz - far_rings[ring].xy) * far_rings[ring].z;
+    let r = far_layer(ring);
+    return (xz - far_rings[r].xy) * far_rings[r].z;
+}
+
+// Texture layer and `far_rings` index of ring `ring` in the far surface set drawn.
+fn far_layer(ring: u32) -> u32 {
+    return frame.lights_info.y * 4u + ring;
 }
 
 // Normal x/z, canopy and material share of ring `ring` at texture coordinate `uv`.
 fn far_ring_sample(ring: u32, uv: vec2<f32>) -> vec4<f32> {
     let h = 0.5 / FAR_TEXELS;
-    return textureSampleLevel(far_normal_tex, atmos_sampler, clamp(uv, vec2<f32>(h), vec2<f32>(1.0 - h)), ring, 0.0);
+    return textureSampleLevel(far_normal_tex, atmos_sampler, clamp(uv, vec2<f32>(h), vec2<f32>(1.0 - h)), far_layer(ring), 0.0);
 }
 
 // Adds the two materials of far material texel `m` (ids x, y; share z/255 of the second) with
@@ -966,7 +978,7 @@ fn far_surface(in: VsOut, xz: vec2<f32>) -> FarSurf {
     s.canopy = 0.0;
     s.mat_ids = in.mat_ids;
     s.mat_w = in.mat_w;
-    if (far_rings[3].z <= 0.0) {
+    if (far_rings[far_layer(3u)].z <= 0.0) {
         return s;
     }
     var ring = 3u;
@@ -996,10 +1008,10 @@ fn far_surface(in: VsOut, xz: vec2<f32>) -> FarSurf {
     let i0 = vec2<i32>(floor(fp));
     let fr = fp - floor(fp);
     let hi = vec2<i32>(i32(FAR_TEXELS) - 1);
-    let m00 = textureLoad(far_material_tex, clamp(i0, vec2<i32>(0), hi), ring, 0);
-    let m10 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), hi), ring, 0);
-    let m01 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), hi), ring, 0);
-    let m11 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), hi), ring, 0);
+    let m00 = textureLoad(far_material_tex, clamp(i0, vec2<i32>(0), hi), far_layer(ring), 0);
+    let m10 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), hi), far_layer(ring), 0);
+    let m01 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), hi), far_layer(ring), 0);
+    let m11 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), hi), far_layer(ring), 0);
     var ids = vec4<u32>(255u);
     var ws = vec4<f32>(0.0);
     far_acc(&ids, &ws, m00, (1.0 - fr.x) * (1.0 - fr.y));

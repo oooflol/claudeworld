@@ -143,6 +143,10 @@ pub struct RenderSettings {
     pub taa: bool,
     /// Fraction of the history kept per frame when it is valid (0 to 0.98).
     pub taa_history_weight: f32,
+    /// Smooth renderer: resolve, tone map and sharpen in one compute pass (`--set taa_fused=1`).
+    /// Off by default: on Apple TBDR GPUs the `f16` + `textureGather` two-pass fragment path keeps
+    /// lossless framebuffer compression on history/display and avoids the CAS apron re-resolve.
+    pub taa_fused: bool,
     /// Trace sun shadows at half the internal resolution (depth-aware upsample).
     pub shadow_half_res: bool,
     /// Checkerboard primary rays: half of the pixels are traced each frame (alternating), the
@@ -185,6 +189,7 @@ impl Default for RenderSettings {
             shadow_lod_distance_m: 48.0,
             taa: true,
             taa_history_weight: 0.9,
+            taa_fused: false,
             shadow_half_res: false,
             checkerboard: true,
             water: true,

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Downloads the four Poly Haven (CC0-1.0) 1k texture sets into target/cc0_src/<id>/, verifies the
 # md5 of all 20 files and packs them into assets/textures/cc0/<id>/{albedo_height,normal_rough_ao}.png
-# with the `pack_texture_set` example. The packed PNGs are gitignored (see docs/adr/0008).
+# plus {albedo_height.bc3,normal_xy.bc5,rough_ao.bc5} with the `pack_texture_set` example. The packed
+# files are gitignored (see docs/adr/0008).
 # Usage: scripts/fetch_cc0_textures.sh   (idempotent: verified files are not downloaded again)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -57,4 +58,4 @@ echo "all 20 source files verified"
 for id in cliff_side rock_face_03 dry_river_pebbles forest_ground_05; do
     cargo run --release --quiet -p cw_render_smooth --example pack_texture_set -- "$SRC/$id" "$id" "$DST/$id"
 done
-echo "packed 8 textures into $DST"
+echo "packed 8 PNGs and 12 BC files into $DST"

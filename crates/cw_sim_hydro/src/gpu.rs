@@ -11,16 +11,26 @@
 use crate::config::ConfigError;
 use crate::sediment::{MAX_CHANNELS, SedimentParams};
 use bytemuck::{Pod, Zeroable};
+use cw_gpu::{AfterSubmit, LastSubmission, SimSubmitQueue};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const SHADER: &str = include_str!("../../../assets/shaders/hydro.wgsl");
 const SEDIMENT_SHADER: &str = include_str!("../../../assets/shaders/hydro_sediment.wgsl");
-/// Timestamp queries: five pass pairs of the water kernels, then the first advection of
-/// sediment and the erosion pass.
-const TIMESTAMP_QUERIES: u32 = 14;
-/// Bytes of the resolved timestamps (queries are 8 bytes each, padded to 128).
-const TIMESTAMP_BYTES: u64 = 128;
+/// Timestamp queries: five pass pairs of the water kernels, the first advection of sediment and
+/// the erosion pass (0 to 13), then the ends of the tick's first two command buffers and the
+/// begin of its third ([`Q_CB1_END`], [`Q_CB2_END`], [`Q_CB3_BEGIN`]).
+const TIMESTAMP_QUERIES: u32 = 17;
+/// Bytes of the resolved timestamps (queries are 8 bytes each).
+const TIMESTAMP_BYTES: u64 = TIMESTAMP_QUERIES as u64 * 8;
+/// End of the tick's first command buffer (the lateral seepage apply pass).
+const Q_CB1_END: u32 = 14;
+/// End of the tick's second command buffer (the last substep's apply pass, if not the first).
+const Q_CB2_END: u32 = 15;
+/// Begin of the tick's third command buffer (the sediment face pass, if sediment is on).
+const Q_CB3_BEGIN: u32 = 16;
+/// GPU time estimate of each of the tick's command buffers before the first measurement (ms).
+const DEFAULT_CB_EST_MS: f32 = 1.0;
 /// Bytes of the sediment border counters: low and high 16 bits of what left and of what was fed
 /// in, per channel.
 const BORDER_BYTES: u64 = (MAX_CHANNELS * 16) as u64;
@@ -476,6 +486,7 @@ const MM_READY: u8 = 2;
 pub struct PendingTick {
     mapped: Arc<AtomicU8>,
     has_timer: bool,
+    substeps: u32,
     sed: Option<Arc<AtomicU8>>,
     moisture: Option<Arc<AtomicU8>>,
     watch: Option<(Arc<AtomicU8>, Vec<u32>)>,
@@ -484,7 +495,13 @@ pub struct PendingTick {
 /// The hydro grid on the GPU.
 pub struct HydroGpu {
     /// Last submission of hydro work (what `wait_for` waits for).
-    last_submission: Option<wgpu::SubmissionIndex>,
+    last_submission: LastSubmission,
+    /// Where the tick's command buffers go (immediate unless the application defers them).
+    submit: SimSubmitQueue,
+    /// GPU time of each of the tick's three command buffers as last measured (ms).
+    cb_est_ms: [f32; 3],
+    /// Wall time spent waiting in `wait_for` since the last `finish` reported it.
+    waited: std::cell::Cell<std::time::Duration>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     n: u32,
@@ -513,6 +530,16 @@ pub struct HydroGpu {
     /// The source field in use: cells of the window origin past the first block (x, z) and
     /// blocks per row.
     field: Option<(u32, u32, u32)>,
+}
+
+/// Maps `slice` for reading; `state` turns `MM_READY` (or `MM_IDLE` on failure) when done.
+fn map_into(slice: wgpu::BufferSlice<'_>, state: Arc<AtomicU8>) {
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        state.store(
+            if r.is_ok() { MM_READY } else { MM_IDLE },
+            Ordering::Release,
+        );
+    });
 }
 
 fn storage(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -853,7 +880,10 @@ impl HydroGpu {
             (n2 * (8 + 16 + 4 + 16 + 4 + 16 + 16 + 8 + 16)) / (1 << 20)
         );
         Self {
-            last_submission: None,
+            last_submission: LastSubmission::default(),
+            submit: SimSubmitQueue::immediate(),
+            cb_est_ms: [DEFAULT_CB_EST_MS; 3],
+            waited: std::cell::Cell::new(std::time::Duration::ZERO),
             device,
             queue,
             n,
@@ -888,6 +918,7 @@ impl HydroGpu {
     /// to the uniform rates. The per-tile source counters of the ticks are then read back too
     /// ([`TickOutput::tile_sources`]).
     pub fn set_source_field(&mut self, layout: Option<((u32, u32), u32)>, values: &[[f32; 3]]) {
+        self.flush();
         self.field = layout.map(|((x, z), stride)| (x, z, stride));
         if layout.is_some() {
             let cap = (self.n / 32 + 2) as usize;
@@ -899,6 +930,26 @@ impl HydroGpu {
             self.queue
                 .write_buffer(&self.buf.field, 0, bytemuck::cast_slice(&values));
         }
+    }
+
+    /// Routes the tick's command buffers through `queue` (see [`SimSubmitQueue`]); the default
+    /// submits them at once. Work already waiting in the old queue is submitted first.
+    pub fn set_submit_queue(&mut self, queue: SimSubmitQueue) {
+        self.flush();
+        self.submit = queue;
+    }
+
+    /// Submits the hydro buffers still waiting in a deferred queue. Everything that must be
+    /// ordered after the last tick (a `write_buffer`, a direct submit, a wait) calls this first.
+    fn flush(&self) {
+        self.submit.flush(&self.queue);
+    }
+
+    /// Submits `commands` now, after anything still waiting.
+    fn submit_now(&self, commands: wgpu::CommandBuffer) {
+        self.flush();
+        let index = self.queue.submit([commands]);
+        self.last_submission.set(&index);
     }
 
     /// Cells per side.
@@ -975,6 +1026,7 @@ impl HydroGpu {
     /// overwrite are gathered first (in record order) for [`HydroGpu::read_gathered`]. Records
     /// must have distinct slots. Submitted immediately, ahead of the tick's compute.
     pub fn apply_updates(&mut self, updates: &[CellUpdate]) {
+        self.flush();
         self.gathered_cursor = 0;
         if let Some(sed) = &self.sed {
             self.queue
@@ -1058,7 +1110,7 @@ impl HydroGpu {
                     );
                 }
             }
-            self.last_submission = Some(self.queue.submit([enc.finish()]));
+            self.submit_now(enc.finish());
             self.gathered_cursor += batch.len();
         }
     }
@@ -1069,6 +1121,7 @@ impl HydroGpu {
         if records.is_empty() {
             return;
         }
+        self.flush();
         // `buf.updates` holds `update_capacity` CellUpdates (12 words each) >= 2x DisplaceRecords.
         let cap = self.update_capacity.max(1);
         for batch in records.chunks(cap) {
@@ -1098,7 +1151,7 @@ impl HydroGpu {
                 pass.set_bind_group(0, &self.binds.displace, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
-            self.last_submission = Some(self.queue.submit([enc.finish()]));
+            self.submit_now(enc.finish());
         }
     }
 
@@ -1109,6 +1162,7 @@ impl HydroGpu {
             return Ok(Vec::new());
         }
         let bytes = (count * 8) as u64;
+        self.flush();
         let slice = self.gather_staging.slice(0..bytes);
         let state = Arc::new(AtomicU8::new(MM_MAPPING));
         let s2 = state.clone();
@@ -1159,7 +1213,7 @@ impl HydroGpu {
                 8,
             );
         }
-        self.last_submission = Some(self.queue.submit([enc.finish()]));
+        self.submit_now(enc.finish());
         let bytes = (slots.len() * 8) as u64;
         let slice = self.cell_staging.slice(0..bytes);
         let state = Arc::new(AtomicU8::new(MM_MAPPING));
@@ -1183,16 +1237,20 @@ impl HydroGpu {
     }
 
     fn wait_for(&self, state: &AtomicU8) -> Result<(), HydroError> {
+        // The buffer may still wait in a deferred queue (its `map_async` runs on submit).
+        self.flush();
+        let started = std::time::Instant::now();
         while state.load(Ordering::Acquire) == MM_MAPPING {
             // Wait for the hydro work only: a plain wait would also wait for the render
             // frames the application submitted after it.
             self.device
                 .poll(wgpu::PollType::Wait {
-                    submission_index: self.last_submission.clone(),
+                    submission_index: self.last_submission.get(),
                     timeout: None,
                 })
                 .map_err(|e| HydroError::Readback(format!("{e:?}")))?;
         }
+        self.waited.set(self.waited.get() + started.elapsed());
         if state.load(Ordering::Acquire) == MM_READY {
             Ok(())
         } else {
@@ -1202,7 +1260,12 @@ impl HydroGpu {
 
     /// Records and submits one tick: sources, `substeps` times (flux, apply), statistics, and
     /// the copy of the results into the readback buffer. Read them with [`HydroGpu::finish`].
+    ///
+    /// The tick is three command buffers (activity, sources and seepage; the substeps; sediment,
+    /// statistics and the readback copies) handed to the [`SimSubmitQueue`] in that order, each
+    /// with its last measured GPU time. The readbacks are mapped when the last one is submitted.
     pub fn step(&mut self, t: &TickInput) -> PendingTick {
+        self.flush();
         let substeps = t.substeps.max(1);
         let params = self.params(t);
         self.queue
@@ -1227,6 +1290,13 @@ impl HydroGpu {
                 query_set: &tm.query_set,
                 beginning_of_pass_write_index: Some(2 * pass),
                 end_of_pass_write_index: Some(2 * pass + 1),
+            })
+        };
+        let stamp = |begin: Option<u32>, end: Option<u32>| {
+            timer.map(|tm| wgpu::ComputePassTimestampWrites {
+                query_set: &tm.query_set,
+                beginning_of_pass_write_index: begin,
+                end_of_pass_write_index: end,
             })
         };
         let mut enc = self
@@ -1265,14 +1335,22 @@ impl HydroGpu {
             drop(pass);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hydro lateral seepage apply"),
-                timestamp_writes: None,
+                timestamp_writes: stamp(None, Some(Q_CB1_END)),
             });
             pass.set_pipeline(&self.pipes.seep_apply);
             pass.set_bind_group(0, &self.binds.seep_apply, &[]);
             pass.dispatch_workgroups(g, g, 1);
         }
+        let new_encoder = |label| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+        };
+        let sources = std::mem::replace(&mut enc, new_encoder("hydro tick substeps"));
+        self.submit
+            .push(&self.queue, sources.finish(), self.cb_est_ms[0], None);
         for substep in 0..substeps {
             let first = substep == 0;
+            let last = substep + 1 == substeps;
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hydro pipe"),
                 timestamp_writes: if first { ts(2) } else { None },
@@ -1292,16 +1370,25 @@ impl HydroGpu {
             }
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hydro apply"),
-                timestamp_writes: if first { ts(3) } else { None },
+                timestamp_writes: if first {
+                    ts(3)
+                } else if last {
+                    stamp(None, Some(Q_CB2_END))
+                } else {
+                    None
+                },
             });
             pass.set_pipeline(&self.pipes.apply);
             pass.set_bind_group(0, &self.binds.apply, &[]);
             pass.dispatch_workgroups(g, g, 1);
         }
+        let flow = std::mem::replace(&mut enc, new_encoder("hydro tick sediment and stats"));
+        self.submit
+            .push(&self.queue, flow.finish(), self.cb_est_ms[1], None);
         if let Some(sed) = &mut self.sed {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("hydro sediment face"),
-                timestamp_writes: None,
+                timestamp_writes: stamp(Some(Q_CB3_BEGIN), None),
             });
             pass.set_pipeline(&sed.face_pipe);
             pass.set_bind_group(0, &sed.face[(substeps & 1) as usize], &[]);
@@ -1428,66 +1515,52 @@ impl HydroGpu {
                 self.watch_slots.clone(),
             ))
         };
-        self.last_submission = Some(self.queue.submit([enc.finish()]));
-        if let Some((state, slots)) = &watch_slots {
-            let st = state.clone();
-            let bytes = (slots.len() * 8) as u64;
-            self.cell_staging
-                .slice(0..bytes)
-                .map_async(wgpu::MapMode::Read, move |r| {
-                    st.store(
-                        if r.is_ok() { MM_READY } else { MM_IDLE },
-                        Ordering::Release,
-                    );
-                });
-        }
-        if let (Some(sed), Some(state)) = (&self.sed, &sed_state) {
-            let st = state.clone();
-            sed.staging
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |r| {
-                    st.store(
-                        if r.is_ok() { MM_READY } else { MM_IDLE },
-                        Ordering::Release,
-                    );
-                });
-            if let Some(m) = &moisture {
-                let st = m.clone();
-                sed.sat_staging
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |r| {
-                        st.store(
-                            if r.is_ok() { MM_READY } else { MM_IDLE },
-                            Ordering::Release,
-                        );
-                    });
-            }
-        }
-
         let mapped = Arc::new(AtomicU8::new(MM_MAPPING));
-        let m2 = mapped.clone();
-        self.readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |r| {
-                m2.store(
-                    if r.is_ok() { MM_READY } else { MM_IDLE },
-                    Ordering::Release,
-                );
+        // The readbacks are mapped once the buffer that copies them is submitted.
+        let after: AfterSubmit = {
+            let last = self.last_submission.clone();
+            let readback = (self.readback.clone(), mapped.clone());
+            let watch = watch_slots.as_ref().map(|(state, slots)| {
+                (
+                    self.cell_staging.clone(),
+                    (slots.len() * 8) as u64,
+                    state.clone(),
+                )
             });
-        if want_minimap {
-            let state = self.minimap_state.clone();
-            self.minimap_staging
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |r| {
-                    state.store(
-                        if r.is_ok() { MM_READY } else { MM_IDLE },
-                        Ordering::Release,
-                    );
-                });
-        }
+            let sed = match (&self.sed, &sed_state) {
+                (Some(sed), Some(state)) => Some((
+                    (sed.staging.clone(), state.clone()),
+                    moisture
+                        .as_ref()
+                        .map(|m| (sed.sat_staging.clone(), m.clone())),
+                )),
+                _ => None,
+            };
+            let minimap =
+                want_minimap.then(|| (self.minimap_staging.clone(), self.minimap_state.clone()));
+            Box::new(move |index: &wgpu::SubmissionIndex| {
+                last.set(index);
+                if let Some((buffer, bytes, state)) = watch {
+                    map_into(buffer.slice(0..bytes), state);
+                }
+                if let Some(((staging, state), sat)) = sed {
+                    map_into(staging.slice(..), state);
+                    if let Some((sat_staging, state)) = sat {
+                        map_into(sat_staging.slice(..), state);
+                    }
+                }
+                map_into(readback.0.slice(..), readback.1);
+                if let Some((staging, state)) = minimap {
+                    map_into(staging.slice(..), state);
+                }
+            })
+        };
+        self.submit
+            .push(&self.queue, enc.finish(), self.cb_est_ms[2], Some(after));
         PendingTick {
             mapped,
             has_timer: timer.is_some(),
+            substeps,
             sed: sed_state,
             moisture,
             watch: watch_slots,
@@ -1496,6 +1569,14 @@ impl HydroGpu {
 
     /// Waits for a tick's results and decodes them. Call this one tick after [`HydroGpu::step`].
     pub fn finish(&mut self, pending: PendingTick) -> Result<TickOutput, HydroError> {
+        self.waited.set(std::time::Duration::ZERO);
+        let out = self.finish_inner(pending);
+        // Tells a deferred queue whether the GPU had the tick ready (see `SimSubmitQueue`).
+        self.submit.note_wait(self.waited.get());
+        out
+    }
+
+    fn finish_inner(&mut self, pending: PendingTick) -> Result<TickOutput, HydroError> {
         self.wait_for(&pending.mapped)?;
         let wgs = (self.groups * self.groups) as usize;
         let out = {
@@ -1561,7 +1642,14 @@ impl HydroGpu {
                     if self.sed.is_some() {
                         sediment_ms = Some([ms(10, 11), ms(12, 13)]);
                     }
-                    Some(ms(0, 9))
+                    // Wall time of each command buffer; a deferred queue may leave gaps (render
+                    // frames) between them, which are not hydro time.
+                    let q = |k: u32| k as usize;
+                    let cb2_end = if pending.substeps > 1 { Q_CB2_END } else { 7 };
+                    let cb3_begin = if self.sed.is_some() { Q_CB3_BEGIN } else { 8 };
+                    let spans = [ms(0, q(Q_CB1_END)), ms(4, q(cb2_end)), ms(q(cb3_begin), 9)];
+                    self.cb_est_ms = spans;
+                    Some(spans.iter().sum())
                 }
                 _ => None,
             };
@@ -1674,6 +1762,7 @@ impl HydroGpu {
     /// before the first update or tick. Window sizes up to 1024 cells fit the buffer binding
     /// limit.
     pub fn enable_sediment(&mut self, params: &SedimentParams) -> Result<(), HydroError> {
+        self.flush();
         let n2 = u64::from(self.n) * u64::from(self.n);
         // two halves of S, the pending bed, and one vec4 per cell for the ground that face erosion
         // has taken (see `facedrop_get` in the shader)
@@ -1904,6 +1993,7 @@ impl HydroGpu {
 
     /// A blocking copy of the sediment state (current half of S and the pending bed).
     pub fn snapshot_sediment(&self) -> Result<SedimentSnapshot, HydroError> {
+        self.flush();
         let Some(sed) = &self.sed else {
             return Ok(SedimentSnapshot::default());
         };
@@ -1968,6 +2058,7 @@ impl HydroGpu {
 
     /// A blocking copy of the whole grid state.
     pub fn snapshot(&self) -> Result<GridSnapshot, HydroError> {
+        self.flush();
         snapshot_grid(&self.device, &self.queue, &self.buffers())
     }
 }

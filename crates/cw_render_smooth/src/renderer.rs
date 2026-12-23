@@ -4,10 +4,13 @@
 
 use crate::atmos::{AERIAL_FAR_M, AtmosGpu, AtmosUniform, SKY_SH_BYTES, altitude_km};
 use crate::cascade_cache::{self, CachedCascade, ShadowChange};
+use crate::dirty_queue::{DIRTY_DATA, DIRTY_LOD, DirtyQueue, chunk_distance_m};
 use crate::dynamic::{self, DynamicGpu};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
-use crate::far_mesh::{FarClipmap, build_clipmap, clipmap_centre, needs_rebuild};
+use crate::far_mesh::{FarClipmap, FarTile, REBUILD_DISTANCE_M, clipmap_centre};
 use crate::far_surface::FarSurfaceGpu;
+use crate::far_surface::SURFACE_SETS;
+use crate::far_worker::{FarJob, FarPoll, FarWorker};
 use crate::fauna::{FaunaInstance, gpu::FaunaGpu};
 use crate::frustum::Frustum;
 use crate::ground_cover::{CoverGpu, CoverPoint, collect_cover};
@@ -17,6 +20,7 @@ use crate::mesher::{
 };
 use crate::post::PostPass;
 use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform, jitter_px};
+use crate::resolve_fused::FusedTarget;
 use crate::scan_tex::ScanTextures;
 use crate::scatter::{ScatterGpu, ScatterPoint, collect_scatter};
 use crate::terrain_tex::{MATERIAL_SLOTS, MaterialGpu, TerrainTextures, material_gpu_table};
@@ -35,6 +39,8 @@ use cw_render::{
 use cw_voxel::{ChunkDelta, ChunkSlot, VoxelWorld};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const TERRAIN_WGSL: &str = include_str!("../assets/shaders/smooth_terrain.wgsl");
@@ -100,16 +106,38 @@ const CASTER_REACH_M: f32 = 600.0;
 /// of a 26 ms frame in bandwidth and resolve, for edges the dense meshes barely show.
 const SAMPLES: u32 = 1;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// Chunks meshed per rayon batch; the time budget is checked between batches.
-const BATCH: usize = 128;
 /// Chunk offset slots at the start (grown on demand). Slot 0 is the far terrain.
 const INITIAL_SLOTS: usize = 4096;
 /// Horizontal camera distance (to the chunk centre) where level of detail 1, 2 and 3 start.
 const LOD_THRESHOLDS_M: [f32; 3] = [32.0, 64.0, 96.0];
 /// A meshed chunk keeps its level until the distance is this far past the threshold.
 const LOD_HYSTERESIS_M: f32 = 6.0;
-/// Chunks re-meshed per sync because the camera moved (nearest first).
-const MAX_LOD_REMESHES_PER_FRAME: usize = 64;
+/// A level-of-detail scan of the meshed chunks is spread over this many syncs.
+const LOD_SCAN_FRAMES: usize = 8;
+/// Queue entries re-bucketed between budget checks.
+const REBUCKET_SLICE: usize = 1024;
+/// Share of the sync budget re-bucketing the queue may take (the rest meshes).
+const REBUCKET_BUDGET_SHARE: u32 = 4;
+/// Starting guess for the wall time of one meshing job in ms.
+const DEFAULT_JOB_MS: f32 = 1.5;
+/// A job is started only if this many times its expected wall time fits in what is left of the
+/// budget (jobs vary; the deadline should hold on average).
+const JOB_EST_MARGIN: f32 = 1.5;
+/// Meshing jobs per batch, per rayon thread (the budget is also checked between batches).
+const BATCH_ROUNDS: usize = 4;
+
+/// Progress of the level-of-detail scan over the meshed chunks.
+#[derive(Debug, Default)]
+struct LodScan {
+    /// Chunk column of the camera the last scan was started for.
+    cell: Option<(i64, i64)>,
+    /// The camera changed column while a scan ran: scan again when it is done.
+    again: bool,
+    /// Next chunk to check (`None`: no scan in progress).
+    cursor: Option<ChunkPos>,
+    /// Chunks checked per sync.
+    slice: usize,
+}
 
 /// Level of detail for a chunk `distance_m` from the camera. A chunk that already has a mesh at
 /// level `current` keeps it while the distance stays within the hysteresis band around its
@@ -135,18 +163,21 @@ fn target_lod(distance_m: f32, current: Option<u8>) -> u8 {
         .count() as u8
 }
 
-/// Result of one meshing job: position, level of detail, and the terrain and water meshes with
-/// the time in ms.
-type MeshJob = (
-    ChunkPos,
-    u8,
-    Option<(
-        ChunkMesh,
-        WaterMesh,
-        f32,
-        Vec<CoverPoint>,
-        Vec<ScatterPoint>,
-    )>,
+/// What one meshing job produced.
+enum MeshOutcome {
+    /// Not started: it would have ended past the sync budget (queued again).
+    Deferred,
+    /// The meshes and the ground cover.
+    Meshed(Box<MeshedChunk>),
+}
+
+/// A meshed chunk: terrain and water meshes, the meshing time in ms, ground cover and scatter.
+type MeshedChunk = (
+    ChunkMesh,
+    WaterMesh,
+    f32,
+    Vec<CoverPoint>,
+    Vec<ScatterPoint>,
 );
 
 /// Position of a region of [`REGION_CHUNKS`]^3 chunks.
@@ -267,6 +298,25 @@ struct GpuRegion {
     terrain_chunks: u32,
 }
 
+/// A clipmap rebuild is requested when the camera is this share of [`REBUILD_DISTANCE_M`] from the
+/// camera the current one was built for, centred one rebuild distance ahead in the direction of
+/// travel (so it is ready when the camera gets there).
+const FAR_PREFETCH_SHARE: f64 = 0.75;
+/// Bytes of a finished clipmap uploaded per frame (tiles as new buffers, the surface into the
+/// set not drawn); the whole clipmap swaps in at once when all is there.
+const FAR_UPLOAD_BYTES_PER_FRAME: u64 = 8 << 20;
+
+/// A finished clipmap being uploaded over a few frames.
+struct FarIncoming {
+    map: FarClipmap,
+    /// Camera `(x, z)` it was built for (where the next rebuild distance is measured from).
+    at: (f64, f64),
+    tiles: Vec<FarTileGpu>,
+    surface_done: bool,
+    /// Frames the upload took so far.
+    frames: u32,
+}
+
 /// One far clipmap tile on the GPU, with its world-space box.
 struct FarTileGpu {
     terrain: GpuBuf,
@@ -307,7 +357,7 @@ struct FrameUniform {
     misc: [u32; 4],
     /// x: animation time (s), y: rain, z: camera under water 0..1.
     extra: [f32; 4],
-    /// x: number of point lights.
+    /// x: number of point lights, y: far surface set drawn (see `far_surface::SURFACE_SETS`).
     lights_info: [u32; 4],
     /// Previous frame's unjittered view-projection for this frame's camera-relative positions.
     prev_view_proj: [[f32; 4]; 4],
@@ -381,6 +431,8 @@ struct Targets {
     /// Tone mapped colour of the last resolve, input of the present pass.
     _display_texture: wgpu::Texture,
     display: wgpu::TextureView,
+    /// Whether `history` and `display` were created with `STORAGE_BINDING` (for `cs_resolve`).
+    fused_storage: bool,
 }
 
 /// Temporal state carried from frame to frame.
@@ -395,6 +447,17 @@ struct TemporalState {
     latest: usize,
     /// History index the last frame read.
     source: usize,
+}
+
+/// How the last frame was resolved into the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolveMode {
+    /// `fs_resolve` into the history and display texture, `fs_present` into the target.
+    TwoPass,
+    /// `cs_resolve` into the display texture, `fs_blit` into the target.
+    FusedBlit,
+    /// `cs_resolve` straight into the storage target.
+    FusedDirect(FusedTarget),
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -442,6 +505,11 @@ fn storage_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGrou
 pub struct SmoothRenderer {
     device: wgpu::Device,
     format: wgpu::TextureFormat,
+    /// The render target can be bound as a storage texture (see
+    /// [`SmoothRenderer::set_storage_target`]).
+    storage_target: bool,
+    /// How the last frame was resolved.
+    resolve_mode: ResolveMode,
     table: MaterialTable,
     exclude_trees: bool,
     trees: TreeGpu,
@@ -464,7 +532,8 @@ pub struct SmoothRenderer {
     terrain_chunks: usize,
     /// Every chunk position the world has handed us that is loaded (meshed or empty).
     known: BTreeMap<ChunkPos, u8>,
-    dirty: BTreeSet<ChunkPos>,
+    /// Chunks waiting to be meshed, nearest first.
+    dirty: DirtyQueue,
     centre: ChunkPos,
     free_slots: Vec<u32>,
     next_slot: u32,
@@ -475,8 +544,17 @@ pub struct SmoothRenderer {
     column_counts: Vec<u16>,
     mask_dirty: bool,
     // Far clipmap: the plan data (kept for rebuilding), the camera it was built for, its tiles.
-    far_data: Option<FarTerrainData>,
+    far_data: Option<Arc<FarTerrainData>>,
+    /// Camera `(x, z)` the drawn clipmap was built for, and its centre.
     far_built_at: Option<(f64, f64)>,
+    far_centre: Option<(f32, f32)>,
+    /// The clipmap build thread (`None`: built in place, e.g. when the thread could not start).
+    far_worker: Option<FarWorker>,
+    /// Camera `(x, z)` of the build in flight on the worker.
+    far_requested: Option<(f64, f64)>,
+    far_incoming: Option<FarIncoming>,
+    /// Far surface set the frames draw (the other one receives the next rebuild).
+    far_set: u32,
     far_tiles: Vec<FarTileGpu>,
     far_triangles: u64,
     far_water_triangles: u64,
@@ -562,9 +640,14 @@ pub struct SmoothRenderer {
     drawn_far_tiles: usize,
     /// Camera of the last prepared frame (level of detail is chosen relative to it).
     last_camera_pos: Option<DVec3>,
-    /// Camera position of the last level-of-detail scan, and chunks still waiting for a re-mesh.
-    lod_scan_pos: Option<DVec3>,
-    lod_pending: usize,
+    /// Level-of-detail scan of the meshed chunks (started when the camera changes chunk column).
+    lod_scan: LodScan,
+    /// Wall time of one meshing job in ms (moving average; a job that would end past the sync
+    /// budget is not started).
+    job_wall_ms: f32,
+    /// Time of rebuilding the dirty region buffers at the end of a sync in ms (moving average;
+    /// held back from the meshing budget).
+    flush_ms: f32,
     jobs: u64,
     job_ms_sum: f64,
     last_batch_ms: f32,
@@ -815,7 +898,8 @@ impl SmoothRenderer {
                     },
                     count: None,
                 },
-                // Photoscan sets (scan_tex.rs): albedo + height, normal + roughness + AO, per-layer uniform.
+                // Photoscan sets (scan_tex.rs): albedo + height, normal XY, per-layer uniform and
+                // roughness + AO (binding 20).
                 wgpu::BindGroupLayoutEntry {
                     binding: 17,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -843,6 +927,16 @@ impl SmoothRenderer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 20,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -1123,7 +1217,7 @@ impl SmoothRenderer {
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| GpuTimer::new(device, queue));
-        let targets = Self::create_targets(device, hdr_format, internal_size, output_size);
+        let targets = Self::create_targets(device, hdr_format, internal_size, output_size, false);
         let mut resolve = ResolvePass::new(device, format);
         let mut exposure = exposure;
         let mut post = post;
@@ -1139,6 +1233,8 @@ impl SmoothRenderer {
         let mut renderer = Self {
             device: device.clone(),
             format,
+            storage_target: false,
+            resolve_mode: ResolveMode::TwoPass,
             table: MaterialTable::from_registry(registry),
             exclude_trees: false,
             trees,
@@ -1153,7 +1249,7 @@ impl SmoothRenderer {
             changed_boxes: Vec::new(),
             terrain_chunks: 0,
             known: BTreeMap::new(),
-            dirty: BTreeSet::new(),
+            dirty: DirtyQueue::default(),
             centre: ChunkPos::new(0, 0, 0),
             free_slots: Vec::new(),
             next_slot: 1,
@@ -1165,6 +1261,11 @@ impl SmoothRenderer {
             smoke,
             far_data: None,
             far_built_at: None,
+            far_centre: None,
+            far_worker: None,
+            far_requested: None,
+            far_incoming: None,
+            far_set: 0,
             far_tiles: Vec::new(),
             far_triangles: 0,
             far_water_triangles: 0,
@@ -1236,8 +1337,9 @@ impl SmoothRenderer {
             drawn_triangles: 0,
             drawn_far_tiles: 0,
             last_camera_pos: None,
-            lod_scan_pos: None,
-            lod_pending: 0,
+            lod_scan: LodScan::default(),
+            job_wall_ms: DEFAULT_JOB_MS,
+            flush_ms: 0.0,
             jobs: 0,
             job_ms_sum: 0.0,
             last_batch_ms: 0.0,
@@ -1246,7 +1348,7 @@ impl SmoothRenderer {
         // Everything the world holds at creation (the lab scene) is meshed on the first sync.
         for pos in world.chunk_positions_sorted() {
             if !renderer.is_trivial(world, pos) {
-                renderer.dirty.insert(pos);
+                renderer.dirty.insert(pos, DIRTY_DATA);
             }
         }
         let _ = world.take_dirty_chunks(usize::MAX);
@@ -1357,6 +1459,10 @@ impl SmoothRenderer {
                     binding: 19,
                     resource: scan.sets_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: wgpu::BindingResource::TextureView(&scan.rao_view),
+                },
             ],
         })
     }
@@ -1381,6 +1487,7 @@ impl SmoothRenderer {
         hdr_format: wgpu::TextureFormat,
         internal: (u32, u32),
         output: (u32, u32),
+        fused_storage: bool,
     ) -> Targets {
         let size = (internal.0.max(1), internal.1.max(1));
         let output = (output.0.max(1), output.1.max(1));
@@ -1406,6 +1513,13 @@ impl SmoothRenderer {
         };
         let attach_sample =
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        // Only add STORAGE_BINDING to history/display when the fused compute resolve is enabled:
+        // on Apple GPUs `MTLTextureUsageShaderWrite` disables lossless framebuffer compression.
+        let attach_storage = if fused_storage {
+            attach_sample | wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC
+        } else {
+            attach_sample | wgpu::TextureUsages::COPY_SRC
+        };
         let depth_texture = texture(
             "smooth depth",
             size,
@@ -1444,12 +1558,12 @@ impl SmoothRenderer {
         let velocity_texture = texture("smooth velocity", size, VELOCITY_FORMAT, attach_sample);
         let velocity = velocity_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let history_textures: [wgpu::Texture; 2] = std::array::from_fn(|_| {
-            texture("smooth history", output, HISTORY_FORMAT, attach_sample)
+            texture("smooth history", output, HISTORY_FORMAT, attach_storage)
         });
         let history = std::array::from_fn(|i| {
             history_textures[i].create_view(&wgpu::TextureViewDescriptor::default())
         });
-        let display_texture = texture("smooth display", output, DISPLAY_FORMAT, attach_sample);
+        let display_texture = texture("smooth display", output, DISPLAY_FORMAT, attach_storage);
         let display = display_texture.create_view(&wgpu::TextureViewDescriptor::default());
         Targets {
             size,
@@ -1475,6 +1589,7 @@ impl SmoothRenderer {
             history,
             _display_texture: display_texture,
             display,
+            fused_storage,
         }
     }
 
@@ -1516,6 +1631,7 @@ impl SmoothRenderer {
                 exposure.state(),
                 bloom,
                 shafts,
+                targets.fused_storage,
             );
         }
         exposure.bind(device, &targets.hdr, targets.size);
@@ -1523,7 +1639,13 @@ impl SmoothRenderer {
 
     /// Re-creates the render targets at the given sizes and rebinds everything that reads them.
     fn rebuild_targets(&mut self, device: &wgpu::Device, internal: (u32, u32), output: (u32, u32)) {
-        self.targets = Self::create_targets(device, self.hdr_format, internal, output);
+        self.targets = Self::create_targets(
+            device,
+            self.hdr_format,
+            internal,
+            output,
+            self.targets.fused_storage,
+        );
         Self::bind_resolve(
             device,
             &mut self.resolve,
@@ -1556,7 +1678,7 @@ impl SmoothRenderer {
         }
         self.mesher = kind;
         self.drop_all_meshes();
-        self.dirty.extend(self.known.keys().copied());
+        self.requeue_known();
         self.jobs = 0;
         self.job_ms_sum = 0.0;
         self.last_batch_ms = 0.0;
@@ -1577,7 +1699,7 @@ impl SmoothRenderer {
         self.exclude_trees = exclude;
         self.table = MaterialTable::from_registry_opts(registry, exclude);
         self.drop_all_meshes();
-        self.dirty.extend(self.known.keys().copied());
+        self.requeue_known();
     }
 
     /// The material table the renderer meshes with (colours for tree instances).
@@ -1699,7 +1821,7 @@ impl SmoothRenderer {
             far_tiles: (self.far_tiles.len(), self.drawn_far_tiles),
             cascades_rendered: self.draw.render_cascade.iter().filter(|&&r| r).count(),
             lod_counts: self.lod_counts,
-            pending_chunks: self.dirty.len() + self.lod_pending,
+            pending_chunks: self.dirty.len(),
             mesh_jobs: self.jobs,
             last_ms_per_chunk: self.last_batch_ms,
             avg_ms_per_chunk: if self.jobs == 0 {
@@ -1778,63 +1900,192 @@ impl SmoothRenderer {
                 "the height field needs at least 2 x 2 cells and matching maps".to_owned(),
             ));
         }
-        self.far_data = Some(data.clone());
+        let data = Arc::new(data.clone());
+        // A new thread for new data: a build of the old data still in flight is never seen.
+        self.far_worker = None;
+        self.far_requested = None;
+        self.far_incoming = None;
+        self.far_worker = FarWorker::spawn()
+            .map_err(|e| tracing::warn!("far clipmap thread did not start, building in place: {e}"))
+            .ok();
+        self.far_data = Some(Arc::clone(&data));
+        // The first clipmap is built in place: it is there from the first frame on.
         let cam = self.lod_camera();
-        self.rebuild_clipmap(device, queue, cam);
+        let job = FarJob {
+            centre_m: clipmap_centre(cam.x, cam.z),
+            data,
+        };
+        self.begin_far_upload(job.build(), (cam.x, cam.z));
+        self.upload_far(device, queue, None);
         Ok(())
     }
 
-    /// Meshes the clipmap around `cam` and replaces the GPU tiles.
-    fn rebuild_clipmap(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: DVec3) {
-        let Some(data) = &self.far_data else {
+    /// Keeps the far clipmap following the camera: takes a finished build from the worker,
+    /// uploads part of it (swapping it in when complete) and requests the next one ahead of the
+    /// camera. Without a worker the clipmap is rebuilt in place.
+    fn update_far(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: DVec3) {
+        let Some(data) = self.far_data.clone() else {
             return;
         };
-        let map: FarClipmap = build_clipmap(data, clipmap_centre(cam.x, cam.z));
-        self.far_surface.upload(queue, &map.surface);
-        self.far_triangles = map.terrain_triangles() as u64;
-        self.far_water_triangles = map.water_triangles() as u64;
-        self.far_tiles = map
-            .tiles
-            .iter()
-            .map(|t| {
-                let (vertex, index) = Self::upload_mesh(device, &t.terrain, "smooth far");
-                let terrain = GpuBuf {
-                    vertex,
-                    index,
-                    index_count: t.terrain.indices.len() as u32,
-                    bytes: Self::mesh_bytes(&t.terrain),
-                };
-                let water = (!t.water.is_empty()).then(|| {
-                    let (vertex, index) = Self::upload_water(device, &t.water, "smooth far water");
-                    GpuBuf {
-                        vertex,
-                        index,
-                        index_count: t.water.indices.len() as u32,
-                        bytes: Self::water_mesh_bytes(&t.water),
-                    }
-                });
-                let horizon = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("smooth far horizon"),
-                    size: (t.horizon.len() * 8) as u64,
-                    usage: wgpu::BufferUsages::VERTEX,
-                    mapped_at_creation: true,
-                });
-                horizon
-                    .slice(..)
-                    .get_mapped_range_mut()
-                    .copy_from_slice(bytemuck::cast_slice(&t.horizon));
-                horizon.unmap();
-                FarTileGpu {
-                    terrain,
-                    horizon,
-                    water,
-                    min: t.min,
-                    max: t.max,
+        if self.far_incoming.is_none()
+            && let Some(worker) = &self.far_worker
+        {
+            match worker.try_recv() {
+                FarPoll::Ready(map) => {
+                    let at = self.far_requested.take().unwrap_or((cam.x, cam.z));
+                    self.begin_far_upload(map, at);
                 }
-            })
-            .collect();
-        self.far_built_at = Some((cam.x, cam.z));
+                FarPoll::Pending => {}
+                FarPoll::Gone => {
+                    tracing::warn!("far clipmap thread is gone, building in place");
+                    self.far_worker = None;
+                    self.far_requested = None;
+                }
+            }
+        }
+        if self.far_incoming.is_some() {
+            self.upload_far(device, queue, Some(FAR_UPLOAD_BYTES_PER_FRAME));
+        }
+        if self.far_requested.is_some() || self.far_incoming.is_some() {
+            return;
+        }
+        let Some(at) = self.next_far_position(cam) else {
+            return;
+        };
+        let centre_m = clipmap_centre(at.0, at.1);
+        if self.far_centre == Some(centre_m) {
+            // The snapped centre did not move: the drawn clipmap is the one that would be built.
+            self.far_built_at = Some(at);
+            return;
+        }
+        let job = FarJob { centre_m, data };
+        match &self.far_worker {
+            Some(worker) => {
+                worker.request(job);
+                self.far_requested = Some(at);
+            }
+            None => {
+                self.begin_far_upload(job.build(), at);
+                self.upload_far(device, queue, None);
+            }
+        }
+    }
+
+    /// Where the next clipmap should be built for, once the camera is far enough from where the
+    /// drawn one was: one rebuild distance past the build point in the direction of travel (with
+    /// a worker, requested early), or the camera itself after a jump.
+    fn next_far_position(&self, cam: DVec3) -> Option<(f64, f64)> {
+        let Some(built) = self.far_built_at else {
+            return Some((cam.x, cam.z));
+        };
+        let r = f64::from(REBUILD_DISTANCE_M);
+        let (dx, dz) = (cam.x - built.0, cam.z - built.1);
+        let d = (dx * dx + dz * dz).sqrt();
+        let start = if self.far_worker.is_some() {
+            FAR_PREFETCH_SHARE * r
+        } else {
+            r
+        };
+        if d <= start {
+            return None;
+        }
+        if d > r {
+            return Some((cam.x, cam.z));
+        }
+        Some((built.0 + dx / d * r, built.1 + dz / d * r))
+    }
+
+    fn begin_far_upload(&mut self, map: FarClipmap, at: (f64, f64)) {
+        self.far_incoming = Some(FarIncoming {
+            tiles: Vec::with_capacity(map.tiles.len()),
+            map,
+            at,
+            surface_done: false,
+            frames: 0,
+        });
+    }
+
+    /// Uploads the incoming clipmap (at least one step, then up to `budget` bytes; all of it for
+    /// `None`) and swaps it in when it is complete.
+    fn upload_far(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<u64>) {
+        let Some(mut inc) = self.far_incoming.take() else {
+            return;
+        };
+        inc.frames += 1;
+        let next_set = (self.far_set as usize + 1) % SURFACE_SETS;
+        let mut used = 0u64;
+        loop {
+            if budget.is_some_and(|b| used >= b) {
+                break;
+            }
+            if !inc.surface_done {
+                used += self.far_surface.upload(queue, &inc.map.surface, next_set);
+                inc.surface_done = true;
+            } else if let Some(t) = inc.map.tiles.get(inc.tiles.len()) {
+                let (tile, bytes) = Self::upload_far_tile(device, t);
+                inc.tiles.push(tile);
+                used += bytes;
+            } else {
+                break;
+            }
+        }
+        if !inc.surface_done || inc.tiles.len() < inc.map.tiles.len() {
+            self.far_incoming = Some(inc);
+            return;
+        }
+        // Complete: tiles, surface set and the rebuild point switch together.
+        self.far_triangles = inc.map.terrain_triangles() as u64;
+        self.far_water_triangles = inc.map.water_triangles() as u64;
+        self.far_tiles = inc.tiles;
+        self.far_set = next_set as u32;
+        self.far_built_at = Some(inc.at);
+        self.far_centre = Some(inc.map.centre_m);
         self.far_changed = true;
+        tracing::debug!(
+            centre_m = ?inc.map.centre_m,
+            upload_frames = inc.frames,
+            "far clipmap swapped in"
+        );
+    }
+
+    /// Uploads one clipmap tile; returns it with the bytes written.
+    fn upload_far_tile(device: &wgpu::Device, t: &FarTile) -> (FarTileGpu, u64) {
+        let (vertex, index) = Self::upload_mesh(device, &t.terrain, "smooth far");
+        let terrain = GpuBuf {
+            vertex,
+            index,
+            index_count: t.terrain.indices.len() as u32,
+            bytes: Self::mesh_bytes(&t.terrain),
+        };
+        let water = (!t.water.is_empty()).then(|| {
+            let (vertex, index) = Self::upload_water(device, &t.water, "smooth far water");
+            GpuBuf {
+                vertex,
+                index,
+                index_count: t.water.indices.len() as u32,
+                bytes: Self::water_mesh_bytes(&t.water),
+            }
+        });
+        let horizon = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smooth far horizon"),
+            size: (t.horizon.len() * 8) as u64,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: true,
+        });
+        horizon
+            .slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(bytemuck::cast_slice(&t.horizon));
+        horizon.unmap();
+        let bytes = terrain.bytes + water.as_ref().map_or(0, |w| w.bytes) + horizon.size();
+        let tile = FarTileGpu {
+            terrain,
+            horizon,
+            water,
+            min: t.min,
+            max: t.max,
+        };
+        (tile, bytes)
     }
 
     fn mesh_bytes(mesh: &ChunkMesh) -> u64 {
@@ -1922,57 +2173,70 @@ impl SmoothRenderer {
         budget: Option<Duration>,
     ) -> SyncStats {
         let started = Instant::now();
+        // What is left of the budget once the region buffers are rebuilt (after meshing).
+        let flush_est = Duration::from_secs_f32(self.flush_ms.max(0.0) / 1000.0);
+        let budget = budget.map(|b| b.saturating_sub(flush_est));
+        let over = |share: u32| budget.is_some_and(|b| started.elapsed() >= b / share);
         for delta in world.take_dirty_chunks(usize::MAX) {
             self.mark_dirty(world, &delta);
         }
         let mut stats = SyncStats::default();
         let cam = self.lod_camera();
-        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
-        let distance_m = |pos: ChunkPos| {
-            let c = (pos.0.as_dvec3() + DVec3::new(0.5, 0.5, 0.5)) * chunk_m;
-            ((c.x - cam.x).powi(2) + (c.z - cam.z).powi(2)).sqrt() as f32
-        };
-        // Combine new/edited chunks and camera-driven LOD changes into one queue ordered nearest
-        // to the live camera first, so chunks under the player's feet upgrade (and spawn ground
-        // cover) immediately instead of waiting behind newly-streamed horizon chunks.
-        let mut ranked: Vec<(f32, ChunkPos, u8)> = self
-            .dirty
-            .iter()
-            .copied()
-            .map(|p| {
-                let d = distance_m(p);
-                (d, p, target_lod(d, self.known.get(&p).copied()))
-            })
-            .collect();
-        if self.lod_scan_pos != Some(cam) || self.lod_pending > 0 {
-            self.lod_scan_pos = Some(cam);
-            let mut changes: Vec<(f32, ChunkPos, u8)> = self
-                .known
-                .iter()
-                .filter(|(p, _)| !self.dirty.contains(p))
-                .filter_map(|(&p, &lod)| {
-                    let d = distance_m(p);
-                    let t = target_lod(d, Some(lod));
-                    (t != lod).then_some((d, p, t))
-                })
-                .collect();
-            self.lod_pending = changes.len();
-            changes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            ranked.extend(changes.into_iter().take(MAX_LOD_REMESHES_PER_FRAME));
+        // One queue of new/edited chunks and camera-driven LOD changes, nearest to the live camera
+        // first, so chunks under the player's feet upgrade (and spawn ground cover) immediately
+        // instead of waiting behind newly-streamed horizon chunks. Re-bucketing it after the
+        // camera moved and the LOD scan are sliced so neither costs one frame O(backlog).
+        self.dirty.set_camera(cam);
+        while self.dirty.rebucketing() && !over(REBUCKET_BUDGET_SHARE) {
+            self.dirty.rebucket_some(REBUCKET_SLICE);
         }
-        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let jobs: Vec<(ChunkPos, u8)> = ranked.into_iter().map(|(_, p, t)| (p, t)).collect();
+        if !over(1) {
+            self.scan_lod(cam, budget.is_some());
+        }
         let world: &VoxelWorld = world;
-        for batch in jobs.chunks(BATCH) {
+        // Jobs check the deadline before they start (one that would end past it is queued again),
+        // so the sync overshoots its budget by at most the misestimate of one job.
+        let deadline = budget.map(|b| started + b);
+        let started_any = AtomicBool::new(false);
+        let batch = rayon::current_num_threads().max(1) * BATCH_ROUNDS;
+        while !over(1) {
+            let mut jobs: Vec<(ChunkPos, u8, u8)> = Vec::with_capacity(batch);
+            let mut popped = 0;
+            while jobs.len() < batch && popped < batch * 8 {
+                let Some((pos, flags)) = self.dirty.pop_nearest() else {
+                    break;
+                };
+                popped += 1;
+                if world.slot(pos).is_none() {
+                    stats.chunks_examined += 1;
+                    self.forget_chunk(pos);
+                    continue;
+                }
+                let current = self.known.get(&pos).copied();
+                let lod = target_lod(chunk_distance_m(pos, cam) as f32, current);
+                // A LOD-only entry whose level no longer changes (the camera came back) is done.
+                if flags & DIRTY_DATA == 0 && current.is_none_or(|c| c == lod) {
+                    continue;
+                }
+                jobs.push((pos, lod, flags));
+            }
+            if popped == 0 {
+                break;
+            }
+            let job_est =
+                Duration::from_secs_f32(self.job_wall_ms.max(0.0) * JOB_EST_MARGIN / 1000.0);
             let (table, kind) = (&self.table, self.mesher);
             let rules: &[cw_data::ResolvedScatterRule] = &self.scatter_rules;
-            let results: Vec<MeshJob> = batch
+            let results: Vec<(ChunkPos, u8, u8, MeshOutcome, f32)> = jobs
                 .par_iter()
-                .map(|&(pos, lod)| {
-                    if world.slot(pos).is_none() {
-                        return (pos, lod, None);
-                    }
+                .map(|&(pos, lod, flags)| {
                     let t = Instant::now();
+                    if deadline.is_some_and(|d| t + job_est > d)
+                        && started_any.swap(true, Ordering::Relaxed)
+                    {
+                        return (pos, lod, flags, MeshOutcome::Deferred, 0.0);
+                    }
+                    started_any.store(true, Ordering::Relaxed);
                     let mesh = mesh_chunk_lod(world, table, pos, kind, lod);
                     let water = mesh_chunk_water_lod(world, table, pos, lod);
                     let ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -1985,27 +2249,29 @@ impl SmoothRenderer {
                     } else {
                         (Vec::new(), Vec::new())
                     };
-                    (pos, lod, Some((mesh, water, ms, cover, scatter)))
+                    let wall_ms = t.elapsed().as_secs_f32() * 1000.0;
+                    let out = MeshOutcome::Meshed(Box::new((mesh, water, ms, cover, scatter)));
+                    (pos, lod, flags, out, wall_ms)
                 })
                 .collect();
             let mut batch_ms = 0.0;
             let mut meshed = 0u32;
-            for (pos, lod, result) in results {
-                self.dirty.remove(&pos);
-                stats.chunks_examined += 1;
-                match result {
-                    None => {
-                        self.cover.set_chunk(pos, Vec::new());
-                        self.scatter.set_chunk(pos, Vec::new());
-                        self.known.remove(&pos);
-                        self.drop_chunk(pos);
+            let mut deferred = false;
+            for (pos, lod, flags, outcome, wall_ms) in results {
+                match outcome {
+                    MeshOutcome::Deferred => {
+                        deferred = true;
+                        self.dirty.insert(pos, flags);
                     }
-                    Some((mesh, water, ms, cover, scatter)) => {
+                    MeshOutcome::Meshed(m) => {
+                        let (mesh, water, ms, cover, scatter) = *m;
+                        stats.chunks_examined += 1;
                         self.cover.set_chunk(pos, cover);
                         self.scatter.set_chunk(pos, scatter);
                         self.known.insert(pos, lod);
                         self.jobs += 1;
                         self.job_ms_sum += f64::from(ms);
+                        self.job_wall_ms = 0.9 * self.job_wall_ms + 0.1 * wall_ms;
                         batch_ms += ms;
                         meshed += 1;
                         self.store_chunk(pos, mesh, water, lod);
@@ -2015,14 +2281,73 @@ impl SmoothRenderer {
             if meshed > 0 {
                 self.last_batch_ms = batch_ms / meshed as f32;
             }
-            if budget.is_some_and(|b| started.elapsed() >= b) {
+            if deferred {
                 break;
             }
         }
+        let flush_started = Instant::now();
         self.flush_regions();
         self.flush_mask(queue);
+        let flush_ms = flush_started.elapsed().as_secs_f32() * 1000.0;
+        self.flush_ms = 0.8 * self.flush_ms + 0.2 * flush_ms;
         self.last_sync = started.elapsed();
         stats
+    }
+
+    /// Advances the level-of-detail scan: when the camera entered another chunk column, every
+    /// meshed chunk is checked once, `1 / LOD_SCAN_FRAMES` of them per sync in chunk order (all at
+    /// once when `sliced` is false), and those whose level changed are queued.
+    fn scan_lod(&mut self, cam: DVec3, sliced: bool) {
+        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+        let cell = (
+            (cam.x / chunk_m).floor() as i64,
+            (cam.z / chunk_m).floor() as i64,
+        );
+        let scan = &mut self.lod_scan;
+        if scan.cell != Some(cell) {
+            scan.cell = Some(cell);
+            scan.again = true;
+        }
+        if scan.cursor.is_none() && std::mem::take(&mut scan.again) {
+            scan.cursor = self.known.keys().next().copied();
+            scan.slice = if sliced {
+                self.known.len().div_ceil(LOD_SCAN_FRAMES).max(1)
+            } else {
+                usize::MAX
+            };
+        }
+        let Some(from) = scan.cursor else {
+            return;
+        };
+        let mut next = None;
+        for (checked, (&pos, &lod)) in self.known.range(from..).enumerate() {
+            if checked == scan.slice {
+                next = Some(pos);
+                break;
+            }
+            if target_lod(chunk_distance_m(pos, cam) as f32, Some(lod)) != lod {
+                self.dirty.insert(pos, DIRTY_LOD);
+            }
+        }
+        scan.cursor = next;
+    }
+
+    /// Queues every loaded chunk for re-meshing.
+    fn requeue_known(&mut self) {
+        for &pos in self.known.keys() {
+            self.dirty.insert(pos, DIRTY_DATA);
+        }
+    }
+
+    /// Forgets a chunk that left the world or holds no surface: frees its meshes and ground
+    /// cover and takes it out of the queue.
+    fn forget_chunk(&mut self, pos: ChunkPos) {
+        self.dirty.remove(pos);
+        if self.known.remove(&pos).is_some() {
+            self.cover.set_chunk(pos, Vec::new());
+            self.scatter.set_chunk(pos, Vec::new());
+        }
+        self.drop_chunk(pos);
     }
 
     /// Camera the level of detail is chosen for: the last rendered one, else the window centre.
@@ -2085,12 +2410,18 @@ impl SmoothRenderer {
     /// Queues the chunk of a delta and the neighbours whose halo it changes. Chunks that cannot
     /// hold a surface (deep rock, open sky) are not queued.
     fn mark_dirty(&mut self, world: &VoxelWorld, delta: &ChunkDelta) {
+        // An unloaded chunk (streamed out) is freed now: queued, it would sit at the far end of
+        // the nearest-first queue forever and its meshes would leak.
+        // Its neighbours keep the meshes they have (built with its halo): they are at the edge
+        // of the loaded area and leave next.
+        if world.slot(delta.pos).is_none() {
+            self.forget_chunk(delta.pos);
+            return;
+        }
         if self.is_trivial(world, delta.pos) {
-            self.dirty.remove(&delta.pos);
-            self.known.remove(&delta.pos);
-            self.drop_chunk(delta.pos);
+            self.forget_chunk(delta.pos);
         } else {
-            self.dirty.insert(delta.pos);
+            self.dirty.insert(delta.pos, DIRTY_DATA);
         }
         let mut dirs = [[false; 3]; 3];
         for axis in &mut dirs {
@@ -2119,8 +2450,11 @@ impl SmoothRenderer {
                     let p = ChunkPos(
                         delta.pos.0 + IVec3::new(dx as i32 - 1, dy as i32 - 1, dz as i32 - 1),
                     );
-                    if world.slot(p).is_some() && !self.same_uniform(world, delta.pos, p) {
-                        self.dirty.insert(p);
+                    if world.slot(p).is_some()
+                        && !self.same_uniform(world, delta.pos, p)
+                        && (self.known.contains_key(&p) || !self.is_trivial(world, p))
+                    {
+                        self.dirty.insert(p, DIRTY_DATA);
                     }
                 }
             }
@@ -2565,6 +2899,13 @@ impl SmoothRenderer {
             ],
         };
         self.resolve.write(queue, &resolve);
+        if settings.taa_fused && !self.targets.fused_storage && self.resolve.fused_supports(None) {
+            let device = self.device.clone();
+            let (internal, output) = (self.targets.size, self.targets.output);
+            self.targets.fused_storage = true;
+            self.rebuild_targets(&device, internal, output);
+        }
+        self.resolve_mode = self.pick_resolve_mode(settings.taa_fused);
         let now = Instant::now();
         let frame_dt_s = self
             .last_frame_at
@@ -2601,14 +2942,8 @@ impl SmoothRenderer {
         let live = Self::build_cascades(camera.position_m, forward, tan_y, aspect, sun);
 
         let cam = camera.position_m;
-        if self.far_data.is_some()
-            && self
-                .far_built_at
-                .is_none_or(|at| needs_rebuild(at, (cam.x, cam.z)))
-        {
-            let device = self.device.clone();
-            self.rebuild_clipmap(&device, queue, cam);
-        }
+        let device = self.device.clone();
+        self.update_far(&device, queue, cam);
         // Camera-relative region offsets (the f64 subtraction keeps far-away worlds jitter free).
         self.offsets[0] = [(-cam.x) as f32, (-cam.y) as f32, (-cam.z) as f32, 1.0];
         self.last_camera_pos = Some(cam);
@@ -2902,7 +3237,7 @@ impl SmoothRenderer {
                 underwater,
                 0.0,
             ],
-            lights_info: [self.point_lights.len() as u32, 0, 0, 0],
+            lights_info: [self.point_lights.len() as u32, self.far_set, 0, 0],
             prev_view_proj: prev_view_proj.to_cols_array_2d(),
             jitter: [jitter_ndc[0], jitter_ndc[1], w as f32, h as f32],
             taa_info: [frame_index, anim_dt_s, 0.0, 0.0],
@@ -3216,18 +3551,83 @@ impl SmoothRenderer {
         self.exposure
             .encode(encoder, compute_stamps(smooth_slots::EXPOSURE));
         let (src, dst) = (self.temporal.source, self.temporal.latest);
-        self.resolve.encode_resolve(
-            encoder,
-            src,
-            &self.targets.history[dst],
-            &self.targets.display,
-            stamps(Some(smooth_slots::RESOLVE), None),
-        );
-        self.resolve.encode_present(
-            encoder,
-            target,
-            stamps(None, Some(smooth_slots::RESOLVE + 1)),
-        );
+        let fused_stamps = |end: bool| {
+            self.timer
+                .as_ref()
+                .filter(|_| timed)
+                .map(|t| wgpu::ComputePassTimestampWrites {
+                    query_set: &t.query_set,
+                    beginning_of_pass_write_index: Some(smooth_slots::RESOLVE),
+                    end_of_pass_write_index: end.then_some(smooth_slots::RESOLVE + 1),
+                })
+        };
+        let output = self.targets.output;
+        match self.resolve_mode {
+            ResolveMode::FusedDirect(kind) => self.resolve.encode_fused(
+                &self.device,
+                encoder,
+                src,
+                Some((kind, target)),
+                output,
+                fused_stamps(true),
+            ),
+            ResolveMode::FusedBlit => {
+                self.resolve.encode_fused(
+                    &self.device,
+                    encoder,
+                    src,
+                    None,
+                    output,
+                    fused_stamps(false),
+                );
+                self.resolve.encode_blit(
+                    encoder,
+                    target,
+                    stamps(None, Some(smooth_slots::RESOLVE + 1)),
+                );
+            }
+            ResolveMode::TwoPass => {
+                self.resolve.encode_resolve(
+                    encoder,
+                    src,
+                    &self.targets.history[dst],
+                    &self.targets.display,
+                    stamps(Some(smooth_slots::RESOLVE), None),
+                );
+                self.resolve.encode_present(
+                    encoder,
+                    target,
+                    stamps(None, Some(smooth_slots::RESOLVE + 1)),
+                );
+            }
+        }
+    }
+
+    /// Declares whether the targets given to [`SmoothRenderer::render`] have
+    /// `TextureUsages::STORAGE_BINDING`: then the fused resolve writes them directly (for an
+    /// `Rgba8Unorm` target, or `Bgra8Unorm` with `Features::BGRA8UNORM_STORAGE`) instead of
+    /// copying its output with one more pass.
+    pub fn set_storage_target(&mut self, on: bool) {
+        self.storage_target = on;
+        if on && !self.targets.fused_storage && self.resolve.fused_supports(None) {
+            let device = self.device.clone();
+            let (internal, output) = (self.targets.size, self.targets.output);
+            self.targets.fused_storage = true;
+            self.rebuild_targets(&device, internal, output);
+        }
+    }
+
+    fn pick_resolve_mode(&self, fused: bool) -> ResolveMode {
+        let direct = self
+            .storage_target
+            .then(|| FusedTarget::for_format(&self.device, self.format))
+            .flatten()
+            .filter(|&t| self.resolve.fused_supports(Some(t)));
+        match direct {
+            _ if !fused || !self.resolve.fused_supports(None) => ResolveMode::TwoPass,
+            Some(t) => ResolveMode::FusedDirect(t),
+            None => ResolveMode::FusedBlit,
+        }
     }
 
     /// Copies the opaque depth so the water and smoke shaders can read it.
@@ -3380,7 +3780,8 @@ impl SmoothRenderer {
     }
 
     /// Returns the last frame as tightly packed RGBA8 with sRGB encoding, exactly what the
-    /// surface shows (the resolved history is run through the present pass again). Blocking; for screenshots and tests. Returns
+    /// surface shows (the resolved history is run through the present pass again, or the fused
+    /// resolve into the display texture). Blocking; for screenshots and tests. Returns
     /// `(width, height, pixels)`.
     pub fn read_lit_image_srgb8(
         &self,
@@ -3407,9 +3808,23 @@ impl SmoothRenderer {
             label: Some("smooth readback"),
         });
         // The last frame is already resolved in the history: only the display transform runs.
+        // The fused resolve has no separate display transform: it runs again (same inputs, same
+        // output) into the display texture, which is then read.
+        let fused = self.resolve_mode != ResolveMode::TwoPass;
         if self.last_view.is_some() {
-            self.resolve.encode_present(&mut encoder, &view, None);
+            if fused {
+                let (src, output) = (self.temporal.source, self.targets.output);
+                self.resolve
+                    .encode_fused(device, &mut encoder, src, None, output, None);
+            } else {
+                self.resolve.encode_present(&mut encoder, &view, None);
+            }
         }
+        let source = if fused {
+            &self.targets._display_texture
+        } else {
+            &texture
+        };
         let padded = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smooth readback"),
@@ -3418,7 +3833,7 @@ impl SmoothRenderer {
             mapped_at_creation: false,
         });
         encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
+            source.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -3437,10 +3852,11 @@ impl SmoothRenderer {
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let data = buffer.slice(..).get_mapped_range();
-        let bgra = matches!(
-            self.format,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-        );
+        let bgra = !fused
+            && matches!(
+                self.format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            );
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for row in data.chunks(padded as usize) {
             for px in row[..(w * 4) as usize].chunks_exact(4) {
@@ -3723,6 +4139,157 @@ mod tests {
     }
 
     /// Renders a rock slab with a block on it and checks the picture (skipped without a GPU).
+    /// A rock slab under air in 5 × 3 × 5 chunks, and a renderer that meshed it.
+    fn slab_scene(
+        gpu: &cw_gpu::HeadlessGpu,
+        registry: &MaterialRegistry,
+    ) -> (VoxelWorld, SmoothRenderer) {
+        let rock = registry
+            .iter()
+            .find(|(_, m)| {
+                matches!(m.phase, cw_data::Phase::Solid)
+                    && m.detail.micro_shape == cw_data::MicroShape::None
+            })
+            .map(|(id, _)| id)
+            .expect("a solid material");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(160, 96, 160),
+        ));
+        for z in 0..5 {
+            for y in 0..3 {
+                for x in 0..5 {
+                    world.mark_loaded_air(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+        let v = Voxel::from_material(rock);
+        world.fill_box(VoxelPos::new(0, 0, 0), VoxelPos::new(160, 40, 160), v);
+        let mut renderer = SmoothRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &mut world,
+            registry,
+            (64, 64),
+            (64, 64),
+            MesherKind::DualContouring,
+        );
+        renderer.sync_world(&gpu.queue, &mut world);
+        (world, renderer)
+    }
+
+    /// A camera move past the prefetch distance builds the next clipmap on the worker and swaps it
+    /// in whole (tiles, surface set and rebuild point together), centred ahead of the camera.
+    #[test]
+    fn the_far_clipmap_follows_the_camera_from_the_worker() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let (_world, mut renderer) = slab_scene(&gpu, &registry);
+        let (w, h) = (256usize, 256usize);
+        let data = FarTerrainData {
+            cells: (w, h),
+            cell_m: 4.0,
+            height_m: (0..w * h).map(|k| 20.0 + 0.05 * (k % w) as f32).collect(),
+            water_level_m: Vec::new(),
+            surface_material: vec![1; w * h],
+            water_material: 0,
+            canopy_height_m: Vec::new(),
+        };
+        renderer.last_camera_pos = Some(DVec3::new(400.0, 50.0, 400.0));
+        renderer
+            .set_far_terrain(&gpu.device, &gpu.queue, &data)
+            .expect("far terrain");
+        assert!(renderer.far_worker.is_some() && !renderer.far_tiles.is_empty());
+        let first_set = renderer.far_set;
+        assert_eq!(renderer.far_centre, Some((416.0, 416.0)));
+        // 30 m along +x: past the prefetch share, inside the rebuild distance.
+        let cam = DVec3::new(430.0, 50.0, 400.0);
+        let until = Instant::now() + Duration::from_secs(60);
+        while renderer.far_set == first_set {
+            assert!(Instant::now() < until, "the clipmap was never swapped in");
+            renderer.update_far(&gpu.device, &gpu.queue, cam);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Built one rebuild distance past the old build point: x 432 snaps to 448.
+        assert_eq!(renderer.far_built_at, Some((432.0, 400.0)));
+        assert_eq!(renderer.far_centre, Some((448.0, 416.0)));
+        assert!(renderer.far_changed && renderer.far_requested.is_none());
+    }
+
+    /// Streamed-out chunks free their meshes on the next sync (they used to queue at the far
+    /// end of the nearest-first queue and leak).
+    #[test]
+    fn unloaded_chunks_free_their_meshes() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let (mut world, mut renderer) = slab_scene(&gpu, &registry);
+        let before = renderer.stats();
+        assert!(before.total_chunks > 0, "{before:?}");
+        // Unload a whole column (as the streamer does), far from the camera.
+        renderer.last_camera_pos = Some(DVec3::ZERO);
+        for y in 0..3 {
+            world.remove_chunk(ChunkPos::new(4, y, 4));
+        }
+        renderer.sync_world_budgeted(&gpu.queue, &mut world, Duration::ZERO);
+        for y in 0..3 {
+            let p = ChunkPos::new(4, y, 4);
+            assert!(!renderer.cpu.contains_key(&p) && !renderer.known.contains_key(&p));
+            assert_eq!(renderer.dirty.flags(p), None);
+        }
+        renderer.sync_world(&gpu.queue, &mut world);
+        let after = renderer.stats();
+        assert!(after.total_chunks < before.total_chunks, "{after:?}");
+        assert_eq!(after.pending_chunks, 0);
+    }
+
+    /// A 200k-chunk backlog with the camera moving: the budgeted sync stays within its budget
+    /// (re-bucketing and the LOD scan are sliced, the batches sized to what is left).
+    #[test]
+    fn a_huge_backlog_sync_keeps_its_budget() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let (mut world, mut renderer) = slab_scene(&gpu, &registry);
+        // The camera stays beyond the last LOD threshold of the slab, so its chunks are re-meshed
+        // once here and the LOD scan finds nothing to do while timing.
+        let far = |frame: u32| Some(DVec3::new(-200.0 - f64::from(frame) * 20.0, 0.0, 0.0));
+        renderer.last_camera_pos = far(0);
+        renderer.sync_world(&gpu.queue, &mut world);
+        // Positions outside the world: popped, they are forgotten (no meshing cost), so what is
+        // measured is the queue overhead.
+        for i in 0..200_000 {
+            renderer
+                .dirty
+                .insert(ChunkPos::new(100 + i % 500, 0, 100 + i / 500), DIRTY_DATA);
+        }
+        let budget = Duration::from_millis(4);
+        let mut took: Vec<Duration> = (1..10)
+            .map(|frame| {
+                renderer.last_camera_pos = far(frame);
+                let t = Instant::now();
+                renderer.sync_world_budgeted(&gpu.queue, &mut world, budget);
+                t.elapsed()
+            })
+            .collect();
+        assert!(
+            !renderer.dirty.is_empty(),
+            "the backlog should not drain this fast"
+        );
+        // The median: a single frame can be preempted when the test runs beside many others.
+        took.sort();
+        let median = took[took.len() / 2];
+        assert!(median <= Duration::from_millis(5), "syncs {took:?}");
+    }
+
     #[test]
     fn renders_a_world_offscreen() {
         let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
@@ -4154,5 +4721,124 @@ mod tests {
             brighter > 50,
             "the fire lights the ground: {brighter} pixels"
         );
+    }
+
+    /// The fused compute resolve (`cs_resolve`) and the two-pass fragment resolve (`fs_resolve` +
+    /// `fs_present`) match within the S2.6 parity gate (mean |Δ| <= 0.5/255, max <= 8/255) across
+    /// lit and debug views (skipped without a GPU).
+    #[test]
+    fn fused_and_two_pass_resolve_match() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig {
+            optional_features: wgpu::Features::BGRA8UNORM_STORAGE | wgpu::Features::SHADER_F16,
+            ..Default::default()
+        }) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let rock = registry
+            .iter()
+            .find(|(_, m)| {
+                m.phase == cw_data::Phase::Solid
+                    && m.detail.micro_shape == cw_data::MicroShape::None
+            })
+            .map(|(id, _)| id)
+            .expect("solid rock");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(96, 64, 96),
+        ));
+        for z in 0..3 {
+            for y in 0..2 {
+                for x in 0..3 {
+                    world.mark_loaded_air(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+        world.fill_box(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(96, 28, 96),
+            Voxel::from_material(rock),
+        );
+        world.fill_box(
+            VoxelPos::new(40, 28, 40),
+            VoxelPos::new(72, 42, 72),
+            Voxel::from_material(rock),
+        );
+        let out_size = (320, 200);
+        let in_size = (224, 140);
+        let camera = CameraView {
+            position_m: DVec3::new(4.8, 5.2, 1.2),
+            forward: Vec3::new(0.0, -0.22, 1.0).normalize(),
+        };
+        let mut render_seq = |fused: bool, view_mode: ViewMode| {
+            let format = if fused {
+                wgpu::TextureFormat::Rgba8Unorm
+            } else {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            };
+            let mut renderer = SmoothRenderer::new(
+                &gpu.device,
+                &gpu.queue,
+                format,
+                &mut world,
+                &registry,
+                out_size,
+                in_size,
+                MesherKind::SurfaceNets,
+            );
+            renderer.set_storage_target(fused);
+            renderer.sync_world(&gpu.queue, &mut world);
+            let usage = if fused {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            };
+            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("parity target"),
+                size: wgpu::Extent3d {
+                    width: out_size.0,
+                    height: out_size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            });
+            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+            let settings = RenderSettings {
+                taa: true,
+                taa_fused: fused,
+                view_mode,
+                ..RenderSettings::default()
+            };
+            for _ in 0..8 {
+                let mut encoder = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+                renderer.render(&gpu.queue, &mut encoder, &view, &camera, &settings);
+                gpu.queue.submit(Some(encoder.finish()));
+                renderer.end_frame(&gpu.device);
+            }
+            renderer.read_lit_image_srgb8(&gpu.device, &gpu.queue).2
+        };
+        for mode in [ViewMode::Lit, ViewMode::Albedo, ViewMode::Normals] {
+            let a = render_seq(false, mode);
+            let b = render_seq(true, mode);
+            let (mut sum, mut max_d) = (0u64, 0u8);
+            for (x, y) in a.iter().zip(&b) {
+                let d = x.abs_diff(*y);
+                sum += u64::from(d);
+                max_d = max_d.max(d);
+            }
+            let mean = sum as f64 / a.len() as f64;
+            assert!(
+                mean <= 0.5 && max_d <= 8,
+                "{mode:?}: fused vs two-pass mean={mean:.4}/255 max={max_d}/255"
+            );
+        }
     }
 }

@@ -1,6 +1,9 @@
 //! The resolve passes of the smooth renderer (`smooth_resolve.wgsl`): the temporal upscaler that
 //! turns the jittered internal-resolution HDR frame into the output-resolution history, and the
-//! present pass that tone maps and sharpens the history into the surface.
+//! present pass that tone maps and sharpens the history into the surface. The fused compute
+//! variant ([`crate::resolve_fused`]) does both in one pass where it can.
+
+use crate::resolve_fused::{FusedResolve, FusedTarget};
 
 const RESOLVE_WGSL: &str = include_str!("../assets/shaders/smooth_resolve.wgsl");
 
@@ -26,6 +29,7 @@ pub(crate) struct ResolveUniform {
 pub(crate) struct ResolvePass {
     pipeline_resolve: wgpu::RenderPipeline,
     pipeline_present: wgpu::RenderPipeline,
+    pipeline_blit: wgpu::RenderPipeline,
     bgl_resolve: wgpu::BindGroupLayout,
     bgl_present: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -34,6 +38,8 @@ pub(crate) struct ResolvePass {
     bind_resolve: Vec<wgpu::BindGroup>,
     /// The present pass reading the display texture.
     bind_present: Option<wgpu::BindGroup>,
+    /// The fused compute resolve, when the device can run it.
+    fused: Option<FusedResolve>,
 }
 
 fn texture_entry(binding: u32, filterable: bool, depth: bool) -> wgpu::BindGroupLayoutEntry {
@@ -66,12 +72,26 @@ fn uniform_entry() -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+const F32_ALIASES: &str =
+    "alias hf = f32;\nalias hvec2 = vec2<f32>;\nalias hvec3 = vec3<f32>;\nalias hvec4 = vec4<f32>;";
+const F16_ALIASES: &str = "enable f16;\nalias hf = f16;\nalias hvec2 = vec2<f16>;\nalias hvec3 = vec3<f16>;\nalias hvec4 = vec4<f16>;";
+
+/// Switches the `hf`/`hvec*` aliases in `wgsl` to `f16` when `Features::SHADER_F16` is present.
+pub(crate) fn with_half_types(device: &wgpu::Device, wgsl: &str) -> String {
+    if device.features().contains(wgpu::Features::SHADER_F16) {
+        wgsl.replacen(F32_ALIASES, F16_ALIASES, 1)
+    } else {
+        wgsl.to_owned()
+    }
+}
+
 impl ResolvePass {
     /// Builds the pipelines; the present pass writes `surface_format`.
     pub(crate) fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
+        let wgsl = with_half_types(device, RESOLVE_WGSL);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("smooth resolve"),
-            source: wgpu::ShaderSource::Wgsl(RESOLVE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
         });
         let bgl_resolve = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("smooth resolve bgl"),
@@ -160,6 +180,7 @@ impl ResolvePass {
             "fs_present",
             &[surface_format],
         );
+        let pipeline_blit = make("smooth blit", &bgl_present, "fs_blit", &[surface_format]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("smooth history sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -177,12 +198,14 @@ impl ResolvePass {
         Self {
             pipeline_resolve,
             pipeline_present,
+            pipeline_blit,
             bgl_resolve,
             bgl_present,
             sampler,
             uniform,
             bind_resolve: Vec::new(),
             bind_present: None,
+            fused: FusedResolve::new(device, &wgsl),
         }
     }
 
@@ -199,6 +222,7 @@ impl ResolvePass {
         exposure: &wgpu::Buffer,
         bloom: &wgpu::TextureView,
         shafts: &wgpu::TextureView,
+        fused_storage: bool,
     ) {
         self.bind_resolve = history
             .iter()
@@ -247,6 +271,16 @@ impl ResolvePass {
                 })
             })
             .collect();
+        if let Some(fused) = self.fused.as_mut()
+            && fused_storage
+        {
+            fused.bind(
+                device,
+                (&self.uniform, hdr, velocity, depth, exposure, bloom, shafts),
+                history,
+                display,
+            );
+        }
         self.bind_present = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth present bind"),
             layout: &self.bgl_present,
@@ -301,11 +335,54 @@ impl ResolvePass {
         pass.draw(0..3, 0..1);
     }
 
+    /// Whether the fused resolve can run, writing the display texture (`None`) or a storage
+    /// target of kind `target`.
+    pub(crate) fn fused_supports(&self, target: Option<FusedTarget>) -> bool {
+        self.fused
+            .as_ref()
+            .is_some_and(|f| target.is_none_or(|t| f.supports(t)))
+    }
+
+    /// The fused resolve of history `src`: see [`FusedResolve::encode`].
+    pub(crate) fn encode_fused(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src: usize,
+        out: Option<(FusedTarget, &wgpu::TextureView)>,
+        output: (u32, u32),
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        if let Some(fused) = &self.fused {
+            fused.encode(device, encoder, src, out, output, timestamps);
+        }
+    }
+
     /// Sharpens the display texture into `target`.
     pub(crate) fn encode_present(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        self.encode_display(encoder, target, &self.pipeline_present, timestamps);
+    }
+
+    /// Copies the display texture (the fused resolve's sharpened output) into `target`.
+    pub(crate) fn encode_blit(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        self.encode_display(encoder, target, &self.pipeline_blit, timestamps);
+    }
+
+    fn encode_display(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        pipeline: &wgpu::RenderPipeline,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -324,7 +401,7 @@ impl ResolvePass {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline_present);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, self.bind_present.as_ref(), &[]);
         pass.draw(0..3, 0..1);
     }

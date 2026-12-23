@@ -78,6 +78,9 @@ impl RigCell {
 }
 
 /// A bare grid: `n` cells, origin slot (0, 0, 0), driven tick by tick.
+/// Buffers drained between a tick's step and finish, as a function of the tick.
+pub type DrainsPerTick = fn(u32) -> usize;
+
 pub struct Rig {
     pub gpu: AtmosGpu,
     pub n: [u32; 3],
@@ -93,6 +96,9 @@ pub struct Rig {
     /// Run the heat pass every this many ticks with this step in seconds.
     pub heat: Option<(u32, f32)>,
     pub heat_events: Vec<cw_sim_atmos::HeatEvents>,
+    /// A deferred submit queue and the number of buffers drained (one per call, as render
+    /// frames would) between each tick's step and finish, as a function of the tick.
+    pub deferred: Option<(cw_gpu::SimSubmitQueue, DrainsPerTick)>,
     _keep: HeadlessGpu,
 }
 
@@ -102,6 +108,13 @@ impl Rig {
     /// `(y + 0.5) * 0.8 + base_m` metres above sea level.
     pub fn new(gpu: HeadlessGpu, n: [u32; 3], lapse_k_m: f64, base_m: f64) -> Self {
         Self::with_config(gpu, n, lapse_k_m, base_m, |_| {})
+    }
+
+    /// Routes the ticks through a deferred submit queue drained `drains(tick)` buffers a tick.
+    pub fn defer(&mut self, drains: fn(u32) -> usize) {
+        let q = cw_gpu::SimSubmitQueue::deferred();
+        self.gpu.set_submit_queue(q.clone());
+        self.deferred = Some((q, drains));
     }
 
     /// Like [`Rig::new`] with changes to the configuration.
@@ -148,6 +161,7 @@ impl Rig {
             ledger_totals: LedgerSample::default(),
             heat: None,
             heat_events: Vec::new(),
+            deferred: None,
             _keep: gpu,
         }
     }
@@ -226,6 +240,11 @@ impl Rig {
                 .map(|(_, dt)| dt),
             probes: Vec::new(),
         });
+        if let Some((q, drains)) = &self.deferred {
+            for _ in 0..drains(self.tick) {
+                q.drain(&self._keep.queue, 0.0, std::time::Duration::MAX);
+            }
+        }
         self.tick += 1;
         let out = self.gpu.finish(pending).expect("tick results");
         let per_tick = out.max_fraction * substeps as f32;

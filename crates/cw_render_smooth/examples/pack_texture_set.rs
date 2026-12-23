@@ -3,12 +3,18 @@
 //!
 //! * `albedo_height.png`: RGB = diffuse (sRGB-encoded as authored), A = displacement remapped to the
 //!   full 0..255 range by its own min / max;
-//! * `normal_rough_ao.png`: RG = OpenGL normal XY (+Y up), B = roughness, A = ambient occlusion.
+//! * `normal_rough_ao.png`: RG = OpenGL normal XY (+Y up), B = roughness, A = ambient occlusion;
+//!
+//! and their block-compressed copies with the full mip chain, used where the device samples BC
+//! (`cw_render_smooth::scan_tex::encode_bc_set`): `albedo_height.bc3` (BC3 sRGB: BC1 colour + BC4
+//! height), `normal_xy.bc5` and `rough_ao.bc5`. The normal sign test runs on the packed PNG data
+//! and again on the decoded BC5 normal against the decoded BC3 height.
 //!
 //! Usage: `cargo run --release -p cw_render_smooth --example pack_texture_set -- <src_dir> <id> <dst_dir>`
 //! where `<src_dir>` holds `<id>_{diff,nor_gl,rough,ao,disp}_1k.png` (`scripts/fetch_cc0_textures.sh`).
 
 use anyhow::{Context, Result, bail};
+use cw_render_smooth::scan_tex::{BC_FILES, decode_bc_level0, encode_bc_set};
 use std::path::Path;
 
 /// A decoded image: `channels` interleaved samples per pixel, each normalised to 0..1.
@@ -172,6 +178,21 @@ fn main() -> Result<()> {
         packed.size,
         &packed.normal_rough_ao,
     )?;
+    let bc = encode_bc_set(&packed.albedo_height, &packed.normal_rough_ao)?;
+    let decoded = Packed {
+        size: packed.size,
+        albedo_height: decode_bc_level0(&bc.files[0], 0)?,
+        normal_rough_ao: decode_bc_level0(&bc.files[1], 1)?,
+    };
+    let (bx, by) = normal_sign_correlation(&decoded);
+    println!("{id}: decoded BC5 normal sign correlation x {bx:+.3}, y {by:+.3}");
+    if bx <= 0.0 || by <= 0.0 {
+        bail!("{id}: decoded BC5 normal map disagrees with the height map (x {bx}, y {by})");
+    }
+    for (name, bytes) in BC_FILES.iter().zip(&bc.files) {
+        std::fs::write(Path::new(dst).join(name), bytes)
+            .with_context(|| format!("write {dst}/{name}"))?;
+    }
     Ok(())
 }
 
@@ -240,6 +261,15 @@ mod tests {
             let packed = pack(&dir, id).expect("pack");
             let (cx, cy) = normal_sign_correlation(&packed);
             assert!(cx > 0.0 && cy > 0.0, "{id}: x {cx} y {cy}");
+            // The same on the decoded block-compressed copies.
+            let bc = encode_bc_set(&packed.albedo_height, &packed.normal_rough_ao).expect("bc");
+            let decoded = Packed {
+                size: packed.size,
+                albedo_height: decode_bc_level0(&bc.files[0], 0).expect("bc3"),
+                normal_rough_ao: decode_bc_level0(&bc.files[1], 1).expect("bc5"),
+            };
+            let (bx, by) = normal_sign_correlation(&decoded);
+            assert!(bx > 0.0 && by > 0.0, "{id} BC: x {bx} y {by}");
         }
     }
 }

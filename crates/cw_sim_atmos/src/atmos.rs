@@ -705,6 +705,16 @@ pub struct Atmos {
 }
 
 impl Atmos {
+    /// Routes the GPU tick through `queue` (see [`cw_gpu::SimSubmitQueue`]): with a deferred
+    /// queue the render thread submits the tick's command buffers between its frames. The
+    /// default (headless, tests) submits them at once. Results are unchanged either way.
+    pub fn set_submit_queue(&mut self, queue: cw_gpu::SimSubmitQueue) {
+        self.gpu.set_submit_queue(queue);
+        if let Some((parts, _)) = lock(&self.shared).snapshot.as_mut() {
+            *parts = self.gpu.snapshot_parts();
+        }
+    }
+
     /// Creates the subsystem on a shared device. `gases` and the composition of the `air`
     /// material of `registry` define the ambient air.
     pub fn new(

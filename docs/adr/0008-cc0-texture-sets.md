@@ -16,8 +16,12 @@ sets. Real scans are ~6 MB each as packed PNG, about 50 MB for the four sets we 
 2. **Reproducible fetch + pack, binaries not in git.** `scripts/fetch_cc0_textures.sh` downloads the
    source maps into `target/cc0_src/<id>/`, verifies all 20 md5s (it fails on any mismatch) and runs
    `cargo run --release -p cw_render_smooth --example pack_texture_set`, which writes
-   `assets/textures/cc0/<id>/{albedo_height,normal_rough_ao}.png`. Those packed PNGs are gitignored.
-   The packer refuses a set whose normal map disagrees in sign with its height map (a test covers a
+   `assets/textures/cc0/<id>/{albedo_height,normal_rough_ao}.png` plus block-compressed copies with
+   the full mip chain (`albedo_height.bc3`, `normal_xy.bc5`, `rough_ao.bc5`, written with the pure-Rust
+   `texpresso`; S2.7). Those packed files are gitignored. The loader uses the BC files when the
+   device samples BC and every set has them, else the PNGs.
+   The packer refuses a set whose normal map disagrees in sign with its height map, on the packed
+   PNG data and again on the decoded BC5 normal against the decoded BC3 height (a test covers a
    synthetic set and, when fetched, the real ones). Git LFS for the packed files is an option for
    later; nothing in the runtime depends on that choice.
 3. **Graceful fallback.** `ScanTextures::load` decodes every set in parallel; a set whose files are

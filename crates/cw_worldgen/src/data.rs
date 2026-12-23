@@ -954,8 +954,6 @@ pub struct CliffsData {
     pub warp_amplitude: f32,
     /// Frequency of that noise.
     pub warp_frequency_per_m: f32,
-    /// Frequency of the noise that varies the step height along a province.
-    pub step_frequency_per_m: f32,
     /// Frequency of the noise that breaks the terraced ground into patches.
     pub patch_frequency_per_m: f32,
     /// Patch noise (about -0.7 to 0.7) below the first value leaves the ground smooth, above the
@@ -1043,7 +1041,7 @@ pub struct CliffProvinceData {
     pub name: String,
     /// 0 (no cliffs) to 1 (full terracing on steep ground).
     pub strength: f32,
-    /// Range of the step (riser) height in metres, varied along the province.
+    /// Range of the step (riser) height in metres; the stair uses its mean, constant in plan.
     pub step_m: Range,
 }
 
@@ -1063,7 +1061,7 @@ impl CliffProvinceData {
 pub struct CliffProvinceParams {
     /// 0 (no cliffs) to 1 (full terracing on steep ground).
     pub strength: f32,
-    /// Range of the step (riser) height in metres, varied along the province.
+    /// Range of the step (riser) height in metres; the stair uses its mean, constant in plan.
     pub step_m: Range,
 }
 
@@ -1093,7 +1091,6 @@ impl Default for CliffsData {
             min_height_above_sea_m: 8.0,
             warp_amplitude: 0.3,
             warp_frequency_per_m: 0.012,
-            step_frequency_per_m: 0.004,
             patch_frequency_per_m: 0.02,
             patch_threshold: (-0.3, 0.1),
             riser_half_width: 0.004,
@@ -1255,7 +1252,6 @@ impl CliffsData {
         }
         for (what, v) in [
             ("warp_frequency_per_m", c.warp_frequency_per_m),
-            ("step_frequency_per_m", c.step_frequency_per_m),
             ("patch_frequency_per_m", c.patch_frequency_per_m),
             ("riser_half_width", c.riser_half_width),
             ("overhang_safety", c.overhang_safety),

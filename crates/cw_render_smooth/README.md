@@ -9,10 +9,11 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
 - **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
   `set_dynamic_boxes`, `set_fauna`, `set_water_grid`, `set_water_state`, `set_point_lights`, `render`,
   `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `MesherKind`, `SmoothStats`, `TreeDetailTier`,
-  `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`, `fauna::{FaunaInstance,
+  `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`, `far_worker::{FarJob, FarWorker, FarPoll}`, `fauna::{FaunaInstance,
   Rig, pose, solve_2bone_ik, stride_m, mesh::build_mesh}`.
 - **Dependencies:** `cw_core`, `cw_data`, `cw_flora`, `cw_voxel`, `cw_render` (camera, settings, far terrain
-  and timing types only), `wgpu`, `rayon`.
+  and timing types only), `wgpu`, `rayon`, `png` (scan PNGs), `texpresso` (BC encode / decode of
+  the scan sets).
 - **Atmosphere (S1B):** `atmos.rs` + `smooth_atmos.wgsl` implement Hillaire 2020: transmittance and
   multi-scatter LUTs (built once), a per-frame 192 x 108 sky view LUT with the drifting clouds
   composited in, a 32^3 aerial perspective froxel LUT (replaces every hand-tuned fog formula) and
@@ -35,10 +36,18 @@ density, so the blur does not erode convex corners.
 
 **Level of detail (Stage 2A):** `mesh_chunk_lod(.., lod)` meshes the same dual grid with cells of
 `2^lod` voxels (10/20/40/80 cm, box-averaged density, blurred only for lod 0 and 1). The renderer
-picks the level from the horizontal camera distance (36 / 76 / 132 m, +-8 m hysteresis), re-meshes
-at most 64 chunks per sync when the camera moves, and hides cracks between levels with boundary
-skirts (`append_boundary_skirts`, `0.65 * stride` voxels deep). The main pass and the three shadow
-cascades cull chunk boxes against `Frustum` planes (Gribb-Hartmann).
+picks the level from the horizontal camera distance (32 / 64 / 96 m, +-6 m hysteresis) and hides
+cracks between levels with boundary skirts (`append_boundary_skirts`, `0.65 * stride` voxels
+deep). The main pass and the three shadow cascades cull chunk boxes against `Frustum` planes
+(Gribb-Hartmann).
+
+**Sync:** chunks to mesh wait in a `DirtyQueue` (`dirty_queue.rs`): a `BTreeSet` of (8 m distance
+bucket, chunk) popped nearest first, re-bucketed in slices only when the camera crossed an 8 m
+cell. When the camera enters another chunk column the meshed chunks are checked for a level change
+over 8 syncs. A budgeted sync bounds the whole call: re-bucketing takes at most a quarter of it,
+meshing jobs are not started when they would end past the deadline (they stay queued), and the
+region rebuild after meshing is held back from the budget. Trivial chunks (no surface) are never
+queued, and chunks the streamer unloads free their meshes at once.
 
 **Instanced trees (Stage 2B):** `SmoothRenderer::set_trees(&[SmoothTreeInstance])` draws trees from
 0 to 900 m. Two archetypes (broadleaf, conifer) times three levels (under 90 m, 90 to 300 m, 300
@@ -92,8 +101,12 @@ fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 
 - The far terrain is a 4-ring clipmap (`far_mesh`: 4/8/16/32 m cells out to 256/640/1536 m/world
   edge) in 4 quadrant tiles per ring, rebuilt when the camera moves 32 m; ring borders are stitched.
   Each rebuild also bakes per-ring 256 x 256 surface textures (`far_surface`: baked normals with
-  erosion detail, a material pair per texel, forest canopy density; 2 MiB) that `fs_far` samples;
-  `fs_far` dither-fades over a 7 m band inside the loaded columns instead of a hard `discard`
+  erosion detail, a material pair per texel, forest canopy density; 2 MiB) that `fs_far` samples.
+  Rebuilds run on a dedicated thread (`far_worker`: a pure `FarJob { centre_m, data }` ->
+  `FarClipmap`, one-slot latest-wins), requested at 0.75 x 32 m one rebuild distance ahead in the
+  direction of travel; the result is uploaded at most 8 MB a frame (tiles as new buffers, the
+  surface into the set not drawn of the double-buffered textures) and swapped in whole: tiles,
+  `far_set` (frame uniform `lights_info.y`) and `far_changed` in one frame. `fs_far` dither-fades over a 7 m band inside the loaded columns instead of a hard `discard`
   (`fs_chunk` stays discard-free).
 - Shadow cascades 1 and 2 are cached (`cascade_cache`): re-rendered when the sun, their slice,
   trees/boxes or terrain inside change, at most one per frame; cascade 0 is drawn every frame.
@@ -118,7 +131,12 @@ fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 
   `collect_cover` keeps one spawn point per 0.4 m cell on grass, flower and frond voxels standing on
   solid ground. Three procedural meshes (grass 18, flower 20, fern 24 triangles), one instanced draw
   each, at most 40 000 instances, wind sway, scale fade 38 to 55 m. The set is rebuilt when the
-  camera moved 6 m.
+  camera moved 6 m. Blade LOD (S2.7): grass blades and flower leaves carry a rank
+  (`CoverVertex::lod`); past 8 to 10 m half, past 16 to 18 m a quarter of the grass blades are drawn
+  (the tallest; the rest shrink to their base, the survivors widen by up to 2x to keep the coverage),
+  and the flowers lose their leaves. Index buffers are sorted by rank, so instances that stay past a
+  band until the next rebuild draw a shorter index prefix (`draw_instanced_prefix`). Ferns and reeds
+  keep every part (a two-frond fern no longer reads as a rosette).
 - Lab mode (`--lab --renderer smooth`) now draws the showcase plants (`cw_worldgen::showcase_sites`)
   as botanical trees and leaves the voxel trees out of the terrain mesh. Plants the Lab's plant
   simulation grows at runtime are not drawn by the smooth renderer.
@@ -162,8 +180,15 @@ rounded, root-darkened blades; leaves get thin-surface transmission and dithered
 
 **Photoscan sets (Round-3 #4):** `scan_tex.rs` (`ScanTextures`, `ScanLayout`) decodes the packed CC0 PNGs of
 `assets/data/texture_sets.ron` in parallel, builds 11-level mip chains on the CPU (albedo in linear space,
-normals renormalised) and uploads two 1024^2 arrays (`scan_albedo_h` sRGB + height, `scan_nrm` normal XY +
-roughness + AO) at bindings 17 to 19 of group 0. `MaterialGpu` is 64 bytes: `scan_tint` / `scan_layer` (and the
+normals renormalised) and uploads three 1024^2 arrays (`scan_albedo_h` sRGB + height, `scan_nrm` normal XY,
+`scan_rao` roughness + AO) at bindings 17, 18 and 20 of group 0 (19: per-set uniform). With
+`Features::TEXTURE_COMPRESSION_BC` (requested by `cw_app`) and the packer's `albedo_height.bc3`,
+`normal_xy.bc5` and `rough_ao.bc5` present for every set, the arrays are BC3 sRGB / BC5 / BC5 with the
+packer's pre-built mips (`encode_bc_set`, the same chain as the PNG path; mean colour in the file header):
+16 MiB instead of 43 MiB and a 7 ms load. S2.7 measured no frame time change from it (the scan cost is
+not bandwidth bound), and also measured and rejected two other audit items: biplanar scan lookups
+(0.2 to 0.4 ms slower on Apple GPUs) and skipping the scan normal past 60 m (visibly flattens the
+sedimentary cliffs at 60 to 100 m, no gain). `MaterialGpu` is 64 bytes: `scan_tint` / `scan_layer` (and the
 top-projection pair) point a material at its set, with the set's mean albedo divided out so `color_srgb` stays
 the mean colour. `smooth_terrain.wgsl` samples scans with hex tiling (Mikkelsen 2022) on the dominant slot within
 80 m. Missing or broken files disable only that set (procedural fallback). Fetch and pack with

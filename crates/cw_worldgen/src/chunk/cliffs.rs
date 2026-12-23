@@ -7,7 +7,9 @@
 //! h' = L (floor(u) + S(frac(u))),     u = (h + a L n(x, z)) / L
 //! ```
 //!
-//! with the step height `L` of the province (varied slowly along it), a noise `n` that bends the
+//! with the constant step height `L` of the province (per-step variety comes from the jitter
+//! `J(k)` of each step index, never from a horizontally varying `L`: `u = h / L(x, z)` would turn
+//! the risers by `h grad L / L^2` off the contours and grow fins at high elevation), a noise `n` that bends the
 //! riser lines, and a sharp smoothstep `S` that jumps from 0 to 1 around `frac(u) = 1/2`: flat
 //! treads joined by near-vertical risers, like resistant beds standing out between weak ones.
 //! The remap is blended in with a mask that grows with the slope, so gentle ground is untouched.
@@ -53,7 +55,6 @@ pub struct Cliffs {
     provinces: Vec<ProvinceCliff>,
     bank_notch_cap_m: f32,
     warp: FastNoiseLite,
-    step: FastNoiseLite,
     notch: FastNoiseLite,
     patch: FastNoiseLite,
     /// 3D noise of the per-step jitter (the y axis carries the step index).
@@ -180,13 +181,6 @@ impl Cliffs {
             provinces,
             bank_notch_cap_m,
             warp: simplex(seed, stream::CLIFF_WARP, f, Fractal::Fbm, 2),
-            step: simplex(
-                seed,
-                stream::CLIFF_STEP,
-                cfg.step_frequency_per_m,
-                Fractal::None,
-                1,
-            ),
             notch: simplex(seed, stream::CLIFF_NOTCH, 0.35, Fractal::Fbm, 2),
             patch: simplex(
                 seed,
@@ -316,8 +310,10 @@ impl Cliffs {
                 * near_water
                 * patch;
             if mask > 0.0 {
-                let t = self.step.get_noise_2d(x, z);
-                let l = p.step_m.0 + (p.step_m.1 - p.step_m.0) * (0.5 + 0.5 * t);
+                // The stair input must not depend on a horizontally varying step height:
+                // u = base / L(x, z) turns the risers by base * grad L / L^2 off the contours
+                // (fins). Steps vary per index via J(k).
+                let l = 0.5 * (p.step_m.0 + p.step_m.1);
                 let w = self.warp.get_noise_2d(x, z);
                 // Joint blocks push the riser line (in the stair input) and lift their treads.
                 let joints = c.joints.enabled() && mask > c.joints.min_mask;
@@ -372,9 +368,8 @@ impl Cliffs {
                     * near_water;
                 let ref_m = self.river_level.bilinear(fx, fz) + c.banks.freeboard_m;
                 if mask > 0.0 && out.height_m > ref_m {
-                    let t = self.step.get_noise_2d(x + 311.0, z - 97.0);
-                    let l =
-                        c.banks.step_m.0 + (c.banks.step_m.1 - c.banks.step_m.0) * (0.5 + 0.5 * t);
+                    // Province-constant step, as for cliffs: (h - ref) grad L / L^2 bends risers.
+                    let l = 0.5 * (c.banks.step_m.0 + c.banks.step_m.1);
                     let w = self.warp.get_noise_2d(x - 53.0, z + 29.0);
                     let u = (out.height_m - ref_m + c.warp_amplitude * l * w) / l;
                     let u = u.max(0.0);
@@ -602,6 +597,37 @@ mod tests {
             );
         }
         assert!(terraced > 100, "only {terraced} terraced samples");
+    }
+
+    #[test]
+    fn risers_follow_contours_at_any_elevation() {
+        let (mut c, _) = fixture();
+        // Joints off: their block faces are meant to cross the contours.
+        c.cfg.joints.face_shift_m = 0.0;
+        c.cfg.joints.crack_depth_m = 0.0;
+        c.cfg.joints.tread_relief_m = 0.0;
+        let l = 0.5 * (c.provinces[0].step_m.0 + c.provinces[0].step_m.1);
+        for b0 in [20.0f32, 400.0] {
+            // Along z at fixed x the plane h = b0 + 0.9 x is a contour: risers must not cross it.
+            // Jumps per 50 m contour, one per column x. The old L(x, z) gave up to 16 (b0 = 20)
+            // and 50 (b0 = 400); the warp noise may still bend a riser line across one contour.
+            let mut per_column: Vec<u32> = (0..40)
+                .map(|xi| {
+                    let x = 10.0 + xi as f32 * 3.7;
+                    let h = |z: f32| c.apply(x, z, b0 + 0.9 * x, 0.9, 1.0, || 0).height_m;
+                    (1..=500)
+                        .map(|zi| zi as f32 * 0.1)
+                        .filter(|&z| (h(z) - h(z - 0.1)).abs() > 0.5 * l)
+                        .count() as u32
+                })
+                .collect();
+            per_column.sort_unstable();
+            let (p90, max) = (per_column[36], per_column[39]);
+            assert!(
+                p90 <= 2 && max <= 4,
+                "risers cross the contours at b0 = {b0}: {per_column:?}"
+            );
+        }
     }
 
     #[test]

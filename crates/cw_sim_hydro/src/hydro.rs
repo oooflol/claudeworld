@@ -205,6 +205,8 @@ struct Shared {
     sediment_ms: Vec<f32>,
     gpu_ms: Vec<f32>,
     cpu_ms: Vec<f32>,
+    /// The queue the tick's command buffers go through (flushed before a handle snapshot).
+    submit: cw_gpu::SimSubmitQueue,
 }
 
 /// Distribution of per-tick times in milliseconds.
@@ -293,7 +295,10 @@ impl HydroHandle {
         let (dev, queue, buffers) = {
             let s = lock(&self.shared);
             match (&s.device, &s.view) {
-                (Some((d, q)), Some(v)) => (d.clone(), q.clone(), v.buffers.clone()),
+                (Some((d, q)), Some(v)) => {
+                    s.submit.flush(q);
+                    (d.clone(), q.clone(), v.buffers.clone())
+                }
                 _ => return Err(HydroError::Readback("the window does not exist yet".into())),
             }
         };
@@ -936,6 +941,14 @@ impl Hydro {
     /// Switches single couplings to the climate off, to find which one costs (diagnostics).
     pub fn set_climate_switches(&mut self, switches: ClimateSwitches) {
         self.coupling_switches = switches;
+    }
+
+    /// Routes the GPU tick through `queue` (see [`cw_gpu::SimSubmitQueue`]): with a deferred
+    /// queue the render thread submits the tick's three command buffers between its frames.
+    /// The default (headless, tests) submits them at once. Results are unchanged either way.
+    pub fn set_submit_queue(&mut self, queue: cw_gpu::SimSubmitQueue) {
+        self.gpu.set_submit_queue(queue.clone());
+        lock(&self.shared).submit = queue;
     }
 
     /// Sets where the rivers are (call before the first tick).

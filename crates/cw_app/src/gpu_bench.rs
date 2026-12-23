@@ -17,9 +17,10 @@ pub struct GpuBench {
 }
 
 impl GpuBench {
-    /// Whether all frames have been rendered.
+    /// Whether this frame completed the measurement. True on exactly one frame: the app may render
+    /// another frame before it exits, which must not report a second (one-sample) result.
     pub fn done(&self) -> bool {
-        self.frames >= GPU_WARMUP_FRAMES + MEASURED_FRAMES
+        self.frames == GPU_WARMUP_FRAMES + MEASURED_FRAMES
     }
 }
 
@@ -41,9 +42,12 @@ fn p50_p95(samples: &[GpuTimings], f: Column) -> (f32, f32) {
     (quantile(&v, 0.5), quantile(&v, 0.95))
 }
 
+/// `--set` key: 1 also prints one `gpu_bench_sample` line per measured frame.
+pub const DUMP_KEY: &str = "gpu_bench_dump";
+
 /// One parseable line: `gpu_bench frames=N total_p50=.. total_p95=.. primary_p50=.. ...` (ms).
 pub fn report_line(samples: &[GpuTimings]) -> String {
-    let columns: [(&str, Column); 7] = [
+    let columns: [(&str, Column); 8] = [
         ("total", |t| t.total_ms),
         ("primary", |t| t.primary_ms),
         ("shadow", |t| t.shadow_ms),
@@ -51,6 +55,7 @@ pub fn report_line(samples: &[GpuTimings]) -> String {
         ("taa", |t| t.taa_ms),
         ("atmos", |t| t.atmos_ms),
         ("ao", |t| t.ao_ms),
+        ("gap", |t| t.gap_ms),
     ];
     let mut line = format!("gpu_bench frames={}", samples.len());
     for (name, f) in columns {
@@ -60,9 +65,39 @@ pub fn report_line(samples: &[GpuTimings]) -> String {
     line
 }
 
+/// Per-frame lines `gpu_bench_sample i=.. total=.. primary=.. ...` (ms), one per sample.
+pub fn sample_lines(samples: &[GpuTimings]) -> impl Iterator<Item = String> + '_ {
+    samples.iter().enumerate().map(|(i, t)| {
+        format!(
+            "gpu_bench_sample i={i} total={:.2} primary={:.2} shadow={:.2} lighting={:.2} \
+             taa={:.2} atmos={:.2} ao={:.2} gap={:.2}",
+            t.total_ms,
+            t.primary_ms,
+            t.shadow_ms,
+            t.lighting_ms,
+            t.taa_ms,
+            t.atmos_ms,
+            t.ao_ms,
+            t.gap_ms
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_once() {
+        let mut b = GpuBench::default();
+        let done = (0..GPU_WARMUP_FRAMES + MEASURED_FRAMES + 5)
+            .filter(|_| {
+                b.frames += 1;
+                b.done()
+            })
+            .count();
+        assert_eq!(done, 1);
+    }
 
     #[test]
     fn quantiles() {

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 cw_core.workspace = true
+cw_gpu.workspace = true
 cw_data.workspace = true
 cw_sim.workspace = true
 cw_voxel.workspace = true
@@ -20,7 +21,6 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-cw_gpu.workspace = true
 cw_sim_fluid3d.workspace = true
 cw_sim_climate.workspace = true
 cw_sim_hydro.workspace = true

@@ -7,7 +7,7 @@ use crate::bench::{
 use crate::camera::{FlyCamera, MoveInput};
 use crate::dyn_demo::DynDemo;
 use crate::editing::{self, Brush};
-use crate::gpu_bench::{GPU_WARMUP_FRAMES, GpuBench, report_line};
+use crate::gpu_bench::{GPU_WARMUP_FRAMES, GpuBench, report_line, sample_lines};
 use crate::lab::{self, LabState};
 use crate::lab_reload;
 use crate::render_backend::{BackendInfo, RenderBackend, RendererKind};
@@ -72,8 +72,12 @@ const DEBUG_DIG_RADIUS_M: f32 = 2.5;
 const DYN_DEMO_AHEAD_M: f64 = 12.0;
 /// Camera height above the terrain for the default start pose, in metres.
 const START_HEIGHT_ABOVE_GROUND_M: f64 = 18.0;
-/// Time per frame the renderer may spend uploading streamed chunks.
+/// Time per frame the renderer may spend uploading streamed chunks (the whole sync call, also
+/// after frames that went without the world).
 const SYNC_BUDGET: Duration = Duration::from_millis(4);
+/// Sync budget of a scripted run (screenshot, benchmark) until the world first settled: nobody
+/// watches those frames, and the measured ones should start from a fully meshed view.
+const SCRIPTED_SETTLE_SYNC_BUDGET: Duration = Duration::from_millis(50);
 /// Frames with nothing left to stream or upload before a world screenshot is taken.
 const SETTLE_FRAMES: u32 = 30;
 /// Frames past the requested one after which a world screenshot (and with streaming done, a
@@ -235,6 +239,12 @@ struct Game {
     body_boxes: Vec<cw_sim_structural::BodyBox>,
     /// `--lab`: presets, clock, reload and the Lab panel.
     lab: Option<LabState>,
+    /// The GPU simulation ticks (hydro, atmosphere) waiting to be submitted after a frame.
+    sim_gpu: cw_gpu::SimSubmitQueue,
+    /// Estimated GPU milliseconds of simulation work submitted after each frame.
+    sim_gpu_budget_ms: f32,
+    /// Simulation work waiting this long is submitted after the next frame whatever the budget.
+    sim_gpu_max_age: Duration,
 }
 
 /// A persistent world: its save, plan and streamer.
@@ -246,6 +256,8 @@ struct Session {
     idle_frames: u32,
     /// Consecutive frames with nothing left to stream (simulation edits may still be pending).
     loaded_frames: u32,
+    /// The world was settled at least once (see [`Session::settled`]).
+    settled_once: bool,
 }
 
 impl Session {
@@ -392,6 +404,18 @@ fn dyn_demo_count(opts: &Options) -> usize {
         })
 }
 
+/// `--set taa_fused=1` enables the single-pass compute resolve + CAS (and storage surface).
+const TAA_FUSED_KEY: &str = "taa_fused";
+
+/// Whether the fused compute resolve was requested via `--set taa_fused=1`.
+fn taa_fused(opts: &Options) -> bool {
+    opts.overrides
+        .iter()
+        .rev()
+        .find(|(k, _)| k == TAA_FUSED_KEY)
+        .is_some_and(|(_, v)| *v > 0.5)
+}
+
 /// Applies one `--set key=value` override to the render settings. Returns whether the key is
 /// known. Booleans are 0 or 1.
 fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
@@ -403,6 +427,7 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
         "shadow_lod" => settings.shadow_lod_distance_m = value,
         "taa" => settings.taa = value > 0.5,
         "taa_history" => settings.taa_history_weight = value,
+        TAA_FUSED_KEY => settings.taa_fused = value > 0.5,
         "render_scale" => settings.render_scale = value.clamp(0.25, 1.0),
         "shadow_half" => settings.shadow_half_res = value > 0.5,
         "checker" => settings.checkerboard = value > 0.5,
@@ -461,6 +486,50 @@ fn is_scripted(opts: &Options) -> bool {
             .overrides
             .iter()
             .any(|(k, _)| SCRIPTED_KEYS.contains(&k.as_str()))
+}
+
+/// `--set` key: 0 submits the GPU simulation ticks as they are recorded instead of spreading them
+/// over the frames that follow (default 1, see [`cw_gpu::SimSubmitQueue`]).
+const SIM_GPU_DEFER_KEY: &str = "sim_gpu_defer";
+/// `--set` key: estimated GPU milliseconds of simulation work submitted after each frame
+/// (default [`DEFAULT_SIM_GPU_BUDGET_MS`]; at least one command buffer always goes).
+const SIM_GPU_BUDGET_KEY: &str = "sim_gpu_budget_ms";
+/// `--set` key: simulation GPU work that has waited this many milliseconds is submitted after the
+/// next frame whatever the budget (default [`DEFAULT_SIM_GPU_MAX_AGE_MS`]).
+const SIM_GPU_MAX_AGE_KEY: &str = "sim_gpu_max_age_ms";
+/// Under half a tick: the GPU then has the rest of the tick to finish the work before the
+/// simulation's next `finish` waits for it. When the GPU is oversubscribed (a whole atmosphere
+/// window awake), this keeps the simulation at real time and lets the frames slow down instead.
+const DEFAULT_SIM_GPU_MAX_AGE_MS: f32 = 20.0;
+/// A 20 Hz hydro tick is about 3 x 0.3 ms of GPU work; the atmosphere is 3 x 0.3-2 ms per
+/// substep (more while a fresh window fills): 1.5 ms a frame submits one or a few buffers.
+const DEFAULT_SIM_GPU_BUDGET_MS: f32 = 1.5;
+/// The budget grows to the waiting work over this many frames, so a large tick is spread over
+/// the next two or three frames instead of piling up until the simulation's next `finish`
+/// submits the rest at once.
+const SIM_GPU_CATCH_UP_FRAMES: f32 = 3.0;
+
+/// The submit queue of the GPU simulations, its per-frame budget and its age limit, from `--set`.
+fn sim_gpu_queue(overrides: &[(String, f32)]) -> (cw_gpu::SimSubmitQueue, f32, Duration) {
+    let value = |key: &str| {
+        overrides
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|&(_, v)| v)
+    };
+    let queue = if value(SIM_GPU_DEFER_KEY).is_none_or(|v| v >= 0.5) {
+        cw_gpu::SimSubmitQueue::deferred()
+    } else {
+        cw_gpu::SimSubmitQueue::immediate()
+    };
+    let budget = value(SIM_GPU_BUDGET_KEY)
+        .filter(|v| *v >= 0.0)
+        .unwrap_or(DEFAULT_SIM_GPU_BUDGET_MS);
+    let max_age_ms = value(SIM_GPU_MAX_AGE_KEY)
+        .filter(|v| *v >= 0.0)
+        .unwrap_or(DEFAULT_SIM_GPU_MAX_AGE_MS);
+    (queue, budget, Duration::from_secs_f32(max_age_ms / 1000.0))
 }
 
 /// `--set` key: frame cap in frames per second (0 = none, the display paces the frames; absent =
@@ -714,6 +783,10 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == sim_granular::DEMO_KEY
             || key == FPS_CAP_KEY
             || key == SIM_THREAD_KEY
+            || key == crate::gpu_bench::DUMP_KEY
+            || key == SIM_GPU_DEFER_KEY
+            || key == SIM_GPU_BUDGET_KEY
+            || key == SIM_GPU_MAX_AGE_KEY
             || key == PERF_FROM_TICK_KEY
             || key == PERF_TO_TICK_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
@@ -884,6 +957,15 @@ impl Game {
         // The voxel water runs before the hydro (see `cw_sim_fluid3d`) and talks to it through a
         // coupling port.
         let port = cw_sim::CouplingPort::new();
+        let (sim_gpu, sim_gpu_budget_ms, mut sim_gpu_max_age) = sim_gpu_queue(&opts.overrides);
+        // On its own thread the simulation keeps real time: deferred ticks have a deadline and,
+        // when the GPU has no slack for them, are submitted at once. Inline (scripted runs:
+        // benchmarks, screenshots) it has no deadline and waits instead.
+        let real_time = use_sim_thread(opts);
+        sim_gpu.set_bypass_on_late_waits(real_time);
+        if !real_time && !opts.overrides.iter().any(|(k, _)| k == SIM_GPU_MAX_AGE_KEY) {
+            sim_gpu_max_age = Duration::MAX;
+        }
         let hydro_created = sim_hydro::create(
             gpu.device.clone(),
             gpu.queue.clone(),
@@ -933,6 +1015,7 @@ impl Game {
         }
         let hydro = match hydro_created {
             Some((mut subsystem, tool)) => {
+                subsystem.set_submit_queue(sim_gpu.lane());
                 subsystem.set_coupling(port.clone());
                 if let Some(r) = &roots {
                     subsystem.set_root_cohesion(r.clone());
@@ -981,6 +1064,7 @@ impl Game {
             f64::from(setup.plan.config().sea_level_m),
         )? {
             Some((mut subsystem, tool)) => {
+                subsystem.set_submit_queue(sim_gpu.lane());
                 subsystem.set_air_port(air_port.clone());
                 if let Some(p) = &climate_port
                     && sim_climate::coupling_on(&opts.overrides, "climate_atmos")
@@ -1107,12 +1191,16 @@ impl Game {
             },
             smooth_trees: crate::smooth_trees::SmoothTreeFeed::new(tree_table),
             lab: None,
+            sim_gpu,
+            sim_gpu_budget_ms,
+            sim_gpu_max_age,
             session: Some(Session {
                 streamer,
                 setup,
                 flight,
                 idle_frames: 0,
                 loaded_frames: 0,
+                settled_once: false,
             }),
         })
     }
@@ -1329,6 +1417,9 @@ impl Game {
             smooth_trees: crate::smooth_trees::SmoothTreeFeed::new(tree_table),
             session: None,
             lab,
+            sim_gpu: cw_gpu::SimSubmitQueue::immediate(),
+            sim_gpu_budget_ms: DEFAULT_SIM_GPU_BUDGET_MS,
+            sim_gpu_max_age: Duration::ZERO,
         })
     }
 
@@ -1480,8 +1571,14 @@ impl App {
             GpuConfig {
                 vsync: !(self.opts.bench_render || self.opts.bench_gpu_headless),
                 optional_features: wgpu::Features::TIMESTAMP_QUERY
-                    | wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+                    | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+                    | wgpu::Features::BGRA8UNORM_STORAGE
+                    | wgpu::Features::SHADER_F16
+                    | wgpu::Features::TEXTURE_COMPRESSION_BC,
                 max_buffer_limits: true,
+                // The smooth renderer's fused resolve writes the surface directly.
+                storage_surface: self.opts.renderer == RendererKind::Smooth
+                    && taa_fused(&self.opts),
             },
         ))
         .context("cannot initialise GPU")?;
@@ -1662,8 +1759,11 @@ impl App {
         if let Some(l) = lease.as_ref() {
             l.note_wait();
         }
-        let skip_run = self.world_skip_run;
-        self.world_skip_run = if lease.is_none() { skip_run + 1 } else { 0 };
+        self.world_skip_run = if lease.is_none() {
+            self.world_skip_run + 1
+        } else {
+            0
+        };
 
         // Player and editing.
         if let Some((frame, flight_frame)) = bench_info {
@@ -1836,8 +1936,13 @@ impl App {
         let sync_started = Instant::now();
         let mut sync_ms = 0.0;
         if let Some(lease) = lease.as_mut() {
-            // Frames that went without the world catch up with a larger budget.
-            let budget = SYNC_BUDGET * (skip_run.min(3) + 1);
+            let settling =
+                is_scripted(&self.opts) && game.session.as_ref().is_some_and(|s| !s.settled_once);
+            let budget = if settling {
+                SCRIPTED_SETTLE_SYNC_BUDGET
+            } else {
+                SYNC_BUDGET
+            };
             game.last_sync = if game.session.is_some() {
                 game.renderer
                     .sync_world_budgeted(&gfx.gpu.queue, lease.world(), budget)
@@ -2061,6 +2166,7 @@ impl App {
                 || lease.world().pending_dirty_chunks() > 0
                 || game.renderer.backlog_len() > 0;
             session.idle_frames = if busy { 0 } else { session.idle_frames + 1 };
+            session.settled_once |= session.settled();
             session.loaded_frames = if session.streamer.is_idle() {
                 session.loaded_frames + 1
             } else {
@@ -2573,7 +2679,7 @@ impl App {
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: gfx.gpu.config.format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        usage: gfx.gpu.config.usage,
                         view_formats: &[],
                     });
                     gfx.offscreen = Some((texture, size));
@@ -2621,6 +2727,12 @@ impl App {
         self.phases.encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
         let submit_started = Instant::now();
         queue.submit(extra_buffers.into_iter().chain(Some(finished)));
+        // The GPU simulation ticks go right after the frame, a budget's worth each frame, so a
+        // 20 Hz tick does not land in one frame (see `cw_gpu::SimSubmitQueue`).
+        let budget_ms = game
+            .sim_gpu_budget_ms
+            .max(game.sim_gpu.pending_est_ms() / SIM_GPU_CATCH_UP_FRAMES);
+        game.sim_gpu.drain(queue, budget_ms, game.sim_gpu_max_age);
         game.renderer.end_frame(device);
         if let Some(frame) = frame {
             gfx.window.pre_present_notify();
@@ -2666,6 +2778,16 @@ impl App {
                 }
                 if b.done() {
                     let samples = game.renderer.flush_gpu_timings(device);
+                    if self
+                        .opts
+                        .overrides
+                        .iter()
+                        .any(|(k, v)| k == crate::gpu_bench::DUMP_KEY && *v >= 0.5)
+                    {
+                        for line in sample_lines(&samples) {
+                            tracing::info!("{line}");
+                        }
+                    }
                     tracing::info!("{}", report_line(&samples));
                     self.screenshot_done = true;
                 }
