@@ -80,7 +80,7 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-struct Mesher {
+pub(crate) struct Mesher {
     v: Vec<BotVertex>,
     i: Vec<u32>,
     inv_h: f32,
@@ -106,6 +106,31 @@ struct Joint {
 }
 
 impl Mesher {
+    /// A mesher for landscape props (logs, snags, shrubs): positions stay in metres, wood tubes
+    /// take no crown tint, leaf cards are tinted by their distance from `crown_c` (radius
+    /// `crown_r`) with the leaf texture layer `style`.
+    pub(crate) fn for_props(style: u8, crown_c: Vec3, crown_r: f32, height_m: f32) -> Self {
+        Self {
+            v: Vec::new(),
+            i: Vec::new(),
+            inv_h: 1.0,
+            height_m,
+            crown_base_m: f32::MAX,
+            crown_c,
+            crown_r,
+            style,
+            joints: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The finished mesh.
+    pub(crate) fn into_mesh(self) -> BotMesh {
+        BotMesh {
+            vertices: self.v,
+            indices: self.i,
+        }
+    }
+
     fn push(&mut self, p: Vec3, n: Vec3, uv: [f32; 2], leaf: bool, tint: f32, wind: f32) -> u32 {
         let n = n.normalize_or(Vec3::Y);
         let q = |x: f32| (x.clamp(-1.0, 1.0) * 127.0).round() as i8;
@@ -144,7 +169,16 @@ impl Mesher {
     /// that end ring and keeps its angular frame, so chained segments read as one continuous
     /// organic cylinder instead of stepping at every joint.
     #[allow(clippy::too_many_arguments)]
-    fn tube(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, sides: usize, order: u8, ridged: bool) {
+    pub(crate) fn tube(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        ra: f32,
+        rb: f32,
+        sides: usize,
+        order: u8,
+        ridged: bool,
+    ) {
         let dir = (b - a).normalize_or(Vec3::Y);
         let key = |p: Vec3| [0, 1, 2].map(|k| (p[k] * 1000.0).round() as i32);
         let prev = self.joints.get(&key(a)).filter(|j| {
@@ -285,7 +319,7 @@ impl Mesher {
     }
 
     /// `count` crossed, tilted cards around the sprig end `end` growing along `dir`.
-    fn cluster(
+    pub(crate) fn cluster(
         &mut self,
         end: Vec3,
         dir: Vec3,

@@ -148,6 +148,8 @@ pub struct MaterialTable {
     tree: Vec<bool>,
     /// Per material index: the kind of ground cover it draws (0 none, 1 grass, 2 flower, 3 fern).
     cover: Vec<u8>,
+    /// Per material index: loose ground (granular phase: soils, sands, gravels).
+    granular: Vec<bool>,
 }
 
 /// Material tags that mark tree parts (the registry has no separate category field).
@@ -166,10 +168,12 @@ impl MaterialTable {
     pub fn new(entries: Vec<MaterialEntry>) -> Self {
         let tree = vec![false; entries.len()];
         let cover = vec![0; entries.len()];
+        let granular = vec![false; entries.len()];
         Self {
             entries,
             tree,
             cover,
+            granular,
         }
     }
 
@@ -185,6 +189,7 @@ impl MaterialTable {
     pub fn from_registry_opts(registry: &MaterialRegistry, exclude_trees: bool) -> Self {
         let mut tree = vec![false; registry.len()];
         let mut cover = vec![0u8; registry.len()];
+        let mut granular = vec![false; registry.len()];
         let mut entries = vec![
             MaterialEntry {
                 solid: false,
@@ -203,6 +208,7 @@ impl MaterialTable {
                 matches!(m.detail.micro_shape, MicroShape::Grass | MicroShape::Flower);
             let is_tree = m.tags.iter().any(|t| TREE_TAGS.contains(&t.as_str()));
             tree[id.index()] = is_tree;
+            granular[id.index()] = m.phase == Phase::Granular;
             cover[id.index()] = match m.detail.micro_shape {
                 MicroShape::Grass => 1,
                 MicroShape::Flower => 2,
@@ -228,7 +234,13 @@ impl MaterialTable {
             entries,
             tree,
             cover,
+            granular,
         }
+    }
+
+    /// Whether the material is loose ground (granular phase: soil, sand, gravel).
+    pub fn is_granular(&self, material_index: usize) -> bool {
+        self.granular.get(material_index).copied().unwrap_or(false)
     }
 
     /// The ground cover a material draws (grass, flower or fern), if any.

@@ -6,8 +6,8 @@
 struct CoverIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    // x = height fraction, y = part (0 blade or stem, 1 blossom card), z = position across the
-    // blade (-1..1) or card u, w = card v
+    // x = height fraction, y = part (0 blade or stem, 1 blossom card, 2 cattail head), z = position
+    // across the blade (-1..1) or card u, w = card v
     @location(2) data: vec4<f32>,
     // world position of the base, scale
     @location(3) ip: vec4<f32>,
@@ -96,7 +96,12 @@ fn fs_cover(in: CoverVs) -> Opaque {
     }
     var albedo: vec3<f32>;
     var tint = 1.0;
-    if (in.data.y > 0.5) {
+    if (in.data.y > 1.5) {
+        // Cattail head: dark velvety brown, lighter where the pollen dusts the tip.
+        albedo = vec3<f32>(0.10, 0.055, 0.03) * (0.8 + 0.4 * tree_hash(seed * 31u));
+        n = normalize(n + vec3<f32>(0.0, 0.5, 0.0));
+        tint = 0.7;
+    } else if (in.data.y > 0.5) {
         // Blossom card: alpha-tested petals with a warm pollen centre.
         let petals = 5.0 + f32((seed >> 3u) % 4u);
         let fc = flower_card(vec2<f32>(in.data.z, in.data.w), petals);

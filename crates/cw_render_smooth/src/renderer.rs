@@ -17,6 +17,7 @@ use crate::mesher::{
 use crate::post::PostPass;
 use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform, jitter_px};
 use crate::scan_tex::ScanTextures;
+use crate::scatter::{ScatterGpu, ScatterPoint, collect_scatter};
 use crate::terrain_tex::{MATERIAL_SLOTS, MaterialGpu, TerrainTextures, material_gpu_table};
 use crate::trees::{SmoothTreeInstance, TreeGpu};
 use crate::water::WaterGpu;
@@ -138,7 +139,13 @@ fn target_lod(distance_m: f32, current: Option<u8>) -> u8 {
 type MeshJob = (
     ChunkPos,
     u8,
-    Option<(ChunkMesh, WaterMesh, f32, Vec<CoverPoint>)>,
+    Option<(
+        ChunkMesh,
+        WaterMesh,
+        f32,
+        Vec<CoverPoint>,
+        Vec<ScatterPoint>,
+    )>,
 );
 
 /// Position of a region of [`REGION_CHUNKS`]^3 chunks.
@@ -438,6 +445,9 @@ pub struct SmoothRenderer {
     exclude_trees: bool,
     trees: TreeGpu,
     cover: CoverGpu,
+    scatter: ScatterGpu,
+    /// Scatter rules of `scatter.ron` with their surface materials resolved.
+    scatter_rules: std::sync::Arc<Vec<cw_data::ResolvedScatterRule>>,
     mesher: MesherKind,
     // Chunk cache: CPU meshes per chunk, GPU meshes per region.
     cpu: BTreeMap<ChunkPos, CpuChunk>,
@@ -1067,6 +1077,24 @@ impl SmoothRenderer {
             &crate::trees::main_wgsl(TERRAIN_WGSL),
             &frame_bgl,
         );
+        let scatter = ScatterGpu::new(
+            device,
+            hdr_format,
+            DEPTH_FORMAT,
+            SAMPLES,
+            &crate::trees::main_wgsl(TERRAIN_WGSL),
+            &frame_bgl,
+            &cascade_bgl,
+            trees.leaf_layout(),
+        );
+        let scatter_rules = std::sync::Arc::new(
+            cw_data::ScatterRegistry::load_bundled()
+                .and_then(|r| r.resolve(registry))
+                .unwrap_or_else(|e| {
+                    tracing::warn!("landscape scatter disabled: {e}");
+                    Vec::new()
+                }),
+        );
         let dynamic = DynamicGpu::new(
             device,
             hdr_format,
@@ -1103,6 +1131,8 @@ impl SmoothRenderer {
             exclude_trees: false,
             trees,
             cover,
+            scatter,
+            scatter_rules,
             mesher,
             cpu: BTreeMap::new(),
             regions: BTreeMap::new(),
@@ -1627,6 +1657,7 @@ impl SmoothRenderer {
     pub fn stats(&self) -> SmoothStats {
         let tree = self.trees.stats();
         let cover = self.cover.stats();
+        let scatter = self.scatter.stats();
         SmoothStats {
             mesher: self.mesher,
             total_chunks: self.terrain_chunks,
@@ -1657,6 +1688,9 @@ impl SmoothRenderer {
             cover_instances: cover.instances,
             cover_triangles: cover.triangles,
             cover_vram_bytes: cover.bytes,
+            scatter_instances: scatter.instances,
+            scatter_triangles: scatter.triangles,
+            scatter_vram_bytes: scatter.bytes,
             water_chunks: self.cpu.values().filter(|c| !c.water.is_empty()).count(),
             water_triangles: self.water_triangles_drawn,
             hydro_patches: u64::from(self.water.patches()),
@@ -1899,6 +1933,7 @@ impl SmoothRenderer {
         let world: &VoxelWorld = world;
         for batch in jobs.chunks(BATCH) {
             let (table, kind) = (&self.table, self.mesher);
+            let rules: &[cw_data::ResolvedScatterRule] = &self.scatter_rules;
             let results: Vec<MeshJob> = batch
                 .par_iter()
                 .map(|&(pos, lod)| {
@@ -1910,12 +1945,15 @@ impl SmoothRenderer {
                     let water = mesh_chunk_water_lod(world, table, pos, lod);
                     let ms = t.elapsed().as_secs_f32() * 1000.0;
                     // Ground cover only exists within reach of the fade distance.
-                    let cover = if lod <= 1 {
-                        collect_cover(world, table, pos)
+                    let (cover, scatter) = if lod <= 1 {
+                        (
+                            collect_cover(world, table, pos),
+                            collect_scatter(world, table, rules, pos),
+                        )
                     } else {
-                        Vec::new()
+                        (Vec::new(), Vec::new())
                     };
-                    (pos, lod, Some((mesh, water, ms, cover)))
+                    (pos, lod, Some((mesh, water, ms, cover, scatter)))
                 })
                 .collect();
             let mut batch_ms = 0.0;
@@ -1926,11 +1964,13 @@ impl SmoothRenderer {
                 match result {
                     None => {
                         self.cover.set_chunk(pos, Vec::new());
+                        self.scatter.set_chunk(pos, Vec::new());
                         self.known.remove(&pos);
                         self.drop_chunk(pos);
                     }
-                    Some((mesh, water, ms, cover)) => {
+                    Some((mesh, water, ms, cover, scatter)) => {
                         self.cover.set_chunk(pos, cover);
+                        self.scatter.set_chunk(pos, scatter);
                         self.known.insert(pos, lod);
                         self.jobs += 1;
                         self.job_ms_sum += f64::from(ms);
@@ -2115,6 +2155,7 @@ impl SmoothRenderer {
     /// Drops every chunk mesh (terrain and water).
     fn drop_all_meshes(&mut self) {
         self.cover.clear();
+        self.scatter.clear();
         let positions: Vec<ChunkPos> = self.cpu.keys().copied().collect();
         for pos in positions {
             self.drop_chunk(pos);
@@ -2297,6 +2338,7 @@ impl SmoothRenderer {
             + self.dynamic.bytes()
             + self.trees.stats().bytes
             + self.cover.stats().bytes
+            + self.scatter.stats().bytes
             + shadow
             // Depth, depth copy, HDR colour (up to 8 bytes) and velocity at the internal size,
             // two half-float histories at the output size.
@@ -2550,6 +2592,13 @@ impl SmoothRenderer {
         self.trees
             .prepare(&self.device, queue, cam, &main_frustum, &live_frustums);
         self.cover.prepare(&self.device, queue, cam);
+        self.scatter.prepare(
+            &self.device,
+            queue,
+            cam,
+            view_proj_unjittered,
+            &main_frustum,
+        );
         self.dynamic.prepare(
             &self.device,
             queue,
@@ -2941,6 +2990,10 @@ impl SmoothRenderer {
                 }
             }
             self.trees.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
+            if !self.skip("scatter") {
+                self.scatter
+                    .draw_shadow(&mut pass, i, &self.cascade_binds[i]);
+            }
             // Cascade 1's moving boxes go over a copy of this map instead (`encode_overlay`).
             if i != 1 {
                 self.dynamic
@@ -3054,6 +3107,10 @@ impl SmoothRenderer {
         }
         if !self.skip("trees") {
             self.trees.draw_main(&mut pass, &self.frame_bind);
+        }
+        if !self.skip("scatter") {
+            self.scatter
+                .draw(&mut pass, &self.frame_bind, self.trees.leaf_group());
         }
         if !self.skip("cover") {
             self.cover.draw(&mut pass, &self.frame_bind);
@@ -3473,6 +3530,11 @@ mod tests {
             ("impostors shadow", crate::impostors::shadow_wgsl().as_str()),
             ("water", crate::water::water_wgsl().as_str()),
             ("smoke", crate::smoke::smoke_wgsl().as_str()),
+            (
+                "scatter",
+                crate::scatter::scatter_wgsl(&crate::trees::main_wgsl(TERRAIN_WGSL)).as_str(),
+            ),
+            ("scatter shadow", crate::scatter::shadow_wgsl()),
             (
                 "cover",
                 crate::ground_cover::cover_wgsl(&crate::trees::main_wgsl(TERRAIN_WGSL)).as_str(),

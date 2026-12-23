@@ -12,6 +12,7 @@ pub mod player;
 pub mod reaction;
 pub mod recipes;
 pub mod registry;
+pub mod scatter;
 pub mod texture_set;
 pub mod tools;
 
@@ -46,6 +47,7 @@ pub use recipes::{
     PartKind, RecipeDef, RecipeInput, RecipeOutput, RecipeTime, RecipesData, RecipesError,
 };
 pub use registry::{MaterialRegistry, voxel_mass_mg};
+pub use scatter::{ResolvedScatterRule, ScatterKind, ScatterRegistry, ScatterRule};
 pub use texture_set::{TextureSetDef, TextureSetRegistry, TextureSource};
 pub use tools::{
     HandDef, MAX_FOOTPRINT_VOXELS, MaterialRole, ToolAction, ToolDef, ToolsData, ToolsError,

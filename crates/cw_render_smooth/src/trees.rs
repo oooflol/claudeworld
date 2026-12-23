@@ -865,6 +865,16 @@ impl TreeGpu {
         }
     }
 
+    /// Bind group layout of the leaf and bark textures (group 1 of the tree-like pipelines).
+    pub(crate) fn leaf_layout(&self) -> &wgpu::BindGroupLayout {
+        self.botanical.leaf_layout()
+    }
+
+    /// Bind group of the leaf and bark textures.
+    pub(crate) fn leaf_group(&self) -> &wgpu::BindGroup {
+        self.botanical.leaf_group()
+    }
+
     /// Bakes the impostor of botanical species `slot` now (tests).
     #[cfg(test)]
     pub(crate) fn bake_impostor(

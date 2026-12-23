@@ -19,6 +19,7 @@ mod post;
 pub mod renderer;
 mod resolve;
 pub mod scan_tex;
+pub mod scatter;
 mod smoke;
 pub mod terrain_tex;
 pub mod trees;
@@ -110,12 +111,18 @@ pub struct SmoothStats {
     pub tree_vram_bytes: u64,
     /// Botanical tree tier in use.
     pub tree_tier: TreeDetailTier,
-    /// Ground-cover instances alive (grass, flower, fern).
-    pub cover_instances: [usize; 3],
+    /// Ground-cover instances alive (grass, flower, fern, reed).
+    pub cover_instances: [usize; crate::ground_cover::COVER_KINDS],
     /// Triangles of all ground-cover instances.
     pub cover_triangles: u64,
     /// GPU bytes of the ground-cover meshes and instance buffers.
     pub cover_vram_bytes: u64,
+    /// Scatter items (boulders, logs, snags, shrubs) drawn by the main pass.
+    pub scatter_instances: usize,
+    /// Triangles of the drawn scatter items.
+    pub scatter_triangles: u64,
+    /// GPU bytes of the scatter meshes and instance buffers.
+    pub scatter_vram_bytes: u64,
     /// Chunks that currently have a water surface mesh.
     pub water_chunks: usize,
     /// Water triangles drawn by the last frame (chunk water, far water, hydro patches).
