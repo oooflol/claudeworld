@@ -11,6 +11,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -126,6 +127,10 @@ def run_claude(
 
     env = os.environ.copy()
     env.pop("CARGO_TARGET_DIR", None)  # Each worktree keeps its own target/
+    env["PATH"] = f"/opt/homebrew/bin:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
+    if shutil.which("sccache", path=env["PATH"]):
+        env.setdefault("RUSTC_WRAPPER", "sccache")
+    env.setdefault("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0")
 
     header = f"[dispatch] branch={branch} worktree={worktree} model={model} effort={effort} resume={resume_id or 'new'}"
     print(header, flush=True)
