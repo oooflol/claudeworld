@@ -6,6 +6,7 @@ use crate::ai::{Grid, Senses, decide};
 use crate::ledger::{C, ELEMENTS, split_intake};
 use crate::locomotion::Terrain;
 use crate::subsystem::Animals;
+use crate::understory::UnderstoryIndex;
 use cw_core::rng::Pcg32;
 use cw_sim::ForageMap;
 use glam::{DVec2, DVec3};
@@ -17,6 +18,7 @@ pub(crate) struct Env<'a> {
     pub map: &'a ForageMap,
     pub hunters: &'a Grid,
     pub everyone: &'a Grid,
+    pub understory: &'a UnderstoryIndex,
     pub rng: &'a dyn Fn(&[u64]) -> Pcg32,
     pub tick: u64,
     pub dt_s: f64,
@@ -61,6 +63,7 @@ impl Animals {
                     agents: &self.agents,
                     hunters: env.hunters,
                     everyone: env.everyone,
+                    understory: env.understory,
                     cfg: &self.cfg,
                 };
                 decide(&senses, i, &mut rng)
@@ -70,7 +73,9 @@ impl Animals {
             a.goal_m = d.goal_m;
             a.target = d.target;
             match d.state {
-                BehaviorState::Graze => a.food_memory_m = Some(xz(a.pos_m)),
+                BehaviorState::Graze | BehaviorState::Browse => {
+                    a.food_memory_m = Some(xz(a.pos_m));
+                }
                 BehaviorState::Drink => a.water_memory_m = Some(xz(a.pos_m)),
                 _ => {}
             }
@@ -79,7 +84,10 @@ impl Animals {
             }
             if !matches!(
                 d.state,
-                BehaviorState::Flee | BehaviorState::SeekWater | BehaviorState::Drink
+                BehaviorState::Flee
+                    | BehaviorState::Hide
+                    | BehaviorState::SeekWater
+                    | BehaviorState::Drink
             ) {
                 self.try_reproduce(i, &mut rng);
             }
@@ -228,7 +236,10 @@ impl Animals {
                 self.walk(i, env, a.goal_m, walk);
             }
             BehaviorState::Flee => self.walk(i, env, a.goal_m, run),
-            BehaviorState::Graze => self.graze(i, env),
+            // Creeps into the middle of its cover, crouched.
+            BehaviorState::Hide => self.walk(i, env, a.goal_m, walk * self.cfg.hide_speed_frac),
+            // Browsing feeds through the same conserved graze requests as grazing.
+            BehaviorState::Graze | BehaviorState::Browse => self.graze(i, env),
             BehaviorState::Drink => self.drink(i, env),
             BehaviorState::Hunt => self.hunt(i, env),
         }

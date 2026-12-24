@@ -63,6 +63,21 @@ pub struct AnimalsConfig {
     pub grid_cell_m: f64,
     /// No births beyond this many animals.
     pub max_animals: usize,
+    /// How far a fleeing animal that seeks shrub cover looks for it, m.
+    pub cover_search_m: f64,
+    /// An animal counts as inside cover within the spot's radius plus this, m.
+    pub cover_margin_m: f64,
+    /// A spot is no cover if the direction to it is within this cosine of the direction to the
+    /// threat (it would run into the threat).
+    pub cover_max_threat_cos: f64,
+    /// Share of its flee radius at which a hidden animal still notices a threat and bolts.
+    pub hide_alert_frac: f64,
+    /// Speed of a hiding animal creeping into its cover, as a share of its walking speed.
+    pub hide_speed_frac: f64,
+    /// How far a hungry browser looks for a browseable shrub, m.
+    pub browse_search_m: f64,
+    /// A browser feeds within this distance outside the edge of a shrub, m.
+    pub browse_reach_m: f64,
 }
 
 impl Default for AnimalsConfig {
@@ -94,6 +109,13 @@ impl Default for AnimalsConfig {
             search_probes: 16,
             grid_cell_m: 8.0,
             max_animals: 2000,
+            cover_search_m: 16.0,
+            cover_margin_m: 0.5,
+            cover_max_threat_cos: 0.3,
+            hide_alert_frac: 0.3,
+            hide_speed_frac: 0.25,
+            browse_search_m: 14.0,
+            browse_reach_m: 0.6,
         }
     }
 }

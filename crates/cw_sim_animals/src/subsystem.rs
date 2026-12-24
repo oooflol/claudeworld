@@ -9,6 +9,7 @@ use crate::handle::{
 use crate::ledger::{AnimalLedger, AnimalStats, ELEMENTS};
 use crate::locomotion::Terrain;
 use crate::step::Env;
+use crate::understory::{UnderstoryIndex, UnderstorySpot};
 use cw_data::AnimalRegistry;
 use cw_sim::{
     ForageCell, ForagePort, InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy,
@@ -38,6 +39,7 @@ pub struct Animals {
     pending_prev: Requests,
     shared: Arc<Mutex<Shared>>,
     game_days: f64,
+    understory: UnderstoryIndex,
 }
 
 struct Fnv(u64);
@@ -79,6 +81,7 @@ impl Animals {
                 pending_prev: Requests::new(),
                 shared,
                 game_days: 0.0,
+                understory: UnderstoryIndex::default(),
             },
             handle,
         )
@@ -87,6 +90,17 @@ impl Animals {
     /// Reads standing water from `field` (the hydro window), besides the liquid voxels.
     pub fn set_soil_moisture(&mut self, field: Arc<dyn SoilMoisture>) {
         self.moisture = Some(field);
+    }
+
+    /// Replaces the shrubs and saplings the animals hide in and browse at (to set up a scene;
+    /// the app hands them over with [`AnimalsHandle::set_understory`]).
+    pub fn set_understory(&mut self, spots: Vec<UnderstorySpot>) {
+        self.understory = UnderstoryIndex::new(spots);
+    }
+
+    /// The understory spots in use.
+    pub fn understory(&self) -> &UnderstoryIndex {
+        &self.understory
     }
 
     /// One animal, to set up a scene before the run (hunger, age); the books are not touched,
@@ -178,6 +192,10 @@ impl Animals {
     }
 
     fn apply_commands(&mut self) {
+        let spots = lock(&self.shared).new_understory.take();
+        if let Some(spots) = spots {
+            self.set_understory(spots);
+        }
         let commands = std::mem::take(&mut lock(&self.shared).commands);
         for c in commands {
             match c {
@@ -329,6 +347,8 @@ impl Subsystem for Animals {
             self.species[a.species.index()].hunts
         });
         let everyone = Grid::build(cell_m, &self.agents, |_| true);
+        // Lent to the steps (they borrow the animals mutably) and put back after them.
+        let understory = std::mem::take(&mut self.understory);
         let rng = |parts: &[u64]| ctx.rng(parts);
         let env = Env {
             terrain: Terrain {
@@ -341,6 +361,7 @@ impl Subsystem for Animals {
             map: &map,
             hunters: &hunters,
             everyone: &everyone,
+            understory: &understory,
             rng: &rng,
             tick: ctx.tick.0,
             dt_s: ctx.dt_s,
@@ -349,6 +370,7 @@ impl Subsystem for Animals {
         for i in 0..self.agents.len() {
             self.step(i, &env);
         }
+        self.understory = understory;
         self.agents.append(&mut self.births);
         self.agents.retain(|a| a.died.is_none());
         self.pending_prev = std::mem::take(&mut self.pending_now);
@@ -382,6 +404,7 @@ impl Subsystem for Animals {
     fn state_hash(&self) -> u64 {
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
         h.u64(self.next_id);
+        h.u64(self.understory.hash());
         for a in &self.agents {
             h.u64(a.id.0);
             h.u64(u64::from(a.species.0));

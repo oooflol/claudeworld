@@ -31,6 +31,10 @@ pub enum BehaviorState {
     SeekWater,
     /// Drinking.
     Drink,
+    /// Crouched in shrub cover while a threat is about.
+    Hide,
+    /// Feeding at the edge of a shrub or sapling, head up.
+    Browse,
 }
 
 impl BehaviorState {
