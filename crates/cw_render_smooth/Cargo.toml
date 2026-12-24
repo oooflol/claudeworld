@@ -16,6 +16,7 @@ cw_voxel.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
+rustc-hash.workspace = true
 png.workspace = true
 texpresso.workspace = true
 thiserror.workspace = true

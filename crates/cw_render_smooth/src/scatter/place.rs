@@ -22,7 +22,7 @@ use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{Quat, Vec2, Vec3};
 use cw_data::{ResolvedScatterRule, ScatterKind, ScatterRule};
-use cw_voxel::{ChunkSlot, VoxelWorld};
+use cw_voxel::{ChunkSlot, VoxelRead};
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 
@@ -51,12 +51,12 @@ fn srgb_to_linear(c: u8) -> f32 {
 }
 
 /// Reads the voxel columns around a point.
-struct Ground<'a> {
-    world: &'a VoxelWorld,
+struct Ground<'a, W: ?Sized> {
+    world: &'a W,
     table: &'a MaterialTable,
 }
 
-impl Ground<'_> {
+impl<W: VoxelRead + ?Sized> Ground<'_, W> {
     fn index(&self, x: i32, y: i32, z: i32) -> usize {
         self.world.get(VoxelPos::new(x, y, z)).material().index()
     }
@@ -109,7 +109,12 @@ impl Ground<'_> {
 }
 
 /// Chunk-local scan from the top: the surface voxel row of column (`x`, `z`) inside chunk `pos`.
-fn surface_in_chunk(g: &Ground, pos: ChunkPos, x: i32, z: i32) -> Option<i32> {
+fn surface_in_chunk<W: VoxelRead + ?Sized>(
+    g: &Ground<W>,
+    pos: ChunkPos,
+    x: i32,
+    z: i32,
+) -> Option<i32> {
     let y0 = pos.0.y * CHUNK_SIZE;
     for y in (y0..y0 + CHUNK_SIZE).rev() {
         if g.solid(VoxelPos::new(x, y, z)) {
@@ -127,7 +132,7 @@ struct Site {
     slope_deg: f32,
 }
 
-fn site(g: &Ground, wx: i32, wy: i32, wz: i32) -> Option<Site> {
+fn site<W: VoxelRead + ?Sized>(g: &Ground<W>, wx: i32, wy: i32, wz: i32) -> Option<Site> {
     const S: i32 = 4;
     let h = |x: i32, z: i32| g.top(x, z, wy, 12).map(|y| (y + 1) as f32 * VOXEL_SIZE_M);
     let (hxp, hxm, hzp, hzm) = (
@@ -149,15 +154,15 @@ fn site(g: &Ground, wx: i32, wy: i32, wz: i32) -> Option<Site> {
 }
 
 /// What one rule's placement reads.
-struct Ctx<'a> {
-    g: Ground<'a>,
+struct Ctx<'a, W: ?Sized> {
+    g: Ground<'a, W>,
     canopy: &'a ScatterCanopy,
     resolved: &'a ResolvedScatterRule,
     ri: usize,
     salt: u32,
 }
 
-impl Ctx<'_> {
+impl<W: VoxelRead + ?Sized> Ctx<'_, W> {
     fn rule(&self) -> &ScatterRule {
         &self.resolved.rule
     }
@@ -189,8 +194,8 @@ fn column_m(x: i32, y: i32, z: i32) -> (f32, f32, f32) {
 /// Scatter items of chunk `pos`: deterministic, one roll per rule and 0.4 m cell (a clump per
 /// passing cell for clumping rules). A cell's roll depends on its column and the height of the
 /// surface voxel, so removing the supporting voxel re-rolls (and almost always removes) the item.
-pub fn collect_scatter(
-    world: &VoxelWorld,
+pub fn collect_scatter<W: VoxelRead + ?Sized>(
+    world: &W,
     table: &MaterialTable,
     rules: &[ResolvedScatterRule],
     canopy: &ScatterCanopy,
@@ -250,7 +255,13 @@ pub fn collect_scatter(
 }
 
 /// Checks every predicate of the rule at one candidate and builds the item.
-fn place(ctx: &Ctx, placed: &[ScatterPoint], wx: i32, wy: i32, wz: i32) -> Option<ScatterPoint> {
+fn place<W: VoxelRead + ?Sized>(
+    ctx: &Ctx<W>,
+    placed: &[ScatterPoint],
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> Option<ScatterPoint> {
     let (g, rule) = (&ctx.g, ctx.rule());
     let s = site(g, wx, wy, wz)?;
     if s.slope_deg < rule.slope_range_deg.0 || s.slope_deg > rule.slope_range_deg.1 {
@@ -316,7 +327,14 @@ fn place(ctx: &Ctx, placed: &[ScatterPoint], wx: i32, wy: i32, wz: i32) -> Optio
 
 /// The rest of the clump around a placed item: `count - 1` members within the clump radius,
 /// each on its own ground (allowed surface, slope, no water over it, clear of trunks).
-fn clump(ctx: &Ctx, seed: &ScatterPoint, wx: i32, wy: i32, wz: i32, out: &mut Vec<ScatterPoint>) {
+fn clump<W: VoxelRead + ?Sized>(
+    ctx: &Ctx<W>,
+    seed: &ScatterPoint,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    out: &mut Vec<ScatterPoint>,
+) {
     let rule = ctx.rule();
     let (Some((lo, hi)), Some(radius)) = (rule.cluster_count, rule.cluster_radius_m) else {
         return;
@@ -355,8 +373,8 @@ fn clump(ctx: &Ctx, seed: &ScatterPoint, wx: i32, wy: i32, wz: i32, out: &mut Ve
 
 /// Builds the item standing on surface voxel `v`, `offset` m from its centre: size, orientation,
 /// colours and fade distance rolled with `u`.
-fn item(
-    ctx: &Ctx,
+fn item<W: VoxelRead + ?Sized>(
+    ctx: &Ctx<W>,
     s: &Site,
     (wx, wy, wz): (i32, i32, i32),
     offset: Vec2,

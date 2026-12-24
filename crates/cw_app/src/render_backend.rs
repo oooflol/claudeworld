@@ -192,6 +192,14 @@ impl RenderBackend {
         }
     }
 
+    /// A frame without the world (a simulation tick holds it): the smooth renderer keeps its
+    /// meshing threads fed and takes their results; the voxel renderer has nothing to do.
+    pub fn pump_meshing(&mut self, queue: &wgpu::Queue, budget: Duration) {
+        if let Self::Smooth(r) = self {
+            r.pump_meshing(queue, budget);
+        }
+    }
+
     /// Time the last sync took, in milliseconds.
     pub fn last_sync_ms(&self) -> f64 {
         match self {
@@ -205,6 +213,23 @@ impl RenderBackend {
         match self {
             Self::Voxel(r) => r.uploader().backlog_len(),
             Self::Smooth(r) => r.stats().pending_chunks,
+        }
+    }
+
+    /// Smooth renderer: chunks without any mesh yet waiting within `radius_m` of the camera
+    /// (`0` for the voxel renderer). `O(backlog)`, for benchmarks.
+    pub fn near_holes(&self, radius_m: f64) -> usize {
+        match self {
+            Self::Voxel(_) => 0,
+            Self::Smooth(r) => r.near_holes(radius_m),
+        }
+    }
+
+    /// Chunk meshing jobs run so far (`0` for the voxel renderer).
+    pub fn mesh_jobs(&self) -> u64 {
+        match self {
+            Self::Voxel(_) => 0,
+            Self::Smooth(r) => r.stats().mesh_jobs,
         }
     }
 

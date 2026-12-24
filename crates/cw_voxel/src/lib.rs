@@ -6,6 +6,7 @@
 pub mod brick;
 pub mod chunk;
 pub mod raycast;
+pub mod read;
 pub mod source;
 pub mod voxel;
 pub mod world;
@@ -13,6 +14,7 @@ pub mod world;
 pub use brick::{Brick, BrickArray, PALETTE_CAPACITY, PaletteBrick};
 pub use chunk::Chunk;
 pub use raycast::{RayHit, raycast, raycast_with};
+pub use read::VoxelRead;
 pub use source::ChunkSource;
 pub use voxel::{BURNING_STATE_BIT, Voxel};
 pub use world::{
