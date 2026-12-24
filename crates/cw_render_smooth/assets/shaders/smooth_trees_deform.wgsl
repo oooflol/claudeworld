@@ -63,6 +63,54 @@ fn tree_normal(v: TreeIn) -> vec3<f32> {
     return tree_rotate_y(n, v.ia.w);
 }
 
+// ---- Wind (shared by every swaying plant; the main passes fill it from `env`) ----
+
+// The wind as the vertex shaders see it.
+struct Wind {
+    // Unit direction (x, z) the wind blows towards.
+    dir: vec2<f32>,
+    speed_m_s: f32,
+    // Distance the gust pattern has travelled along `dir`, m.
+    travel_m: f32,
+    // Wind clock for the flutter, s.
+    time_s: f32,
+    // World (x, z) of the camera: positions are camera relative.
+    origin_xz: vec2<f32>,
+}
+
+// The gust pattern repeats after this distance along the wind (keep in sync with wind.rs).
+const WIND_GUST_PERIOD_M: f32 = 48.0;
+// Lean of a tree crown at full load, m per square root of a metre of tree height.
+const TREE_SWAY_M: f32 = 0.05;
+
+fn wind_calm() -> Wind {
+    return Wind(vec2<f32>(1.0, 0.0), 0.0, 0.0, 0.0, vec2<f32>(0.0));
+}
+
+// Gust strength at world (x, z): 0 in a lull .. 1 at a gust front. Two waves travelling with the
+// wind (16 m and 48 m), their fronts bent a little across it, so gusts sweep visibly over meadows
+// and crowns in unison.
+fn wind_gust(w: Wind, xz: vec2<f32>) -> f32 {
+    let along = dot(xz, w.dir) - w.travel_m;
+    let across = dot(xz, vec2<f32>(-w.dir.y, w.dir.x));
+    let k = 6.2831853 / WIND_GUST_PERIOD_M;
+    let fine = sin(along * k * 3.0 + 1.3 * sin(across * 0.09));
+    let swell = sin(along * k + 0.8 * sin(across * 0.05 + 1.0));
+    return clamp(0.5 + 0.3 * fine + 0.2 * swell, 0.0, 1.0);
+}
+
+// Bending load relative to a 6 m/s breeze: drag grows with the square of the speed, softened at
+// low speeds so a light breeze still stirs the grass; capped for storms.
+fn wind_load(w: Wind) -> f32 {
+    let s = w.speed_m_s / 6.0;
+    return min(s * (0.5 + 0.5 * s), 3.0);
+}
+
+// Lean along the wind (unitless, times a plant's own amplitude): a steady share plus the gust.
+fn wind_lean(w: Wind, xz: vec2<f32>) -> f32 {
+    return wind_load(w) * (0.35 + 0.65 * wind_gust(w, xz));
+}
+
 // ---- Botanical (species mesh) trees ----
 // Mesh space: metres divided by the skeleton height (y up, base at 0), scaled by the instance
 // height. `extra` = (part: 0 wood / 1 leaf card, style layer / 3, ambient tint / 1.25, wind weight).
@@ -78,19 +126,26 @@ struct BotIn {
     @location(7) id: vec4<f32>,
 }
 
-// Camera-relative position of a botanical vertex; `time_s` drives the wind (0 for shadows).
-fn bot_place(v: BotIn, time_s: f32) -> vec3<f32> {
+// Camera-relative position of a botanical vertex swayed by `w` (`wind_calm()` for shadows). The
+// whole crown leans with the travelling gust at its anchor; leaves flutter on top.
+fn bot_place(v: BotIn, w: Wind) -> vec3<f32> {
     let height = v.ib.x;
     let local = v.pos * height;
     var p = v.ia.xyz + tree_rotate_y(local, v.ia.w);
-    let w = v.extra.w;
-    if (w > 0.0 && time_s != 0.0) {
-        let phase = bitcast<u32>(v.id.w) & 0xFFFFu;
-        let ph = f32(phase) * 0.0007;
-        let amp = 0.045 * sqrt(height) * w;
-        let gust = sin(time_s * 1.1 + ph) + 0.5 * sin(time_s * 2.3 + ph * 1.7 + p.x * 0.05);
-        let flutter = sin(time_s * 7.0 + local.x * 9.0 + local.z * 7.0 + ph) * w * w;
-        p += vec3<f32>(gust * amp + flutter * 0.03, flutter * 0.015, gust * amp * 0.4);
+    let ww = v.extra.w;
+    if (ww > 0.0 && w.speed_m_s > 0.0) {
+        let seed = bitcast<u32>(v.id.w);
+        let ph = f32(seed & 0xFFFFu) * 0.0007;
+        // Trees a few metres apart lean a little out of step.
+        let jitter = vec2<f32>(sin(ph * 3.1), cos(ph * 2.3)) * 1.5;
+        let anchor = w.origin_xz + v.ia.xz + jitter;
+        let lean = wind_lean(w, anchor);
+        let amp = TREE_SWAY_M * sqrt(height) * ww;
+        let flutter = sin(w.time_s * 7.0 + local.x * 9.0 + local.z * 7.0 + ph) * ww * ww
+            * (0.3 + 0.7 * wind_gust(w, anchor)) * min(wind_load(w) + 0.25, 1.5);
+        let across = vec2<f32>(-w.dir.y, w.dir.x);
+        let side = w.dir * (lean * amp) + across * (flutter * 0.03);
+        p += vec3<f32>(side.x, flutter * 0.015 - lean * amp * 0.15 * ww, side.y);
     }
     return p;
 }

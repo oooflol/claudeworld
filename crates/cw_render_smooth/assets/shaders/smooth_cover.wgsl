@@ -1,7 +1,8 @@
 // Instanced ground cover (grass tufts, wildflowers, ferns). Appended to the terrain, deform and
 // tree shaders, so it shares their lighting (sun, cascaded shadows, aerial perspective) through
-// `tree_shade`. Plants sway with the animation time; from 45 m only ~25 % stay (grown 1.3x into sparse clumps) and
-// they shrink away by 80 m, where the terrain's grass-carpet shading takes over.
+// `tree_shade`. Plants lean with the travelling wind gusts and flutter, part around bend actors
+// (player, animals); from 45 m only ~25 % stay (grown 1.3x into sparse clumps) and they shrink
+// away by 80 m, where the terrain's grass-carpet shading takes over.
 
 struct CoverIn {
     @location(0) pos: vec3<f32>,
@@ -37,9 +38,15 @@ const COVER_FAR_GROWTH: f32 = 1.3;
 // Distance bands (m) over which a plant drops to half and to a quarter of its blades.
 const COVER_LOD_HALF_M: vec2<f32> = vec2<f32>(8.0, 10.0);
 const COVER_LOD_QUARTER_M: vec2<f32> = vec2<f32>(16.0, 18.0);
+// Lean of a plant at full wind load, per unit of scale at the tip (falls off with the square of
+// the height fraction).
+const COVER_SWAY_M: f32 = 0.16;
+// Ground cover translucency (thin blades and petals).
+const COVER_TRANSLUCENCY: f32 = 0.8;
 
-// Camera-relative position of a vertex at animation time `t`.
-fn cover_place(v: CoverIn, t: f32) -> vec3<f32> {
+// Camera-relative position of a vertex in the wind `w`, pushed by the bend actors by `push`
+// (`bend_push` at the base, computed once per vertex).
+fn cover_place(v: CoverIn, w: Wind, push: vec2<f32>) -> vec3<f32> {
     let base = v.ip.xyz - frame.cam_pos.xyz;
     let dist = length(base);
     // Deterministic thinning rank from the yaw (the CPU uses the same), scaled out smoothly as
@@ -60,20 +67,26 @@ fn cover_place(v: CoverIn, t: f32) -> vec3<f32> {
     let side = cross(vec3<f32>(0.0, 1.0, 0.0), v.normal);
     let p = (v.pos + side * (v.data.z * v.lod.y * (gain - 1.0))) * blade;
     var local = tree_rotate_y(p * scale, v.ic.w);
-    // Wind: a slow gust field plus a quicker flutter, growing with the square of the height.
+    let foot_h = max(local.y, 0.0);
+    // Wind: a lean with the travelling gusts plus a quicker flutter across the wind, growing with
+    // the square of the height.
     let h = v.data.x;
     let ph = dot(v.ip.xz, vec2<f32>(0.71, 0.43));
-    let gust = sin(t * 1.7 + ph) * 0.6 + sin(t * 3.3 + ph * 1.9) * 0.4;
-    let flutter = sin(t * 6.1 + ph * 3.1 + h * 2.0);
-    let amp = 0.07 * scale * h * h;
-    local.x += (gust + 0.25 * flutter) * amp;
-    local.z += (gust * 0.5 - 0.2 * flutter) * amp;
+    let gust = wind_gust(w, v.ip.xz);
+    let flutter = sin(w.time_s * 6.1 + ph * 3.1 + h * 2.0) * (0.3 + 0.7 * gust) * min(wind_load(w) + 0.3, 1.5);
+    let amp = COVER_SWAY_M * scale * h * h;
+    let lean = wind_lean(w, v.ip.xz) * amp;
+    let sway = w.dir * lean + vec2<f32>(-w.dir.y, w.dir.x) * (0.3 * flutter * amp);
+    local += vec3<f32>(sway.x, -0.25 * lean * h, sway.y);
+    // Parting around the player and the animals.
+    local += bend_offset(push, foot_h, 1.0);
     return base + local;
 }
 
 @vertex
 fn vs_cover(v: CoverIn) -> CoverVs {
-    let rel = cover_place(v, frame.extra.x);
+    let push = bend_push(v.ip.xyz - frame.cam_pos.xyz);
+    let rel = cover_place(v, frame_wind(0.0), push);
     var out: CoverVs;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
     out.rel = rel;
@@ -81,8 +94,8 @@ fn vs_cover(v: CoverIn) -> CoverVs {
     out.data = v.data;
     out.color = v.ic.xyz;
     out.id = bitcast<u32>(v.ip.x * 13.0 + v.ip.z * 7.0);
-    // Exact sway motion: the same vertex one animation step ago, in this frame's camera space.
-    out.prev_clip = frame.prev_view_proj * vec4<f32>(cover_place(v, frame.extra.x - frame.taa_info.y), 1.0);
+    // Exact sway motion: the same vertex one wind step ago, in this frame's camera space.
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(cover_place(v, frame_wind(wind_step_s()), push), 1.0);
     return out;
 }
 
@@ -150,5 +163,5 @@ fn fs_cover(in: CoverVs) -> Opaque {
         }
         tint = mix(0.6, 1.0, h);
     }
-    return tree_out(in.rel, n, albedo, true, tint, motion_vector(in.pos, in.prev_clip));
+    return tree_out(in.rel, n, albedo, true, COVER_TRANSLUCENCY, tint, motion_vector(in.pos, in.prev_clip));
 }

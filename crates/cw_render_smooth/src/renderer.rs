@@ -479,6 +479,12 @@ struct EnvUniform {
     w_absorb: [f32; 4],
     w_scatter: [f32; 4],
     w_suspended: [f32; 4],
+    /// Wind direction (x, z), speed (m/s), gust travel (m).
+    wind: [f32; 4],
+    /// Wind clock (s), its step (s), bend actor count.
+    wind_clock: [f32; 4],
+    /// Bend actors: camera-relative feet position and radius (m).
+    bend: [[f32; 4]; crate::wind::MAX_BEND_ACTORS],
 }
 
 /// The environment resources of the frame bind group (bindings 21 to 23).
@@ -627,6 +633,10 @@ pub struct SmoothRenderer {
     props_revision: u64,
     /// Procedural quadruped animals.
     fauna: FaunaGpu,
+    /// Wind near the ground and the gust phase of the vegetation.
+    wind: crate::wind::WindState,
+    /// Bodies that push the vegetation aside (packed per frame around the camera).
+    bend_actors: Vec<crate::wind::BendActor>,
     point_lights: Vec<PointLight>,
     /// The last prepared frame has water to draw (opaque depth is copied and the water drawn).
     water_active: bool,
@@ -1022,7 +1032,8 @@ impl SmoothRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 22,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    // The vertex stage reads the wind and the bend actors.
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -1409,6 +1420,8 @@ impl SmoothRenderer {
             props: PropTracker::default(),
             props_revision: 0,
             fauna,
+            wind: crate::wind::WindState::default(),
+            bend_actors: Vec::new(),
             point_lights: Vec::new(),
             water_active: false,
             smoke_active: false,
@@ -2051,6 +2064,41 @@ impl SmoothRenderer {
     /// Replaces the cloud layer data (the layer bounds and wind come with the weather).
     pub fn set_cloud_data(&mut self, data: cw_data::CloudsData) {
         self.clouds.set_data(data);
+    }
+
+    /// Sets the wind near the ground that sways grass, the understory and the trees (at least a
+    /// light breeze is always kept, see [`crate::wind::MIN_BREEZE_M_S`]).
+    pub fn set_surface_wind(&mut self, wind: crate::wind::SurfaceWind) {
+        self.wind.set(wind);
+    }
+
+    /// Sets the bodies that push the vegetation aside this frame (the player, animals); the
+    /// nearest [`crate::wind::MAX_BEND_ACTORS`] to the camera are used.
+    pub fn set_bend_actors(&mut self, actors: &[crate::wind::BendActor]) {
+        self.bend_actors.clear();
+        self.bend_actors.extend_from_slice(actors);
+    }
+
+    /// The nearest berry bush or clearable shrub of the understory along the ray from `origin`
+    /// in the unit direction `dir`, within `max_m`.
+    pub fn scatter_pick(
+        &self,
+        origin: DVec3,
+        dir: Vec3,
+        max_m: f32,
+    ) -> Option<crate::scatter::ScatterHit> {
+        self.scatter.pick(origin, dir, max_m)
+    }
+
+    /// Picks the fruit off a berry bush of the understory: its fruit is no longer drawn, the bush
+    /// stays. Returns whether anything changed.
+    pub fn mark_fruit_harvested(&mut self, key: crate::scatter::ScatterKey) -> bool {
+        self.scatter.mark_fruit_harvested(key)
+    }
+
+    /// Clears a shrub of the understory away (with its fruit). Returns whether anything changed.
+    pub fn mark_shrub_cleared(&mut self, key: crate::scatter::ScatterKey) -> bool {
+        self.scatter.mark_shrub_cleared(key)
     }
 
     /// Sets the local point lights (fires, hot furnaces); at most [`MAX_POINT_LIGHTS`] are used.
@@ -3546,6 +3594,8 @@ impl SmoothRenderer {
         let shadow = self.clouds.shadow_params();
         let surface = self.hydro_surface.params();
         let [absorb, scatter, suspended] = self.water_optics;
+        let (bend, bend_count) = crate::wind::pack_bend_actors(cam, &self.bend_actors);
+        let wind = self.wind.advance(bend_count);
         let env = EnvUniform {
             cloud_map: shadow.map,
             cloud_drift: shadow.drift,
@@ -3553,6 +3603,9 @@ impl SmoothRenderer {
             w_absorb: absorb,
             w_scatter: [scatter[0], scatter[1], scatter[2], surface.texel_m],
             w_suspended: suspended,
+            wind: wind.wind,
+            wind_clock: wind.clock,
+            bend,
         };
         queue.write_buffer(&self.env_buffer, 0, bytemuck::bytes_of(&env));
         let uniform = FrameUniform {

@@ -1,9 +1,10 @@
 //! GPU side of the scatter: one instanced draw per mesh slot in the main pass, opaque casters
 //! (rock, deadwood) and alpha-tested leafy casters (woody shrubs) in the two nearest cascades.
 
+use super::edits::fruiting;
 use super::{
     BOULDER_VARIANTS, CULL_DISTANCE_M, Cast, MESH_BERRY, MESH_BERRY_FRUIT, MESH_COUNT,
-    ScatterPoint, ScatterVertex, cast, scatter_meshes,
+    ScatterEdits, ScatterKey, ScatterPoint, ScatterVertex, cast, clearable, motion, scatter_meshes,
 };
 use crate::frustum::Frustum;
 use crate::trees::{Bucket, GpuMesh, draw_instanced, upload_mesh};
@@ -27,7 +28,8 @@ const MAX_INSTANCES: usize = 48_000;
 // ---- GPU ----
 
 /// Per-instance data: camera-relative position and scale, orientation, colour and roughness,
-/// accent colour and card layer override (`-1`: the mesh's own), fade distance.
+/// accent colour and card layer override (`-1`: the mesh's own), fade distance (m),
+/// flexibility, 0, contact band height (m).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ScatterInstGpu {
@@ -55,6 +57,17 @@ pub(crate) struct ScatterStats {
     pub bytes: u64,
 }
 
+/// A scatter item the player can act on, found by [`ScatterGpu::pick`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScatterHit {
+    /// The item.
+    pub key: ScatterKey,
+    /// Distance along the ray to the item's bounding sphere, m.
+    pub distance_m: f32,
+    /// A berry bush that still carries fruit.
+    pub fruiting: bool,
+}
+
 /// WGSL of the main pass: the terrain and tree helpers plus the scatter entry points.
 pub(crate) fn scatter_wgsl(trees_main: &str) -> String {
     format!("{trees_main}\n{SCATTER_WGSL}")
@@ -75,6 +88,10 @@ pub(crate) struct ScatterGpu {
     shadow_pipeline: wgpu::RenderPipeline,
     leafy_shadow_pipeline: wgpu::RenderPipeline,
     chunks: BTreeMap<ChunkPos, Vec<ScatterPoint>>,
+    /// Berries picked and shrubs cleared, applied to every chunk as it arrives.
+    edits: ScatterEdits,
+    /// Bounding box of each mesh slot (nominal size), for picking.
+    bounds: [(Vec3, Vec3); MESH_COUNT],
     /// Proxies of the intact physical props (ADR 0009).
     physical: Vec<ScatterPoint>,
     dirty: bool,
@@ -169,6 +186,7 @@ impl ScatterGpu {
         );
         let built = scatter_meshes();
         let tri_counts = std::array::from_fn(|i| built[i].triangle_count() as u64);
+        let bounds = std::array::from_fn(|i| built[i].bounds());
         let meshes = built
             .iter()
             .map(|m| {
@@ -191,6 +209,8 @@ impl ScatterGpu {
             shadow_pipeline,
             leafy_shadow_pipeline,
             chunks: BTreeMap::new(),
+            edits: ScatterEdits::default(),
+            bounds,
             physical: Vec::new(),
             dirty: false,
             built_for: None,
@@ -206,14 +226,76 @@ impl ScatterGpu {
         }
     }
 
-    /// Sets the items of a chunk (empty removes it).
-    pub(crate) fn set_chunk(&mut self, pos: ChunkPos, points: Vec<ScatterPoint>) {
+    /// Sets the items of a chunk (empty removes it); picked and cleared items stay so.
+    pub(crate) fn set_chunk(&mut self, pos: ChunkPos, mut points: Vec<ScatterPoint>) {
+        self.edits.apply(pos, &mut points);
         if points.is_empty() {
             self.dirty |= self.chunks.remove(&pos).is_some();
         } else {
             self.chunks.insert(pos, points);
             self.dirty = true;
         }
+    }
+
+    /// The nearest berry bush or clearable shrub whose bounding sphere the ray from `origin`
+    /// along the unit vector `dir` enters within `max_m`.
+    pub(crate) fn pick(&self, origin: DVec3, dir: Vec3, max_m: f32) -> Option<ScatterHit> {
+        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+        let reach = f64::from(max_m) + 5.0;
+        let mut best: Option<ScatterHit> = None;
+        for (pos, points) in &self.chunks {
+            let lo = pos.0.as_dvec3() * chunk_m;
+            let nearest = origin.clamp(lo, lo + DVec3::splat(chunk_m));
+            if nearest.distance(origin) > reach {
+                continue;
+            }
+            for p in points.iter().filter(|p| clearable(p.mesh)) {
+                let (lo, hi) = self.bounds[usize::from(p.mesh)];
+                let centre_local = (lo + hi) * 0.5 * p.scale;
+                let radius = ((hi - lo) * 0.5 * p.scale).max_element() * 0.85;
+                let base = DVec3::new(
+                    f64::from(p.pos_m[0]),
+                    f64::from(p.pos_m[1]),
+                    f64::from(p.pos_m[2]),
+                );
+                let c = (base - origin).as_vec3() + centre_local;
+                let Some(t) = ray_sphere(c, radius, dir) else {
+                    continue;
+                };
+                if t <= max_m && best.is_none_or(|b| t < b.distance_m) {
+                    best = Some(ScatterHit {
+                        key: ScatterKey::of(*pos, p),
+                        distance_m: t,
+                        fruiting: fruiting(p),
+                    });
+                }
+            }
+        }
+        best
+    }
+
+    /// Takes the fruit off a berry bush; the bush stays. Returns whether something changed.
+    pub(crate) fn mark_fruit_harvested(&mut self, key: ScatterKey) -> bool {
+        self.edits.harvest(key);
+        self.reapply(key.chunk)
+    }
+
+    /// Removes a clearable shrub (and its fruit). Returns whether something changed.
+    pub(crate) fn mark_shrub_cleared(&mut self, key: ScatterKey) -> bool {
+        self.edits.clear(key);
+        self.reapply(key.chunk)
+    }
+
+    fn reapply(&mut self, chunk: ChunkPos) -> bool {
+        let Some(points) = self.chunks.get_mut(&chunk) else {
+            return false;
+        };
+        let changed = self.edits.apply(chunk, points);
+        if points.is_empty() {
+            self.chunks.remove(&chunk);
+        }
+        self.dirty |= changed;
+        changed
     }
 
     pub(crate) fn clear(&mut self) {
@@ -289,6 +371,8 @@ impl ScatterGpu {
                         let r = Vec3::splat(p.scale * 1.2 + 0.2);
                         frustum.intersects_aabb(rel - r, rel + r)
                     });
+                let kind = usize::from(p.mesh);
+                let m = motion(kind);
                 let inst = ScatterInstGpu {
                     pos_scale: [rel.x, rel.y, rel.z, p.scale],
                     rot: p.rot,
@@ -299,9 +383,8 @@ impl ScatterGpu {
                         p.accent[2],
                         p.style.map_or(-1.0, f32::from),
                     ],
-                    fade: [p.fade_m, 0.0, 0.0, 0.0],
+                    fade: [p.fade_m, m.flex, 0.0, m.contact_m],
                 };
-                let kind = usize::from(p.mesh);
                 let boulder = kind < BOULDER_VARIANTS;
                 // Boulders have a coarse twin that main and shadow draws use farther out.
                 if visible && total < MAX_INSTANCES {
@@ -469,9 +552,43 @@ fn build_shadow_pipeline(
     })
 }
 
+/// Distance along the unit vector `dir` from the origin to where the ray enters the sphere at
+/// `c` (or 0 when the origin is inside it); `None` when it misses or the sphere is behind.
+fn ray_sphere(c: Vec3, radius: f32, dir: Vec3) -> Option<f32> {
+    let b = c.dot(dir);
+    let d2 = c.length_squared() - b * b;
+    let r2 = radius * radius;
+    if d2 > r2 {
+        return None;
+    }
+    let t = b - (r2 - d2).sqrt();
+    if c.length_squared() <= r2 {
+        Some(0.0)
+    } else if t >= 0.0 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rays_find_spheres_in_front_only() {
+        let t = ray_sphere(Vec3::new(0.0, 0.0, -5.0), 1.0, Vec3::NEG_Z);
+        assert!((t.unwrap_or(-1.0) - 4.0).abs() < 1.0e-5);
+        assert_eq!(ray_sphere(Vec3::new(0.0, 0.0, 5.0), 1.0, Vec3::NEG_Z), None);
+        assert_eq!(
+            ray_sphere(Vec3::new(3.0, 0.0, -5.0), 1.0, Vec3::NEG_Z),
+            None
+        );
+        assert_eq!(
+            ray_sphere(Vec3::new(0.0, 0.5, 0.0), 1.0, Vec3::NEG_Z),
+            Some(0.0)
+        );
+    }
 
     #[test]
     fn the_scatter_shaders_validate() {

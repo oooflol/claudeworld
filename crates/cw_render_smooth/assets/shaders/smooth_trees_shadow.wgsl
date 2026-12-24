@@ -22,7 +22,7 @@ struct BotShadowVs {
 @vertex
 fn vs_bot_shadow(v: BotIn) -> BotShadowVs {
     var out: BotShadowVs;
-    out.pos = tree_cascade.view_proj * vec4<f32>(bot_place(v, 0.0), 1.0);
+    out.pos = tree_cascade.view_proj * vec4<f32>(bot_place(v, wind_calm()), 1.0);
     out.uv = v.uv;
     out.leaf_style = vec2<f32>(v.extra.x, round(v.extra.y * 255.0));
     return out;

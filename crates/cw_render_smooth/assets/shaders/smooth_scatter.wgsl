@@ -6,7 +6,9 @@
 // a noise bump in world space), 1 bark (tileable bark textures), 2 leaf card (alpha tested sprig;
 // fruit and floret texels take the accent colour), 3 broken wood end, 4 soft organic surface
 // (moss, fungi) in the tint or the accent colour. Items shrink away over the last 20 m (at most
-// 30 %) before their fade distance.
+// 30 %) before their fade distance. Flexible items lean with the travelling wind gusts (growing
+// with the height above the foot), their leaf cards flutter, and bend actors push them aside; a
+// contact band darkens the foot of every item.
 
 struct ScIn {
     @location(0) pos: vec3<f32>,
@@ -22,7 +24,7 @@ struct ScIn {
     @location(6) ic: vec4<f32>,
     // linear accent colour, leaf-card layer override (< 0: the mesh's own)
     @location(7) ia: vec4<f32>,
-    // x = fade distance, m
+    // x = fade distance (m), y = flexibility 0..1, w = contact band height (m of the nominal mesh)
     @location(8) ifade: vec4<f32>,
 }
 
@@ -38,6 +40,10 @@ struct ScVs {
     @location(7) accent: vec3<f32>,
     // accent share of a soft part
     @location(8) aux: f32,
+    // x = height above the foot, y = contact band height (m of the nominal mesh)
+    @location(9) foot: vec2<f32>,
+    // Leaf translucency of the card style.
+    @location(10) @interpolate(flat) trans: f32,
 }
 
 // Accent (fruit, flower) texels of the leaf atlas have b - r above this (`ACCENT_BR_MIN`).
@@ -45,31 +51,50 @@ const SC_ACCENT_BR_MIN: f32 = 0.08;
 const SC_BARK_COLOR: vec3<f32> = vec3<f32>(0.30, 0.21, 0.13);
 // Shade of the twig bark colour on living stem tubes (the texture brings its own contrast).
 const SC_STEM_SHADE: f32 = 0.45;
+// Lean of a fully flexible item at full wind load, m per metre^1.5 of height above the foot.
+const SC_SWAY_M: f32 = 0.16;
+// Flutter of leaf cards, m per metre of height above the foot.
+const SC_FLUTTER_M: f32 = 0.02;
 
 fn sc_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     let t = 2.0 * cross(q.xyz, v);
     return v + q.w * t + cross(q.xyz, t);
 }
 
-fn sc_place(v: ScIn, sway_t: f32) -> vec3<f32> {
+// Camera-relative position of a vertex in the wind `w`, pushed by the bend actors by `push`
+// (`bend_push` at the foot, computed once per vertex).
+fn sc_place(v: ScIn, w: Wind, push: vec2<f32>) -> vec3<f32> {
     let dist = length(v.ip.xyz);
     let end = v.ifade.x;
     let fade = 1.0 - smoothstep(end - min(20.0, 0.3 * end), end, dist);
     let scale = v.ip.w * fade;
-    var local = v.pos * scale;
-    // Shrub leaf cards sway a little, growing with height above the base.
-    if (v.data.x == 2.0) {
-        let ph = dot(v.ip.xz, vec2<f32>(0.71, 0.43));
-        let gust = sin(sway_t * 1.7 + ph) * 0.6 + sin(sway_t * 3.3 + ph * 1.9) * 0.4;
-        local.x += gust * 0.035 * scale * v.pos.y;
-        local.z += gust * 0.02 * scale * v.pos.y;
+    var p = v.ip.xyz + sc_rotate(v.iq, v.pos * scale);
+    let flex = v.ifade.y;
+    if (flex > 0.0) {
+        let h = max(v.pos.y, 0.0) * scale;
+        let root = w.origin_xz + v.ip.xz;
+        let lean = wind_lean(w, root) * SC_SWAY_M * flex * pow(h, 1.5);
+        var side = w.dir * lean;
+        if (v.data.x == 2.0) {
+            let ph = dot(v.ip.xz, vec2<f32>(0.71, 0.43)) + dot(v.pos, vec3<f32>(9.1, 5.3, 7.7));
+            let flutter = sin(w.time_s * 8.3 + ph) * SC_FLUTTER_M * h
+                * (0.3 + 0.7 * wind_gust(w, root)) * min(wind_load(w) + 0.25, 1.5);
+            side += vec2<f32>(-w.dir.y, w.dir.x) * flutter;
+            p.y += flutter * 0.4;
+        }
+        p += vec3<f32>(side.x, -0.15 * lean, side.y);
+        p += bend_offset(push, h, flex);
     }
-    return v.ip.xyz + sc_rotate(v.iq, local);
+    return p;
 }
 
 @vertex
 fn vs_scatter(v: ScIn) -> ScVs {
-    let rel = sc_place(v, frame.extra.x);
+    var push = vec2<f32>(0.0);
+    if (v.ifade.y > 0.0) {
+        push = bend_push(v.ip.xyz);
+    }
+    let rel = sc_place(v, frame_wind(0.0), push);
     var out: ScVs;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
     out.rel = rel;
@@ -80,11 +105,13 @@ fn vs_scatter(v: ScIn) -> ScVs {
         style = v.ia.w;
     }
     out.kind = vec3<f32>(v.data.x, style, v.ic.w);
+    out.trans = leaf_translucency(style);
     out.ambient = v.data.y;
     out.color = v.ic.xyz;
     out.accent = v.ia.xyz;
     out.aux = v.data.w;
-    out.prev_clip = frame.prev_view_proj * vec4<f32>(sc_place(v, frame.extra.x - frame.taa_info.y), 1.0);
+    out.foot = vec2<f32>(v.pos.y, v.ifade.w);
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(sc_place(v, frame_wind(wind_step_s()), push), 1.0);
     return out;
 }
 
@@ -107,6 +134,7 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
     var n = n0;
     var albedo = in.color;
     var foliage = false;
+    var trans = 0.0;
     var ambient = in.ambient;
     let wp = frame.cam_pos.xyz + in.rel;
     if (part < 0.5) {
@@ -150,6 +178,7 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
         let detail = perturb_normal(n0, dp1, dp2, duv1, duv2, normalize(nm));
         n = normalize(mix(n0, detail, 0.4 * (1.0 - smoothstep(50.0, 110.0, dist))));
         foliage = true;
+        trans = in.trans;
     } else if (part < 3.5) {
         // Broken end: pale wood with growth rings, darker splinters towards the rim.
         let r = length(in.uv - vec2<f32>(0.5));
@@ -169,5 +198,6 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
         let k = 0.006 * (1.0 - smoothstep(8.0, 30.0, dist)) * (1.0 - in.aux);
         n = normalize(n0 - k * (bump - n0 * dot(bump, n0)));
     }
-    return tree_out(in.rel, n, albedo, foliage, ambient, motion_vector(in.pos, in.prev_clip));
+    albedo *= contact_shade(in.foot.x, in.foot.y);
+    return tree_out(in.rel, n, albedo, foliage, trans, ambient, motion_vector(in.pos, in.prev_clip));
 }

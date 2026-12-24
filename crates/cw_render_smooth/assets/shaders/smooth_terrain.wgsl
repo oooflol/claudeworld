@@ -121,7 +121,16 @@ struct Env {
     w_scatter: vec4<f32>,
     // Absorption of suspended sediment relative to its scattering rgb.
     w_suspended: vec4<f32>,
+    // Wind near the ground (wind.rs): unit direction (x, z) it blows towards, speed (m/s), the
+    // distance the gust pattern has travelled (m, wrapped at WIND_GUST_PERIOD_M).
+    wind: vec4<f32>,
+    // Wind clock (s, wrapped), its step since the previous frame (s), number of bend actors.
+    wind_clock: vec4<f32>,
+    // Bend actors (player, animals): camera-relative feet position (m) and radius (m).
+    bend: array<vec4<f32>, MAX_BEND_ACTORS>,
 }
+// Keep in sync with wind.rs.
+const MAX_BEND_ACTORS: u32 = 16u;
 @group(0) @binding(22) var<uniform> env: Env;
 // Hydro surface (renderer.rs `HydroSurface`): r = soil saturation 0..1, g = scattering (1/m) of
 // the suspended sediment of the water column, over the drawn hydro window.
