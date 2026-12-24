@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// Query slots written per frame. The ray marcher uses the first ten: begin/end of the primary,
 /// shadow, lighting and TAA (resolve + present) passes, then of the smoke passes (only valid when
-/// they ran). The smooth renderer uses all twenty-eight, see [`GpuTimer::record_smooth`].
-pub const QUERY_COUNT: u32 = 28;
+/// they ran). The smooth renderer uses all thirty, see [`GpuTimer::record_smooth`].
+pub const QUERY_COUNT: u32 = 30;
 
 /// Smooth renderer query layout: begin/end pairs of the three shadow cascades (slots 0 to 5), the
 /// opaque main pass, the water pass, the smoke pass, the TAAU resolve + tonemap passes, the
-/// atmosphere LUT passes, the auto exposure passes, GTAO, the composite and the two cloud passes.
+/// atmosphere LUT passes, the auto exposure passes, GTAO, the composite, the two cloud passes, the
+/// hydro surface bake and the ambient particles.
 pub mod smooth_slots {
     /// First slot of cascade `i` (its end is the next slot).
     pub const fn cascade(i: u32) -> u32 {
@@ -41,6 +42,8 @@ pub mod smooth_slots {
     /// Hydro surface bake (soil wetness and turbidity for the water look, 4 Hz) begin; billed to
     /// the water.
     pub const HYDRO_SURFACE: u32 = 26;
+    /// Ambient particle pass (pollen, falling leaves, fireflies) begin.
+    pub const AMBIENT: u32 = 28;
 }
 const RING: usize = 8;
 const IDLE: u8 = 0;
@@ -75,6 +78,9 @@ pub struct GpuTimings {
     /// Smooth renderer: the water pass and the hydro surface bake it reads (`lighting_ms` is
     /// water plus smoke); 0 for the ray marcher.
     pub water_ms: f32,
+    /// Smooth renderer: the ambient particles (pollen, falling leaves, fireflies); 0 when none
+    /// are drawn and for the ray marcher.
+    pub ambient_ms: f32,
     /// Smooth renderer: idle time between timed passes (`total_ms` minus the passes). Foreign
     /// queue work submitted between the frame's passes (a GPU simulation tick) lands here
     /// instead of in the next pass; 0 for the ray marcher.
@@ -221,6 +227,7 @@ impl GpuTimer {
                     ao_ms: 0.0,
                     cloud_ms: 0.0,
                     water_ms: 0.0,
+                    ambient_ms: 0.0,
                     gap_ms: 0.0,
                 };
                 self.latest = Some(timings);
@@ -267,10 +274,11 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         (smooth_slots::CLOUD_COMPOSITE, 7),
         (smooth_slots::WATER, 2),
         (smooth_slots::SMOKE, 3),
+        (smooth_slots::AMBIENT, 8),
         (smooth_slots::EXPOSURE, 5),
         (smooth_slots::RESOLVE, 4),
     ];
-    let mut parts = [0u64; 8];
+    let mut parts = [0u64; 9];
     let mut gap = 0u64;
     let mut first: Option<u64> = None;
     let mut prev_end = 0u64;
@@ -301,6 +309,7 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         ao_ms: ms(parts[6]),
         cloud_ms: ms(parts[7]),
         water_ms: ms(parts[2]),
+        ambient_ms: ms(parts[8]),
         gap_ms: ms(gap),
     }
 }
@@ -356,6 +365,20 @@ mod tests {
         assert_eq!(t.atmos_ms, 1.0);
         assert_eq!(t.ao_ms, 1.0);
         assert_eq!(t.total_ms, 14.0);
+    }
+
+    #[test]
+    fn the_ambient_particles_are_billed_on_their_own() {
+        let (ts, w) = stamps(&[
+            (smooth_slots::MAIN, 0, 8),
+            (smooth_slots::SMOKE, 8, 9),
+            (smooth_slots::AMBIENT, 9, 10),
+            (smooth_slots::RESOLVE, 10, 12),
+        ]);
+        let t = smooth_timings(&ts, w, 1.0e6);
+        assert_eq!(t.ambient_ms, 1.0);
+        assert_eq!(t.lighting_ms, 1.0);
+        assert_eq!(t.total_ms, 12.0);
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! far clipmap, three (partly cached) shadow cascades, the main pass (sky, terrain regions, far
 //! terrain, instanced trees; no MSAA) and the offscreen read-back.
 
+use crate::ambient_particles::gpu::ParticlesGpu;
+use crate::ambient_particles::{AmbientAnchors, AmbientConditions, AmbientParticles, Crown};
 use crate::atmos::{AERIAL_FAR_M, AtmosGpu, AtmosUniform, SKY_SH_BYTES, altitude_km};
 use crate::bodies::{BodiesGpu, BodyFrame, BodyInstance};
 use crate::cascade_cache::{self, CachedCascade, ShadowChange};
@@ -33,7 +35,7 @@ use crate::water::WaterGpu;
 use crate::{MesherKind, SmoothError, SmoothStats};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
-use cw_core::glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
+use cw_core::glam::{DVec3, IVec3, Mat4, Vec2, Vec3, Vec4};
 use cw_data::{MaterialRegistry, PlantRegistry, TextureSetRegistry};
 use cw_render::timing::{GpuTimer, smooth_slots};
 use cw_render::{
@@ -109,6 +111,10 @@ const CASTER_REACH_M: f32 = 600.0;
 /// Samples per pixel of the main pass. 1 (no MSAA): at native resolution 4x MSAA cost ~16 ms
 /// of a 26 ms frame in bandwidth and resolve, for edges the dense meshes barely show.
 const SAMPLES: u32 = 1;
+/// The ambient particles re-gather their anchors when the camera moved this far, m.
+const AMBIENT_ANCHOR_MOVE_M: f64 = 4.0;
+/// ... or, after the scatter or the trees changed, at most once per this many frames.
+const AMBIENT_ANCHOR_FRAMES: u32 = 30;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Chunk offset slots at the start (grown on demand). Slot 0 is the far terrain.
 const INITIAL_SLOTS: usize = 4096;
@@ -633,6 +639,18 @@ pub struct SmoothRenderer {
     props_revision: u64,
     /// Procedural quadruped animals.
     fauna: FaunaGpu,
+    /// Ambient woodland particles (pollen, falling leaves, fireflies) and their draw.
+    ambient: AmbientParticles,
+    ambient_gpu: ParticlesGpu,
+    /// Where the particles spawn, and the camera, scatter and tree revisions they were gathered
+    /// for, with the frames since.
+    ambient_anchors: AmbientAnchors,
+    ambient_anchor_key: Option<(DVec3, u64, u64)>,
+    ambient_anchor_age: u32,
+    /// Crowns of the broadleaf trees (the falling leaves start under them).
+    ambient_crowns: Vec<Crown>,
+    /// The last prepared frame draws ambient particles.
+    ambient_active: bool,
     /// Wind near the ground and the gust phase of the vegetation.
     wind: crate::wind::WindState,
     /// Bodies that push the vegetation aside (packed per frame around the camera).
@@ -1351,6 +1369,14 @@ impl SmoothRenderer {
         let gtao = GtaoPass::new(device, hdr_format, TERRAIN_WGSL, &frame_bgl);
         let mut water = WaterGpu::new(device, hdr_format, DEPTH_FORMAT, SAMPLES, &frame_bgl);
         let mut smoke = crate::smoke::SmokeGpu::new(device, hdr_format, &frame_bgl);
+        let ambient_gpu = ParticlesGpu::new(
+            device,
+            hdr_format,
+            VELOCITY_FORMAT,
+            DEPTH_FORMAT,
+            SAMPLES,
+            &frame_bgl,
+        );
         let timer = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
@@ -1420,6 +1446,13 @@ impl SmoothRenderer {
             props: PropTracker::default(),
             props_revision: 0,
             fauna,
+            ambient: AmbientParticles::default(),
+            ambient_gpu,
+            ambient_anchors: AmbientAnchors::default(),
+            ambient_anchor_key: None,
+            ambient_anchor_age: 0,
+            ambient_crowns: Vec::new(),
+            ambient_active: false,
             wind: crate::wind::WindState::default(),
             bend_actors: Vec::new(),
             point_lights: Vec::new(),
@@ -1919,6 +1952,19 @@ impl SmoothRenderer {
     pub fn set_trees(&mut self, trees: &[SmoothTreeInstance]) {
         self.trees.set_trees(trees);
         self.tree_revision += 1;
+        self.ambient_crowns = trees
+            .iter()
+            .filter(|t| !t.conical && t.crown_radius_m > 0.0)
+            .map(|t| {
+                let a = Vec3::from(t.anchor_m);
+                let start = t.crown_start_frac.clamp(0.0, 1.0);
+                Crown {
+                    centre_m: a + Vec3::Y * (t.height_m * (start + (1.0 - start) * 0.5)),
+                    radius_m: t.crown_radius_m,
+                    ground_y_m: a.y,
+                }
+            })
+            .collect();
         let canopy = ScatterCanopy::from_trees(trees);
         let areas = canopy.changed_areas(&self.scatter_canopy, self.scatter_reach_m);
         let near = self
@@ -2079,6 +2125,19 @@ impl SmoothRenderer {
         self.bend_actors.extend_from_slice(actors);
     }
 
+    /// The intact understory items (shrubs, fern beds, saplings) within about `radius_m` of
+    /// `centre` that animals may hide in or browse at, per their scatter rules. Cleared shrubs
+    /// are not listed; the order is deterministic (by chunk, then placement).
+    pub fn understory_cover(
+        &self,
+        centre: DVec3,
+        radius_m: f64,
+    ) -> Vec<crate::scatter::UnderstoryCover> {
+        let mut out = Vec::new();
+        self.scatter.understory_cover(centre, radius_m, &mut out);
+        out
+    }
+
     /// The nearest berry bush or clearable shrub of the understory along the ray from `origin`
     /// in the unit direction `dir`, within `max_m`.
     pub fn scatter_pick(
@@ -2165,6 +2224,7 @@ impl SmoothRenderer {
             physical_intact: self.props.counts().1,
             fauna_animals: fauna.total,
             fauna_drawn: fauna.drawn,
+            ambient_particles: self.ambient_gpu.len(),
             fauna_triangles: fauna.triangles,
             point_lights: self.point_lights.len(),
         }
@@ -3051,6 +3111,7 @@ impl SmoothRenderer {
             + self.dynamic.bytes()
             + self.bodies.bytes()
             + self.fauna.stats().bytes
+            + self.ambient_gpu.bytes()
             + self.trees.stats().bytes
             + self.cover.stats().bytes
             + self.scatter.stats().bytes
@@ -3596,6 +3657,7 @@ impl SmoothRenderer {
         let [absorb, scatter, suspended] = self.water_optics;
         let (bend, bend_count) = crate::wind::pack_bend_actors(cam, &self.bend_actors);
         let wind = self.wind.advance(bend_count);
+        self.prepare_ambient(queue, cam, sun, &wind, settings.view_mode == ViewMode::Lit);
         let env = EnvUniform {
             cloud_map: shadow.map,
             cloud_drift: shadow.drift,
@@ -3698,6 +3760,9 @@ impl SmoothRenderer {
         }
         if self.smoke_active && !self.skip("smoke") {
             mask |= both(smooth_slots::SMOKE);
+        }
+        if self.ambient_active && !self.skip("ambient") {
+            mask |= both(smooth_slots::AMBIENT);
         }
         mask
     }
@@ -3987,6 +4052,13 @@ impl SmoothRenderer {
                 stamps(Some(smooth_slots::SMOKE), Some(smooth_slots::SMOKE + 1)),
             );
         }
+        if self.ambient_active && !self.skip("ambient") {
+            self.encode_ambient(
+                encoder,
+                hdr,
+                stamps(Some(smooth_slots::AMBIENT), Some(smooth_slots::AMBIENT + 1)),
+            );
+        }
         // Bloom and sun shafts of the finished frame (the resolve pass adds them).
         if !self.skip("post") {
             self.post.encode(encoder, &self.frame_bind);
@@ -4103,6 +4175,100 @@ impl SmoothRenderer {
                 depth_or_array_layers: 1,
             },
         );
+    }
+
+    /// Gathers the particle anchors when the camera moved or the scatter or trees changed (at
+    /// most every [`AMBIENT_ANCHOR_FRAMES`] frames for those), advances the particles and
+    /// uploads them.
+    fn prepare_ambient(
+        &mut self,
+        queue: &wgpu::Queue,
+        cam: DVec3,
+        sun: Vec3,
+        wind: &crate::wind::WindUniform,
+        lit: bool,
+    ) {
+        self.ambient_anchor_age = self.ambient_anchor_age.saturating_add(1);
+        let revisions = (self.scatter.revision(), self.tree_revision);
+        let stale = self.ambient_anchor_key.is_none_or(|(c, sr, tr)| {
+            c.distance(cam) > AMBIENT_ANCHOR_MOVE_M
+                || ((sr, tr) != revisions && self.ambient_anchor_age >= AMBIENT_ANCHOR_FRAMES)
+        });
+        if stale {
+            let reach =
+                f64::from(crate::ambient_particles::VOLUME_RADIUS_M) + AMBIENT_ANCHOR_MOVE_M;
+            let mut feet = Vec::new();
+            self.scatter.ground_anchors(cam, reach, &mut feet);
+            let crowns = self
+                .ambient_crowns
+                .iter()
+                .filter(|c| {
+                    let d = c.centre_m.as_dvec3() - cam;
+                    d.x.hypot(d.z) <= reach
+                })
+                .copied()
+                .collect();
+            self.ambient_anchors =
+                AmbientAnchors::new(feet.into_iter().map(|(p, _)| p).collect(), crowns);
+            self.ambient_anchor_key = Some((cam, revisions.0, revisions.1));
+            self.ambient_anchor_age = 0;
+        }
+        let conditions = AmbientConditions {
+            time_s: self.wind.time_s(),
+            camera_m: cam,
+            wind_m_s: Vec2::new(wind.wind[0], wind.wind[1]) * wind.wind[2],
+            sun_elevation_deg: sun.y.clamp(-1.0, 1.0).asin().to_degrees(),
+        };
+        let particles = self.ambient.update(&conditions, &self.ambient_anchors);
+        self.ambient_gpu
+            .upload(queue, if lit { particles } else { &[] });
+        self.ambient_active = !self.ambient_gpu.is_empty();
+    }
+
+    /// The ambient particle pass: one instanced draw over the lit frame, depth tested against
+    /// the opaque scene.
+    fn encode_ambient(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("smooth ambient particles"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.velocity,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    // The resolve pass reads the opaque depth afterwards.
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.ambient_gpu.draw(&mut pass, &self.frame_bind);
     }
 
     /// The smoke pass: marches the atmosphere window over the finished frame.
