@@ -2,6 +2,7 @@
 //! lives in RON files under `assets/data/` and is loaded and validated here.
 
 pub mod animal;
+pub mod clouds;
 pub mod error;
 pub mod gas;
 pub mod machine;
@@ -21,6 +22,7 @@ pub use animal::{
     AnimalBody, AnimalId, AnimalRegistry, AnimalSpecies, AnimalsError, AnimalsFile, Diet, GaitKind,
     QuadrupedAnatomy,
 };
+pub use clouds::CloudsData;
 pub use error::{DataError, ValidationKind};
 pub use gas::{
     AIR_VISCOSITY_PA_S, GAS_CONSTANT_J_MOLK, Gas, GasError, GasId, GasKind, GasRegistry,
@@ -28,8 +30,8 @@ pub use gas::{
 };
 pub use machine::{MachineDef, MachineError, MachineRegistry, MachineRole};
 pub use material::{
-    DEFAULT_EMISSIVITY, DetailPattern, Granular, Hydraulic, Magnus, Material, MicroShape, Phase,
-    Strength, SurfaceDetail, Thermal,
+    DEFAULT_EMISSIVITY, DetailPattern, Granular, Hydraulic, Magnus, Material, MicroShape, Optics,
+    Phase, Strength, SurfaceDetail, Thermal,
 };
 pub use needs::{
     ActivityFactors, AirData, FoodData, HealthData, HeatData, MetabolismData, NeedsData,

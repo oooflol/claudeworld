@@ -236,6 +236,11 @@ impl ClimateTool {
             .with_context(|| format!("cannot replace {}", self.state_path.display()))
     }
 
+    /// Cloud water column (mm) at which a block counts as fully clouded.
+    pub fn cloud_full_mm(&self) -> f64 {
+        self.cfg.cloud_full_mm
+    }
+
     /// Asks for a checkpoint; call `save` after the next tick has run.
     pub fn request_save(&self) {
         self.handle.request_checkpoint();

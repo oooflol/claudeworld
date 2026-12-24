@@ -253,6 +253,63 @@ impl Default for SurfaceDetail {
     }
 }
 
+/// Optical properties of a transparent material (liquids) for red, green and blue light, per
+/// metre of path. Render only: the simulation never reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Optics {
+    /// Absorption coefficient `a` in 1/m (red, green, blue).
+    pub absorption_per_m: [f32; 3],
+    /// Scattering coefficient `b` in 1/m (red, green, blue) of the clear material.
+    pub scattering_per_m: [f32; 3],
+    /// Share of the scattered light that goes backwards (`b_b / b`, 0 to 1).
+    #[serde(default = "default_backscatter_ratio")]
+    pub backscatter_ratio: f32,
+    /// Absorption of suspended mineral sediment relative to its scattering, red, green, blue
+    /// (`a_s / b_s`, 0 to 1): what makes a silty river brown rather than white.
+    #[serde(default = "default_suspended_absorption_ratio")]
+    pub suspended_absorption_ratio: [f32; 3],
+}
+
+fn default_backscatter_ratio() -> f32 {
+    0.019
+}
+
+fn default_suspended_absorption_ratio() -> [f32; 3] {
+    [0.01, 0.03, 0.08]
+}
+
+impl Optics {
+    /// Checks that every coefficient is finite and non-negative and the ratios lie in `[0, 1]`.
+    pub fn validate(&self) -> Result<(), ValidationKind> {
+        let coefficients = self
+            .absorption_per_m
+            .iter()
+            .chain(&self.scattering_per_m)
+            .all(|v| v.is_finite() && *v >= 0.0);
+        if !coefficients {
+            return Err(ValidationKind::BadOptics(format!(
+                "absorption_per_m {:?} and scattering_per_m {:?} must be finite and non-negative",
+                self.absorption_per_m, self.scattering_per_m
+            )));
+        }
+        let ratio_ok = |v: f32| (0.0..=1.0).contains(&v);
+        if !ratio_ok(self.backscatter_ratio)
+            || !self.suspended_absorption_ratio.iter().all(|&v| ratio_ok(v))
+        {
+            return Err(ValidationKind::BadOptics(
+                "backscatter_ratio and suspended_absorption_ratio must be within [0, 1]".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Beam attenuation `c = a + b` in 1/m (red, green, blue).
+    pub fn attenuation_per_m(&self) -> [f32; 3] {
+        std::array::from_fn(|i| self.absorption_per_m[i] + self.scattering_per_m[i])
+    }
+}
+
 /// A material definition as authored in RON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -309,6 +366,9 @@ pub struct Material {
     /// beneath without creating fake cave overhangs.
     #[serde(default)]
     pub canopy_permeable: bool,
+    /// Absorption and scattering of light in a transparent material (render only; liquids).
+    #[serde(default)]
+    pub optics: Option<Optics>,
 }
 
 const COMPOSITION_TOLERANCE: f32 = 0.01;
@@ -558,6 +618,12 @@ impl Material {
             (Some(_), false) => return Err(V::UnexpectedHydraulic),
             (Some(h), true) => check_hydraulic(h.hydraulic_conductivity_m_s, h.porosity)?,
             (None, false) => {}
+        }
+        if let Some(o) = &self.optics {
+            if self.phase != Phase::Liquid {
+                return Err(V::BadOptics("optics are for liquids".into()));
+            }
+            o.validate()?;
         }
         Ok(())
     }

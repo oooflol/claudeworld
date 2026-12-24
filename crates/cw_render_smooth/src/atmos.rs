@@ -1,6 +1,9 @@
 //! Physical atmosphere of the smooth renderer (`smooth_atmos.wgsl`, after Hillaire 2020): the
-//! transmittance and multiple scattering LUTs (built once), the per-frame sky view and aerial
-//! perspective froxel LUTs, and the L2 spherical harmonics of the sky that light the scene.
+//! transmittance and multiple scattering LUTs (built once), the per-frame clear sky view and
+//! aerial perspective froxel LUTs, and the L2 spherical harmonics of the sky that light the
+//! scene. The cloud pass (`clouds.rs`) writes the cloudy sky view between the two: it composites
+//! the clouds over the clear sky view, then dispatches the spherical harmonics
+//! ([`AtmosGpu::dispatch_sh`]).
 
 use wgpu::util::DeviceExt as _;
 
@@ -106,6 +109,7 @@ struct Stage {
 pub(crate) struct AtmosGpu {
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    transmittance_view: wgpu::TextureView,
     sky_view: wgpu::TextureView,
     sky_clear: wgpu::TextureView,
     aerial: wgpu::TextureView,
@@ -282,7 +286,6 @@ impl AtmosGpu {
                 uniform_entry(),
                 sampled_texture(2),
                 sampled_texture(4),
-                storage_texture(5, d2),
                 sampler_entry(),
                 storage_texture(10, d2),
             ],
@@ -290,7 +293,6 @@ impl AtmosGpu {
                 u(),
                 tex(2, &t_view),
                 tex(4, &ms_view),
-                tex(5, &sv_view),
                 s(),
                 tex(10, &sv_clear_view),
             ],
@@ -337,6 +339,7 @@ impl AtmosGpu {
         Self {
             uniform,
             sampler,
+            transmittance_view: t_view,
             sky_view: sv_view,
             sky_clear: sv_clear_view,
             aerial: ap_view,
@@ -351,12 +354,18 @@ impl AtmosGpu {
         }
     }
 
-    /// The sky view LUT (sampled by the scene shaders).
+    /// The transmittance LUT (the cloud pass lights the clouds with it).
+    pub(crate) fn transmittance(&self) -> &wgpu::TextureView {
+        &self.transmittance_view
+    }
+
+    /// The cloudy sky view LUT (written by the cloud pass, sampled by the scene shaders: rgb sky
+    /// radiance, a = share of the sun disk the clouds leave).
     pub(crate) fn sky_view(&self) -> &wgpu::TextureView {
         &self.sky_view
     }
 
-    /// The sky view LUT without clouds (the sky pass draws them per pixel).
+    /// The sky view LUT without clouds (the sky pass draws it, the clouds go over it).
     pub(crate) fn sky_clear(&self) -> &wgpu::TextureView {
         &self.sky_clear
     }
@@ -381,8 +390,9 @@ impl AtmosGpu {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniform));
     }
 
-    /// Records the passes of this frame: the constant LUTs on the first call, then the sky view,
-    /// the aerial perspective froxels and the sky spherical harmonics.
+    /// Records the passes of this frame: the constant LUTs on the first call, then the clear sky
+    /// view and the aerial perspective froxels. The sky spherical harmonics follow the cloud dome
+    /// ([`AtmosGpu::dispatch_sh`]).
     pub(crate) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -404,9 +414,15 @@ impl AtmosGpu {
             label: Some("smooth atmosphere"),
             timestamp_writes: timestamps,
         });
-        for stage in [&self.sky_view_stage, &self.aerial_stage, &self.sh_stage] {
+        for stage in [&self.sky_view_stage, &self.aerial_stage] {
             dispatch(&mut pass, stage);
         }
+    }
+
+    /// Integrates the (cloudy) sky view into the sky spherical harmonics and measures the sun
+    /// colour, inside the caller's compute pass.
+    pub(crate) fn dispatch_sh(&self, pass: &mut wgpu::ComputePass<'_>) {
+        dispatch(pass, &self.sh_stage);
     }
 }
 

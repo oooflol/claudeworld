@@ -367,6 +367,10 @@ pub struct GridBuffers {
     pub soil_water: wgpu::Buffer,
     /// `array<vec4<u32>>` per slot: soil capacity (HU), K_s bits, K_b bits, flags.
     pub soil_params: wgpu::Buffer,
+    /// The sediment state (both halves of the suspended sediment, then the pending bed; see
+    /// `hydro_sediment.wgsl`) and the number of channels, when sediment is enabled. Renderers
+    /// read it only.
+    pub sediment: Option<(wgpu::Buffer, u32)>,
     /// Cells per side.
     pub cells: u32,
 }
@@ -979,6 +983,7 @@ impl HydroGpu {
             flux: self.buf.flux.clone(),
             soil_water: self.buf.soilw.clone(),
             soil_params: self.buf.soilp.clone(),
+            sediment: self.sed.as_ref().map(|s| (s.sed.clone(), s.channels)),
             cells: self.n,
         }
     }

@@ -1,0 +1,39 @@
+// Fair-weather cumulus layer drawn by the smooth renderer (cw_data::CloudsData). Render only:
+// the climate (climate.ron, cw_sim_climate) owns the cloud water and the sunlight at the ground;
+// this file shapes how the cover it reports looks. Every field is optional (defaults in code).
+//
+// Values marked "check" are recalled from memory and need a source before they are relied on.
+(
+    // Cumulus humilis / mediocris of mid-latitude summer: base at the lifting condensation level
+    // about 1 to 1.5 km up, tops 1.5 km higher (Stull 2017, "Practical Meteorology" ch. 6; check).
+    base_m: 1200.0,
+    top_m: 2600.0,
+    // Extinction 3 LWC / (2 rho_w r_e) for a liquid water content of 0.3 g/m3 and an effective
+    // droplet radius of 10 um: 0.045 1/m (Stephens 1978; OPAC continental cumulus, Hess et al.
+    // 1998, gives 0.02 to 0.1 1/m).
+    extinction_per_m: 0.04,
+    // Dual-lobe Henyey-Greenstein fit of the Mie phase function of cloud droplets: a strong
+    // forward lobe (g = 0.8 for the 0.85 asymmetry of the full Mie lobe less its diffraction
+    // peak) and a weak back lobe for the glory side (Wrenninge et al. 2013 "Oz", Hillaire 2016
+    // "Physically based sky, atmosphere and cloud rendering in Frostbite").
+    phase_forward_g: 0.8,
+    phase_back_g: -0.3,
+    phase_forward_weight: 0.7,
+    // Beer-powder term of Schneider and Vos 2015 ("The real-time volumetric cloudscapes of
+    // Horizon Zero Dawn"): in-scattering builds up with depth, so sunlit edges of dense cloud
+    // are darker than Beer's law alone.
+    powder: 2.0,
+    ambient_scale: 1.0,
+    // Mean cover of fair-weather cumulus over land in summer, 30 to 50 % (Warren et al. 2007
+    // cloud atlas; check), used outside the climate window; inside it the climate's own cover
+    // gets this weight.
+    climatology_coverage: 0.4,
+    climate_weight: 0.6,
+    // Prevailing wind at 850 hPa in the mid-latitudes, west-south-westerly at 6 to 7 m/s (ERA5
+    // climatology; check).
+    wind_m_s: (6.0, 2.5),
+    // Noise periods: one cumulus field cell (a few clouds of about 1 km) and the cauliflower
+    // detail of their edges.
+    shape_scale_m: 4000.0,
+    detail_scale_m: 360.0,
+)

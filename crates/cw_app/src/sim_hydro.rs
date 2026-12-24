@@ -4,7 +4,8 @@
 
 use anyhow::{Context, Result};
 use cw_sim_hydro::{
-    Edge, Hydro, HydroConfig, HydroHandle, InflowSource, RiverCrossing, StoreEntry, WeatherConfig,
+    Edge, Hydro, HydroConfig, HydroHandle, InflowSource, RiverCrossing, SedimentParams, StoreEntry,
+    WeatherConfig,
 };
 use cw_worldgen::{FLAG_CHANNEL, FLAG_RIVER, WorldPlan};
 use std::path::{Path, PathBuf};
@@ -215,6 +216,22 @@ pub struct HydroTool {
     storm_minutes: f64,
     scripted: Option<(u32, f64, f64)>,
     frames: u32,
+    /// Scattering per sediment unit and metre of depth of each sediment channel (1/m per BU),
+    /// in the channel order of the simulation, for the turbidity of the water look.
+    sediment_scatter_m_per_bu: [f32; 8],
+}
+
+/// The scattering per sediment unit of every sediment channel of `registry` (the granular
+/// materials, in the channel order of [`SedimentParams`]).
+fn sediment_scatter(registry: &cw_data::MaterialRegistry) -> [f32; 8] {
+    let mut k = [0.0f32; 8];
+    let Ok(params) = SedimentParams::new(registry) else {
+        return k;
+    };
+    for (slot, c) in k.iter_mut().zip(params.channels()) {
+        *slot = cw_render::sediment_scatter_m_per_bu(c.diameter_m as f32, c.porosity as f32);
+    }
+    k
 }
 
 /// Cells per side of the hydro window: it reaches as far as the streamer loads chunks (a river
@@ -237,6 +254,7 @@ pub fn create(
     overrides: &[(String, f32)],
     focus_m: (f64, f64),
     loaded_radius_m: f32,
+    registry: &cw_data::MaterialRegistry,
 ) -> Result<Option<(Hydro, HydroTool)>> {
     if override_value(overrides, OFF_KEY).is_some_and(|v| v > 0.5) {
         return Ok(None);
@@ -299,6 +317,7 @@ pub fn create(
             storm_minutes: 10.0,
             scripted,
             frames: 0,
+            sediment_scatter_m_per_bu: sediment_scatter(registry),
         },
     )))
 }
@@ -341,6 +360,17 @@ impl HydroTool {
             origin_slot: view.origin_slot,
             origin_cell: view.origin_cell,
             cell_size_m: view.cell_size_m,
+            soil: Some(cw_render::SoilBuffers {
+                water: view.buffers.soil_water.clone(),
+                params: view.buffers.soil_params.clone(),
+            }),
+            sediment: view.buffers.sediment.as_ref().map(|(buffer, channels)| {
+                cw_render::SedimentBuffers {
+                    buffer: buffer.clone(),
+                    channels: *channels,
+                    scatter_m_per_bu: self.sediment_scatter_m_per_bu,
+                }
+            }),
         })
     }
 

@@ -221,6 +221,8 @@ struct Game {
     trench: Option<Trench>,
     /// The climate (persistent worlds only).
     climate: Option<ClimateTool>,
+    /// Feeds the climate's cloud water to the smooth renderer's clouds.
+    cloud_bridge: crate::cloud_weather::CloudWeatherBridge,
     /// The plants and the soil nutrients.
     plants: Option<PlantsTool>,
     /// The animals (they graze the plants, so they exist only with them).
@@ -1005,6 +1007,7 @@ impl Game {
             &opts.overrides,
             (camera.position_m.x, camera.position_m.z),
             stream_cfg_radius_m,
+            &registry,
         )?;
         // The climate runs before the hydro (it posts the rain field the hydro reads in the same
         // tick) and before the atmosphere (which follows its ambient air).
@@ -1197,6 +1200,7 @@ impl Game {
             fell_demo: crate::fell_demo::FellDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
             climate,
+            cloud_bridge: Default::default(),
             plants,
             animals,
             industry,
@@ -1442,6 +1446,7 @@ impl Game {
             fell_demo: crate::fell_demo::FellDemo::from_overrides(&opts.overrides),
             trench: Trench::from_overrides(&opts.overrides),
             climate: None,
+            cloud_bridge: Default::default(),
             plants,
             animals,
             industry,
@@ -1915,6 +1920,20 @@ impl App {
         self.phases.stream_ms = stream_ms;
         if let Some(climate) = game.climate.as_mut() {
             climate.frame(game.camera.position_m.x, game.camera.position_m.z);
+        }
+        if let Some(smooth) = game.renderer.smooth_mut() {
+            let snapshot = game.climate.as_ref().map(|c| c.handle.snapshot());
+            let full_mm = game
+                .climate
+                .as_ref()
+                .map_or(1.0, ClimateTool::cloud_full_mm);
+            let camera = (game.camera.position_m.x, game.camera.position_m.z);
+            if let Some(weather) =
+                game.cloud_bridge
+                    .update(smooth.cloud_data(), camera, snapshot.as_deref(), full_mm)
+            {
+                smooth.set_cloud_weather(&gfx.gpu.queue, &weather);
+            }
         }
         if let Some(hydro) = game.hydro.as_mut() {
             let hydro_started = Instant::now();

@@ -77,3 +77,5 @@ Sediment transport on the grid, voxel bed edits and the soil moisture mirror (AD
 Transpiration: the demand taken from the `ClimatePort` is spread over the cells of its block (`fld.z`, micrometres), and `source_cell` debits `min(demand, soil store)` after infiltration. The actual debit is summed in lanes 8/9 of the source partials, enters the ledger (`transpired_hu`, `HydroStats::transpired_m3`) and is posted back as `BlockFlow::transpired_hu`. Unmet demand is dropped, not carried; without the climate field or flows the demand is discarded, so no water is created. `set_source_field` takes `[f32; 3]` per block (rain, evaporation, transpiration).
 
 Tests: `tests/roots.rs` (a river cuts bare loam deeper than rooted loam; clearing the forest lets it cut; exact sediment and water ledgers), kernel level in `tests/erosion.rs` and `tests/banks.rs`, transpiration cap in `tests/climate_field.rs`; the closed water loop of hydro + climate + plants is in `cw_app/src/root_water.rs` (0 HU).
+
+**R5 Stage 4:** `GridBuffers::sediment: Option<(wgpu::Buffer, u32)>` exposes the sediment state buffer and its channel count for renderers (read only).

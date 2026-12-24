@@ -25,6 +25,45 @@ pub struct WaterGrid {
     pub origin_cell: (i32, i32),
     /// Cell edge in metres.
     pub cell_size_m: f64,
+    /// Soil of the cells, for the wet look of the ground (absent: the ground stays dry).
+    pub soil: Option<SoilBuffers>,
+    /// Suspended sediment of the water, for its turbidity (absent: clear water).
+    pub sediment: Option<SedimentBuffers>,
+}
+
+/// The soil water of the hydro grid (read only).
+#[derive(Clone, Debug)]
+pub struct SoilBuffers {
+    /// `array<u32>` per slot: soil water in HU.
+    pub water: wgpu::Buffer,
+    /// `array<vec4<u32>>` per slot: x = soil capacity in HU (the rest is not read).
+    pub params: wgpu::Buffer,
+}
+
+/// The suspended sediment of the hydro grid (read only).
+#[derive(Clone, Debug)]
+pub struct SedimentBuffers {
+    /// `array<vec4<u32>>`: the two ping-pong halves of the suspended sediment in BU (vec4 index
+    /// `half * cells^2 * 2 + slot * 2 + channel / 4`, see `hydro_sediment.wgsl`), then the
+    /// pending bed. The renderer reads the larger of the two halves (one of them is the current
+    /// state, the other at most one substep old).
+    pub buffer: wgpu::Buffer,
+    /// Sediment channels in use (at most 8).
+    pub channels: u32,
+    /// Light scattering per channel: a column holding `S` BU of channel `c` in `h` metres of
+    /// water scatters `scatter_m_per_bu[c] * S / h` per metre.
+    pub scatter_m_per_bu: [f32; 8],
+}
+
+/// Scattering (1/m) of `bu` sediment units per metre of water depth for a sediment of grains of
+/// diameter `grain_diameter_m` packed with `porosity`, in the geometric optics limit (extinction
+/// efficiency 2): `b = 3 C / (2 rho_s r)` per unit of mass concentration `C` (van de Hulst 1957),
+/// with 1 BU = 1 um of bulk bed over a cell. The density cancels: `3e-6 (1 - porosity) / d`.
+pub fn sediment_scatter_m_per_bu(grain_diameter_m: f32, porosity: f32) -> f32 {
+    if grain_diameter_m <= 0.0 {
+        return 0.0;
+    }
+    3.0e-6 * (1.0 - porosity.clamp(0.0, 1.0)) / grain_diameter_m
 }
 
 /// Dynamic state of the water look that does not come from the grid.
@@ -332,6 +371,22 @@ impl WaterPass {
         pass.set_pipeline(&self.build_pipeline_l2);
         let groups2 = groups.div_ceil(8);
         pass.dispatch_workgroups(groups2, groups2, 1);
+    }
+}
+
+#[cfg(test)]
+mod sediment_tests {
+    use super::*;
+
+    #[test]
+    fn fine_sediment_scatters_far_more_than_sand() {
+        // 1 mm of bulk sand (d = 0.4 mm) suspended in 0.5 m of water: a few 1/m.
+        let sand = sediment_scatter_m_per_bu(4.0e-4, 0.4) * 1000.0 / 0.5;
+        assert!((5.0..15.0).contains(&sand), "{sand}");
+        // The same of clay (d = 1 um) is opaque mud.
+        let clay = sediment_scatter_m_per_bu(1.0e-6, 0.32) * 1000.0 / 0.5;
+        assert!(clay > 100.0 * sand);
+        assert_eq!(sediment_scatter_m_per_bu(0.0, 0.3), 0.0);
     }
 }
 

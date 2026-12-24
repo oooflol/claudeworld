@@ -33,17 +33,38 @@ pub enum GpuError {
 /// micro-voxel templates) plus the hydro water bindings of the lighting pass (3), with some room.
 pub const RENDER_STORAGE_BUFFERS_PER_STAGE: u32 = 14;
 
+/// Sampled textures per shader stage the smooth renderer's water pass needs: the frame bindings
+/// (shadow cascades, atmosphere, terrain and photoscan layers, far surface, cloud shadow, hydro
+/// surface) plus the water pass's own depth and colour copies, over the WebGPU default of 16.
+pub const RENDER_SAMPLED_TEXTURES_PER_STAGE: u32 = 24;
+
 /// The device limits the renderer needs, given what the adapter supports: the largest storage
-/// bindings and buffers (the multi-GB voxel brick pool) and more storage buffers per shader
-/// stage than the WebGPU default of 8.
+/// bindings and buffers (the multi-GB voxel brick pool), more storage buffers per shader stage
+/// than the WebGPU default of 8 and more sampled textures per stage than the default of 16.
 pub fn render_limits(supported: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
         max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
         max_buffer_size: supported.max_buffer_size,
         max_storage_buffers_per_shader_stage: RENDER_STORAGE_BUFFERS_PER_STAGE
             .min(supported.max_storage_buffers_per_shader_stage),
+        max_sampled_textures_per_shader_stage: sampled_textures(supported),
         ..wgpu::Limits::default()
     }
+}
+
+/// The WebGPU default limits with the sampled textures per stage the renderers need
+/// ([`RENDER_SAMPLED_TEXTURES_PER_STAGE`], as far as the adapter supports them).
+fn base_limits(supported: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_sampled_textures_per_shader_stage: sampled_textures(supported),
+        ..wgpu::Limits::default()
+    }
+}
+
+fn sampled_textures(supported: &wgpu::Limits) -> u32 {
+    RENDER_SAMPLED_TEXTURES_PER_STAGE
+        .min(supported.max_sampled_textures_per_shader_stage)
+        .max(wgpu::Limits::default().max_sampled_textures_per_shader_stage)
 }
 
 /// Options for [`GpuContext::new`].
@@ -134,7 +155,7 @@ impl GpuContext {
         let supported = adapter.limits();
         tracing::info!(limits = ?supported, "adapter limits");
 
-        let mut required_limits = wgpu::Limits::default();
+        let mut required_limits = base_limits(&supported);
         if options.max_buffer_limits {
             required_limits = render_limits(&supported);
         }
@@ -281,7 +302,7 @@ impl HeadlessGpu {
         let info = adapter.get_info();
         tracing::info!(adapter = %info.name, backend = ?info.backend, "headless GPU adapter");
         let supported = adapter.limits();
-        let mut required_limits = wgpu::Limits::default();
+        let mut required_limits = base_limits(&supported);
         if options.max_buffer_limits {
             required_limits = render_limits(&supported);
         }

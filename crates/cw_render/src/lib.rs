@@ -24,4 +24,4 @@ pub use smoke::{OverlayKind, SMOKE_SLOTS, SmokeGrid, SmokeOverlay, SmokeSpecies}
 pub use timing::GpuTimings;
 pub use uniforms::{MAX_POINT_LIGHTS, PointLight};
 pub use uploader::{SyncStats, UploadReport, WindowConfig, WorldUploader};
-pub use water::{WaterGrid, WaterState};
+pub use water::{SedimentBuffers, SoilBuffers, WaterGrid, WaterState, sediment_scatter_m_per_bu};

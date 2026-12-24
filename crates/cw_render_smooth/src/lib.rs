@@ -6,6 +6,7 @@ mod atmos;
 pub mod bodies;
 pub mod botanical;
 mod cascade_cache;
+pub mod clouds;
 mod dirty_queue;
 pub mod dynamic;
 mod exposure;
@@ -17,6 +18,7 @@ pub mod foliage_tex;
 pub mod frustum;
 pub mod ground_cover;
 mod gtao;
+mod hydro_surface;
 pub mod impostors;
 pub mod mesher;
 pub mod physical;
@@ -32,6 +34,7 @@ pub mod trees;
 pub mod water;
 
 pub use bodies::{BodyAppearance, BodyCell, BodyFrame, BodyInstance, TreeBody};
+pub use clouds::{CloudWeather, WEATHER_SIZE, coverage_byte};
 pub use mesher::{
     CellMask, ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, WaterMesh, WaterVertex,
     mesh_chunk, mesh_chunk_lod, mesh_chunk_lod_masked, mesh_chunk_water_lod,

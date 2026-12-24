@@ -5,6 +5,7 @@
 use crate::atmos::{AERIAL_FAR_M, AtmosGpu, AtmosUniform, SKY_SH_BYTES, altitude_km};
 use crate::bodies::{BodiesGpu, BodyFrame, BodyInstance};
 use crate::cascade_cache::{self, CachedCascade, ShadowChange};
+use crate::clouds::{CloudFrame, CloudWeather, CloudsGpu};
 use crate::dirty_queue::{DIRTY_DATA, DIRTY_LOD, DirtyQueue, chunk_distance_m};
 use crate::dynamic::{self, DynamicGpu};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
@@ -16,6 +17,7 @@ use crate::fauna::{FaunaInstance, gpu::FaunaGpu};
 use crate::frustum::Frustum;
 use crate::ground_cover::{CoverGpu, CoverPoint, collect_cover};
 use crate::gtao::{AO_FORMAT, GtaoInputs, GtaoPass, half_size};
+use crate::hydro_surface::HydroSurface;
 use crate::mesher::{
     ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh, mesh_chunk_lod, mesh_chunk_water_lod,
 };
@@ -462,6 +464,42 @@ enum ResolveMode {
     FusedDirect(FusedTarget),
 }
 
+/// Per-frame environment of the scene shaders (`Env` in smooth_terrain.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct EnvUniform {
+    cloud_map: [f32; 4],
+    cloud_drift: [f32; 4],
+    hydro: [f32; 4],
+    w_absorb: [f32; 4],
+    w_scatter: [f32; 4],
+    w_suspended: [f32; 4],
+}
+
+/// The environment resources of the frame bind group (bindings 21 to 23).
+struct EnvViews<'a> {
+    cloud_shadow: &'a wgpu::TextureView,
+    env: &'a wgpu::Buffer,
+    hydro: &'a wgpu::TextureView,
+}
+
+/// Water optics for the water shader: the first liquid in the registry that carries measured
+/// optics (absorption rgb + backscatter ratio, scattering rgb, suspended absorption ratio rgb).
+/// Without one the water is clear and non-absorbing.
+fn water_optics(registry: &MaterialRegistry) -> [[f32; 4]; 3] {
+    let Some(o) = registry.iter().find_map(|(_, m)| m.optics.as_ref()) else {
+        return [[0.0; 4]; 3];
+    };
+    let [ar, ag, ab] = o.absorption_per_m;
+    let [sr, sg, sb] = o.scattering_per_m;
+    let [pr, pg, pb] = o.suspended_absorption_ratio;
+    [
+        [ar, ag, ab, o.backscatter_ratio],
+        [sr, sg, sb, 0.0],
+        [pr, pg, pb, 0.0],
+    ]
+}
+
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -622,6 +660,15 @@ pub struct SmoothRenderer {
     gtao: GtaoPass,
     hdr_format: wgpu::TextureFormat,
     atmos: AtmosGpu,
+    /// Volumetric cumulus clouds: cloudy sky dome, shadow map, quarter resolution march.
+    clouds: CloudsGpu,
+    /// Soil saturation and suspended sediment of the hydro window, for wet banks and turbidity.
+    hydro_surface: HydroSurface,
+    /// Per-frame environment of the scene shaders (`Env` in smooth_terrain.wgsl).
+    env_buffer: wgpu::Buffer,
+    /// Water optics from the material registry: absorption rgb + backscatter ratio, scattering
+    /// rgb, suspended-sediment absorption ratio rgb (all 1/m or unitless).
+    water_optics: [[f32; 4]; 3],
     /// The baked terrain pattern layers (kept alive for the frame bind group).
     terrain_tex: TerrainTextures,
     scan: ScanTextures,
@@ -950,6 +997,37 @@ impl SmoothRenderer {
                     },
                     count: None,
                 },
+                // Environment: cloud shadow map, the `Env` uniform, the hydro surface texture.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 21,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 22,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 23,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let offsets_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -989,6 +1067,14 @@ impl SmoothRenderer {
             }],
         });
         let atmos = AtmosGpu::new(device);
+        let mut clouds = CloudsGpu::new(device, queue, hdr_format, &atmos);
+        let hydro_surface = HydroSurface::new(device);
+        let env_buffer = buffer(
+            "smooth env",
+            size_of::<EnvUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let water_optics = water_optics(registry);
         let exposure = ExposureGpu::new(device);
         let post = PostPass::new(device, hdr_format, &frame_bgl);
         let terrain_tex = TerrainTextures::bake(device, queue);
@@ -1024,6 +1110,11 @@ impl SmoothRenderer {
             &material_buffer,
             &far_surface,
             &scan,
+            &EnvViews {
+                cloud_shadow: clouds.shadow_view(),
+                env: &env_buffer,
+                hydro: hydro_surface.view(),
+            },
         );
         let offsets_bind = Self::make_offsets_bind(device, &offsets_bgl, &offsets_buffer);
 
@@ -1238,6 +1329,7 @@ impl SmoothRenderer {
             .contains(wgpu::Features::TIMESTAMP_QUERY)
             .then(|| GpuTimer::new(device, queue));
         let targets = Self::create_targets(device, hdr_format, internal_size, output_size, false);
+        clouds.bind_targets(device, targets.size, &targets.depth);
         let mut resolve = ResolvePass::new(device, format);
         let mut exposure = exposure;
         let mut post = post;
@@ -1334,6 +1426,10 @@ impl SmoothRenderer {
             gtao,
             hdr_format,
             atmos,
+            clouds,
+            hydro_surface,
+            env_buffer,
+            water_optics,
             terrain_tex,
             scan,
             material_buffer,
@@ -1398,6 +1494,7 @@ impl SmoothRenderer {
         materials: &wgpu::Buffer,
         far_surface: &FarSurfaceGpu,
         scan: &ScanTextures,
+        env: &EnvViews<'_>,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth frame bind"),
@@ -1486,6 +1583,18 @@ impl SmoothRenderer {
                 wgpu::BindGroupEntry {
                     binding: 20,
                     resource: wgpu::BindingResource::TextureView(&scan.rao_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 21,
+                    resource: wgpu::BindingResource::TextureView(env.cloud_shadow),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 22,
+                    resource: env.env.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 23,
+                    resource: wgpu::BindingResource::TextureView(env.hydro),
                 },
             ],
         })
@@ -1678,6 +1787,8 @@ impl SmoothRenderer {
             &self.targets,
         );
         Self::bind_gtao(device, &mut self.gtao, &self.targets);
+        self.clouds
+            .bind_targets(device, self.targets.size, &self.targets.depth);
         let view = self
             .targets
             .depth_copy
@@ -1858,6 +1969,22 @@ impl SmoothRenderer {
     /// Sets the water animation state (ripple and foam time, rain).
     pub fn set_water_state(&mut self, state: WaterState) {
         self.water.set_state(state);
+    }
+
+    /// Sets the cloud weather: the coverage map around the camera, the wind and the layer
+    /// bounds. A malformed map (wrong size, empty layer) is ignored.
+    pub fn set_cloud_weather(&mut self, queue: &wgpu::Queue, weather: &CloudWeather) {
+        self.clouds.set_weather(queue, weather);
+    }
+
+    /// The cloud layer data (loaded from `assets/data/clouds.ron`).
+    pub fn cloud_data(&self) -> &cw_data::CloudsData {
+        self.clouds.data()
+    }
+
+    /// Replaces the cloud layer data (the layer bounds and wind come with the weather).
+    pub fn set_cloud_data(&mut self, data: cw_data::CloudsData) {
+        self.clouds.set_data(data);
     }
 
     /// Sets the local point lights (fires, hot furnaces); at most [`MAX_POINT_LIGHTS`] are used.
@@ -2775,6 +2902,11 @@ impl SmoothRenderer {
             &self.material_buffer,
             &self.far_surface,
             &self.scan,
+            &EnvViews {
+                cloud_shadow: self.clouds.shadow_view(),
+                env: &self.env_buffer,
+                hydro: self.hydro_surface.view(),
+            },
         );
         self.offsets_bind =
             Self::make_offsets_bind(&self.device, &self.offsets_bgl, &self.offsets_buffer);
@@ -2957,6 +3089,11 @@ impl SmoothRenderer {
         proj_jittered.z_axis.x = -jitter_ndc[0];
         proj_jittered.z_axis.y = -jitter_ndc[1];
         let view_proj = proj_jittered * view;
+        // The clouds reproject directions only: the previous frame's unjittered rotation.
+        let cloud_prev_view_proj = self
+            .temporal
+            .prev
+            .map_or(view_proj_unjittered, |(_, prev_vp, _, _)| prev_vp);
         let (prev_view_proj, anim_dt_s) = match self.temporal.prev {
             Some((prev_cam, prev_vp, _, prev_time)) => (
                 prev_vp * Mat4::from_translation((cam_pos - prev_cam).as_vec3()),
@@ -3310,6 +3447,40 @@ impl SmoothRenderer {
                 ],
             },
         );
+        self.clouds.prepare(
+            queue,
+            &CloudFrame {
+                cam,
+                forward,
+                right,
+                up,
+                tan_y,
+                aspect,
+                altitude_km: altitude_km(cam.y as f32),
+                sun,
+                sun_illuminance: std::f32::consts::PI * settings.sun_intensity,
+                prev_view_proj: cloud_prev_view_proj,
+                time_s: anim_time_s,
+                reset,
+                underwater,
+                aerial_far_m: AERIAL_FAR_M,
+            },
+        );
+        let water_grid = self.water.grid().cloned();
+        self.hydro_surface
+            .prepare(&device, queue, water_grid.as_ref(), cam, anim_time_s);
+        let shadow = self.clouds.shadow_params();
+        let surface = self.hydro_surface.params();
+        let [absorb, scatter, suspended] = self.water_optics;
+        let env = EnvUniform {
+            cloud_map: shadow.map,
+            cloud_drift: shadow.drift,
+            hydro: surface.hydro,
+            w_absorb: absorb,
+            w_scatter: [scatter[0], scatter[1], scatter[2], surface.texel_m],
+            w_suspended: suspended,
+        };
+        queue.write_buffer(&self.env_buffer, 0, bytemuck::bytes_of(&env));
         let uniform = FrameUniform {
             view_proj: view_proj.to_cols_array_2d(),
             shadow_vp,
@@ -3365,6 +3536,7 @@ impl SmoothRenderer {
     ) {
         self.prepare(queue, camera, settings);
         self.encode(encoder, target, true);
+        self.clouds.end_frame();
         let written = self.written_timestamps();
         if let Some(timer) = self.timer.as_mut() {
             timer.record_smooth(encoder, written);
@@ -3380,7 +3552,14 @@ impl SmoothRenderer {
             | both(smooth_slots::ATMOS)
             | both(smooth_slots::EXPOSURE)
             | both(smooth_slots::GTAO)
-            | both(smooth_slots::COMPOSITE);
+            | both(smooth_slots::COMPOSITE)
+            | both(smooth_slots::CLOUDS);
+        if !self.skip("clouds") {
+            mask |= both(smooth_slots::CLOUD_COMPOSITE);
+        }
+        if self.hydro_surface.baking() {
+            mask |= both(smooth_slots::HYDRO_SURFACE);
+        }
         for i in 0..CASCADES {
             let overlay = i == 1 && self.draw.cascade1_plan.overlay;
             if (self.draw.render_cascade[i] || overlay) && !self.skip("cascades") {
@@ -3551,6 +3730,16 @@ impl SmoothRenderer {
         // Sky view, aerial perspective and sky SH: every main-pass shader samples them.
         self.atmos
             .encode(encoder, compute_stamps(smooth_slots::ATMOS));
+        // Soil wetness and turbidity of the hydro window (when due), then the clouds: cloudy sky
+        // dome, shadow map, march + reconstruction, and the sky SH of the cloudy dome.
+        self.hydro_surface
+            .encode(encoder, compute_stamps(smooth_slots::HYDRO_SURFACE));
+        self.clouds.encode(
+            encoder,
+            &self.atmos,
+            self.skip("clouds"),
+            compute_stamps(smooth_slots::CLOUDS),
+        );
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("smooth main"),
             color_attachments: &[
@@ -3636,6 +3825,16 @@ impl SmoothRenderer {
                 Some(smooth_slots::COMPOSITE + 1),
             ),
         );
+        if !self.skip("clouds") {
+            self.clouds.encode_composite(
+                encoder,
+                &self.targets.hdr,
+                stamps(
+                    Some(smooth_slots::CLOUD_COMPOSITE),
+                    Some(smooth_slots::CLOUD_COMPOSITE + 1),
+                ),
+            );
+        }
         if water_pass || smoke_pass {
             self.copy_depth(encoder);
         }
@@ -3986,6 +4185,15 @@ impl SmoothRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cloudless sky, so the lighting checks do not depend on where the cumulus fall.
+    fn clear_sky(renderer: &mut SmoothRenderer, queue: &wgpu::Queue) {
+        let weather = CloudWeather {
+            coverage: vec![0; crate::clouds::WEATHER_SIZE * crate::clouds::WEATHER_SIZE],
+            ..CloudWeather::uniform(renderer.cloud_data(), [0.0, 0.0], 64.0)
+        };
+        renderer.set_cloud_weather(queue, &weather);
+    }
 
     fn tri_at(z: f32) -> ChunkMesh {
         let v = |x: f32, y: f32| crate::mesher::Vertex {
@@ -4406,6 +4614,111 @@ mod tests {
     }
 
     #[test]
+    fn exposure_holds_steady_under_drifting_clouds() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let rock = registry
+            .iter()
+            .find(|(_, m)| matches!(m.phase, cw_data::Phase::Solid))
+            .map(|(id, _)| id)
+            .expect("a solid material");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(160, 96, 160),
+        ));
+        for z in 0..5 {
+            for y in 0..3 {
+                for x in 0..5 {
+                    world.mark_loaded_air(ChunkPos::new(x, y, z));
+                }
+            }
+        }
+        world.fill_box(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(160, 40, 160),
+            Voxel::from_material(rock),
+        );
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let size = (192, 108);
+        let mut renderer = SmoothRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            format,
+            &mut world,
+            &registry,
+            size,
+            size,
+            MesherKind::SurfaceNets,
+        );
+        renderer.sync_world(&gpu.queue, &mut world);
+        // A broken cumulus cover, half sky and half ground in view.
+        let weather = CloudWeather {
+            coverage: vec![
+                crate::clouds::coverage_byte(0.5);
+                crate::clouds::WEATHER_SIZE * crate::clouds::WEATHER_SIZE
+            ],
+            ..CloudWeather::uniform(renderer.cloud_data(), [8.0, 8.0], 32.0)
+        };
+        renderer.set_cloud_weather(&gpu.queue, &weather);
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test target"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let camera = CameraView {
+            position_m: DVec3::new(8.0, 6.0, 8.0),
+            forward: Vec3::new(0.3, 0.25, 1.0).normalize(),
+        };
+        // 10 s of clouds at 30 frames per second; the exposure is read every 1/3 s once the
+        // first second has settled it.
+        let mut exposures = Vec::new();
+        for frame in 0..300u32 {
+            renderer.set_water_state(WaterState {
+                time_s: frame as f32 / 30.0,
+                rain: 0.0,
+            });
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            renderer.render(
+                &gpu.queue,
+                &mut encoder,
+                &view,
+                &camera,
+                &RenderSettings::default(),
+            );
+            gpu.queue.submit(Some(encoder.finish()));
+            renderer.end_frame(&gpu.device);
+            if frame >= 30 && frame % 10 == 0 {
+                exposures.push(renderer.read_atmosphere(&gpu.device, &gpu.queue).exposure);
+            }
+        }
+        let n = exposures.len() as f32;
+        let mean = exposures.iter().sum::<f32>() / n;
+        let var = exposures.iter().map(|e| (e - mean).powi(2)).sum::<f32>() / n;
+        let cv = var.sqrt() / mean;
+        assert!(mean.is_finite() && mean > 0.0, "{exposures:?}");
+        assert!(
+            cv < 0.02,
+            "exposure varies by {:.2} % over 10 s: {exposures:?}",
+            cv * 100.0
+        );
+    }
+
+    #[test]
     fn renders_a_world_offscreen() {
         let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
             eprintln!("no GPU adapter, skipping");
@@ -4449,6 +4762,7 @@ mod tests {
         );
         renderer.set_output_size(&gpu.device, size);
         renderer.sync_world(&gpu.queue, &mut world);
+        clear_sky(&mut renderer, &gpu.queue);
         let stats = renderer.stats();
         assert!(
             stats.total_chunks > 0 && stats.total_triangles > 0,
@@ -4623,6 +4937,7 @@ mod tests {
             position_m: DVec3::new(8.0, 9.0, 2.0),
             forward: Vec3::new(0.0, -0.3, 1.0).normalize(),
         };
+        clear_sky(&mut renderer, &gpu.queue);
         let mut timings = Vec::new();
         for (scale, taa) in [(1.0, false), (1.0, true), (0.7, false), (0.7, true)] {
             let internal = (

@@ -4,6 +4,7 @@ mod app;
 mod bench;
 mod body_proxies;
 mod camera;
+mod cloud_weather;
 mod dyn_demo;
 mod editing;
 mod far_trees;
