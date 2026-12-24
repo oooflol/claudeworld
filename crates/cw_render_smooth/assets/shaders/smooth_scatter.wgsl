@@ -1,9 +1,12 @@
-// Landscape scatter (boulders, logs, snags, shrubs). Appended to the terrain, deform and tree
-// shaders, so it is lit like everything else through `tree_out` (sun, cascaded shadows, sky SH).
-// Instances carry a camera-relative position (rebuilt on the CPU whenever the camera moves), a
-// scale and an orientation quaternion. Parts: 0 rock (procedural strata, grain, lichen and a noise
-// bump in world space), 1 bark (tileable bark textures), 2 leaf card (alpha tested sprig),
-// 3 broken wood end. Items shrink away between 100 and 120 m.
+// Landscape scatter (boulders, logs, snags, shrubs and the understory). Appended to the terrain,
+// deform and tree shaders, so it is lit like everything else through `tree_out` (sun, cascaded
+// shadows, sky SH). Instances carry a camera-relative position (rebuilt on the CPU whenever the
+// camera moves), a scale, an orientation quaternion, tint and accent colours, an optional
+// leaf-card layer and their own fade distance. Parts: 0 rock (procedural strata, grain, lichen and
+// a noise bump in world space), 1 bark (tileable bark textures), 2 leaf card (alpha tested sprig;
+// fruit and floret texels take the accent colour), 3 broken wood end, 4 soft organic surface
+// (moss, fungi) in the tint or the accent colour. Items shrink away over the last 20 m (at most
+// 30 %) before their fade distance.
 
 struct ScIn {
     @location(0) pos: vec3<f32>,
@@ -17,6 +20,10 @@ struct ScIn {
     @location(5) iq: vec4<f32>,
     // linear tint, roughness
     @location(6) ic: vec4<f32>,
+    // linear accent colour, leaf-card layer override (< 0: the mesh's own)
+    @location(7) ia: vec4<f32>,
+    // x = fade distance, m
+    @location(8) ifade: vec4<f32>,
 }
 
 struct ScVs {
@@ -28,11 +35,16 @@ struct ScVs {
     @location(4) ambient: f32,
     @location(5) color: vec3<f32>,
     @location(6) prev_clip: vec4<f32>,
+    @location(7) accent: vec3<f32>,
+    // accent share of a soft part
+    @location(8) aux: f32,
 }
 
-const SC_FADE_START_M: f32 = 100.0;
-const SC_FADE_END_M: f32 = 120.0;
+// Accent (fruit, flower) texels of the leaf atlas have b - r above this (`ACCENT_BR_MIN`).
+const SC_ACCENT_BR_MIN: f32 = 0.08;
 const SC_BARK_COLOR: vec3<f32> = vec3<f32>(0.30, 0.21, 0.13);
+// Shade of the twig bark colour on living stem tubes (the texture brings its own contrast).
+const SC_STEM_SHADE: f32 = 0.45;
 
 fn sc_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     let t = 2.0 * cross(q.xyz, v);
@@ -41,7 +53,8 @@ fn sc_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
 
 fn sc_place(v: ScIn, sway_t: f32) -> vec3<f32> {
     let dist = length(v.ip.xyz);
-    let fade = 1.0 - smoothstep(SC_FADE_START_M, SC_FADE_END_M, dist);
+    let end = v.ifade.x;
+    let fade = 1.0 - smoothstep(end - min(20.0, 0.3 * end), end, dist);
     let scale = v.ip.w * fade;
     var local = v.pos * scale;
     // Shrub leaf cards sway a little, growing with height above the base.
@@ -62,9 +75,15 @@ fn vs_scatter(v: ScIn) -> ScVs {
     out.rel = rel;
     out.normal = sc_rotate(v.iq, v.normal);
     out.uv = v.uv;
-    out.kind = vec3<f32>(v.data.x, v.data.z, v.ic.w);
+    var style = v.data.z;
+    if (v.data.x == 2.0 && v.ia.w >= 0.0) {
+        style = v.ia.w;
+    }
+    out.kind = vec3<f32>(v.data.x, style, v.ic.w);
     out.ambient = v.data.y;
     out.color = v.ic.xyz;
+    out.accent = v.ia.xyz;
+    out.aux = v.data.w;
     out.prev_clip = frame.prev_view_proj * vec4<f32>(sc_place(v, frame.extra.x - frame.taa_info.y), 1.0);
     return out;
 }
@@ -80,7 +99,9 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
     let part = in.kind.x;
     let dist = length(in.rel);
     var n0 = normalize(in.normal);
-    if (!front) {
+    // Solid parts face their winding; leaf cards keep their crown-outward normal from either
+    // side (as the botanical trees do), since a card's winding does not follow that normal.
+    if (!front && (part < 1.5 || part > 2.5)) {
         n0 = -n0;
     }
     var n = n0;
@@ -110,7 +131,8 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
         let g2 = vec2<f32>(duv2.x, duv2.y / BARK_TILE_M);
         let b = textureSampleGrad(bark_albedo, bark_samp, buv, g1, g2).rgb;
         let nm = textureSampleGrad(bark_normal, bark_samp, buv, g1, g2).xyz * 2.0 - 1.0;
-        albedo = in.color * (b * (1.0 / 0.85));
+        // Living stems (aux = 1) take the twig bark colour, deadwood the rule's tint.
+        albedo = mix(in.color, SC_BARK_COLOR * SC_STEM_SHADE, in.aux) * (b * (1.0 / 0.85));
         let k = 1.0 - smoothstep(35.0, 80.0, dist);
         n = perturb_normal(n0, dp1, dp2, g1, g2, normalize(vec3<f32>(nm.xy * k, nm.z)));
         ambient = 1.0;
@@ -121,17 +143,31 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
             discard;
         }
         let woody = clamp((t.r - t.b - 0.05) * 8.0, 0.0, 1.0);
+        let fruity = clamp((t.b - t.r - SC_ACCENT_BR_MIN) * 8.0, 0.0, 1.0);
         albedo = mix(in.color * t.rgb * 1.15, SC_BARK_COLOR * (t.r * 3.0), woody);
+        albedo = mix(albedo, in.accent * (t.b * 1.6), fruity);
         let nm = textureSampleGrad(foliage_normal, leaf_samp, in.uv, i32(in.kind.y), duv1, duv2).xyz * 2.0 - 1.0;
         let detail = perturb_normal(n0, dp1, dp2, duv1, duv2, normalize(nm));
         n = normalize(mix(n0, detail, 0.4 * (1.0 - smoothstep(50.0, 110.0, dist))));
         foliage = true;
-    } else {
+    } else if (part < 3.5) {
         // Broken end: pale wood with growth rings, darker splinters towards the rim.
         let r = length(in.uv - vec2<f32>(0.5));
         let rings = 0.82 + 0.18 * sin(r * 70.0 + vnoise3(wp * 20.0) * 3.0);
         albedo = mix(vec3<f32>(0.46, 0.34, 0.20), in.color * 1.6, smoothstep(0.1, 0.5, r)) * rings;
         ambient = 0.9;
+    } else {
+        // Soft surface: fine velvety grain (moss fronds, fungus flesh) and a gentle noise bump.
+        let fine = vnoise3(wp * 61.0) * 0.55 + vnoise3(wp * 17.0) * 0.45;
+        albedo = mix(in.color, in.accent, in.aux) * (0.72 + 0.56 * fine);
+        let e = 0.02;
+        let q = wp * 37.0;
+        let bump = vec3<f32>(
+            vnoise3(q + vec3<f32>(e, 0.0, 0.0)) - vnoise3(q - vec3<f32>(e, 0.0, 0.0)),
+            vnoise3(q + vec3<f32>(0.0, e, 0.0)) - vnoise3(q - vec3<f32>(0.0, e, 0.0)),
+            vnoise3(q + vec3<f32>(0.0, 0.0, e)) - vnoise3(q - vec3<f32>(0.0, 0.0, e))) * (1.0 / (2.0 * e));
+        let k = 0.006 * (1.0 - smoothstep(8.0, 30.0, dist)) * (1.0 - in.aux);
+        n = normalize(n0 - k * (bump - n0 * dot(bump, n0)));
     }
     return tree_out(in.rel, n, albedo, foliage, ambient, motion_vector(in.pos, in.prev_clip));
 }

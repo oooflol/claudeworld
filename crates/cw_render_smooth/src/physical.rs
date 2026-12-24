@@ -228,14 +228,14 @@ impl PropTracker {
             .filter(|t| t.intact)
             .map(|t| {
                 let e = table.entry(t.proxy.material.index());
-                ScatterPoint {
-                    pos_m: t.proxy.stamp.pos_m,
-                    scale: t.proxy.stamp.scale,
-                    rot: t.proxy.stamp.rot,
-                    color: e.color,
-                    roughness: e.roughness,
-                    mesh: t.proxy.stamp.variant,
-                }
+                ScatterPoint::rock(
+                    t.proxy.stamp.pos_m,
+                    t.proxy.stamp.scale,
+                    t.proxy.stamp.rot,
+                    e.color,
+                    e.roughness,
+                    t.proxy.stamp.variant,
+                )
             })
             .collect()
     }

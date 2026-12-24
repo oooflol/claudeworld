@@ -26,7 +26,7 @@ use crate::post::PostPass;
 use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform, jitter_px};
 use crate::resolve_fused::FusedTarget;
 use crate::scan_tex::ScanTextures;
-use crate::scatter::{ScatterGpu, ScatterPoint, collect_scatter};
+use crate::scatter::{ScatterCanopy, ScatterGpu, ScatterPoint, collect_scatter};
 use crate::terrain_tex::{MATERIAL_SLOTS, MaterialGpu, TerrainTextures, material_gpu_table};
 use crate::trees::{SmoothTreeInstance, TreeGpu};
 use crate::water::WaterGpu;
@@ -120,6 +120,11 @@ const LOD_HYSTERESIS_M: f32 = 6.0;
 const LOD_SCAN_FRAMES: usize = 8;
 /// Queue entries re-bucketed between budget checks.
 const REBUCKET_SLICE: usize = 1024;
+/// Coarsest chunk level of detail that collects landscape scatter (about 96 m out, so the woody
+/// mid-story reaches its fade distance; ground cover stops at level 1).
+const SCATTER_MAX_LOD: u8 = 2;
+/// Most chunks whose scatter is re-collected per sync after the trees changed.
+const SCATTER_REFRESH_BATCH: usize = 64;
 /// Share of the sync budget re-bucketing the queue may take (the rest meshes).
 const REBUCKET_BUDGET_SHARE: u32 = 4;
 /// Starting guess for the wall time of one meshing job in ms.
@@ -557,6 +562,13 @@ pub struct SmoothRenderer {
     scatter: ScatterGpu,
     /// Scatter rules of `scatter.ron` with their surface materials resolved.
     scatter_rules: std::sync::Arc<Vec<cw_data::ResolvedScatterRule>>,
+    /// Tree grid the understory predicates read (from [`SmoothRenderer::set_trees`]).
+    scatter_canopy: ScatterCanopy,
+    /// Chunks whose scatter is re-collected because the trees around them changed.
+    scatter_stale: std::collections::BTreeSet<ChunkPos>,
+    /// How far beyond a crown a tree change can move scatter (largest wood distance plus clump
+    /// radius of the rules), m.
+    scatter_reach_m: f32,
     mesher: MesherKind,
     // Chunk cache: CPU meshes per chunk, GPU meshes per region.
     cpu: BTreeMap<ChunkPos, CpuChunk>,
@@ -1293,15 +1305,10 @@ impl SmoothRenderer {
                     Vec::new()
                 }),
         );
-        for r in scatter_rules
+        let scatter_reach_m = scatter_rules
             .iter()
-            .filter(|r| !r.is_physical() && !crate::scatter::renders_rule(&r.rule))
-        {
-            tracing::info!(
-                rule = %r.rule.name,
-                "scatter rule not drawn yet (understory kind or predicates)"
-            );
-        }
+            .map(|r| r.rule.near_wood_m.unwrap_or(0.0) + r.rule.cluster_radius_m.unwrap_or(0.0))
+            .fold(1.0f32, f32::max);
         let dynamic = DynamicGpu::new(
             device,
             hdr_format,
@@ -1362,6 +1369,9 @@ impl SmoothRenderer {
             cover,
             scatter,
             scatter_rules,
+            scatter_canopy: ScatterCanopy::default(),
+            scatter_stale: std::collections::BTreeSet::new(),
+            scatter_reach_m,
             mesher,
             cpu: BTreeMap::new(),
             regions: BTreeMap::new(),
@@ -1890,9 +1900,56 @@ impl SmoothRenderer {
     /// Replaces the instanced trees. They are frustum culled and bucketed by distance every frame
     /// (level of detail 0 under 50 m, 1 under 140 m, 2 out to 900 m: octahedral impostors for species
     /// trees); levels 0 and 1 cast shadows, impostors into the last cascade.
+    ///
+    /// The understory scatter reads the trees too (shade, trunks): the chunks near trees that
+    /// came, went or changed re-collect their scatter over the next syncs.
     pub fn set_trees(&mut self, trees: &[SmoothTreeInstance]) {
         self.trees.set_trees(trees);
         self.tree_revision += 1;
+        let canopy = ScatterCanopy::from_trees(trees);
+        let areas = canopy.changed_areas(&self.scatter_canopy, self.scatter_reach_m);
+        let near = self
+            .known
+            .iter()
+            .filter(|&(_, &lod)| lod <= SCATTER_MAX_LOD)
+            .map(|(p, _)| *p);
+        self.scatter_stale
+            .extend(crate::scatter::chunks_in_areas(&areas, near));
+        tracing::debug!(
+            trees = trees.len(),
+            changed_areas = areas.len(),
+            stale_chunks = self.scatter_stale.len(),
+            "scatter canopy updated"
+        );
+        self.scatter_canopy = canopy;
+    }
+
+    /// Re-collects the scatter of up to [`SCATTER_REFRESH_BATCH`] stale chunks (in parallel).
+    fn refresh_scatter(&mut self, world: &VoxelWorld) {
+        let batch: Vec<ChunkPos> = self
+            .scatter_stale
+            .iter()
+            .take(SCATTER_REFRESH_BATCH)
+            .copied()
+            .collect();
+        if batch.is_empty() {
+            return;
+        }
+        let (table, rules, canopy) = (&self.table, &*self.scatter_rules, &self.scatter_canopy);
+        let results: Vec<(ChunkPos, Vec<ScatterPoint>)> = batch
+            .par_iter()
+            .map(|&p| (p, collect_scatter(world, table, rules, canopy, p)))
+            .collect();
+        for (pos, points) in results {
+            self.scatter_stale.remove(&pos);
+            if self
+                .known
+                .get(&pos)
+                .is_some_and(|&lod| lod <= SCATTER_MAX_LOD)
+            {
+                self.scatter.set_chunk(pos, points);
+            }
+        }
     }
 
     /// Replaces the dynamic boxes (animals, machines, debris) drawn this frame: one instanced
@@ -2448,6 +2505,7 @@ impl SmoothRenderer {
                 Duration::from_secs_f32(self.job_wall_ms.max(0.0) * JOB_EST_MARGIN / 1000.0);
             let (table, kind) = (&self.table, self.mesher);
             let rules: &[cw_data::ResolvedScatterRule] = &self.scatter_rules;
+            let canopy = &self.scatter_canopy;
             let masks: Vec<Option<crate::mesher::CellMask>> =
                 jobs.iter().map(|j| self.props.mask_for(j.0)).collect();
             let results: Vec<(ChunkPos, u8, u8, MeshOutcome, f32)> = jobs
@@ -2469,14 +2527,16 @@ impl SmoothRenderer {
                     };
                     let water = mesh_chunk_water_lod(world, table, pos, lod);
                     let ms = t.elapsed().as_secs_f32() * 1000.0;
-                    // Ground cover only exists within reach of the fade distance.
-                    let (cover, scatter) = if lod <= 1 {
-                        (
-                            collect_cover(world, table, pos),
-                            collect_scatter(world, table, rules, pos),
-                        )
+                    // Ground cover and scatter only exist within reach of their fade distances.
+                    let cover = if lod <= 1 {
+                        collect_cover(world, table, pos)
                     } else {
-                        (Vec::new(), Vec::new())
+                        Vec::new()
+                    };
+                    let scatter = if lod <= SCATTER_MAX_LOD {
+                        collect_scatter(world, table, rules, canopy, pos)
+                    } else {
+                        Vec::new()
                     };
                     let wall_ms = t.elapsed().as_secs_f32() * 1000.0;
                     let out = MeshOutcome::Meshed(Box::new((mesh, water, ms, cover, scatter)));
@@ -2497,6 +2557,7 @@ impl SmoothRenderer {
                         stats.chunks_examined += 1;
                         self.cover.set_chunk(pos, cover);
                         self.scatter.set_chunk(pos, scatter);
+                        self.scatter_stale.remove(&pos);
                         self.known.insert(pos, lod);
                         self.jobs += 1;
                         self.job_ms_sum += f64::from(ms);
@@ -2513,6 +2574,9 @@ impl SmoothRenderer {
             if deferred {
                 break;
             }
+        }
+        if !over(1) {
+            self.refresh_scatter(world);
         }
         let flush_started = Instant::now();
         self.flush_regions();
@@ -2572,6 +2636,7 @@ impl SmoothRenderer {
     /// cover and takes it out of the queue.
     fn forget_chunk(&mut self, pos: ChunkPos) {
         self.dirty.remove(pos);
+        self.scatter_stale.remove(&pos);
         if self.known.remove(&pos).is_some() {
             self.cover.set_chunk(pos, Vec::new());
             self.scatter.set_chunk(pos, Vec::new());
@@ -3661,8 +3726,12 @@ impl SmoothRenderer {
             }
             self.trees.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
             if !self.skip("scatter") {
-                self.scatter
-                    .draw_shadow(&mut pass, i, &self.cascade_binds[i]);
+                self.scatter.draw_shadow(
+                    &mut pass,
+                    i,
+                    &self.cascade_binds[i],
+                    self.trees.leaf_group(),
+                );
             }
             // Cascade 1's moving boxes go over a copy of this map instead (`encode_overlay`).
             if i != 1 {

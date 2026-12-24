@@ -119,6 +119,10 @@ pub struct ScatterRule {
     pub sink_m: f32,
     /// Base colour, sRGB bytes.
     pub tint_srgb: [u8; 3],
+    /// Colour of the accent parts (berries, florets, fungus stems), sRGB bytes; `None` uses
+    /// [`Self::tint_srgb`].
+    #[serde(default)]
+    pub accent_tint_srgb: Option<[u8; 3]>,
     /// Perceptual roughness in `[0, 1]`.
     pub roughness: f32,
     /// Spawn a clump of `(min, max)` items around each placed one instead of a singleton
@@ -146,6 +150,11 @@ impl ScatterRule {
             || self.under_canopy.is_some()
             || self.elevation_range_m.is_some()
             || self.cluster_count.is_some()
+    }
+
+    /// The accent colour, sRGB bytes ([`Self::accent_tint_srgb`] or the base tint).
+    pub fn accent_srgb(&self) -> [u8; 3] {
+        self.accent_tint_srgb.unwrap_or(self.tint_srgb)
     }
 }
 
@@ -429,6 +438,15 @@ mod tests {
             ScatterKind::FallenLog,
             ScatterKind::Snag,
             ScatterKind::Shrub,
+            ScatterKind::HazelShrub,
+            ScatterKind::JuniperShrub,
+            ScatterKind::BerryBush,
+            ScatterKind::Bracken,
+            ScatterKind::Sapling,
+            ScatterKind::MossCushion,
+            ScatterKind::FloorFungi,
+            ScatterKind::LeafLitter,
+            ScatterKind::SedgeClump,
         ] {
             assert!(
                 reg.iter().any(|r| r.kind == kind),
@@ -438,6 +456,13 @@ mod tests {
         // Cliff-foot talus and shoreline rules exist as data.
         assert!(reg.iter().any(|r| r.near_steep_m.is_some()));
         assert!(reg.iter().any(|r| r.near_water_m.is_some()));
+        // The understory uses shade, open sky, wood, rock, clumps and accent tints.
+        assert!(reg.iter().any(|r| r.under_canopy == Some(true)));
+        assert!(reg.iter().any(|r| r.under_canopy == Some(false)));
+        assert!(reg.iter().any(|r| r.near_wood_m.is_some()));
+        assert!(reg.iter().any(|r| r.near_rock_m.is_some()));
+        assert!(reg.iter().any(|r| r.cluster_count.is_some()));
+        assert!(reg.iter().any(|r| r.accent_tint_srgb.is_some()));
         assert!(resolved.iter().all(|r| !r.surfaces.is_empty()));
         // Medium and large boulders are physical, the small clutter is not.
         assert!(resolved.iter().any(|r| r.is_physical()));
@@ -492,6 +517,15 @@ mod tests {
         // Every understory field defaults to `None`: old files keep loading unchanged.
         let r = reg.iter().next().expect("rule");
         assert!(!r.has_understory_predicates() && r.style_layer.is_none());
+        // Without an accent tint the accent parts take the base tint.
+        assert_eq!(r.accent_tint_srgb, None);
+        assert_eq!(r.accent_srgb(), [100, 100, 100]);
+        let accent = parse(&one(&format!(
+            "{GOOD}, accent_tint_srgb: Some((40, 30, 90))"
+        )))
+        .expect("parse");
+        let r = accent.iter().next().expect("rule");
+        assert_eq!(r.accent_srgb(), [40, 30, 90]);
     }
 
     const UNDERSTORY: &str = "near_wood_m: Some(3.0), near_rock_m: Some(2.0), under_canopy: Some(true), elevation_range_m: Some((120.0, 900.0)), cluster_count: Some((2, 5)), cluster_radius_m: Some(0.8), style_layer: Some(5)";

@@ -1,7 +1,8 @@
-// Landscape scatter: rock, deadwood and woody shrubs placed on the live voxel surface by the smooth
-// renderer when a chunk is meshed. Items stand on the topmost solid voxel of a column and vanish
-// when it is dug away (the chunk re-meshes and re-collects). Placement is deterministic per
-// column and surface height (no RNG state, no wall-clock).
+// Landscape scatter: rock, deadwood, woody shrubs and the understory (mid-story shrubs, saplings,
+// ferns, sedges and forest-floor clutter), placed on the live voxel surface by the smooth renderer
+// when a chunk is meshed. Items stand on the topmost solid voxel of a column and vanish when it is
+// dug away (the chunk re-meshes and re-collects). Placement is deterministic per column and surface
+// height (no RNG state, no wall-clock).
 //
 // density_per_100m2   expected items per 100 m^2 of suitable ground (a chunk is 10.24 m^2)
 // scale_range         size multiplier of the nominal mesh: ~1 m across (boulders, shrubs), 4 m long
@@ -18,12 +19,21 @@
 // Understory (all optional, default off):
 // near_wood_m / near_rock_m  within this distance of a trunk, snag or log / a boulder or rock face
 // under_canopy        Some(true) shaded understory only, Some(false) open sky only
-// elevation_range_m   (min, max) altitude band of the ground, metres
+// elevation_range_m   (min, max) altitude band of the ground, absolute world y in metres (sea level is
+//                     80 m in the default world; the alpine biome starts 250 m above it)
 // cluster_count       (min, max) items per clump, with cluster_radius_m (both or neither)
-// style_layer         foliage card layer hint (< 16)
-// Kinds HazelShrub, JuniperShrub, BerryBush and Sapling draw the generic shrub for now; Bracken,
-// SedgeClump, MossCushion, FloorFungi, LeafLitter and rules using the understory predicates are
-// accepted but not drawn until the understory meshes and placement land.
+// style_layer         leaf-card layer replacing the mesh's own (< 16; clamped to the atlas): 0 broadleaf,
+//                     1 slender, 2 needles, 3 drooping, 4 needle spray, 5 bracken, 6 hazel, 7 juniper,
+//                     8 berry cane, 9 berry fruit, 10 meadow plume
+// accent_tint_srgb    colour of the accent parts: berries and florets on the cards, fungus stems
+//                     and gills; defaults to tint_srgb
+// With a clump, density_per_100m2 counts clumps; each member finds its own ground, slope and water.
+// Nominal sizes (scale 1): hazel 2.2 m tall, juniper mound 0.85 m tall and 1.8 m across, berry bush
+// 1.1 m, bracken 0.9 m, sapling 2.6 m, sedge tussock 0.8 m, moss cushion 0.5 m across, fungi
+// cluster 0.25 m, leaf litter patch 0.8 m. Floor clutter fades out at 40-45 m, bracken and sedges at
+// 75 m, the woody mid-story at 100-120 m (each item a little earlier, so layers thin with distance).
+// Understory targets: about 30-50 % cover of the 0.5-3 m band under a canopy, clumps of 3-6 on banks
+// and around trunks; tuned by eye, like the rest.
 // Visual references: forest-floor deadwood volumes (Harmon et al. 1986) and talus cone geometry
 // (angle of repose 30-38 degrees, Carson and Kirkby 1972) set the order of magnitude only; the
 // numbers are tuned by eye for a believable landscape, not measured.
@@ -105,6 +115,239 @@
             sink_m: 0.04,
             tint_srgb: (74, 100, 50),
             roughness: 0.85,
+        ),
+        // ---- Woodland understory (under a canopy) ----
+        (
+            name: "hazel_understory",
+            kind: HazelShrub,
+            surface_materials: ["topsoil", "loam", "clay", "silt", "peat"],
+            slope_range_deg: (0.0, 32.0),
+            under_canopy: Some(true),
+            density_per_100m2: 5.0,
+            scale_range: (0.8, 1.3),
+            align_to_normal: 0.15,
+            sink_m: 0.05,
+            tint_srgb: (78, 104, 48),
+            roughness: 0.82,
+        ),
+        (
+            name: "woodland_bracken",
+            kind: Bracken,
+            surface_materials: ["topsoil", "loam", "clay", "silt", "peat", "sand"],
+            slope_range_deg: (0.0, 35.0),
+            under_canopy: Some(true),
+            density_per_100m2: 2.8,
+            scale_range: (0.75, 1.3),
+            align_to_normal: 0.4,
+            sink_m: 0.04,
+            tint_srgb: (92, 118, 50),
+            roughness: 0.8,
+            cluster_count: Some((3, 6)),
+            cluster_radius_m: Some(1.4),
+        ),
+        (
+            name: "woodland_saplings",
+            kind: Sapling,
+            surface_materials: ["topsoil", "loam", "clay", "silt"],
+            slope_range_deg: (0.0, 30.0),
+            under_canopy: Some(true),
+            density_per_100m2: 1.8,
+            scale_range: (0.6, 1.2),
+            align_to_normal: 0.0,
+            sink_m: 0.03,
+            tint_srgb: (84, 114, 52),
+            roughness: 0.8,
+        ),
+        (
+            name: "conifer_saplings",
+            kind: Sapling,
+            surface_materials: ["topsoil", "loam", "gravel", "peat"],
+            slope_range_deg: (0.0, 34.0),
+            under_canopy: Some(true),
+            density_per_100m2: 0.6,
+            scale_range: (0.5, 1.0),
+            align_to_normal: 0.0,
+            sink_m: 0.03,
+            tint_srgb: (60, 88, 54),
+            roughness: 0.85,
+            style_layer: Some(4),
+        ),
+        (
+            name: "canopy_leaf_litter",
+            kind: LeafLitter,
+            surface_materials: ["topsoil", "loam", "clay", "silt", "peat", "sand"],
+            slope_range_deg: (0.0, 35.0),
+            under_canopy: Some(true),
+            density_per_100m2: 12.0,
+            scale_range: (0.8, 1.4),
+            align_to_normal: 1.0,
+            sink_m: 0.0,
+            tint_srgb: (168, 116, 58),
+            roughness: 0.9,
+            style_layer: Some(6),
+        ),
+        (
+            name: "root_moss_cushions",
+            kind: MossCushion,
+            surface_materials: ["topsoil", "loam", "clay", "silt", "peat"],
+            slope_range_deg: (0.0, 40.0),
+            near_wood_m: Some(1.4),
+            density_per_100m2: 9.0,
+            scale_range: (0.6, 1.4),
+            align_to_normal: 1.0,
+            sink_m: 0.02,
+            tint_srgb: (74, 106, 40),
+            roughness: 0.95,
+            cluster_count: Some((2, 4)),
+            cluster_radius_m: Some(0.6),
+        ),
+        (
+            name: "woodland_fungi",
+            kind: FloorFungi,
+            surface_materials: ["topsoil", "loam", "clay", "silt", "peat"],
+            slope_range_deg: (0.0, 30.0),
+            near_wood_m: Some(2.0),
+            under_canopy: Some(true),
+            density_per_100m2: 2.5,
+            scale_range: (0.7, 1.3),
+            align_to_normal: 0.8,
+            sink_m: 0.0,
+            tint_srgb: (150, 98, 58),
+            accent_tint_srgb: Some((226, 214, 188)),
+            roughness: 0.7,
+            cluster_count: Some((2, 4)),
+            cluster_radius_m: Some(0.35),
+        ),
+        // ---- Woodland edge and clearings ----
+        (
+            name: "berry_bushes",
+            kind: BerryBush,
+            surface_materials: ["topsoil", "loam", "clay", "sand", "peat"],
+            slope_range_deg: (0.0, 30.0),
+            near_wood_m: Some(7.0),
+            under_canopy: Some(false),
+            density_per_100m2: 2.0,
+            scale_range: (0.75, 1.25),
+            align_to_normal: 0.2,
+            sink_m: 0.04,
+            tint_srgb: (70, 98, 46),
+            accent_tint_srgb: Some((58, 50, 112)),
+            roughness: 0.8,
+            cluster_count: Some((1, 3)),
+            cluster_radius_m: Some(1.1),
+        ),
+        (
+            name: "tall_meadow_plumes",
+            kind: SedgeClump,
+            surface_materials: ["topsoil", "loam", "clay", "silt"],
+            slope_range_deg: (0.0, 25.0),
+            under_canopy: Some(false),
+            density_per_100m2: 3.5,
+            scale_range: (0.8, 1.3),
+            align_to_normal: 0.3,
+            sink_m: 0.03,
+            tint_srgb: (124, 136, 72),
+            accent_tint_srgb: Some((240, 232, 208)),
+            roughness: 0.85,
+            cluster_count: Some((2, 4)),
+            cluster_radius_m: Some(0.8),
+            style_layer: Some(10),
+        ),
+        (
+            name: "meadow_lilac_plumes",
+            kind: SedgeClump,
+            surface_materials: ["topsoil", "loam", "silt"],
+            slope_range_deg: (0.0, 22.0),
+            under_canopy: Some(false),
+            density_per_100m2: 1.2,
+            scale_range: (0.7, 1.1),
+            align_to_normal: 0.3,
+            sink_m: 0.03,
+            tint_srgb: (110, 128, 64),
+            accent_tint_srgb: Some((176, 140, 206)),
+            roughness: 0.85,
+            cluster_count: Some((2, 3)),
+            cluster_radius_m: Some(0.6),
+            style_layer: Some(10),
+        ),
+        // ---- Rocky slopes and highlands ----
+        (
+            name: "rock_juniper",
+            kind: JuniperShrub,
+            surface_materials: ["topsoil", "loam", "gravel", "sand", "granite", "basalt", "limestone", "sandstone", "shale"],
+            slope_range_deg: (0.0, 42.0),
+            near_rock_m: Some(2.2),
+            density_per_100m2: 2.2,
+            scale_range: (0.6, 1.15),
+            align_to_normal: 0.6,
+            sink_m: 0.05,
+            tint_srgb: (62, 86, 68),
+            roughness: 0.9,
+            cluster_count: Some((2, 3)),
+            cluster_radius_m: Some(1.4),
+        ),
+        (
+            name: "highland_juniper",
+            kind: JuniperShrub,
+            surface_materials: ["topsoil", "loam", "gravel"],
+            slope_range_deg: (12.0, 40.0),
+            elevation_range_m: Some((290.0, 2000.0)),
+            under_canopy: Some(false),
+            density_per_100m2: 0.8,
+            scale_range: (0.6, 1.1),
+            align_to_normal: 0.6,
+            sink_m: 0.05,
+            tint_srgb: (60, 84, 64),
+            roughness: 0.9,
+            cluster_count: Some((2, 3)),
+            cluster_radius_m: Some(1.2),
+        ),
+        (
+            name: "rock_moss",
+            kind: MossCushion,
+            surface_materials: ["topsoil", "loam", "gravel", "granite", "basalt", "limestone", "sandstone", "shale"],
+            slope_range_deg: (0.0, 45.0),
+            near_rock_m: Some(1.0),
+            density_per_100m2: 6.0,
+            scale_range: (0.5, 1.2),
+            align_to_normal: 1.0,
+            sink_m: 0.02,
+            tint_srgb: (82, 108, 46),
+            roughness: 0.95,
+            cluster_count: Some((2, 3)),
+            cluster_radius_m: Some(0.5),
+        ),
+        // ---- Wet riverbanks ----
+        (
+            name: "riverbank_sedges",
+            kind: SedgeClump,
+            surface_materials: ["sand", "silt", "gravel", "loam", "clay", "peat", "topsoil"],
+            slope_range_deg: (0.0, 30.0),
+            near_water_m: Some(2.5),
+            density_per_100m2: 6.5,
+            scale_range: (0.75, 1.2),
+            align_to_normal: 0.4,
+            sink_m: 0.03,
+            tint_srgb: (90, 108, 56),
+            accent_tint_srgb: Some((112, 86, 54)),
+            roughness: 0.8,
+            cluster_count: Some((3, 6)),
+            cluster_radius_m: Some(1.0),
+        ),
+        (
+            name: "streamside_bracken",
+            kind: Bracken,
+            surface_materials: ["silt", "loam", "clay", "peat", "topsoil"],
+            slope_range_deg: (0.0, 32.0),
+            near_water_m: Some(5.0),
+            density_per_100m2: 1.4,
+            scale_range: (0.7, 1.15),
+            align_to_normal: 0.4,
+            sink_m: 0.04,
+            tint_srgb: (90, 116, 52),
+            roughness: 0.8,
+            cluster_count: Some((2, 4)),
+            cluster_radius_m: Some(1.2),
         ),
     ],
 )

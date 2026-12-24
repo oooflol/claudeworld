@@ -3040,6 +3040,8 @@ impl App {
                     cover_instances = ?st.cover_instances,
                     cover_triangles = st.cover_triangles,
                     cover_mib = st.cover_vram_bytes as f64 / 1_048_576.0,
+                    scatter_instances = st.scatter_instances,
+                    scatter_triangles = st.scatter_triangles,
                     water_chunks = st.water_chunks,
                     water_triangles = st.water_triangles,
                     hydro_patches = st.hydro_patches,
