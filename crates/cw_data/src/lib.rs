@@ -30,8 +30,9 @@ pub use gas::{
 };
 pub use machine::{MachineDef, MachineError, MachineRegistry, MachineRole};
 pub use material::{
-    DEFAULT_EMISSIVITY, DetailPattern, Granular, Hydraulic, Magnus, Material, MicroShape, Optics,
-    Phase, Strength, SurfaceDetail, Thermal,
+    DEFAULT_EMISSIVITY, DetailPattern, ElectricalProps, Granular, Hydraulic,
+    MAX_LUMINOUS_EFFICACY_LM_PER_W, Magnus, Material, MicroShape, Optics, Phase, Strength,
+    SurfaceDetail, Thermal,
 };
 pub use needs::{
     ActivityFactors, AirData, FoodData, HealthData, HeatData, MetabolismData, NeedsData,

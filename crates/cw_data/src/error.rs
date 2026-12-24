@@ -63,6 +63,9 @@ pub enum ValidationKind {
     /// An optical value of a transparent material is out of range.
     #[error("invalid optics: {0}")]
     BadOptics(String),
+    /// An electrical property is out of range or on a non-solid.
+    #[error("invalid electrical properties: {0}")]
+    BadElectrical(String),
     /// Melting point is not below boiling point.
     #[error("melting point {melting_k} K must be below boiling point {boiling_k} K")]
     MeltingNotBelowBoiling {

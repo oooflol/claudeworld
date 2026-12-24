@@ -430,12 +430,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// Re-recorded for Round-5 Stage 3 (ADR 0009): `scattered_boulders` are physical props, stamped
 /// into the voxels as granite faceted rocks on the surface (surface sample only; the underground
 /// sample keeps its value).
+/// Re-recorded for Round-5 Stage 5: the new `copper` material shifts the ids of the materials
+/// after it (ids follow sorted names); the terrain itself is unchanged (with copper renamed to
+/// sort last the old values still match).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0xf1a833f7dd52d90d, 0x33aa5c21aab2ca96];
+    let expected: [u64; 2] = [0xdb729945668f7da1, 0x21387b4f032f5709];
     assert_eq!(got, expected);
 }
 
