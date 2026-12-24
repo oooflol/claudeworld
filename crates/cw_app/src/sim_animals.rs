@@ -13,11 +13,12 @@ use cw_data::{
 };
 use cw_render::DynamicBox;
 use cw_render_smooth::fauna::FaunaInstance;
+use cw_render_smooth::scatter::UnderstoryCover;
 use cw_sim::ForagePort;
 use cw_sim_animals::locomotion::Terrain;
 use cw_sim_animals::{
     AnimalId, AnimalSpeciesId, AnimalView, Animals, AnimalsConfig, AnimalsHandle, BehaviorState,
-    CullMode,
+    CullMode, UnderstorySpot,
 };
 use cw_ui::{AnimalsPanelData, AnimalsSpeciesRow};
 use cw_voxel::VoxelWorld;
@@ -37,6 +38,11 @@ pub const BOXES_PER_ANIMAL: usize = 7;
 pub const MAX_DRAWN_ANIMALS: usize = 256;
 /// Animals farther than this from the camera are not drawn, m.
 pub const DRAW_DISTANCE_M: f64 = 200.0;
+/// The animals are told about the understory within this distance of the camera, m (the
+/// simulated window; the renderer places scatter only near the camera anyway).
+pub const UNDERSTORY_RADIUS_M: f64 = 64.0;
+/// The understory is re-read from the renderer once per this many frames.
+pub const UNDERSTORY_REFRESH_FRAMES: u32 = 30;
 /// How far the player's hand reaches for an animal, m.
 pub const HARVEST_REACH_M: f32 = 4.0;
 /// Swing of the legs of a walking animal and of a running one, rad.
@@ -384,11 +390,15 @@ pub fn append_animal_boxes(
         body.height_m * scale,
     );
     let swing_rad = match view.state {
-        BehaviorState::Wander | BehaviorState::SeekFood | BehaviorState::SeekWater => {
-            LEG_SWING_WALK_RAD
-        }
+        BehaviorState::Wander
+        | BehaviorState::SeekFood
+        | BehaviorState::SeekWater
+        | BehaviorState::Hide => LEG_SWING_WALK_RAD,
         BehaviorState::Flee | BehaviorState::Hunt => LEG_SWING_RUN_RAD,
-        BehaviorState::Idle | BehaviorState::Graze | BehaviorState::Drink => 0.0,
+        BehaviorState::Idle
+        | BehaviorState::Graze
+        | BehaviorState::Browse
+        | BehaviorState::Drink => 0.0,
     };
     let swing = swing_rad * view.walk_phase.sin();
     let bob = if swing_rad > 0.0 {
@@ -489,6 +499,25 @@ pub struct AnimalsTool {
     anatomy: Vec<QuadrupedAnatomy>,
     /// What [`AnimalsTool::fauna_instances`] keeps between frames.
     track: FaunaTrack,
+    /// The understory last handed to the animals, and the frames since it was read.
+    understory: Vec<UnderstorySpot>,
+    understory_age: Option<u32>,
+}
+
+/// The animal view of the renderer's understory: every item that is cover or browse becomes a
+/// spot (the scatter rules say which, so nothing here names a plant).
+pub fn understory_spots(covers: &[UnderstoryCover]) -> Vec<UnderstorySpot> {
+    covers
+        .iter()
+        .filter(|c| c.cover || c.browse)
+        .map(|c| UnderstorySpot {
+            pos_xz: [c.pos_m[0], c.pos_m[2]],
+            y_m: c.pos_m[1],
+            radius_m: c.radius_m,
+            cover: c.cover,
+            browseable: c.browse,
+        })
+        .collect()
 }
 
 /// Position and heading of every animal in one snapshot.
@@ -597,6 +626,8 @@ pub fn create(
             .map(|s| s.anatomy.clone())
             .collect(),
         track: FaunaTrack::default(),
+        understory: Vec::new(),
+        understory_age: None,
         registry,
     };
     Ok(Some((animals, tool)))
@@ -606,6 +637,25 @@ impl AnimalsTool {
     /// Lets the Lab's spawn buttons add animals at `site_m` (a point on the ground).
     pub fn set_spawn_site(&mut self, site_m: DVec3) {
         self.spawn_site_m = Some(site_m);
+    }
+
+    /// Hands the animals the shrubs, fern beds and saplings that `read` returns (the smooth
+    /// renderer's understory near the camera) once per [`UNDERSTORY_REFRESH_FRAMES`] frames,
+    /// and only when the list changed. Call once per frame.
+    pub fn refresh_understory(&mut self, read: impl FnOnce() -> Vec<UnderstoryCover>) {
+        let age = self
+            .understory_age
+            .map_or(UNDERSTORY_REFRESH_FRAMES, |a| a + 1);
+        if age < UNDERSTORY_REFRESH_FRAMES {
+            self.understory_age = Some(age);
+            return;
+        }
+        self.understory_age = Some(0);
+        let spots = understory_spots(&read());
+        if spots != self.understory {
+            self.handle.set_understory(spots.clone());
+            self.understory = spots;
+        }
     }
 
     /// The species data.
@@ -968,6 +1018,26 @@ mod tests {
         let mut out = Vec::new();
         append_animal_boxes(&turned, &body(), 1.0, (m, m), &mut out);
         assert!(out[1].center_m.x > out[0].center_m.x + 0.1);
+    }
+
+    #[test]
+    fn understory_items_become_cover_and_browse_spots_by_their_rule_flags() {
+        let item = |x: f32, cover: bool, browse: bool| UnderstoryCover {
+            pos_m: [x, 3.0, -x],
+            radius_m: 0.8,
+            cover,
+            browse,
+        };
+        let spots = understory_spots(&[
+            item(1.0, true, true),
+            item(2.0, false, true),
+            item(3.0, false, false),
+        ]);
+        assert_eq!(spots.len(), 2);
+        assert_eq!(spots[0].pos_xz, [1.0, -1.0]);
+        assert_eq!(spots[0].y_m, 3.0);
+        assert!(spots[0].cover && spots[0].browseable);
+        assert!(!spots[1].cover && spots[1].browseable);
     }
 
     #[test]
