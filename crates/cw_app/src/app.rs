@@ -2090,6 +2090,10 @@ impl App {
                 game.renderer.sync_world(&gfx.gpu.queue, lease.world())
             };
             sync_ms = game.renderer.last_sync_ms();
+        } else if game.session.is_some() {
+            // No world this frame: the meshing threads still get their next jobs.
+            game.renderer.pump_meshing(&gfx.gpu.queue, SYNC_BUDGET);
+            sync_ms = game.renderer.last_sync_ms();
         }
         self.phases.sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
         // Dynamic boxes: the scripted demo (the simulation subsystems append theirs here too).

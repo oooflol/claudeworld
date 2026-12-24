@@ -192,6 +192,14 @@ impl RenderBackend {
         }
     }
 
+    /// A frame without the world (a simulation tick holds it): the smooth renderer keeps its
+    /// meshing threads fed and takes their results; the voxel renderer has nothing to do.
+    pub fn pump_meshing(&mut self, queue: &wgpu::Queue, budget: Duration) {
+        if let Self::Smooth(r) = self {
+            r.pump_meshing(queue, budget);
+        }
+    }
+
     /// Time the last sync took, in milliseconds.
     pub fn last_sync_ms(&self) -> f64 {
         match self {
