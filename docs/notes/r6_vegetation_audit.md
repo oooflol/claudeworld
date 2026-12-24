@@ -123,3 +123,29 @@ Open points and notes for Stage 4:
 - Stage 4: woodland particles (pollen, drifting leaves, midges in back-light) can reuse `Env.wind`.
   For fauna cover and browsing, the bend actors already give the animals a footprint in the
   vegetation, and `scatter_pick`/`ScatterKey` give browsing a way to address an item.
+
+## Stage 4 results
+
+Shots (not committed): `/tmp/cw_shots/r6_s4_lab_day.png` (`--lab --lab-preset 1 --camera
+12,11.8,28,215,2 --sun 215,22`), `r6_s4_lab_dusk.png` (`--sun 250,3`) and `r6_s4_world_dusk.png`
+(`--world /tmp/cw_r6_s4_world --seed 1 --camera 2222,181.2,2634,80,-8 --sun 260,3`).
+
+- Ambient particles: pollen motes in the sunlit air, leaves falling from broadleaf crowns, and
+  fireflies over the understory at dusk. One instanced draw, 0.017 to 0.024 ms GPU (target
+  0.15 ms). Details are in the renderer README.
+- The first version was invisible: the TAA resolve treated the small moving quads as noise and
+  clamped them away. The pass now writes motion vectors.
+- Fauna: rabbits (`seeks_shrub_cover`) bolt into bramble, bracken, hazel and juniper, away from
+  the threat, then freeze there and only flee again when a predator comes close. Deer
+  (`browses_shrubs`) walk to the edge of hazel, bramble and saplings and browse through the
+  existing graze port, so the C, N, P, K books still close exactly. The renderer's understory
+  reaches the simulation as plain `UnderstorySpot`s, sent by the app every 30 frames when changed.
+
+Open points:
+- Browsing takes forage from the ground cell at the shrub's edge (the plants' forage map), not
+  from the shrub: the understory is render-only (see Stage 3). Browsing that thins the shrub needs
+  voxel-backed or simulated understory.
+- Spots come from the scatter within 64 m of the camera, so animals farther away see no cover.
+  Placing scatter in the simulation's window would fix that.
+- Day pollen is sparse by design (320 motes within 12 m). It reads best against the light.
+- Particles cast no shadows and are not drawn into reflections.
