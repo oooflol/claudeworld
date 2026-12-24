@@ -48,3 +48,7 @@ Sparse voxel storage: the hottest data structure in the project. Depends only on
 - `VoxelWorld::edits_need_loaded()`: getter for the streamed-world flag.
 
 `BURNING_STATE_BIT` (bit 3 of the voxel `state`) marks a burning voxel; set by the fire of `cw_sim_atmos`, drawn as a glow by `cw_render`.
+
+## Smooth async meshing
+
+- `VoxelRead` (`bounds`, `slot`, `get`): read access to loaded chunk slots. `VoxelWorld` implements it; so do copies of it (the smooth renderer's chunk mirror that worker threads mesh from).
