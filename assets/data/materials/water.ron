@@ -25,6 +25,23 @@
         ),
         composition: [("H2O", 1.0)],
         tags: ["liquid", "water"],
+        // Optics (render only) of a clear lowland stream, per metre, for red (~650 nm), green
+        // (~550 nm) and blue (~450 nm). Absorption: pure water (Pope and Fry 1997: 0.34 / 0.064 /
+        // 0.015 1/m, the red band mean raised to 0.38) plus coloured dissolved organic matter
+        // with a(440) = 0.3 1/m and an exponential slope of 0.015 1/nm (Bricaud et al. 1981,
+        // Kirk 1994 "Light and Photosynthesis in Aquatic Ecosystems": 0.01 / 0.06 / 0.26), so
+        // deep pools turn olive and blue-green. Scattering: particles of clear inland water,
+        // b(550) = 0.4 1/m falling as 1/wavelength (Kirk 1994; pure water scatters 0.002 1/m,
+        // Morel 1974), backscattered share 0.019 (Petzold's average particle phase function,
+        // Mobley 1994). Suspended mineral sediment absorbs this share of what it scatters
+        // (Babin and Stramski 2004: a*(443) ~ 0.03 m2/g against b*(555) ~ 0.5 m2/g, slope
+        // 0.0123 1/nm, raised for iron-bearing soils).
+        optics: (
+            absorption_per_m: (0.39, 0.12, 0.27),
+            scattering_per_m: (0.34, 0.40, 0.49),
+            backscatter_ratio: 0.019,
+            suspended_absorption_ratio: (0.01, 0.03, 0.08),
+        ),
     ),
     (
         name: "ice",

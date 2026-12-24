@@ -60,6 +60,9 @@ pub enum ValidationKind {
     /// A surface detail value is out of range.
     #[error("invalid surface detail: {0}")]
     BadDetail(String),
+    /// An optical value of a transparent material is out of range.
+    #[error("invalid optics: {0}")]
+    BadOptics(String),
     /// Melting point is not below boiling point.
     #[error("melting point {melting_k} K must be below boiling point {boiling_k} K")]
     MeltingNotBelowBoiling {
@@ -124,6 +127,9 @@ pub enum DataError {
         /// What is wrong.
         message: String,
     },
+    /// The cloud layer data is invalid (see `clouds.ron`).
+    #[error("clouds: {0}")]
+    BadClouds(String),
     /// A scatter rule is invalid (see `scatter.ron`).
     #[error("scatter rule `{rule}`: {message}")]
     BadScatter {

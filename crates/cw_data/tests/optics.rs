@@ -75,3 +75,41 @@ fn optical_data_is_validated() {
         }
     }
 }
+
+#[test]
+fn water_carries_its_measured_optics() {
+    let reg = cw_data::MaterialRegistry::load_bundled().expect("materials");
+    let water = reg.get(reg.id_of("water").expect("water")).expect("water");
+    let o = water.optics.expect("water optics");
+    assert!(o.validate().is_ok());
+    // Pure water absorbs red far more than green (Pope and Fry 1997); dissolved organic matter
+    // makes blue absorb more than green, so deep water turns olive / blue-green.
+    let a = o.absorption_per_m;
+    assert!(a[0] > 2.0 * a[1] && a[2] > a[1], "{a:?}");
+    // A clear stream: the image of a 1 m deep bed keeps more than a third of its green light.
+    assert!((-o.attenuation_per_m()[1]).exp() > 0.33);
+}
+
+#[test]
+fn optics_are_validated_and_only_for_liquids() {
+    let reg = cw_data::MaterialRegistry::load_bundled().expect("materials");
+    let water = reg.get(reg.id_of("water").expect("water")).expect("water");
+    let mut m = water.clone();
+    let mut o = m.optics.expect("optics");
+    o.absorption_per_m[0] = -0.1;
+    m.optics = Some(o);
+    assert!(matches!(
+        m.validate(),
+        Err(cw_data::ValidationKind::BadOptics(_))
+    ));
+    let mut o = water.optics.expect("optics");
+    o.backscatter_ratio = 1.5;
+    m.optics = Some(o);
+    assert!(m.validate().is_err());
+    let mut granite = reg
+        .get(reg.id_of("granite").expect("granite"))
+        .expect("granite")
+        .clone();
+    granite.optics = water.optics;
+    assert!(granite.validate().is_err());
+}
