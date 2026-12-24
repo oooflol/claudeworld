@@ -3,12 +3,12 @@
 //
 //   cs_transmittance  256 x 64   optical depth to the top of the atmosphere (built once)
 //   cs_multiscatter   32 x 32    isotropic multiple scattering approximation (built once)
-//   cs_sky_view       192 x 108  sky dome radiance around the camera, drifting clouds composited
-//                                (rgb = radiance, a = share of the sun disk left by the clouds)
+//   cs_sky_view       192 x 108  clear sky dome radiance around the camera (the volumetric clouds
+//                                of smooth_clouds.wgsl composite it into the cloudy sky view)
 //   cs_aerial         32^3       camera frustum froxels: in-scattering (rgb) and mean
 //                                transmittance (a) out to AP_FAR_M, for aerial perspective
-//   cs_sky_sh         1 group    integrates the sky view into L2 spherical harmonics (ambient
-//                                light) and measures the colour of the sun at the camera
+//   cs_sky_sh         1 group    integrates the cloudy sky view into L2 spherical harmonics
+//                                (ambient light) and measures the colour of the sun at the camera
 //
 // Lengths are kilometres in here (planet scale), radiance is per unit solar illuminance and
 // is scaled by `atmos.sun.w` (pi times the sun intensity of the scene) when stored, so the
@@ -40,12 +40,11 @@ struct SkySh {
 @group(0) @binding(2) var t_in: texture_2d<f32>;
 @group(0) @binding(3) var ms_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var ms_in: texture_2d<f32>;
-@group(0) @binding(5) var sv_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var sv_in: texture_2d<f32>;
 @group(0) @binding(7) var ap_out: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(8) var samp: sampler;
 @group(0) @binding(9) var<storage, read_write> sh_out: SkySh;
-// The sky view without clouds: the per-pixel clouds of the sky pass are drawn over it.
+// The sky view without clouds (smooth_clouds.wgsl composites the clouds into the sky view).
 @group(0) @binding(10) var sv_clear_out: texture_storage_2d<rgba16float, write>;
 
 const PI: f32 = 3.14159265;
@@ -68,10 +67,6 @@ const T_SIZE: vec2<f32> = vec2<f32>(256.0, 64.0);
 const MS_SIZE: f32 = 32.0;
 const SV_SIZE: vec2<f32> = vec2<f32>(192.0, 108.0);
 const AP_SIZE: f32 = 32.0;
-
-// Altitude (m above sea level) of the flat cloud layer and its wind drift (m/s).
-const CLOUD_ALT_M: f32 = 1800.0;
-const CLOUD_WIND: vec2<f32> = vec2<f32>(7.0, 3.0);
 
 // ---- medium ----
 
@@ -305,101 +300,6 @@ fn sv_dir(uv: vec2<f32>, zh: f32) -> vec3<f32> {
     return vec3<f32>(sz * sin(phi), cos(zeta), sz * cos(phi));
 }
 
-fn cloud_hash(p: vec3<i32>) -> f32 {
-    var x = bitcast<u32>(p.x) * 0x8da6b343u ^ bitcast<u32>(p.y) * 0xd8163841u ^ bitcast<u32>(p.z) * 0xcb1ab31fu;
-    x = (x ^ (x >> 16u)) * 0x7feb352du;
-    x = (x ^ (x >> 15u)) * 0x846ca68bu;
-    x = x ^ (x >> 16u);
-    return f32(x) * (1.0 / 4294967295.0);
-}
-
-fn cloud_noise(x: vec3<f32>) -> f32 {
-    let i = floor(x);
-    let f = x - i;
-    let u = f * f * (3.0 - 2.0 * f);
-    let b = vec3<i32>(i);
-    let c000 = cloud_hash(b);
-    let c100 = cloud_hash(b + vec3<i32>(1, 0, 0));
-    let c010 = cloud_hash(b + vec3<i32>(0, 1, 0));
-    let c110 = cloud_hash(b + vec3<i32>(1, 1, 0));
-    let c001 = cloud_hash(b + vec3<i32>(0, 0, 1));
-    let c101 = cloud_hash(b + vec3<i32>(1, 0, 1));
-    let c011 = cloud_hash(b + vec3<i32>(0, 1, 1));
-    let c111 = cloud_hash(b + vec3<i32>(1, 1, 1));
-    return mix(mix(mix(c000, c100, u.x), mix(c010, c110, u.x), u.y),
-        mix(mix(c001, c101, u.x), mix(c011, c111, u.x), u.y), u.z);
-}
-
-fn cloud_fbm(p: vec2<f32>, z: f32, octaves: i32) -> f32 {
-    var amp = 0.5;
-    var freq = 1.0;
-    var sum = 0.0;
-    var norm = 0.0;
-    for (var i = 0; i < octaves; i++) {
-        sum += amp * cloud_noise(vec3<f32>(p * freq, z * freq + f32(i) * 1.7));
-        norm += amp;
-        amp *= 0.5;
-        freq *= 2.03;
-    }
-    return sum / norm;
-}
-
-// Clear sky radiance straight overhead (a short march), which lights the cloud undersides.
-fn sky_overhead() -> vec3<f32> {
-    let sun = atmos.sun.xyz;
-    let r0 = RG + atmos.cam.w;
-    let origin = vec3<f32>(0.0, r0, 0.0);
-    var acc: Acc;
-    acc.l = vec3<f32>(0.0);
-    acc.t = vec3<f32>(1.0);
-    let t_up = max(ray_sphere_far(r0, 1.0, RT), 0.0);
-    var tp = 0.0;
-    for (var i = 0; i < 4; i++) {
-        let f = f32(i + 1) / 4.0;
-        let tn = t_up * f * f;
-        acc = scatter_step(acc, origin + vec3<f32>(0.0, 0.5 * (tp + tn), 0.0), tn - tp, sun, sun.y);
-        tp = tn;
-    }
-    return acc.l * atmos.sun.w + NIGHT_GLOW;
-}
-
-// Cloud layer seen along `dir`: rgb scene radiance and coverage alpha. `sky_clear` is the clear
-// sky behind the clouds (they fade into it at the horizon).
-fn clouds(dir: vec3<f32>, sky_clear: vec3<f32>) -> vec4<f32> {
-    let h = CLOUD_ALT_M - atmos.cam.y;
-    if (dir.y <= 0.02 || h <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let sun = atmos.sun.xyz;
-    let t_s = atmos.misc.x;
-    let hit = atmos.cam.xz + dir.xz * (h / dir.y) + CLOUD_WIND * t_s;
-    let uv = hit / 2600.0;
-    let z = t_s * 0.004;
-    let n = cloud_fbm(uv, z, 4);
-    let d = smoothstep(0.50, 0.68, n);
-    if (d <= 0.001) {
-        return vec4<f32>(0.0);
-    }
-    // One cheap tap towards the sun: thicker cloud there shades this point.
-    let toward = sun.xz / max(sun.y, 0.25) * 0.05;
-    let d_sun = smoothstep(0.50, 0.68, cloud_fbm(uv + toward, z, 2));
-    let lit = clamp(1.0 - 0.85 * d_sun + 0.35 * (1.0 - d), 0.0, 1.0);
-    let sky_up = sky_overhead();
-    // The sun as seen by the clouds: warm orange when it is low.
-    let sun_c = sun_transmittance(CLOUD_ALT_M * 0.001, sun.y);
-    let sd = max(dot(dir, sun), 0.0);
-    // Silver lining: thin edges forward-scatter the sun.
-    let silver = pow(sd, 6.0) * (1.0 - d) * 1.2;
-    let sun_e = atmos.sun.w;
-    let top = sun_c * (sun_e * (0.20 + 0.32 * lit + silver * lit) * (1.0 / PI)) + sky_up * 0.8;
-    let under = sky_up * vec3<f32>(0.90, 0.95, 1.0) * 1.8 + sun_c * (sun_e * 0.03);
-    var col = mix(under, top, lit);
-    col += sun_c * (sun_e * pow(sd, 3.0) * (0.3 + 0.7 * lit) * (0.25 / PI));
-    let haze = smoothstep(0.02, 0.22, dir.y);
-    col = mix(sky_clear, col, haze);
-    return vec4<f32>(col, d * haze);
-}
-
 @compute @workgroup_size(8, 8, 1)
 fn cs_sky_view(@builtin(global_invocation_id) id: vec3<u32>) {
     if (f32(id.x) >= SV_SIZE.x || f32(id.y) >= SV_SIZE.y) {
@@ -446,13 +346,6 @@ fn cs_sky_view(@builtin(global_invocation_id) id: vec3<u32>) {
     col += NIGHT_GLOW * (0.6 + 0.4 * (1.0 - abs(dir.y)));
 
     textureStore(sv_clear_out, vec2<i32>(id.xy), vec4<f32>(min(col, vec3<f32>(60000.0)), 1.0));
-    var sun_vis = 1.0;
-    if (dir.y > 0.02) {
-        let cl = clouds(dir, col);
-        col = mix(col, cl.rgb, cl.a);
-        sun_vis = 1.0 - cl.a;
-    }
-    textureStore(sv_out, vec2<i32>(id.xy), vec4<f32>(min(col, vec3<f32>(60000.0)), sun_vis));
 }
 
 // ---- aerial perspective froxels ----

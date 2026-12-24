@@ -429,6 +429,11 @@ impl WaterGpu {
         self.bound.is_some()
     }
 
+    /// The bound hydro grid, if any.
+    pub(crate) fn grid(&self) -> Option<&WaterGrid> {
+        self.bound.as_ref().map(|b| &b.grid)
+    }
+
     /// Selects the mesh pipeline with the frame and depth bindings (call before drawing meshes).
     pub(crate) fn begin_meshes(&self, pass: &mut wgpu::RenderPass<'_>, frame: &wgpu::BindGroup) {
         pass.set_pipeline(&self.mesh_pipeline);

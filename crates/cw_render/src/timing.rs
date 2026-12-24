@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// Query slots written per frame. The ray marcher uses the first ten: begin/end of the primary,
 /// shadow, lighting and TAA (resolve + present) passes, then of the smoke passes (only valid when
-/// they ran). The smooth renderer uses all twenty-two, see [`GpuTimer::record_smooth`].
-pub const QUERY_COUNT: u32 = 22;
+/// they ran). The smooth renderer uses all twenty-eight, see [`GpuTimer::record_smooth`].
+pub const QUERY_COUNT: u32 = 28;
 
 /// Smooth renderer query layout: begin/end pairs of the three shadow cascades (slots 0 to 5), the
 /// opaque main pass, the water pass, the smoke pass, the TAAU resolve + tonemap passes, the
-/// atmosphere LUT passes and the auto exposure passes.
+/// atmosphere LUT passes, the auto exposure passes, GTAO, the composite and the two cloud passes.
 pub mod smooth_slots {
     /// First slot of cascade `i` (its end is the next slot).
     pub const fn cascade(i: u32) -> u32 {
@@ -33,6 +33,14 @@ pub mod smooth_slots {
     pub const GTAO: u32 = 18;
     /// Contact shadow, ambient occlusion and aerial perspective composite pass begin.
     pub const COMPOSITE: u32 = 20;
+    /// Cloud compute pass begin (cloudy sky dome, cloud shadow map when due, quarter resolution
+    /// march and reconstruction, sky spherical harmonics).
+    pub const CLOUDS: u32 = 22;
+    /// Cloud composite pass (full resolution blend over the opaque frame) begin.
+    pub const CLOUD_COMPOSITE: u32 = 24;
+    /// Hydro surface bake (soil wetness and turbidity for the water look, 4 Hz) begin; billed to
+    /// the water.
+    pub const HYDRO_SURFACE: u32 = 26;
 }
 const RING: usize = 8;
 const IDLE: u8 = 0;
@@ -61,6 +69,12 @@ pub struct GpuTimings {
     pub atmos_ms: f32,
     /// Smooth renderer: GTAO plus the contact shadow and fog composite; 0 for the ray marcher.
     pub ao_ms: f32,
+    /// Smooth renderer: the volumetric clouds (compute pass and composite); 0 for the ray
+    /// marcher.
+    pub cloud_ms: f32,
+    /// Smooth renderer: the water pass and the hydro surface bake it reads (`lighting_ms` is
+    /// water plus smoke); 0 for the ray marcher.
+    pub water_ms: f32,
     /// Smooth renderer: idle time between timed passes (`total_ms` minus the passes). Foreign
     /// queue work submitted between the frame's passes (a GPU simulation tick) lands here
     /// instead of in the next pass; 0 for the ray marcher.
@@ -205,6 +219,8 @@ impl GpuTimer {
                     taa_ms: (ms(0, 7) - ms(0, 1) - ms(2, 3) - ms(4, 5) - smoke_ms).max(0.0),
                     atmos_ms: 0.0,
                     ao_ms: 0.0,
+                    cloud_ms: 0.0,
+                    water_ms: 0.0,
                     gap_ms: 0.0,
                 };
                 self.latest = Some(timings);
@@ -243,15 +259,18 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         (smooth_slots::cascade(1), 0),
         (smooth_slots::cascade(2), 0),
         (smooth_slots::ATMOS, 5),
+        (smooth_slots::HYDRO_SURFACE, 2),
+        (smooth_slots::CLOUDS, 7),
         (smooth_slots::MAIN, 1),
         (smooth_slots::GTAO, 6),
         (smooth_slots::COMPOSITE, 6),
+        (smooth_slots::CLOUD_COMPOSITE, 7),
         (smooth_slots::WATER, 2),
         (smooth_slots::SMOKE, 3),
         (smooth_slots::EXPOSURE, 5),
         (smooth_slots::RESOLVE, 4),
     ];
-    let mut parts = [0u64; 7];
+    let mut parts = [0u64; 8];
     let mut gap = 0u64;
     let mut first: Option<u64> = None;
     let mut prev_end = 0u64;
@@ -280,6 +299,8 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         taa_ms: ms(parts[4]),
         atmos_ms: ms(parts[5]),
         ao_ms: ms(parts[6]),
+        cloud_ms: ms(parts[7]),
+        water_ms: ms(parts[2]),
         gap_ms: ms(gap),
     }
 }
@@ -314,6 +335,27 @@ mod tests {
         assert_eq!(t.primary_ms, 10.0);
         assert_eq!(t.taa_ms, 2.0);
         assert_eq!(t.gap_ms, 5.0);
+    }
+
+    #[test]
+    fn cloud_passes_are_billed_to_the_clouds() {
+        // Atmosphere 0-1, clouds 1-2, main 2-10, composite 10-11, cloud composite 11-12,
+        // water 12-14.
+        let (ts, w) = stamps(&[
+            (smooth_slots::ATMOS, 0, 1),
+            (smooth_slots::CLOUDS, 1, 2),
+            (smooth_slots::MAIN, 2, 10),
+            (smooth_slots::COMPOSITE, 10, 11),
+            (smooth_slots::CLOUD_COMPOSITE, 11, 12),
+            (smooth_slots::WATER, 12, 14),
+        ]);
+        let t = smooth_timings(&ts, w, 1.0e6);
+        assert_eq!(t.cloud_ms, 2.0);
+        assert_eq!(t.water_ms, 2.0);
+        assert_eq!(t.lighting_ms, 2.0);
+        assert_eq!(t.atmos_ms, 1.0);
+        assert_eq!(t.ao_ms, 1.0);
+        assert_eq!(t.total_ms, 14.0);
     }
 
     #[test]

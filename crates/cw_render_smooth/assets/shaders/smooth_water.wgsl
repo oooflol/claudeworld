@@ -7,11 +7,17 @@
 // Appended to smooth_terrain.wgsl and water_grid.wgsl (frame uniform, sky, shadows, ACES, hydro
 // grid access).
 //
-// Look (the ray marcher's "look B" water): Beer-Lambert absorption over the real path to the
-// opaque bed (read from a copy of the depth buffer), in-scattered body colour, Schlick Fresnel
-// sky reflection with a crisp sun glint, multi-scale ripples advected by the flow, foam on thin
-// water and fast flow, cascaded shadows and aerial perspective. The result is premultiplied:
-// framebuffer = water + framebuffer * alpha_complement, with alpha = 1 - transmittance.
+// Look: the optics of the water material (cw_data `optics`: absorption and scattering per metre,
+// in `env`) with Beer-Lambert extinction of the refracted bed over the real view path through the
+// water (read from a copy of the depth buffer) and over the depth the sunlight came down, the
+// light the water body scatters back (Gordon's R = 0.33 b_b / (a + b_b)), turbidity from the
+// suspended sediment the hydro simulates (the hydro surface texture: scattering of the
+// sediment, its absorption a share of that), Schlick Fresnel sky reflection with a crisp sun
+// glint, multi-scale ripples advected by the flow, gusty "cat's paw" patches on still water, foam
+// streaks drawn out along the flow, foam on thin water and fast flow, cascaded shadows, cloud
+// shadows and aerial perspective. Reads the simulation's buffers only. The result is
+// premultiplied: framebuffer = water + framebuffer * alpha_complement, with alpha =
+// 1 - transmittance.
 
 @group(1) @binding(0) var depth_copy: texture_depth_2d;
 
@@ -30,13 +36,14 @@ struct WaterDraw {
 @group(1) @binding(3) var hdr_samp: sampler;
 
 const NEAR_M: f32 = 0.1;
-// Absorption of liquid water in 1/m for red, green and blue (Pope and Fry 1997, raised towards
-// the blue for dissolved organic matter and silt, Kirk 1994).
-const W_ABSORB: vec3<f32> = vec3<f32>(0.48, 0.22, 0.18);
-// Reflectance of the water body (light scattered back out of the volume) per channel.
-const W_BODY: vec3<f32> = vec3<f32>(0.025, 0.055, 0.048);
-const W_SILT_ABSORB: vec3<f32> = vec3<f32>(0.60, 1.00, 1.80);
-const W_SILT_BODY: vec3<f32> = vec3<f32>(0.11, 0.080, 0.045);
+// Ratio of the irradiance reflectance of a deep water body to b_b / (a + b_b) (Gordon et al.
+// 1975; Morel and Prieur 1977).
+const W_GORDON_F: f32 = 0.33;
+// Backscattered share of the scattering of mineral sediment (Babin et al. 2003: 0.01 to 0.03).
+const W_SED_BACKSCATTER: f32 = 0.02;
+// Mean cosine of the downwelling light under the surface (the diffuse attenuation is
+// (a + b_b) / mu_d; Kirk 1994).
+const W_MU_DOWN: f32 = 0.8;
 const W_F0: f32 = 0.02;
 const W_FOAM_ALBEDO: vec3<f32> = vec3<f32>(0.85, 0.87, 0.90);
 // Longest path (m) followed through water; deeper water is opaque for all practical purposes.
@@ -45,6 +52,10 @@ const W_RIPPLE_NEAR_M: f32 = 30.0;
 const W_RIPPLE_FAR_M: f32 = 220.0;
 const W_RIPPLE_DETAIL_M: f32 = 60.0;
 const W_WIND_DRIFT: vec2<f32> = vec2<f32>(0.10, 0.06);
+// Drift of the gust patches ("cat's paws") over still water, m/s: gusts of a 3 m/s breeze.
+const W_GUST_DRIFT: vec2<f32> = vec2<f32>(2.2, 1.1);
+// Foam streaks are drawn out along the flow above this speed (m/s) and fade beyond 140 m.
+const W_STREAK_SPEED: f32 = 0.35;
 // Width of the shore foam band; shallow streams of 15 to 20 cm stay clear water.
 const W_SHORE_FOAM_M: f32 = 0.05;
 // Water thinner than this (m) is a wet film: no Fresnel sheen, no body, it fades to the ground.
@@ -111,6 +122,24 @@ fn wv_foam_pattern(p: vec2<f32>, v: vec2<f32>, t: f32) -> f32 {
             + wv_noise(q * 5.1 + vec2<f32>(4.4, 8.8)) * 0.15);
     }
     return acc;
+}
+
+// Foam lines drawn out along the flow: the foam pattern in a frame aligned with the velocity,
+// stretched along it in proportion to the speed.
+fn wv_streak_pattern(p: vec2<f32>, v: vec2<f32>, t: f32) -> f32 {
+    let speed = max(length(v), 1.0e-3);
+    let along = v / speed;
+    let side = vec2<f32>(-along.y, along.x);
+    let stretch = 1.0 + 2.2 * min(speed, 4.0);
+    let q = vec2<f32>(dot(p, along) / stretch, dot(p, side) * 1.7);
+    return wv_foam_pattern(q, vec2<f32>(speed / stretch, 0.0), t);
+}
+
+// Gust patches over still water (0 calm .. 1 gusty), drifting with the breeze.
+fn wv_gust(p: vec2<f32>, t: f32) -> f32 {
+    let g = wv_noise((p - W_GUST_DRIFT * t) * (1.0 / 24.0)) * 0.65
+        + wv_noise((p - W_GUST_DRIFT * (t * 1.3)) * (1.0 / 8.0) + vec2<f32>(5.1, 2.7)) * 0.35;
+    return smoothstep(0.46, 0.72, g);
 }
 
 // ---- screen-space reflections (water only) ----
@@ -290,8 +319,11 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     // Ripples: normal perturbation advected by the flow (still water drifts with the wind).
     let speed = length(in.vel);
     let fade = 1.0 - smoothstep(W_RIPPLE_NEAR_M, W_RIPPLE_FAR_M, dist);
+    let calm = 1.0 - smoothstep(0.05, 0.35, speed);
     let drift = in.vel + W_WIND_DRIFT * (1.0 - smoothstep(0.0, 0.5, speed));
-    let amp = 0.012 + 0.04 * clamp(speed / 3.0, 0.0, 1.0) + 0.03 * rain;
+    // Cat's paws: gusts roughen patches of still water and leave glassy lanes between them.
+    let gust = wv_gust(abs_xz, t) * calm * (1.0 - smoothstep(120.0, 600.0, dist));
+    let amp = (0.012 + 0.04 * clamp(speed / 3.0, 0.0, 1.0) + 0.03 * rain) * mix(1.0, mix(0.4, 2.2, gust), calm);
     var slope = vec2<f32>(0.0);
     if (fade > 0.0) {
         slope = wv_ripple_slope(abs_xz, drift, t, 2.5) * amp;
@@ -321,6 +353,12 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
         let thr = mix(0.72, 0.38, amount);
         foam = amount * smoothstep(thr, thr + 0.12, wv_foam_pattern(abs_xz, drift, t));
     }
+    // Streaks: thin lines of foam and bubbles combed out along the current.
+    let a_streak = smoothstep(W_STREAK_SPEED, 1.4, speed) * 0.5 * (1.0 - smoothstep(50.0, 140.0, dist));
+    if (a_streak > 0.01) {
+        let sp = wv_streak_pattern(abs_xz, in.vel, t);
+        foam = max(foam, a_streak * smoothstep(0.66, 0.80, sp));
+    }
 
     let sun = frame.sun.xyz;
     let sun_i = frame.sun.w;
@@ -331,12 +369,20 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     }
     let sun_c = sun_color();
     let sky_irr = sky_irr_up();
-    let turb = select(0.0, smoothstep(1.0, 3.0, speed), hydro);
 
-    // Body: light scattered back out of the water column.
-    let trans = exp(-(W_ABSORB + W_SILT_ABSORB * turb) * path);
+    // Inherent optics: the clear water of the material data plus the suspended sediment the
+    // hydro carries in this column (scattering, and absorption a share of it).
+    let sed_b = hydro_at(abs_xz).y;
+    let a = env.w_absorb.rgb + env.w_suspended.rgb * sed_b;
+    let b = env.w_scatter.rgb + vec3<f32>(sed_b);
+    let bb = env.w_scatter.rgb * env.w_absorb.w + vec3<f32>(sed_b * W_SED_BACKSCATTER);
+    // Beer-Lambert: the image of the bed loses a + b per metre of view path, and the light that
+    // lit it lost (a + b_b) / mu_d per metre of depth on the way down.
+    let k_down = (a + bb) * (1.0 / W_MU_DOWN);
+    let trans = exp(-(a + b) * path - k_down * min(depth_m, W_MAX_PATH_M));
+    // Body: light scattered back out of the column (Gordon), filling in what the bed loses.
     let down_light = sun_c * (max(sun.y, 0.0) * sun_i * vis) + sky_irr;
-    let body = mix(W_BODY, W_SILT_BODY, turb) * down_light * (vec3<f32>(1.0) - trans);
+    let body = W_GORDON_F * bb / (a + bb) * down_light * (vec3<f32>(1.0) - trans);
 
     // Wet film: where the column is thinner than a few centimetres the water has no sheen of its
     // own, so riverbanks never show blue sky paint.
@@ -371,6 +417,8 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
         let ssr = water_ssr(in.rel, r, tex_size, ign(in.pos.xy), dot(in.rel, frame.cam_fwd.xyz));
         refl = mix(sky_refl, ssr.rgb + sun_glint * glitter, ssr.a);
     }
+    // A gust-roughened patch mirrors a blurred, darker sky than the glassy water beside it.
+    refl *= 1.0 - 0.2 * gust;
 
     // Refracted bed: the hdr copy behind the surface, nudged by the ripple normal while the sample
     // stays underwater (a closer opaque pixel there would smear the bank over the water).

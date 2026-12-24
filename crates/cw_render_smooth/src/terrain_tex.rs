@@ -30,7 +30,7 @@ pub fn bake_wgsl() -> &'static str {
 /// World size of one tile of a layer, metres.
 const LAYER_SCALE_M: [f32; LAYER_COUNT as usize] = [2.0, 3.0, 1.6, 3.2, 1.6, 2.4];
 
-/// One entry of the GPU material table, mirrors `Mat` in `smooth_terrain.wgsl` (64 bytes).
+/// One entry of the GPU material table, mirrors `Mat` in `smooth_terrain.wgsl` (80 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct MaterialGpu {
@@ -55,10 +55,15 @@ pub struct MaterialGpu {
     pub scan_top_tint: [f32; 3],
     /// Layer used on the top projection (the set's `top_set`, else `scan_layer`).
     pub scan_top_layer: u32,
+    /// Porosity in `[0, 1)` (0 for liquids and gases): how much darker the surface gets when
+    /// the soil water of the hydro saturates it.
+    pub porosity: f32,
+    /// Padding to the 16-byte stride of the WGSL array.
+    pub _pad: [f32; 3],
 }
 
 // The WGSL `Mat` struct is laid out for exactly this size.
-const _: () = assert!(size_of::<MaterialGpu>() == 64);
+const _: () = assert!(size_of::<MaterialGpu>() == 80);
 
 impl Default for MaterialGpu {
     fn default() -> Self {
@@ -73,6 +78,8 @@ impl Default for MaterialGpu {
             scan_layer: NO_SCAN,
             scan_top_tint: [1.0; 3],
             scan_top_layer: NO_SCAN,
+            porosity: 0.0,
+            _pad: [0.0; 3],
         }
     }
 }
@@ -135,6 +142,8 @@ pub fn material_gpu_table(registry: &MaterialRegistry, scan: &ScanLayout) -> Vec
             scale_m: LAYER_SCALE_M[layer as usize],
             contrast: m.detail.contrast,
             is_grass: u32::from(cover),
+            porosity: m.porosity().unwrap_or(0.0),
+            _pad: [0.0; 3],
         };
     }
     table

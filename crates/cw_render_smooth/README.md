@@ -7,16 +7,17 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, a
   main pass without MSAA, a physical atmosphere, auto exposure and AgX.
 - **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
-  `set_dynamic_boxes`, `set_fauna`, `set_water_grid`, `set_water_state`, `set_point_lights`, `render`,
-  `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `MesherKind`, `SmoothStats`, `TreeDetailTier`,
+  `set_dynamic_boxes`, `set_fauna`, `set_water_grid`, `set_water_state`, `set_cloud_weather`, `cloud_data`,
+  `set_cloud_data`, `set_point_lights`, `render`,
+  `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `CloudWeather`, `WEATHER_SIZE`,
+  `coverage_byte`, `MesherKind`, `SmoothStats`, `TreeDetailTier`,
   `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`, `far_worker::{FarJob, FarWorker, FarPoll}`, `fauna::{FaunaInstance,
   Rig, pose, solve_2bone_ik, stride_m, mesh::build_mesh}`.
 - **Dependencies:** `cw_core`, `cw_data`, `cw_flora`, `cw_voxel`, `cw_render` (camera, settings, far terrain
   and timing types only), `wgpu`, `rayon`, `png` (scan PNGs), `texpresso` (BC encode / decode of
   the scan sets).
 - **Atmosphere (S1B):** `atmos.rs` + `smooth_atmos.wgsl` implement Hillaire 2020: transmittance and
-  multi-scatter LUTs (built once), a per-frame 192 x 108 sky view LUT with the drifting clouds
-  composited in, a 32^3 aerial perspective froxel LUT (replaces every hand-tuned fog formula) and
+  multi-scatter LUTs (built once), a per-frame cloud-free 192 x 108 sky view LUT, a 32^3 aerial perspective froxel LUT (replaces every hand-tuned fog formula) and
   a 1-workgroup L2 spherical harmonics pass (sky ambient + sun colour). `exposure.rs` +
   `smooth_exposure.wgsl`: 64-bin log-luminance histogram, trimmed mean, eased adaptation; the
   resolve pass multiplies the adapted exposure in before AgX. Scene shaders write unexposed HDR.
@@ -26,7 +27,7 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   12-step screen-space contact shadow to the direct light only, and applies the aerial
   perspective once for every opaque pixel. Far clipmap vertices carry 8 baked horizon bytes
   (`far_mesh::horizon_bytes`, second vertex stream, `vs_far`) that shadow terrain beyond the last
-  cascade. The sky pass draws the clouds per pixel over a cloud-free sky view LUT.
+  cascade. The sky pass draws the clear sky; the volumetric clouds are composited over the frame.
 - **Smoke:** `set_smoke_grid` binds the atmosphere window; `smooth_smoke.wgsl` marches it after the water pass.
 
 Both meshers share everything but the vertex placement: a blurred `[1, 2, 1]^3` density, one vertex
@@ -175,7 +176,8 @@ rounded, root-darkened blades; leaves get thin-surface transmission and dithered
 
 - Water (`smooth_water.wgsl`): reads `hdr_copy` (copy of the opaque HDR frame) for refraction and 20-step screen-space reflections against the depth copy (sky LUT fallback), thin-film suppression below 3 cm, Toksvig-style glitter lobe.
 - `post.rs` / `smooth_post.wgsl`: Dual-Kawase bloom (5 down, 4 up mips, soft knee 1.2 on exposed colour) and quarter-resolution radial sun shafts; `smooth_resolve.wgsl` adds `bloom * 0.045` and `shafts * 0.35` before AgX (display path only, never the TAA history). Not timed separately (counted in `total`).
-- Cloud shadows: `cloud_sun_shadow` in `smooth_terrain.wgsl` (terrain, trees, water).
+- Cloud shadows: `cloud_sun_shadow` in `smooth_terrain.wgsl` (terrain, trees, water); since R5 Stage 4 it
+  reads the cloud shadow map (below).
 - Cascade 2 re-renders at most every 4th frame on drift (`cascade_cache::amortize_last`).
 
 **Photoscan sets (Round-3 #4):** `scan_tex.rs` (`ScanTextures`, `ScanLayout`) decodes the packed CC0 PNGs of
@@ -218,3 +220,35 @@ Voxels stay the truth; meshes here are proxies of them.
   - `the_cap_disc_is_a_fan_facing_its_normal`
   - `body_shaders_validate`
   - `digging_half_a_physical_boulder_swaps_the_proxy_for_voxels`: the proxy shows while intact and the chunk mesh leaves the boulder out. After half is dug, the proxy goes, nothing is masked, and the rest is drawn from its voxels.
+
+## R5 Stage 4: volumetric cumulus, river optics
+
+- **Clouds** (`clouds.rs`, `smooth_clouds.wgsl`, data in `assets/data/clouds.ron` via `cw_data::CloudsData`):
+  a 128^3 RGBA8 Perlin-Worley and a 32^3 Worley texture are baked once on the GPU. The layer (base 1200 m,
+  top 2600 m) is shaped by the coverage map of `CloudWeather` (256^2 R8 around the camera, set with
+  `set_cloud_weather`; the climatology outside it), a height gradient that rises with the cover, and
+  detail erosion. The march runs at quarter resolution (half per axis) with a 2 x 2 checkerboard: one
+  pixel of each block per frame, at most 48 primary steps and a 6-step light march, early out at
+  T < 0.02 (the cloud then counts as opaque so the sun disk never leaks). Light: dual-lobe
+  Henyey-Greenstein with 3 multiple-scattering octaves (Wrenninge 2013), powder on the sunlit side,
+  sky and ground ambient, and the aerial perspective froxels at the cloud's mean distance. The
+  reconstruction reprojects directions with the previous rotation and keeps an exponential history
+  (a fresh march weighs 0.25), and a full-resolution composite blends premultiplied over the opaque
+  frame where the scene is farther than the cloud. A 24-step dome pass writes the cloudy sky view
+  (reflections and the sky SH; the sky view LUT itself stays cloud-free). The 512^2 shadow map over
+  8 km is rebaked at 2 Hz (or on a 1 km recentre / new weather) and drifted with the wind between
+  bakes; terrain, trees and water sample it in their sun visibility. Timed as `cloud_ms` (slots 22-25); the hydro surface bake below goes to `water_ms` (slots 26-27).
+- **Hydro surface** (`hydro_surface.rs`, `smooth_hydro_surface.wgsl`): four times a second a 1024^2
+  `Rgba16Float` texture over the hydro window is baked from the hydro buffers (read only):
+  r = soil saturation (1 under water), g = scattering (1/m) of the suspended sediment of the column
+  (`sediment * k / depth`, k per channel from `cw_render::sediment_scatter_m_per_bu`). It drives wet
+  banks (`albedo * (1 - 0.45 s porosity)`, roughness towards 0.25; `MaterialGpu` carries the porosity,
+  80 bytes) and the turbidity of the water. Without a hydro grid it is off.
+- **Water optics** (`smooth_water.wgsl`): absorption, scattering and backscatter ratio come from the
+  liquid material's `optics` (`env` uniform, binding 22). The refracted bed follows Beer-Lambert over
+  the view path plus the downwelling path, the body colour is Gordon's `0.33 b_b / (a + b_b)` of the
+  down-welling light, suspended sediment adds scattering and a share of absorption. Foam streaks are
+  combed along the flow and stretched with the speed; calm water gets drifting cat's paws (gusts) that
+  roughen the ripples and dim the mirror.
+- Frame bind group: 21 cloud shadow map, 22 `Env` uniform, 23 hydro surface (the fragment stage now
+  uses 17 sampled textures; `cw_gpu` requests 24).

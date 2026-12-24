@@ -1005,6 +1005,7 @@ impl Game {
             &opts.overrides,
             (camera.position_m.x, camera.position_m.z),
             stream_cfg_radius_m,
+            &registry,
         )?;
         // The climate runs before the hydro (it posts the rain field the hydro reads in the same
         // tick) and before the atmosphere (which follows its ambient air).

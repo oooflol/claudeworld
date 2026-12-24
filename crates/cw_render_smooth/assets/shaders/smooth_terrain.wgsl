@@ -81,6 +81,8 @@ struct Mat {
     scan_layer: u32,
     scan_top_tint: vec3<f32>,
     scan_top_layer: u32,
+    // Porosity (wet soil darkens by up to 45 % of it).
+    porosity: f32,
 }
 @group(0) @binding(10) var<storage, read> materials: array<Mat>;
 @group(0) @binding(11) var terrain_pbr: texture_2d_array<f32>;
@@ -100,6 +102,30 @@ struct Mat {
 @group(0) @binding(18) var scan_nrm: texture_2d_array<f32>;
 @group(0) @binding(19) var<uniform> scan_sets: array<vec4<f32>, 8>;
 @group(0) @binding(20) var scan_rao: texture_2d_array<f32>;
+// Volumetric clouds (clouds.rs): top-down transmittance of the layer along the sun (r).
+@group(0) @binding(21) var cloud_shadow: texture_2d<f32>;
+
+// Environment of the frame (mirrors `EnvUniform` in renderer.rs).
+struct Env {
+    // Cloud shadow map: world (x, z) of its minimum corner, 1 / extent (1/m), cloud base (m).
+    cloud_map: vec4<f32>,
+    // Drift (x, z) of the clouds since the map was baked (m), mean transmittance outside the map,
+    // 1 when the map is valid.
+    cloud_drift: vec4<f32>,
+    // Hydro surface texture: world (x, z) of the centre of texel (0, 0), 1 / extent (1/m), 1 when
+    // valid.
+    hydro: vec4<f32>,
+    // Water optics (cw_data): absorption (1/m) rgb, backscattered share of the scattering.
+    w_absorb: vec4<f32>,
+    // Scattering (1/m) of the clear water rgb, texel size of the hydro surface texture (m).
+    w_scatter: vec4<f32>,
+    // Absorption of suspended sediment relative to its scattering rgb.
+    w_suspended: vec4<f32>,
+}
+@group(0) @binding(22) var<uniform> env: Env;
+// Hydro surface (renderer.rs `HydroSurface`): r = soil saturation 0..1, g = scattering (1/m) of
+// the suspended sediment of the water column, over the drawn hydro window.
+@group(0) @binding(23) var hydro_surface: texture_2d<f32>;
 
 const NO_SCAN: u32 = 0xffffffffu;
 // Patched to `false` by the renderer when no photoscan set loaded: the scan code then never reaches
@@ -253,91 +279,61 @@ fn sky_lut(dir: vec3<f32>) -> vec4<f32> {
     return textureSampleLevel(sky_view, atmos_sampler, sky_uv(dir), 0.0);
 }
 
-// ---- per-pixel clouds (the sky pass; keep in sync with `clouds` in smooth_atmos.wgsl) ----
+// ---- volumetric clouds and the hydro surface ----
 
-const CLOUD_ALT_M: f32 = 1800.0;
-const CLOUD_WIND: vec2<f32> = vec2<f32>(7.0, 3.0);
-
-fn cloud_fbm(p: vec2<f32>, z: f32, octaves: i32) -> f32 {
-    var amp = 0.5;
-    var freq = 1.0;
-    var sum = 0.0;
-    var norm = 0.0;
-    for (var i = 0; i < octaves; i++) {
-        sum += amp * vnoise3(vec3<f32>(p * freq, z * freq + f32(i) * 1.7));
-        norm += amp;
-        amp *= 0.5;
-        freq *= 2.03;
-    }
-    return sum / norm;
-}
-
-// Cloud layer along `dir`: rgb radiance and coverage alpha, over the clear sky `sky_clear_col`.
-// The clear sky towards the zenith lights the undersides; the sun colour is the one at the camera.
-fn sky_clouds(dir: vec3<f32>, sky_clear_col: vec3<f32>) -> vec4<f32> {
-    let h = CLOUD_ALT_M - frame.cam_pos.y;
-    if (dir.y <= 0.02 || h <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let sun = frame.sun.xyz;
-    let t_s = frame.extra.x;
-    let hit = frame.cam_pos.xz + dir.xz * (h / dir.y) + CLOUD_WIND * t_s;
-    let uv = hit / 2600.0;
-    let z = t_s * 0.004;
-    let d = smoothstep(0.50, 0.68, cloud_fbm(uv, z, 4));
-    if (d <= 0.001) {
-        return vec4<f32>(0.0);
-    }
-    let toward = sun.xz / max(sun.y, 0.25) * 0.05;
-    let d_sun = smoothstep(0.50, 0.68, cloud_fbm(uv + toward, z, 2));
-    let lit = clamp(1.0 - 0.85 * d_sun + 0.35 * (1.0 - d), 0.0, 1.0);
-    let sky_up = textureSampleLevel(sky_clear, atmos_sampler, sky_uv(vec3<f32>(0.0, 1.0, 0.0)), 0.0).rgb;
-    let sun_c = sun_color();
-    let sd = max(dot(dir, sun), 0.0);
-    let silver = pow(sd, 6.0) * (1.0 - d) * 1.2;
-    let sun_e = frame.sun.w * 3.14159265;
-    let top = sun_c * (sun_e * (0.20 + 0.32 * lit + silver * lit) * 0.31830989) + sky_up * 0.8;
-    let under = sky_up * vec3<f32>(0.90, 0.95, 1.0) * 1.8 + sun_c * (sun_e * 0.03);
-    var col = mix(under, top, lit);
-    col += sun_c * (sun_e * pow(sd, 3.0) * (0.3 + 0.7 * lit) * (0.25 * 0.31830989));
-    let haze = smoothstep(0.02, 0.22, dir.y);
-    col = mix(sky_clear_col, col, haze);
-    return vec4<f32>(col, d * haze);
-}
-
-// Share of the sun left at `rel` (camera relative) after the drifting cloud layer: the point is
-// projected along the sun onto the cloud plane and looks up the very cloud field the sky draws
-// (two octaves only). Fades out when the sun is low so sunsets stay warm and dramatic.
+// Share of the sun the volumetric clouds leave at `rel` (camera relative): the point is
+// projected along the sun onto the cloud base and looks up the top-down transmittance map
+// (baked at 2 Hz, shifted by the drift of the clouds since). Outside the map the mean
+// transmittance of the climatological cover applies. Fades out when the sun is low so sunsets
+// stay warm.
 fn cloud_sun_shadow(rel: vec3<f32>) -> f32 {
     let sun = frame.sun.xyz;
-    let fade = smoothstep(0.05, 0.20, sun.y);
-    if (fade <= 0.0) {
+    let fade = smoothstep(0.04, 0.16, sun.y);
+    if (fade <= 0.0 || env.cloud_drift.w < 0.5) {
         return 1.0;
     }
     let wp = frame.cam_pos.xyz + rel;
-    let t_cloud = (CLOUD_ALT_M - wp.y) / max(sun.y, 0.08);
-    if (t_cloud <= 0.0) {
+    let up = env.cloud_map.w - wp.y;
+    if (up <= 0.0) {
         return 1.0;
     }
-    let t_s = frame.extra.x;
-    let hit = wp.xz + sun.xz * t_cloud + CLOUD_WIND * t_s;
-    let cov = smoothstep(0.50, 0.68, cloud_fbm(hit / 2600.0, t_s * 0.004, 2));
-    return mix(1.0, mix(1.0, 0.52, cov), fade);
+    let p = wp.xz + sun.xz * (up / sun.y) + env.cloud_drift.xy;
+    let uv = (p - env.cloud_map.xy) * env.cloud_map.z;
+    let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
+    var t = env.cloud_drift.z;
+    if (edge > 0.0) {
+        let s = textureSampleLevel(cloud_shadow, atmos_sampler, uv, 0.0).r;
+        t = mix(t, s, smoothstep(0.0, 0.08, edge));
+    }
+    return mix(1.0, t, fade);
 }
 
-// The sky pass's sky: the clear sky LUT with razor-sharp per-pixel clouds, the sun disk dimmed by
-// them and the stars. (Water reflections and the ambient SH use the low-resolution `sky`.)
+// Hydro surface at world (x, z): r = soil saturation, g = sediment scattering (1/m); zero
+// outside the hydro window.
+fn hydro_at(xz: vec2<f32>) -> vec2<f32> {
+    if (env.hydro.w < 0.5) {
+        return vec2<f32>(0.0);
+    }
+    let uv = (xz - env.hydro.xy) * env.hydro.z + 0.5 * env.hydro.z * env.w_scatter.w;
+    let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
+    if (edge <= 0.0) {
+        return vec2<f32>(0.0);
+    }
+    // Fades out over the outer 5 % of the window, so its border never shows as a line.
+    return textureSampleLevel(hydro_surface, atmos_sampler, uv, 0.0).rg * smoothstep(0.0, 0.05, edge);
+}
+
+// The sky pass's sky: the clear sky LUT, the sun disk and the stars (the volumetric clouds are
+// composited over the finished frame and dim them). Water reflections and the ambient SH use
+// the cloudy `sky`.
 fn sky_crisp(dir: vec3<f32>) -> vec3<f32> {
     var col = textureSampleLevel(sky_clear, atmos_sampler, sky_uv(dir), 0.0).rgb;
-    let cl = sky_clouds(dir, col);
-    col = mix(col, cl.rgb, cl.a);
-    let vis = 1.0 - cl.a;
     var disk = 0.0;
     if (frame.sun.w > 0.0) {
         disk = smoothstep(0.99975, 0.99992, dot(dir, frame.sun.xyz)) * 400.0 * frame.sun.w;
     }
-    col += sun_color() * disk * vis;
-    col += stars(dir) * vis;
+    col += sun_color() * disk;
+    col += stars(dir);
     return col;
 }
 
@@ -1069,6 +1065,17 @@ fn far_canopy(canopy: f32, fade: f32, wp: vec3<f32>, albedo: ptr<function, vec3<
 // Shared terrain shading body of `fs_chunk` and `fs_far`: `n_in` is the smooth surface normal,
 // `mat_ids` / `mat_w` the (up to four) materials and their weights, `canopy` the baked forest
 // density (far terrain only).
+// Wet banks: soil the hydro holds saturated darkens (water fills the pores and less light
+// leaves them: up to 45 % of the porosity) and turns glossy (roughness towards 0.25).
+fn wet_ground(albedo: vec3<f32>, rough: ptr<function, f32>, wp: vec3<f32>, porosity: f32) -> vec3<f32> {
+    let wet = hydro_at(wp.xz).x;
+    if (wet <= 0.0) {
+        return albedo;
+    }
+    *rough = mix(*rough, min(*rough, 0.25), wet);
+    return albedo * (1.0 - 0.45 * wet * porosity);
+}
+
 fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, canopy: f32) -> Opaque {
     g_frag_xy = in.pos.xy;
     if (in.horizon > -1.0) {
@@ -1148,11 +1155,13 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     var tilt = vec3<f32>(0.0);
     var hsum = 0.0;
     var grass_w = 0.0;
+    var porosity = 0.0;
     for (var i = 0u; i < 4u; i++) {
         if (hw[i] < 0.02) {
             continue;
         }
         let m = materials[(mat_ids >> (8u * i)) & 255u];
+        porosity += hw[i] * m.porosity;
         let p = pat[i];
         if (SCAN_ENABLED && m.scan_layer != NO_SCAN && in.far_flag < 0.5) {
             var scan_ao = 1.0;
@@ -1185,6 +1194,7 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     rough = rough / max(hsum, 1.0e-4);
     tilt = tilt / max(hsum, 1.0e-4);
     n = normalize(n + (tilt - n * dot(tilt, n)));
+    albedo = wet_ground(albedo, &rough, wp, porosity / max(hsum, 1.0e-4));
 
     // Weathering: darker crevices, water-staining streaks down steep faces, and the distance
     // stable macro breakup.
@@ -1288,12 +1298,14 @@ fn shade_chunk(in: VsOut) -> Opaque {
     var tilt = vec3<f32>(0.0);
     var hsum = 0.0;
     var grass_w = 0.0;
+    var porosity = 0.0;
     for (var i = 0u; i < 4u; i++) {
         if (hw[i] < 0.02) {
             continue;
         }
         let m = materials[(in.mat_ids >> (8u * i)) & 255u];
         let p = pat[i];
+        porosity += hw[i] * m.porosity;
         if (SCAN_ENABLED && m.scan_layer != NO_SCAN) {
             var scan_ao = 1.0;
             var scan_r = m.roughness;
@@ -1324,6 +1336,7 @@ fn shade_chunk(in: VsOut) -> Opaque {
     rough = rough / max(hsum, 1.0e-4);
     tilt = tilt / max(hsum, 1.0e-4);
     n = normalize(n + (tilt - n * dot(tilt, n)));
+    albedo = wet_ground(albedo, &rough, wp, porosity / max(hsum, 1.0e-4));
 
     albedo *= mix(0.80, 1.0, smoothstep(0.35, 1.0, in.ao));
     if (steep > 0.0 && df > 0.0) {

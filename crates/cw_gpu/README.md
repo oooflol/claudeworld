@@ -10,3 +10,5 @@ wgpu setup shared by rendering and GPU simulations.
 - `GpuError` (`thiserror`).
 
 **Depends on:** `wgpu`, `pollster`, `thiserror`, `tracing`. No windowing dependency; any window handle that converts to `wgpu::SurfaceTarget` works.
+
+**R5 Stage 4:** `RENDER_SAMPLED_TEXTURES_PER_STAGE` (24, capped by the adapter): every device (also without `max_buffer_limits`) asks for more sampled textures per shader stage than the WebGPU default of 16; the smooth renderer's water pass needs 17.
