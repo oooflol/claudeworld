@@ -44,7 +44,7 @@ fn vs_bake(v: BakeIn) -> BakeVs {
     out.pos = tile.view_proj * vec4<f32>(v.pos, 1.0);
     out.normal = normalize(v.normal.xyz);
     out.uv = v.uv;
-    out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 4.0));
+    out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 255.0));
     out.tint = v.extra.z;
     return out;
 }

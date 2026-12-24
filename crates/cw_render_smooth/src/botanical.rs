@@ -50,7 +50,8 @@ pub struct BotVertex {
     pub normal: [i8; 4],
     /// Texture coordinates (cards: sprig texture; wood: around, along in metres).
     pub uv: [f32; 2],
-    /// unorm8: part (0 wood, 255 leaf card), style layer * 64 (0..=4, 4 saturates at 255), ambient tint, wind weight.
+    /// unorm8: part (0 wood, 255 leaf card), leaf style layer (the byte is the layer index, so
+    /// shaders decode `round(extra.y * 255)`), ambient tint, wind weight.
     pub extra: [u8; 4],
 }
 
@@ -141,7 +142,7 @@ impl Mesher {
             uv,
             extra: [
                 if leaf { 255 } else { 0 },
-                (u32::from(self.style) * 64).min(255) as u8,
+                self.style,
                 u(tint / 1.25),
                 u(wind),
             ],
@@ -1265,6 +1266,31 @@ mod tests {
     fn plants() -> PlantRegistry {
         let reg = MaterialRegistry::load_bundled().expect("materials");
         PlantRegistry::load_bundled(&reg).expect("plants")
+    }
+
+    #[test]
+    fn leaf_vertices_store_the_style_layer_index_itself() {
+        // Shaders decode `round(unorm * 255)`, exact for every layer of the atlas.
+        for style in 0..crate::foliage_tex::STYLE_COUNT as u32 {
+            let byte = u8::try_from(style).expect("fits a byte");
+            assert_eq!((f32::from(byte) / 255.0 * 255.0).round() as u32, style);
+        }
+        let plants = plants();
+        for name in ["oak", "birch", "conifer", "willow"] {
+            let id = plants.id_of(name).expect("species");
+            let morph = plants
+                .get(id)
+                .and_then(|s| s.morphology.as_ref())
+                .expect("morph");
+            let s = build_species(id.0, morph, TreeDetailTier::Game);
+            let leaf = s.meshes[0][0].vertices.iter().filter(|v| v.extra[0] == 255);
+            assert!(leaf.clone().count() > 0, "{name}: no leaf cards");
+            assert!(
+                leaf.clone().all(|v| u32::from(v.extra[1]) == s.style),
+                "{name}: style byte differs from layer {}",
+                s.style
+            );
+        }
     }
 
     #[test]

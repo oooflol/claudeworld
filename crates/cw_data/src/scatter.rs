@@ -1,5 +1,10 @@
 //! Landscape scatter rules (`assets/data/scatter.ron`): boulders, cliff-foot talus, fallen logs,
-//! snags and woody shrubs that the smooth renderer anchors to the live voxel surface.
+//! snags, woody shrubs and the understory (mid-story shrubs, saplings, bracken and forest-floor
+//! clutter) that the smooth renderer anchors to the live voxel surface.
+//!
+//! Besides slope, surface material and distance to water or cliffs, a rule may ask for nearby
+//! wood or rock, shade under a canopy or open sky, an elevation band, and spawn small clumps
+//! instead of singletons. All of these are optional data; Rust never names a species.
 //!
 //! Rules name materials as strings (data keys); [`ScatterRegistry::resolve`] turns them into
 //! [`MaterialId`]s. Rust never matches on a rule or material name.
@@ -27,7 +32,35 @@ pub enum ScatterKind {
     Snag,
     /// A compact multi-stem woody shrub.
     Shrub,
+    /// A broad multi-stem deciduous shrub with large rounded leaves (hazel-like mid-story).
+    HazelShrub,
+    /// A dense, low evergreen needle shrub (juniper-like, often on rock or highland).
+    JuniperShrub,
+    /// A low arching cane shrub that can carry fruit (bramble or bilberry-like).
+    BerryBush,
+    /// A fern of arching pinnate fronds (bracken-like).
+    Bracken,
+    /// A young tree: a single slender stem with a small crown.
+    Sapling,
+    /// A rounded cushion of moss on the ground, rock or deadwood.
+    MossCushion,
+    /// Small fungi on the forest floor or on deadwood (caps or shelves).
+    FloorFungi,
+    /// A patch of fallen leaves and twigs.
+    LeafLitter,
+    /// A tussock of sedge or rush blades (damp ground and banks).
+    SedgeClump,
 }
+
+/// Upper bound (exclusive) of [`ScatterRule::style_layer`]: the foliage texture array of a
+/// renderer holds at most this many card styles.
+pub const MAX_STYLE_LAYERS: u32 = 16;
+/// Largest distance (m) a proximity predicate (`near_*_m`) may ask for.
+pub const MAX_NEAR_M: f32 = 32.0;
+/// Most items one cluster may spawn.
+pub const MAX_CLUSTER_COUNT: u32 = 32;
+/// Largest cluster radius, m.
+pub const MAX_CLUSTER_RADIUS_M: f32 = 8.0;
 
 /// Smallest size multiplier a physical prop may have: a stamp below 0.5 m is a handful of voxels.
 pub const MIN_PHYSICAL_SCALE: f32 = 0.5;
@@ -60,6 +93,21 @@ pub struct ScatterRule {
     /// Only within this distance (m) of a steep face (cliff-foot talus aprons).
     #[serde(default)]
     pub near_steep_m: Option<f32>,
+    /// Only within this distance (m) of wood: a tree trunk, a snag or a fallen log (moss,
+    /// shelf fungi, leaf litter, shade-loving ferns).
+    #[serde(default)]
+    pub near_wood_m: Option<f32>,
+    /// Only within this distance (m) of rock: a boulder or an exposed rock face (juniper,
+    /// moss, crevice ferns).
+    #[serde(default)]
+    pub near_rock_m: Option<f32>,
+    /// `Some(true)`: only under a canopy (shaded forest understory, foliage overhead);
+    /// `Some(false)`: only under open sky (meadows and clearings); `None`: either.
+    #[serde(default)]
+    pub under_canopy: Option<bool>,
+    /// Only where the ground lies within this altitude band `(min, max)`, metres.
+    #[serde(default)]
+    pub elevation_range_m: Option<(f32, f32)>,
     /// Expected items per 100 m^2 of suitable ground.
     pub density_per_100m2: f32,
     /// Size multiplier range `(min, max)` of the nominal mesh (about 1 m across for boulders and
@@ -73,9 +121,32 @@ pub struct ScatterRule {
     pub tint_srgb: [u8; 3],
     /// Perceptual roughness in `[0, 1]`.
     pub roughness: f32,
+    /// Spawn a clump of `(min, max)` items around each placed one instead of a singleton
+    /// (needs [`Self::cluster_radius_m`]).
+    #[serde(default)]
+    pub cluster_count: Option<(u32, u32)>,
+    /// Radius (m) of a clump spawned by [`Self::cluster_count`].
+    #[serde(default)]
+    pub cluster_radius_m: Option<f32>,
+    /// Foliage card style (texture layer) the renderer should use for the leaf cards, below
+    /// [`MAX_STYLE_LAYERS`]; `None` lets the renderer choose from the kind.
+    #[serde(default)]
+    pub style_layer: Option<u32>,
     /// Stamp the props into the voxels at generation (worldgen) instead of drawing them only.
     #[serde(default)]
     pub physical: Option<PhysicalProp>,
+}
+
+impl ScatterRule {
+    /// Whether the rule uses one of the understory predicates (wood or rock nearby, canopy,
+    /// elevation band or clustering).
+    pub fn has_understory_predicates(&self) -> bool {
+        self.near_wood_m.is_some()
+            || self.near_rock_m.is_some()
+            || self.under_canopy.is_some()
+            || self.elevation_range_m.is_some()
+            || self.cluster_count.is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -191,16 +262,19 @@ impl ScatterRegistry {
             for (label, v) in [
                 ("near_water_m", r.near_water_m),
                 ("near_steep_m", r.near_steep_m),
+                ("near_wood_m", r.near_wood_m),
+                ("near_rock_m", r.near_rock_m),
             ] {
                 if let Some(d) = v
-                    && !(finite(d) && d > 0.0 && d <= 32.0)
+                    && !(finite(d) && d > 0.0 && d <= MAX_NEAR_M)
                 {
                     return Err(bad(
                         &r.name,
-                        format!("{label} must be within (0, 32], got {d}"),
+                        format!("{label} must be within (0, {MAX_NEAR_M}], got {d}"),
                     ));
                 }
             }
+            validate_understory(r)?;
             if !(finite(r.density_per_100m2) && r.density_per_100m2 > 0.0) {
                 return Err(bad(
                     &r.name,
@@ -259,6 +333,12 @@ impl ScatterRegistry {
                     if !fits {
                         return Err(bad(&r.name, "a FacetedRock stamp needs kind Boulder"));
                     }
+                    if r.has_understory_predicates() {
+                        return Err(bad(
+                            &r.name,
+                            "a physical prop supports only the slope, water and steep-face predicates",
+                        ));
+                    }
                     if r.scale_range.0 < MIN_PHYSICAL_SCALE {
                         return Err(bad(
                             &r.name,
@@ -279,6 +359,54 @@ impl ScatterRegistry {
         }
         Ok(out)
     }
+}
+
+/// Checks the elevation band, clustering and style fields of a rule.
+fn validate_understory(r: &ScatterRule) -> Result<(), DataError> {
+    if let Some((lo, hi)) = r.elevation_range_m
+        && !(lo.is_finite() && hi.is_finite() && lo <= hi)
+    {
+        return Err(bad(
+            &r.name,
+            format!("elevation_range_m must satisfy min <= max, got {lo}..{hi}"),
+        ));
+    }
+    match (r.cluster_count, r.cluster_radius_m) {
+        (None, None) => {}
+        (Some((lo, hi)), Some(radius)) => {
+            if !(1 <= lo && lo <= hi && hi <= MAX_CLUSTER_COUNT) {
+                return Err(bad(
+                    &r.name,
+                    format!(
+                        "cluster_count must satisfy 1 <= min <= max <= {MAX_CLUSTER_COUNT}, got {lo}..{hi}"
+                    ),
+                ));
+            }
+            if !(radius.is_finite() && radius > 0.0 && radius <= MAX_CLUSTER_RADIUS_M) {
+                return Err(bad(
+                    &r.name,
+                    format!(
+                        "cluster_radius_m must be within (0, {MAX_CLUSTER_RADIUS_M}], got {radius}"
+                    ),
+                ));
+            }
+        }
+        _ => {
+            return Err(bad(
+                &r.name,
+                "cluster_count and cluster_radius_m must be given together",
+            ));
+        }
+    }
+    if let Some(layer) = r.style_layer
+        && layer >= MAX_STYLE_LAYERS
+    {
+        return Err(bad(
+            &r.name,
+            format!("style_layer must be below {MAX_STYLE_LAYERS}, got {layer}"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -361,6 +489,83 @@ mod tests {
     fn a_minimal_rule_is_valid() {
         let reg = parse(&one(GOOD)).expect("parse");
         reg.validate(&materials()).expect("valid");
+        // Every understory field defaults to `None`: old files keep loading unchanged.
+        let r = reg.iter().next().expect("rule");
+        assert!(!r.has_understory_predicates() && r.style_layer.is_none());
+    }
+
+    const UNDERSTORY: &str = "near_wood_m: Some(3.0), near_rock_m: Some(2.0), under_canopy: Some(true), elevation_range_m: Some((120.0, 900.0)), cluster_count: Some((2, 5)), cluster_radius_m: Some(0.8), style_layer: Some(5)";
+
+    fn understory_rule(kind: &str, fields: &str) -> String {
+        format!("(rules: [(name: \"r\", kind: {kind}, {GOOD}, {fields})])")
+    }
+
+    #[test]
+    fn understory_kinds_and_predicates_parse_and_validate() {
+        let mats = materials();
+        for kind in [
+            "HazelShrub",
+            "JuniperShrub",
+            "BerryBush",
+            "Bracken",
+            "Sapling",
+            "MossCushion",
+            "FloorFungi",
+            "LeafLitter",
+            "SedgeClump",
+        ] {
+            let reg = parse(&understory_rule(kind, UNDERSTORY)).expect("parse");
+            reg.validate(&mats).expect("valid");
+            let r = reg.iter().next().expect("rule");
+            assert!(r.has_understory_predicates());
+            assert_eq!(r.cluster_count, Some((2, 5)));
+            assert_eq!(r.elevation_range_m, Some((120.0, 900.0)));
+            assert_eq!(r.under_canopy, Some(true));
+            assert_eq!(r.style_layer, Some(5));
+        }
+        // Open-sky preference and a single-item clump are fine too.
+        let open = UNDERSTORY
+            .replace("Some(true)", "Some(false)")
+            .replace("(2, 5)", "(1, 1)");
+        parse(&understory_rule("SedgeClump", &open))
+            .expect("parse")
+            .validate(&mats)
+            .expect("valid");
+    }
+
+    #[test]
+    fn bad_understory_values_are_rejected() {
+        let mats = materials();
+        for (from, to) in [
+            ("near_wood_m: Some(3.0)", "near_wood_m: Some(0.0)"),
+            ("near_wood_m: Some(3.0)", "near_wood_m: Some(40.0)"),
+            ("near_rock_m: Some(2.0)", "near_rock_m: Some(-1.0)"),
+            ("(120.0, 900.0)", "(900.0, 120.0)"),
+            ("(2, 5)", "(0, 5)"),
+            ("(2, 5)", "(6, 5)"),
+            ("(2, 5)", "(2, 99)"),
+            ("cluster_radius_m: Some(0.8)", "cluster_radius_m: Some(0.0)"),
+            (
+                "cluster_radius_m: Some(0.8)",
+                "cluster_radius_m: Some(20.0)",
+            ),
+            ("cluster_radius_m: Some(0.8)", "cluster_radius_m: None"),
+            ("cluster_count: Some((2, 5))", "cluster_count: None"),
+            ("style_layer: Some(5)", "style_layer: Some(16)"),
+        ] {
+            let text = understory_rule("Bracken", &UNDERSTORY.replace(from, to));
+            let reg = parse(&text).expect("parse");
+            assert!(reg.validate(&mats).is_err(), "{to} should be rejected");
+        }
+        // Worldgen places physical props without the understory predicates.
+        let physical = format!(
+            "{}, physical: Some((material: \"granite\", stamp: FacetedRock))",
+            "near_rock_m: Some(2.0)"
+        );
+        let reg = parse(&understory_rule("Boulder", &physical)).expect("parse");
+        assert!(reg.validate(&mats).is_err());
+        // An unknown kind is a parse error.
+        assert!(parse(&understory_rule("Mangrove", "style_layer: None")).is_err());
     }
 
     #[test]

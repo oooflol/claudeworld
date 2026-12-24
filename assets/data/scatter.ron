@@ -15,6 +15,15 @@
 //                     surface); the renderer draws the faceted mesh only while those voxels are
 //                     intact. Only boulders of at least 0.5 m (MIN_PHYSICAL_SCALE). The small
 //                     clutter stays render-only and vanishes when its support is dug away.
+// Understory (all optional, default off):
+// near_wood_m / near_rock_m  within this distance of a trunk, snag or log / a boulder or rock face
+// under_canopy        Some(true) shaded understory only, Some(false) open sky only
+// elevation_range_m   (min, max) altitude band of the ground, metres
+// cluster_count       (min, max) items per clump, with cluster_radius_m (both or neither)
+// style_layer         foliage card layer hint (< 16)
+// Kinds HazelShrub, JuniperShrub, BerryBush and Sapling draw the generic shrub for now; Bracken,
+// SedgeClump, MossCushion, FloorFungi, LeafLitter and rules using the understory predicates are
+// accepted but not drawn until the understory meshes and placement land.
 // Visual references: forest-floor deadwood volumes (Harmon et al. 1986) and talus cone geometry
 // (angle of repose 30-38 degrees, Carson and Kirkby 1972) set the order of magnitude only; the
 // numbers are tuned by eye for a believable landscape, not measured.

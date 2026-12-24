@@ -1,32 +1,45 @@
 //! Procedural leaf and needle sprig textures (no image files).
 //!
-//! Four morphological styles are painted on the CPU once, as RGBA8 layers of a 2D texture array:
-//! 0 broadleaf (clustered oval, lobed leaves), 1 slender (small pointed serrated leaves, airy),
-//! 2 conifer needles (needle fans along a woody shoot) and 3 drooping (long hanging stem with
-//! narrow leaves). The style of a species is chosen from its [`PlantMorphology`] numbers only.
+//! [`STYLE_COUNT`] morphological styles are painted on the CPU once, as RGBA8 layers of a 2D
+//! texture array. Tree crowns use 0 broadleaf (clustered oval, lobed leaves), 1 slender (small
+//! pointed serrated leaves, airy), 2 conifer needles (needle fans along a woody shoot),
+//! 3 drooping (long hanging stem with narrow leaves) and 4 needle spray; the style of a species
+//! is chosen from its [`PlantMorphology`] numbers only. Layers 5-10 are the understory cards
+//! painted by the `understory` submodule: bracken, hazel, juniper, berry cane, berry fruit and
+//! meadow plume.
 //!
-//! Each style is a full branching frond (forked woody shoot, alternating lateral twigs, 25-45
-//! individually varied leaves or needle fans) with a companion tangent-space normal map, and
+//! Each style is a full sprig (forked woody shoot, alternating lateral twigs, individually varied
+//! leaves, needles, pinnae or berries) with a companion tangent-space normal map, and
 //! [`build_bark`] paints a tileable bark albedo + normal pair.
 //!
 //! Alpha is the leaf silhouette (`>= 0.5` is solid, the shader discards the rest). RGB is a
-//! neutral light shade for leaves (the per-instance foliage colour tints it) and a brown wood
-//! shade for twigs; the two are told apart by `r - b` (see [`WOOD_RB_MIN`]). Every mip level
-//! rescales its alpha so that the share of texels above `0.5` stays that of level 0, which keeps
-//! distant cards from thinning out under the alpha test.
+//! neutral light shade for leaves (the per-instance foliage colour tints it), a brown wood shade
+//! for twigs (`r - b` above [`WOOD_RB_MIN`]) and a cool accent shade for fruit and flowers
+//! (`b - r` above [`ACCENT_BR_MIN`]) that a shader can tint with a fruit or bloom colour. Every
+//! mip level rescales its alpha so that the share of texels above `0.5` stays that of level 0,
+//! which keeps distant cards from thinning out under the alpha test.
+//!
+//! Meshes store the style in a unorm8 vertex byte that holds the layer index itself; shaders
+//! decode it with `round(extra.y * 255.0)`, exact for every index up to 255.
 
 use cw_core::glam::Vec2;
 use cw_data::{GrowthForm, PlantMorphology};
 use std::f32::consts::{PI, TAU};
 
+mod understory;
+
 /// Number of leaf styles (layers of the texture array).
-pub const STYLE_COUNT: usize = 5;
+pub const STYLE_COUNT: usize = 11;
+// Scatter data may name any layer below `MAX_STYLE_LAYERS`; the atlas must not outgrow it.
+const _: () = assert!(STYLE_COUNT as u32 <= cw_data::MAX_STYLE_LAYERS);
 /// Edge of a style layer for the game tier, texels.
 pub const GAME_TEX_SIZE: u32 = 256;
 /// Edge of a style layer for the hero tier, texels.
 pub const HERO_TEX_SIZE: u32 = 512;
 /// Twig texels have `r - b` above this; leaf texels stay below it.
 pub const WOOD_RB_MIN: f32 = 0.05;
+/// Fruit and flower (accent) texels have `b - r` above this; leaf and twig texels stay below it.
+pub const ACCENT_BR_MIN: f32 = 0.08;
 /// Supersampling per axis while painting.
 const SUPER: usize = 2;
 
@@ -41,10 +54,26 @@ pub const STYLE_DROOPING: u32 = 3;
 /// Needle-spray style: a flat feathery spray, rows of fine needles radiating from short
 /// branchlets along a central stem (spruce and fir crowns).
 pub const STYLE_SPRAY: u32 = 4;
+/// Bracken style: an arching pinnate fern frond with lobed pinnae.
+pub const STYLE_BRACKEN: u32 = 5;
+/// Hazel style: broad, rounded, doubly serrated leaves along a forked woody shoot.
+pub const STYLE_HAZEL: u32 = 6;
+/// Juniper style: dense, short glaucous needles in whorls along gnarled branchlets.
+pub const STYLE_JUNIPER: u32 = 7;
+/// Berry-cane style: an arching thorny cane with serrated trifoliate leaves (no fruit, so a
+/// harvested bush still looks whole).
+pub const STYLE_BERRY_CANE: u32 = 8;
+/// Berry-fruit style: clusters of glossy berries (accent texels) on short pedicels among a few
+/// small leaves, laid over a berry bush while it carries fruit.
+pub const STYLE_BERRY_FRUIT: u32 = 9;
+/// Meadow-plume style: tall arching grass blades with oat-like seed plumes and small umbel and
+/// clover flower heads (accent texels).
+pub const STYLE_MEADOW_PLUME: u32 = 10;
 
-/// Whether `style` paints conifer needles (fans or sprays) rather than leaf blades.
+/// Whether `style` paints conifer needles (fans, sprays or juniper whorls) rather than leaf
+/// blades.
 pub fn is_needle_style(style: u32) -> bool {
-    style == STYLE_NEEDLES || style == STYLE_SPRAY
+    style == STYLE_NEEDLES || style == STYLE_SPRAY || style == STYLE_JUNIPER
 }
 
 /// Picks the leaf style of a species from its morphology (never from a name).
@@ -141,6 +170,10 @@ enum Blade {
     Serrated,
     /// Long, narrow and slightly pointed.
     Narrow,
+    /// Lanceolate fern pinna, deeply cut into rounded lobes that fade towards the tip.
+    Pinnatifid,
+    /// Rounded-ovate with a pointed tip and two orders of forward-pointing teeth.
+    DoublySerrated,
 }
 
 impl Blade {
@@ -149,10 +182,20 @@ impl Blade {
             Self::Oval | Self::Lobed => (PI * s).sin().max(0.0).powf(0.62),
             Self::Serrated => (PI * s.powf(0.72)).sin().max(0.0).powf(0.8),
             Self::Narrow => (PI * s.powf(0.8)).sin().max(0.0).powf(0.9),
+            Self::Pinnatifid => (s / 0.1).min(1.0).sqrt() * (1.0 - s).max(0.0).powf(0.7),
+            Self::DoublySerrated => (PI * s.powf(0.62)).sin().max(0.0).powf(0.55),
         };
         match self {
             Self::Lobed => base * (0.82 + 0.18 * (s * TAU * 3.0).cos()),
             Self::Serrated => base * (0.86 + 0.14 * ((s * 46.0).fract() * 2.0 - 1.0).abs()),
+            Self::Pinnatifid => {
+                let lobe = (1.0 - ((s * 8.0).fract() * 2.0 - 1.0).abs()).sqrt();
+                let cut = 0.42 + 0.58 * lobe;
+                base * (cut + (1.0 - cut) * smooth01(0.7, 1.0, s))
+            }
+            Self::DoublySerrated => {
+                base * (0.86 + 0.09 * (s * 17.0).fract() + 0.05 * (s * 51.0).fract())
+            }
             _ => base,
         }
     }
@@ -406,6 +449,13 @@ pub fn decode_normal(p: &[u8]) -> [f32; 3] {
 
 const WOOD: [f32; 3] = [0.34, 0.23, 0.14];
 
+/// Accent (fruit or flower) shade of brightness `v`: cool-shifted so `b - r` stays above
+/// [`ACCENT_BR_MIN`] for every `v` the painters use (`>= 0.3`).
+fn accent_color(v: f32) -> [f32; 3] {
+    let v = v.clamp(0.3, 1.0);
+    [v * 0.7, v * 0.78, v]
+}
+
 fn wood_color(t: f32, side: f32) -> [f32; 3] {
     let k = (1.0 - 0.25 * t) * (1.0 - 0.3 * side);
     [WOOD[0] * k, WOOD[1] * k, WOOD[2] * k]
@@ -651,11 +701,20 @@ fn paint_spray(c: &mut Canvas, hs: &dyn Fn(u32, u32) -> f32) {
 fn paint_style(style: u32, size: u32) -> Canvas {
     let mut c = Canvas::new(size, style);
     let hs = |i: u32, j: u32| hash01(style * 1000 + i, j);
-    if style == STYLE_SPRAY {
-        paint_spray(&mut c, &hs);
-        return c;
+    match style {
+        STYLE_SPRAY => paint_spray(&mut c, &hs),
+        STYLE_BRACKEN => understory::paint_bracken(&mut c),
+        STYLE_HAZEL => {
+            understory::hazel_frond().paint(&mut c, &hs);
+        }
+        STYLE_JUNIPER => understory::paint_juniper(&mut c, &hs),
+        STYLE_BERRY_CANE => understory::paint_berry_cane(&mut c, &hs),
+        STYLE_BERRY_FRUIT => understory::paint_berry_fruit(&mut c, &hs),
+        STYLE_MEADOW_PLUME => understory::paint_meadow_plume(&mut c, &hs),
+        _ => {
+            frond_spec(style).paint(&mut c, &hs);
+        }
     }
-    frond_spec(style).paint(&mut c, &hs);
     c
 }
 
@@ -1081,12 +1140,158 @@ mod tests {
 
     #[test]
     fn fronds_hold_dozens_of_leaves() {
-        for style in 0..STYLE_COUNT as u32 {
+        for style in STYLE_BROADLEAF..=STYLE_DROOPING {
             let mut c = Canvas::new(GAME_TEX_SIZE, style);
             let hs = |i: u32, j: u32| hash01(style * 1000 + i, j);
             let n = frond_spec(style).paint(&mut c, &hs);
             assert!((25..=45).contains(&n), "style {style}: {n} leaves");
         }
+    }
+
+    /// Solid texels of a layer split into (leaf, wood, accent) by the shader's colour rules.
+    fn texel_classes(rgba: &[u8]) -> (usize, usize, usize) {
+        let (mut leaf, mut wood, mut accent) = (0, 0, 0);
+        for p in rgba.chunks_exact(4).filter(|p| p[3] >= 200) {
+            let (r, b) = (f32::from(p[0]) / 255.0, f32::from(p[2]) / 255.0);
+            if r - b > WOOD_RB_MIN {
+                wood += 1;
+            } else if b - r > ACCENT_BR_MIN {
+                accent += 1;
+            } else {
+                leaf += 1;
+            }
+        }
+        (leaf, wood, accent)
+    }
+
+    #[test]
+    fn understory_layers_keep_leaf_wood_and_accent_texels_apart() {
+        for style in 0..STYLE_COUNT as u32 {
+            let (leaf, wood, accent) = texel_classes(&generate_style(style, GAME_TEX_SIZE));
+            let fruit_or_flowers = style == STYLE_BERRY_FRUIT || style == STYLE_MEADOW_PLUME;
+            assert_eq!(
+                accent > 300,
+                fruit_or_flowers,
+                "style {style}: {accent} accent"
+            );
+            if !fruit_or_flowers {
+                assert_eq!(accent, 0, "style {style}: stray accent texels");
+            }
+            assert!(leaf > 1500, "style {style}: {leaf} leaf texels");
+            // Every understory card except the grass tuft has a woody stem or stipe.
+            if style != STYLE_MEADOW_PLUME {
+                assert!(wood > 100, "style {style}: {wood} wood texels");
+            }
+        }
+        // Berries dominate the fruit card; florets are a small accent on the meadow card.
+        let (leaf, _, accent) = texel_classes(&generate_style(STYLE_BERRY_FRUIT, GAME_TEX_SIZE));
+        assert!(
+            accent * 2 > leaf,
+            "fruit card: {accent} berries, {leaf} leaf"
+        );
+    }
+
+    #[test]
+    fn the_new_layers_are_distinct_and_deterministic() {
+        let layers: Vec<Vec<u8>> = (STYLE_BRACKEN..STYLE_COUNT as u32)
+            .map(|s| generate_style(s, GAME_TEX_SIZE))
+            .collect();
+        for (i, a) in layers.iter().enumerate() {
+            assert_eq!(a, &generate_style(STYLE_BRACKEN + i as u32, GAME_TEX_SIZE));
+            for b in &layers[i + 1..] {
+                let differ = a.chunks_exact(4).zip(b.chunks_exact(4));
+                let differ = differ
+                    .filter(|(p, q)| (p[3] >= 128) != (q[3] >= 128))
+                    .count();
+                assert!(
+                    differ > 4000,
+                    "layers {i} and a later one share a silhouette"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_silhouettes_stay_inside_the_card() {
+        // A one-texel border ring of an understory card is almost empty: nothing is clipped by
+        // the card edge except the stems entering at the bottom.
+        for style in STYLE_BRACKEN..STYLE_COUNT as u32 {
+            let size = GAME_TEX_SIZE as usize;
+            let layer = generate_style(style, GAME_TEX_SIZE);
+            let solid = |x: usize, y: usize| layer[(y * size + x) * 4 + 3] >= 128;
+            let edge = (0..size)
+                .map(|k| {
+                    usize::from(solid(k, 0))
+                        + usize::from(solid(0, k))
+                        + usize::from(solid(size - 1, k))
+                })
+                .sum::<usize>();
+            assert!(
+                edge <= 12,
+                "style {style}: {edge} solid texels on the card edge"
+            );
+        }
+    }
+
+    /// Writes every layer (albedo over a checkerboard, a tinted preview as the shaders colour it,
+    /// and the normal map) side by side into `/tmp/cw_shots/r6_s1_atlas_sheet.png`.
+    #[test]
+    #[ignore = "writes a PNG for visual inspection"]
+    fn export_atlas_contact_sheet() {
+        let size = HERO_TEX_SIZE as usize;
+        let atlas = build_atlas(HERO_TEX_SIZE);
+        let (w, h) = (size * STYLE_COUNT, size * 3);
+        let mut img = vec![0u8; w * h * 4];
+        let leaf_tint = [0.30f32, 0.42, 0.16];
+        let bark = [0.30f32, 0.21, 0.13];
+        let berry = [0.16f32, 0.18, 0.42];
+        for style in 0..STYLE_COUNT {
+            let (alb, nrm) = (atlas.layer(0, style), atlas.normal_layer(0, style));
+            for y in 0..size {
+                for x in 0..size {
+                    let i = (y * size + x) * 4;
+                    let a = f32::from(alb[i + 3]) / 255.0;
+                    let check = if (x / 32 + y / 32) % 2 == 0 {
+                        0.82
+                    } else {
+                        0.62
+                    };
+                    let t = [0, 1, 2].map(|k| f32::from(alb[i + k]) / 255.0);
+                    let woody = ((t[0] - t[2] - WOOD_RB_MIN) * 8.0).clamp(0.0, 1.0);
+                    let fruity = ((t[2] - t[0] - ACCENT_BR_MIN) * 8.0).clamp(0.0, 1.0);
+                    let lum = t[2];
+                    let shaded = [0, 1, 2].map(|k| {
+                        let leafc = leaf_tint[k] * t[k] * 1.15;
+                        let c = leafc + (bark[k] * t[0] * 3.0 - leafc) * woody;
+                        c + (berry[k] * lum * 1.6 - c) * fruity
+                    });
+                    let solid = if a >= 0.5 { 1.0 } else { 0.0 };
+                    for (row, rgb) in [
+                        [0, 1, 2].map(|k| t[k] * a + check * (1.0 - a)),
+                        [0, 1, 2]
+                            .map(|k| shaded[k].powf(1.0 / 2.2) * solid + check * (1.0 - solid)),
+                        [0, 1, 2].map(|k| f32::from(nrm[i + k]) / 255.0),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let o = ((row * size + y) * w + style * size + x) * 4;
+                        for k in 0..3 {
+                            img[o + k] = (rgb[k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        }
+                        img[o + 3] = 255;
+                    }
+                }
+            }
+        }
+        let dir = std::path::Path::new("/tmp/cw_shots");
+        std::fs::create_dir_all(dir).expect("dir");
+        let file = std::fs::File::create(dir.join("r6_s1_atlas_sheet.png")).expect("file");
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("header");
+        writer.write_image_data(&img).expect("png");
     }
 
     #[test]
