@@ -150,10 +150,18 @@ pub struct MaterialTable {
     cover: Vec<u8>,
     /// Per material index: loose ground (granular phase: soils, sands, gravels).
     granular: Vec<bool>,
+    /// Per material index: tagged `wood` (trunks, stumps, logs).
+    wood: Vec<bool>,
+    /// Per material index: tagged `rock` (bedrock, outcrops, physical boulders).
+    rock: Vec<bool>,
 }
 
 /// Material tags that mark tree parts (the registry has no separate category field).
 const TREE_TAGS: [&str; 3] = ["wood", "foliage", "berries"];
+/// Material tag of wood.
+const WOOD_TAG: &str = "wood";
+/// Material tag of rock.
+const ROCK_TAG: &str = "rock";
 
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -169,11 +177,15 @@ impl MaterialTable {
         let tree = vec![false; entries.len()];
         let cover = vec![0; entries.len()];
         let granular = vec![false; entries.len()];
+        let wood = vec![false; entries.len()];
+        let rock = vec![false; entries.len()];
         Self {
             entries,
             tree,
             cover,
             granular,
+            wood,
+            rock,
         }
     }
 
@@ -190,6 +202,8 @@ impl MaterialTable {
         let mut tree = vec![false; registry.len()];
         let mut cover = vec![0u8; registry.len()];
         let mut granular = vec![false; registry.len()];
+        let mut wood = vec![false; registry.len()];
+        let mut rock = vec![false; registry.len()];
         let mut entries = vec![
             MaterialEntry {
                 solid: false,
@@ -208,6 +222,8 @@ impl MaterialTable {
                 matches!(m.detail.micro_shape, MicroShape::Grass | MicroShape::Flower);
             let is_tree = m.tags.iter().any(|t| TREE_TAGS.contains(&t.as_str()));
             tree[id.index()] = is_tree;
+            wood[id.index()] = m.tags.iter().any(|t| t == WOOD_TAG);
+            rock[id.index()] = m.tags.iter().any(|t| t == ROCK_TAG);
             granular[id.index()] = m.phase == Phase::Granular;
             cover[id.index()] = match m.detail.micro_shape {
                 MicroShape::Grass => 1,
@@ -235,7 +251,19 @@ impl MaterialTable {
             tree,
             cover,
             granular,
+            wood,
+            rock,
         }
+    }
+
+    /// Whether the material is wood (tagged `wood`: trunks, stumps, logs).
+    pub fn is_wood(&self, material_index: usize) -> bool {
+        self.wood.get(material_index).copied().unwrap_or(false)
+    }
+
+    /// Whether the material is rock (tagged `rock`: bedrock, outcrops, physical boulders).
+    pub fn is_rock(&self, material_index: usize) -> bool {
+        self.rock.get(material_index).copied().unwrap_or(false)
     }
 
     /// Whether the material is loose ground (granular phase: soil, sand, gravel).

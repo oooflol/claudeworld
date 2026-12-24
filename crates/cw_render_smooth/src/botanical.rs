@@ -257,7 +257,7 @@ impl Mesher {
     /// One leaf-sprig card: base at `base`, pointing along `axis`, `side` across, square `size`.
     /// `arched` makes a 2 x 2 quad frond (9 vertices, 8 triangles) that droops along its length
     /// like a weighted branchlet and cups across its width; otherwise a flat quad (LOD 1).
-    fn card(&mut self, base: Vec3, axis: Vec3, side: Vec3, size: f32, arched: bool) {
+    pub(crate) fn card(&mut self, base: Vec3, axis: Vec3, side: Vec3, size: f32, arched: bool) {
         let centre = base + axis * (size * 0.5);
         let outward = (centre - self.crown_c).normalize_or(Vec3::Y);
         let mut face = axis.cross(side).normalize_or(Vec3::Y);
