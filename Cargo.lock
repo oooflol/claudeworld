@@ -621,6 +621,7 @@ dependencies = [
  "cw_sim_fluid3d",
  "cw_sim_granular",
  "cw_sim_hydro",
+ "cw_sim_industry",
  "cw_sim_plants",
  "cw_sim_structural",
  "cw_stream",

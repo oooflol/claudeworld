@@ -26,7 +26,8 @@ pub use micro_compile::{
     compile_blackbox,
 };
 pub use micro_grid::{
-    CellPos, MAX_PORTS, MICRO_CELLS, MICRO_DIM, MicroGrid, MicroPort, cell_index, cell_pos,
+    CellPos, DEFAULT_CELL_M, MAX_PORTS, MICRO_CELLS, MICRO_DIM, MicroGrid, MicroPort, cell_index,
+    cell_pos,
 };
 pub use micro_mesh::{MicroMesh, MicroVertex, bake_micro_mesh};
 pub use micro_thermal::{

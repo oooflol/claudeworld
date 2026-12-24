@@ -9,7 +9,7 @@ use cw_core::ids::MaterialId;
 use cw_data::{Material, MaterialRegistry, Phase};
 
 /// Cell edge of the starter blueprints, m (1 mm circuits).
-pub const BLUEPRINT_CELL_M: f32 = 0.001;
+pub const BLUEPRINT_CELL_M: f32 = crate::micro_grid::DEFAULT_CELL_M;
 
 /// A starter component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

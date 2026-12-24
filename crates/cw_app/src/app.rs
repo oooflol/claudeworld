@@ -256,6 +256,8 @@ struct Game {
     props_at: Option<DVec3>,
     /// `--lab`: presets, clock, reload and the Lab panel.
     lab: Option<LabState>,
+    /// `--lab`: the Micro-Voxel Workbench (ADR 0010).
+    workbench: Option<crate::workbench::WorkbenchTool>,
     /// The GPU simulation ticks (hydro, atmosphere) waiting to be submitted after a frame.
     sim_gpu: cw_gpu::SimSubmitQueue,
     /// Estimated GPU milliseconds of simulation work submitted after each frame.
@@ -556,6 +558,9 @@ fn sim_gpu_queue(overrides: &[(String, f32)]) -> (cw_gpu::SimSubmitQueue, f32, D
 /// `--set` key: frame cap in frames per second (0 = none, the display paces the frames; absent =
 /// [`DEFAULT_FPS_CAP`] in interactive play, none in scripted runs).
 const FPS_CAP_KEY: &str = "fps_cap";
+/// `--set` key: with `--screenshot`, 1 renders every frame offscreen and saves the composed
+/// frame with the egui windows instead of the bare 3D image.
+const SHOT_UI_KEY: &str = "shot_ui";
 
 /// Frame cap of interactive play when `fps_cap` is not given. The app sleeps before a frame
 /// instead of blocking in the surface acquire: while the main thread waits there (about 9 ms a
@@ -813,6 +818,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == COLLAPSE_DIG_KEY
             || key == sim_granular::DEMO_KEY
             || key == FPS_CAP_KEY
+            || key == SHOT_UI_KEY
             || key == SIM_THREAD_KEY
             || key == crate::gpu_bench::DUMP_KEY
             || key == SIM_GPU_DEFER_KEY
@@ -825,6 +831,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_plants::KEYS.contains(&key.as_str())
             || sim_animals::KEYS.contains(&key.as_str())
             || sim_industry::KEYS.contains(&key.as_str())
+            || crate::workbench::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -1233,6 +1240,7 @@ impl Game {
             },
             smooth_trees: crate::smooth_trees::SmoothTreeFeed::new(tree_table),
             lab: None,
+            workbench: None,
             sim_gpu,
             sim_gpu_budget_ms,
             sim_gpu_max_age,
@@ -1424,6 +1432,9 @@ impl Game {
             sim.granular().clone(),
             sim_granular::demo_kind(&opts.overrides),
         );
+        let workbench = lab
+            .as_ref()
+            .map(|_| crate::workbench::WorkbenchTool::new(Arc::clone(&registry), &opts.overrides));
         Ok(Self {
             registry,
             renderer,
@@ -1470,6 +1481,7 @@ impl Game {
             far_trees: crate::far_trees::FarTrees::new(),
             smooth_trees: crate::smooth_trees::SmoothTreeFeed::new(tree_table),
             session: None,
+            workbench,
             lab,
             sim_gpu: cw_gpu::SimSubmitQueue::immediate(),
             sim_gpu_budget_ms: DEFAULT_SIM_GPU_BUDGET_MS,
@@ -1604,6 +1616,12 @@ impl Game {
             SimEvent::VoxelsAdded { region }
         })
     }
+}
+
+/// A `--screenshot` run that keeps the egui windows (`--set shot_ui=1`).
+fn shot_ui(opts: &Options) -> bool {
+    opts.screenshot.is_some()
+        && sim_hydro::override_value(&opts.overrides, SHOT_UI_KEY).is_some_and(|v| v > 0.5)
 }
 
 impl App {
@@ -2503,6 +2521,9 @@ impl App {
                     tier.as_mut(),
                 );
             }
+            if let Some(workbench) = game.workbench.as_mut() {
+                workbench.ui(&ctx, demo_dt_s);
+            }
             let max_panel_h = (ctx.content_rect().height() - 48.0).max(240.0);
             egui::Window::new("Debug")
                 .resizable([false, true])
@@ -2792,8 +2813,10 @@ impl App {
             || demo_run;
         self.phases.egui_ms = egui_started.elapsed().as_secs_f64() * 1000.0;
         let acquire_started = Instant::now();
-        // The headless GPU benchmark never touches the swapchain (no vsync, no occlusion).
-        let acquired = if self.opts.bench_gpu_headless {
+        // The headless GPU benchmark never touches the swapchain (no vsync, no occlusion), and
+        // a screenshot with the UI composes every frame offscreen so it can be read back.
+        let compose_ui = shot_ui(&self.opts);
+        let acquired = if self.opts.bench_gpu_headless || compose_ui {
             Frame::Skip
         } else {
             gfx.gpu.acquire_frame()?
@@ -2844,7 +2867,7 @@ impl App {
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
                         format: gfx.gpu.config.format,
-                        usage: gfx.gpu.config.usage,
+                        usage: gfx.gpu.config.usage | wgpu::TextureUsages::COPY_SRC,
                         view_formats: &[],
                     });
                     gfx.offscreen = Some((texture, size));
@@ -3029,7 +3052,13 @@ impl App {
                     "smooth mesher stats at screenshot"
                 );
             }
-            let (w, h, rgba) = game.renderer.read_lit_image_srgb8(device, queue);
+            let (w, h, rgba) = match gfx.offscreen.as_ref() {
+                Some((texture, size)) if shot_ui(&self.opts) => {
+                    let rgba = crate::png::read_texture_rgba8(device, queue, texture, *size)?;
+                    (size.0, size.1, rgba)
+                }
+                _ => game.renderer.read_lit_image_srgb8(device, queue),
+            };
             crate::png::write_rgba8(&path, w, h, &rgba)
                 .with_context(|| format!("cannot write {}", path.display()))?;
             if let Some(hydro) = game.hydro.as_ref() {

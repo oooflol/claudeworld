@@ -56,6 +56,21 @@ fn in_grid(p: CellPos) -> bool {
     usize::from(p.0) < MICRO_DIM && usize::from(p.1) < MICRO_DIM && usize::from(p.2) < MICRO_DIM
 }
 
+/// Edge of the cells of a default grid, m (1 mm circuits).
+pub const DEFAULT_CELL_M: f32 = 0.001;
+
+impl Default for MicroGrid {
+    /// An empty grid of 1 mm cells.
+    fn default() -> Self {
+        Self {
+            cell_m: DEFAULT_CELL_M,
+            cells: vec![None; MICRO_CELLS],
+            ports: Vec::new(),
+            next_port_id: 0,
+        }
+    }
+}
+
 impl MicroGrid {
     /// An empty grid of cells of edge `cell_m` metres (finite and positive).
     pub fn new(cell_m: f32) -> Result<Self, GridError> {
@@ -64,9 +79,7 @@ impl MicroGrid {
         }
         Ok(Self {
             cell_m,
-            cells: vec![None; MICRO_CELLS],
-            ports: Vec::new(),
-            next_port_id: 0,
+            ..Self::default()
         })
     }
 
