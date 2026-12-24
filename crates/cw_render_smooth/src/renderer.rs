@@ -2173,6 +2173,21 @@ impl SmoothRenderer {
         self.last_sync.as_secs_f64() * 1000.0
     }
 
+    /// Holes near the camera: chunks waiting to be meshed that have no mesh at all yet, within
+    /// `radius_m` (horizontal) of the camera the level of detail is chosen for. `O(backlog)`;
+    /// for benchmarks and the debug panel, not for every frame.
+    pub fn near_holes(&self, radius_m: f64) -> usize {
+        let cam = self.lod_camera();
+        self.pending_positions()
+            .filter(|&p| !self.known.contains_key(&p) && chunk_distance_m(p, cam) < radius_m)
+            .count()
+    }
+
+    /// Every chunk waiting to be meshed.
+    fn pending_positions(&self) -> impl Iterator<Item = ChunkPos> + '_ {
+        self.dirty.positions()
+    }
+
     /// Statistics for the debug panel.
     pub fn stats(&self) -> SmoothStats {
         let tree = self.trees.stats();

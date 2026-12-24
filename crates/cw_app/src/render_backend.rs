@@ -208,6 +208,23 @@ impl RenderBackend {
         }
     }
 
+    /// Smooth renderer: chunks without any mesh yet waiting within `radius_m` of the camera
+    /// (`0` for the voxel renderer). `O(backlog)`, for benchmarks.
+    pub fn near_holes(&self, radius_m: f64) -> usize {
+        match self {
+            Self::Voxel(_) => 0,
+            Self::Smooth(r) => r.near_holes(radius_m),
+        }
+    }
+
+    /// Chunk meshing jobs run so far (`0` for the voxel renderer).
+    pub fn mesh_jobs(&self) -> u64 {
+        match self {
+            Self::Voxel(_) => 0,
+            Self::Smooth(r) => r.stats().mesh_jobs,
+        }
+    }
+
     /// Centres the voxel window / meshing priority on a chunk.
     pub fn set_window_centre(&mut self, centre: ChunkPos) {
         match self {

@@ -58,6 +58,11 @@ impl DirtyQueue {
         self.index.len()
     }
 
+    /// The waiting chunks in chunk order.
+    pub fn positions(&self) -> impl Iterator<Item = ChunkPos> + '_ {
+        self.index.keys().copied()
+    }
+
     /// Whether nothing waits.
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {

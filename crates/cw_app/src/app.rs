@@ -92,6 +92,12 @@ const PRELOAD_IDLE_FRAMES: u32 = 60;
 const PRELOAD_TIMEOUT: Duration = Duration::from_secs(240);
 /// Frames of hovering at the end of the world benchmark flight.
 const HOVER_FRAMES: u32 = 60;
+/// World flight: the meshing backlog and the holes near the camera are sampled every this many
+/// frames.
+const FLIGHT_SAMPLE_FRAMES: u32 = 30;
+/// World flight: a chunk without any mesh waiting within this horizontal distance of the camera
+/// counts as a hole (the level-of-detail 0 ring).
+const FLIGHT_HOLE_RADIUS_M: f64 = 32.0;
 /// Window margin beyond the unload distance, in metres (the window moves in 12.8 m steps).
 const WINDOW_MARGIN_M: f32 = 16.0;
 
@@ -315,6 +321,12 @@ struct BenchRun {
     flight_started: Option<Instant>,
     inserted_at_start: u64,
     unloaded_at_start: u64,
+    /// Smooth renderer meshing jobs when the flight started.
+    jobs_at_start: u64,
+    /// Meshing backlog and near holes ([`FLIGHT_HOLE_RADIUS_M`]) sampled every
+    /// [`FLIGHT_SAMPLE_FRAMES`] flight frames.
+    backlog_samples: Vec<f64>,
+    hole_samples: Vec<f64>,
 }
 
 struct App {
@@ -638,6 +650,9 @@ pub fn run(opts: Options) -> Result<()> {
             flight_started: None,
             inserted_at_start: 0,
             unloaded_at_start: 0,
+            jobs_at_start: 0,
+            backlog_samples: Vec::new(),
+            hole_samples: Vec::new(),
         }),
         error: None,
         stats: FrameStats::default(),
@@ -3237,6 +3252,8 @@ impl App {
                         let st = session.streamer.stats();
                         run.inserted_at_start = st.total_inserted;
                         run.unloaded_at_start = st.total_unloaded;
+                        run.jobs_at_start =
+                            self.game.as_ref().map_or(0, |g| g.renderer.mesh_jobs());
                         run.flight_started = Some(Instant::now());
                         run.flight_frame = Some(0);
                         tracing::info!(
@@ -3253,6 +3270,13 @@ impl App {
                         run.stats.frame_ms.push(dt_s * 1000.0);
                         run.stats.cpu_ms.push(cpu_ms);
                         run.stats.phases.push(self.phases);
+                        if f % FLIGHT_SAMPLE_FRAMES == 0
+                            && let Some(g) = self.game.as_ref()
+                        {
+                            run.backlog_samples.push(g.renderer.backlog_len() as f64);
+                            run.hole_samples
+                                .push(g.renderer.near_holes(FLIGHT_HOLE_RADIUS_M) as f64);
+                        }
                         if f % 240 == 0 {
                             let st = session.streamer.stats();
                             tracing::debug!(
@@ -3375,6 +3399,22 @@ impl App {
             println!(
                 "flight: {} frames in {secs:.1} s wall (preload {:.1} s, {} chunks loaded before it)",
                 flight_frames, run.preload_s, run.inserted_at_start
+            );
+            let sync: Vec<f64> = run.stats.phases.iter().map(|p| p.sync_ms).collect();
+            let sync = bench::summarize_frames(&sync);
+            let jobs = game.renderer.mesh_jobs() - run.jobs_at_start;
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+            let max = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+            println!(
+                "flight meshing: {jobs} jobs ({:.0}/s), sync p50/p95/max {:.2}/{:.2}/{:.1} ms, backlog mean/max {:.0}/{:.0}, holes within {FLIGHT_HOLE_RADIUS_M} m mean/max {:.1}/{:.0}",
+                jobs as f64 / secs,
+                sync.map_or(0.0, |s| s.p50),
+                sync.map_or(0.0, |s| s.p95),
+                sync.map_or(0.0, |s| s.max),
+                mean(&run.backlog_samples),
+                max(&run.backlog_samples),
+                mean(&run.hole_samples),
+                max(&run.hole_samples),
             );
             println!(
                 "chunks: +{} inserted ({:.0}/s), -{} unloaded ({:.0}/s), {} from save, {} errors,                  max streamer update {:.1} ms",
