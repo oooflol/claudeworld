@@ -58,5 +58,5 @@ fn fs_impostor(in: ImpVs) -> Opaque {
         n = -n;
     }
     let albedo = s.rgb * mix(in.bark, in.leaf, s.leaf);
-    return tree_out(in.rel, n, albedo, s.leaf > 0.5, s.tint * 1.25, motion_vector(in.pos, in.prev_clip));
+    return tree_out(in.rel, n, albedo, s.leaf > 0.5, SIMPLE_LEAF_TRANSLUCENCY, s.tint * 1.25, motion_vector(in.pos, in.prev_clip));
 }

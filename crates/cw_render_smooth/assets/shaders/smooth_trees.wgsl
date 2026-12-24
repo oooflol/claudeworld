@@ -1,7 +1,9 @@
 // Instanced smooth trees. Appended to smooth_terrain.wgsl (frame uniform, shadow map, sky, fog,
 // AgX) and smooth_trees_deform.wgsl (per-instance deformation), so trees are lit exactly like
 // the terrain: sun + hemisphere ambient + cascaded shadows (the composite pass adds aerial perspective), plus
-// foliage wrap lighting, back-lit translucency and per-tree colour variation.
+// two-sided foliage lighting (wrap diffuse, sky and sun transmitted through thin leaves, a forward
+// scattering glow towards the sun), contact darkening at the foot and per-tree colour variation.
+// Also holds the wind and bend-actor helpers of every swaying plant (cover, scatter, trees).
 
 struct TreeVs {
     @builtin(position) pos: vec4<f32>,
@@ -63,8 +65,94 @@ fn perturb_normal(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>,
     return normalize(t * invmax * nm.x + b * invmax * nm.y + n * nm.z);
 }
 
-// Shared lighting of every tree fragment: `n` faces the viewer, `tint` is the ambient shade.
-fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tint: f32) -> Lit {
+// ---- Wind and bend actors (vertex stage) ----
+
+// The wind of this frame (`env`), as it was `back_s` seconds earlier (previous vertex positions).
+fn frame_wind(back_s: f32) -> Wind {
+    return Wind(env.wind.xy, env.wind.z, env.wind.w - env.wind.z * back_s, env.wind_clock.x - back_s, frame.cam_pos.xz);
+}
+
+// Time step of the wind since the previous frame, s.
+fn wind_step_s() -> f32 {
+    return env.wind_clock.y;
+}
+
+// Beyond its radius a bend actor's push fades out over this margin, m.
+const BEND_MARGIN_M: f32 = 0.45;
+// Tilt of a fully flexible stem pushed at full strength, rad.
+const BEND_MAX_TILT: f32 = 1.1;
+// A stem bends over this height above its root; above it the plant moves as a whole, m.
+const BEND_SPAN_M: f32 = 1.0;
+
+// Push of the bend actors on a plant rooted at camera-relative `root`: direction away from them
+// times strength (length 0..1). Only actors whose feet are near the root's height count.
+fn bend_push(root: vec3<f32>) -> vec2<f32> {
+    var push = vec2<f32>(0.0);
+    let n = min(u32(env.wind_clock.z), MAX_BEND_ACTORS);
+    for (var i = 0u; i < n; i++) {
+        let a = env.bend[i];
+        let d = root.xz - a.xz;
+        let dy = root.y - a.y;
+        let dist = length(d);
+        let reach = a.w + BEND_MARGIN_M;
+        if (dist < reach && dy > -1.0 && dy < 0.6) {
+            let k = 1.0 - smoothstep(a.w * 0.3, reach, dist);
+            push += d / max(dist, 1.0e-3) * k;
+        }
+    }
+    return push / max(length(push), 1.0);
+}
+
+// Offset of a vertex `h_m` above the root of a plant of flexibility `flex` (0..1) under `push`:
+// the stem tilts away about its root (it moves out and sinks a little).
+fn bend_offset(push: vec2<f32>, h_m: f32, flex: f32) -> vec3<f32> {
+    let s = length(push);
+    if (s <= 1.0e-4 || flex <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let tilt = s * flex * BEND_MAX_TILT;
+    let h = clamp(h_m, 0.0, BEND_SPAN_M);
+    let out = push / s * (h * sin(tilt));
+    return vec3<f32>(out.x, -h * (1.0 - cos(tilt)), out.y);
+}
+
+// ---- Lighting ----
+
+// Colour of sunlight and skylight after passing through a leaf (relative to its albedo): thin
+// leaves let through mostly green and yellow.
+const LEAF_TRANSMIT_TINT: vec3<f32> = vec3<f32>(1.15, 1.25, 0.55);
+// The foot of an item is darkened to this share of its light (contact occlusion).
+const CONTACT_MIN: f32 = 0.55;
+// Height of the contact band at the foot of a botanical tree, m.
+const TREE_CONTACT_M: f32 = 0.7;
+
+// Light share at height `h_m` above the foot of an item with a contact band `band_m` high.
+fn contact_shade(h_m: f32, band_m: f32) -> f32 {
+    if (band_m <= 0.0) {
+        return 1.0;
+    }
+    return mix(CONTACT_MIN, 1.0, smoothstep(0.0, band_m, h_m));
+}
+
+// Ambient light through the back of a leaf card facing `n`: the hemisphere behind it, blended
+// between the sky overhead and the light bounced off the ground (no directional sky detail; a
+// second evaluation of the sky harmonics costs too much under heavy alpha-tested overdraw).
+fn ambient_behind(n: vec3<f32>) -> vec3<f32> {
+    let up = sky_irr_up();
+    let sun_horizontal = sun_color() * (max(frame.sun.y, 0.0) * frame.sun.w);
+    let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + up);
+    return mix(ground_bounce, up, 0.5 - 0.5 * n.y);
+}
+
+// Translucency of a leaf-card style layer (generated from foliage_tex.rs, clamped). Look it up
+// per vertex: a dynamically indexed constant array is slow per fragment.
+fn leaf_translucency(style: f32) -> f32 {
+    return LEAF_TRANSLUCENCY[min(u32(max(style, 0.0)), LEAF_STYLE_COUNT - 1u)];
+}
+
+// Shared lighting of every tree fragment: `n` faces the viewer, `tint` is the ambient shade and
+// `trans` the translucency of foliage (0 opaque .. 1 a thin leaf).
+fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, trans: f32, tint: f32) -> Lit {
     let dist = length(rel);
     let d = rel / max(dist, 1.0e-4);
     let view = frame.misc.x;
@@ -87,18 +175,22 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
         vis = sun_visibility(rel, ns, dot(rel, frame.cam_fwd.xyz), abs(ndl)) * cloud_sun_shadow(rel);
     }
     let sun_col = sun_color();
-    let ambient = ambient_light(n);
+    var ambient = ambient_light(n);
+    if (foliage) {
+        // A leaf is lit from both faces: the sky and ground behind the card shine through it.
+        ambient += ambient_behind(n) * LEAF_TRANSMIT_TINT * (0.5 * trans);
+    }
     let shade = clamp(tint, 0.0, 1.2);
     var direct = albedo * (sun_col * (diffuse * sun_i * vis * mix(1.0, shade, 0.4)));
 
     if (foliage && sun_i > 0.0) {
-        // Thin leaves: sunlight transmitted through to a viewer on the other side (albedo squared
-        // gives the saturated yellow-green glow, strongest looking towards the sun) and a faint
-        // waxy cuticle highlight.
-        let cos_vs = max(dot(d, sun), 0.0);
-        let trans = clamp((0.25 - ndl) / 1.25, 0.0, 1.0);
-        let phase = 0.30 + 0.70 * pow(cos_vs, 3.0);
-        direct += albedo * albedo * vec3<f32>(1.15, 1.2, 0.5) * sun_col * (trans * phase * 2.4 * sun_i * vis * shade);
+        // Sunlight transmitted through thin leaves to a viewer on the other side: a diffuse share
+        // wherever the sun is behind the card, and a forward-scattering glow looking towards the
+        // sun; plus a faint waxy cuticle highlight on the lit face.
+        let back = max(-ndl, 0.0);
+        let forward = pow(max(dot(d, sun), 0.0), 3.0);
+        let through = trans * back * (0.45 + 1.1 * forward);
+        direct += albedo * LEAF_TRANSMIT_TINT * sun_col * (through * sun_i * vis * shade);
         let hv = normalize(sun - d);
         let ndh = max(dot(n, hv), 0.0);
         direct += sun_col * (pow(ndh, 36.0) * 0.10 * max(ndl, 0.0) * sun_i * vis * shade);
@@ -109,13 +201,19 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, ti
     return Lit(direct, ambient_lit);
 }
 
-// The opaque outputs of a tree or cover fragment.
-fn tree_out(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tint: f32, vel: vec2<f32>) -> Opaque {
-    let l = tree_shade(rel, n, albedo, foliage, tint);
-    if (frame.misc.x != 0u) {
-        return make_flat(l.direct, n, vel);
+// The opaque outputs of a tree or cover fragment. Foliage is lit from the face the viewer sees,
+// and that normal also goes to the G-buffer: the ambient occlusion reads a normal facing away
+// from the camera as fully occluded, which turned back-lit leaf cards black.
+fn tree_out(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, trans: f32, tint: f32, vel: vec2<f32>) -> Opaque {
+    var nf = n;
+    if (foliage && dot(nf, rel) > 0.0) {
+        nf = -nf;
     }
-    return make_opaque(l, n, vel);
+    let l = tree_shade(rel, nf, albedo, foliage, trans, tint);
+    if (frame.misc.x != 0u) {
+        return make_flat(l.direct, nf, vel);
+    }
+    return make_opaque(l, nf, vel);
 }
 
 @fragment
@@ -125,8 +223,11 @@ fn fs_tree(in: TreeVs, @builtin(front_facing) front: bool) -> Opaque {
     if (!front) {
         n = -n;
     }
-    return tree_out(in.rel, n, in.albedo, in.part >= 0.5, in.tint, motion_vector(in.pos, in.prev_clip));
+    return tree_out(in.rel, n, in.albedo, in.part >= 0.5, SIMPLE_LEAF_TRANSLUCENCY, in.tint, motion_vector(in.pos, in.prev_clip));
 }
+
+// Translucency of the crown shells of the simple trees and of the impostors.
+const SIMPLE_LEAF_TRANSLUCENCY: f32 = 0.8;
 
 // ---- Botanical trees: species meshes with bark and alpha-tested leaf-sprig cards ----
 
@@ -140,11 +241,15 @@ struct BotVs {
     @location(5) @interpolate(flat) kind: vec2<f32>,
     @location(6) tint: f32,
     @location(7) prev_clip: vec4<f32>,
+    // Height above the tree's foot, m (contact darkening).
+    @location(8) foot_h: f32,
+    // Leaf translucency of the card style.
+    @location(9) @interpolate(flat) trans: f32,
 }
 
 @vertex
 fn vs_bot(v: BotIn) -> BotVs {
-    let rel = bot_place(v, frame.extra.x);
+    let rel = bot_place(v, frame_wind(0.0));
     let seed = bitcast<u32>(v.id.w);
     let bright = 0.82 + 0.36 * tree_hash(seed);
     let hue = (tree_hash(seed ^ 0x68E31DA4u) - 0.5) * 0.22;
@@ -157,8 +262,10 @@ fn vs_bot(v: BotIn) -> BotVs {
     out.leaf = v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue);
     out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 255.0));
     out.tint = v.extra.z * 1.25;
-    // Exact wind motion: the same vertex one animation step ago, in this frame's camera space.
-    let prev = bot_place(v, frame.extra.x - frame.taa_info.y);
+    out.foot_h = v.pos.y * v.ib.x;
+    out.trans = leaf_translucency(out.kind.y);
+    // Exact wind motion: the same vertex one wind step ago, in this frame's camera space.
+    let prev = bot_place(v, frame_wind(wind_step_s()));
     out.prev_clip = frame.prev_view_proj * vec4<f32>(prev, 1.0);
     return out;
 }
@@ -207,7 +314,8 @@ fn bot_frag(in: BotVs, clipped: bool) -> Opaque {
         let detail = perturb_normal(n0, dp1, dp2, g1, g2, normalize(vec3<f32>(nm.xy * k, nm.z)));
         n = detail;
     }
-    return tree_out(in.rel, n, albedo, is_leaf, in.tint, motion_vector(in.pos, in.prev_clip));
+    albedo *= contact_shade(in.foot_h, TREE_CONTACT_M);
+    return tree_out(in.rel, n, albedo, is_leaf, in.trans, in.tint, motion_vector(in.pos, in.prev_clip));
 }
 
 // ---- Felled-tree bodies (ADR 0009) ----
@@ -261,5 +369,8 @@ fn fs_bot_body(in: BotBodyVs) -> Opaque {
     b.kind = in.kind;
     b.tint = in.tint;
     b.prev_clip = in.prev_clip;
+    // A felled tree lies on its side: no contact band.
+    b.foot_h = 1.0e3;
+    b.trans = leaf_translucency(in.kind.y);
     return bot_frag(b, in.model_y < in.keep.x || in.model_y > in.keep.y);
 }

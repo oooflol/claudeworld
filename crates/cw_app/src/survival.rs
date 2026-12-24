@@ -457,6 +457,24 @@ impl PlayerTool {
         self.player.mode() == Mode::Fly
     }
 
+    /// The feet and the half width (m) of the walking body under the eye at `eye_m`, for the
+    /// vegetation it pushes aside; `None` in fly mode.
+    pub fn walking_feet(&self, eye_m: DVec3) -> Option<(DVec3, f32)> {
+        if self.is_fly() {
+            return None;
+        }
+        let p = self.player.params();
+        Some((
+            eye_m - DVec3::new(0.0, p.eye_height_m, 0.0),
+            p.half_width_m as f32,
+        ))
+    }
+
+    /// How far the bare hand reaches, m.
+    pub fn hand_reach_m(&self) -> f32 {
+        self.tools.hand.reach_m
+    }
+
     /// Samples the keys for the next tick: W/S/A/D walk, Ctrl sprints, Space jumps or swims up,
     /// Shift swims down. Nothing is pressed while the mouse is not grabbed.
     pub fn sample_input(
@@ -1305,6 +1323,16 @@ impl SharedPlayer {
     /// See [`PlayerTool::is_fly`].
     pub fn is_fly(&self) -> bool {
         self.tool().is_fly()
+    }
+
+    /// See [`PlayerTool::walking_feet`].
+    pub fn walking_feet(&self, eye_m: DVec3) -> Option<(DVec3, f32)> {
+        self.tool().walking_feet(eye_m)
+    }
+
+    /// See [`PlayerTool::hand_reach_m`].
+    pub fn hand_reach_m(&self) -> f32 {
+        self.tool().hand_reach_m()
     }
 
     /// See [`PlayerTool::sample_input`].

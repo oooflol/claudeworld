@@ -1522,6 +1522,33 @@ impl Game {
         }
     }
 
+    /// Harvest key: picks the berries off, or clears, the understory shrub at the crosshair
+    /// (smooth renderer only; within the hand's reach when walking). Render-only clutter: no
+    /// mass moves (see `vegetation`).
+    fn harvest_understory(&mut self, lease: &mut Lease<'_>) {
+        let eye = self.camera.position_m;
+        let forward = self.camera.forward();
+        let reach_m = if self.player.is_fly() {
+            editing::PICK_DISTANCE_M
+        } else {
+            self.player.hand_reach_m()
+        };
+        let terrain = editing::pick(
+            lease.world(),
+            &self.registry,
+            eye,
+            forward,
+            self.pick_policy(),
+        );
+        let Some(smooth) = self.renderer.smooth_mut() else {
+            return;
+        };
+        let blocked = terrain.map(|h| h.distance_m);
+        if let Some(done) = crate::vegetation::harvest_at(smooth, eye, forward, reach_m, blocked) {
+            tracing::info!(?done, "understory shrub at the crosshair");
+        }
+    }
+
     /// Ignite tool: lights the fuel around the voxel under the crosshair (a match held to it).
     fn ignite(&mut self, lease: &mut Lease<'_>) {
         if !self.player.is_fly() {
@@ -1952,6 +1979,18 @@ impl App {
             {
                 smooth.set_cloud_weather(&gfx.gpu.queue, &weather);
             }
+            // The wind near the ground sways the vegetation (the renderer keeps a light breeze).
+            let rain_mm_h = snapshot
+                .as_deref()
+                .and_then(|s| s.reading_at(camera.0, camera.1))
+                .map_or(0.0, |r| r.precipitation_mm_h);
+            smooth.set_surface_wind(cw_render_smooth::wind::SurfaceWind {
+                wind_m_s: crate::vegetation::surface_wind_m_s(
+                    smooth.cloud_data().wind_m_s,
+                    rain_mm_h,
+                ),
+                time_s: self.started.elapsed().as_secs_f64(),
+            });
         }
         if let Some(hydro) = game.hydro.as_mut() {
             let hydro_started = Instant::now();
@@ -2286,6 +2325,10 @@ impl App {
                 game.far_trees.append_boxes(&mut game.dyn_boxes);
             }
         }
+        // The walking player and the drawn animals part the grass and the understory.
+        let mut bend = Vec::new();
+        let feet = game.player.walking_feet(game.camera.position_m);
+        crate::vegetation::bend_actors(feet, &[], &[], &mut bend);
         if let Some(animals) = game.animals.as_mut() {
             if let Some(smooth) = game.renderer.smooth_mut() {
                 // Procedural quadrupeds; the boxes stay for machines and debris.
@@ -2298,9 +2341,13 @@ impl App {
                     &mut fauna,
                 );
                 smooth.set_fauna(animals.anatomy(), &fauna, dt_s);
+                crate::vegetation::bend_actors(feet, &fauna, animals.anatomy(), &mut bend);
             } else {
                 animals.append_boxes(game.camera.position_m, &mut game.dyn_boxes);
             }
+        }
+        if let Some(smooth) = game.renderer.smooth_mut() {
+            smooth.set_bend_actors(&bend);
         }
         if let Some(industry) = game.industry.as_ref() {
             industry.append_boxes(&mut game.dyn_boxes);
@@ -3432,6 +3479,14 @@ impl App {
                     let sim = Arc::clone(&g.sim);
                     if let Ok(mut lease) = sim.lease() {
                         g.ignite(&mut lease);
+                    }
+                }
+            }
+            crate::vegetation::HARVEST_KEY => {
+                if let Some(g) = self.game.as_mut() {
+                    let sim = Arc::clone(&g.sim);
+                    if let Ok(mut lease) = sim.lease() {
+                        g.harvest_understory(&mut lease);
                     }
                 }
             }

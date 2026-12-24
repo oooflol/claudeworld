@@ -76,6 +76,32 @@ pub fn is_needle_style(style: u32) -> bool {
     style == STYLE_NEEDLES || style == STYLE_SPRAY || style == STYLE_JUNIPER
 }
 
+/// How much light a leaf of `style` lets through (0 opaque .. 1 a thin leaf blade): high for
+/// thin broad leaves and fern fronds, low for dense waxy needles, between for berry clusters.
+pub fn style_translucency(style: u32) -> f32 {
+    match style {
+        STYLE_BROADLEAF | STYLE_BRACKEN | STYLE_HAZEL | STYLE_MEADOW_PLUME => 1.0,
+        STYLE_DROOPING => 0.95,
+        STYLE_SLENDER => 0.9,
+        STYLE_BERRY_CANE => 0.75,
+        STYLE_BERRY_FRUIT => 0.35,
+        STYLE_NEEDLES | STYLE_SPRAY => 0.3,
+        STYLE_JUNIPER => 0.2,
+        _ => 0.8,
+    }
+}
+
+/// WGSL constants of [`style_translucency`] per layer (`LEAF_TRANSLUCENCY`, `LEAF_STYLE_COUNT`).
+pub fn translucency_wgsl() -> String {
+    let values: Vec<String> = (0..STYLE_COUNT as u32)
+        .map(|s| format!("{:.3}", style_translucency(s)))
+        .collect();
+    format!(
+        "const LEAF_STYLE_COUNT: u32 = {STYLE_COUNT}u;\nconst LEAF_TRANSLUCENCY: array<f32, {STYLE_COUNT}> = array<f32, {STYLE_COUNT}>({});\n",
+        values.join(", ")
+    )
+}
+
 /// Picks the leaf style of a species from its morphology (never from a name).
 pub fn leaf_style(m: &PlantMorphology) -> u32 {
     let columnar = m.apical_dominance >= 0.6 && (m.whorl_count >= 2 || m.branch_angle_deg >= 60.0);
@@ -1032,6 +1058,23 @@ pub fn build_bark(size: u32) -> BarkTextures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thin_leaves_let_more_light_through_than_needles() {
+        for s in 0..STYLE_COUNT as u32 {
+            let t = style_translucency(s);
+            assert!((0.0..=1.0).contains(&t) && t > 0.0, "style {s}");
+            if is_needle_style(s) {
+                assert!(t < 0.5, "needles {s}");
+            }
+        }
+        assert!(style_translucency(STYLE_BRACKEN) > style_translucency(STYLE_BERRY_CANE));
+        assert!(style_translucency(STYLE_SPRAY) > style_translucency(STYLE_JUNIPER));
+        let wgsl = translucency_wgsl();
+        assert!(wgsl.contains(&format!("array<f32, {STYLE_COUNT}>")));
+        let list = wgsl.rsplit('(').next().unwrap_or("");
+        assert_eq!(list.matches(", ").count(), STYLE_COUNT - 1);
+    }
 
     #[test]
     fn every_style_has_a_sane_alpha_coverage_at_both_sizes() {

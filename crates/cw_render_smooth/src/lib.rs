@@ -32,6 +32,7 @@ mod smoke;
 pub mod terrain_tex;
 pub mod trees;
 pub mod water;
+pub mod wind;
 
 pub use bodies::{BodyAppearance, BodyCell, BodyFrame, BodyInstance, TreeBody};
 pub use clouds::{CloudWeather, WEATHER_SIZE, coverage_byte};

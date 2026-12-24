@@ -33,6 +33,7 @@ mod sim_structural;
 mod smooth_trees;
 mod stats;
 mod survival;
+mod vegetation;
 mod wet_soil;
 mod workbench;
 mod world;

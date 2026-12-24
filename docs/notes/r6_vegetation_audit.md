@@ -87,3 +87,39 @@ Notes for Stage 3:
   (`MESH_BERRY_FRUIT`), so nothing else changes.
 - Wind: scatter leaf cards still use the old height-scaled sway; stems and cards have no per-kind
   stiffness yet.
+
+## Stage 3 results
+
+Shots (not committed): `/tmp/cw_shots/r6_s3_lab_close.png`, `r6_s3_lab_stream.png`,
+`r6_s3_world_forest.png` (same world camera as Stage 2) and `r6_s3_lab_backlit.png`
+(`--lab --camera 12,11.8,28,215,2 --sun 215,22`, looking into the sun). The Stage 2 baselines of the
+same views are `r6_s3_before_*.png`.
+
+- Back-lit black foliage is fixed on the scatter cards and the botanical trees. The cause was the
+  ambient occlusion, not the sun term: a card seen from behind wrote a normal facing away from the
+  camera, which GTAO reads as fully occluded. In the world shot the foreground hazel had dozens of
+  black leaf clusters; now they are shaded green. Looking into the sun, hazel and oak leaves glow
+  yellow-green, bracken transmits, and juniper stays dark and dense.
+- Contact darkening grounds trunks, shrubs, logs and rocks (gap 6 is closed).
+- Wind: one coherent gust field drives the grass, the understory and the botanical crowns. The
+  climate has no wind of its own, so the app derives the near-ground wind from the cloud-layer wind
+  with the log profile, plus rain gusts.
+- Rustling: grass, flowers, ferns and shrub tips part around animals and the walking player. In the
+  Lab close-up, flowers that clipped through a rabbit now bend out of its body.
+- Harvest: `H` takes the berries off an understory bush or clears a shrub. Checked in the Lab with a
+  throwaway sweep: the foreground bush lost its berry clusters and kept its canes.
+- GPU cost against Stage 2 (interleaved, 3 pairs, medians): Lab +0.22 ms total, world forest
+  +0.10 ms total with +0.26 ms in the primary pass. Details are in the renderer README.
+
+Open points and notes for Stage 4:
+- Harvesting the understory yields nothing: it is render-only clutter (ADR 0009), and berries in
+  the inventory would be mass from nothing. Real yield needs voxel-backed understory, or for it to
+  hand over to the simulated `cw_sim_plants` berry bushes. That is an architecture decision.
+- The edits live in the renderer only, so they are lost on reload.
+- A real wind field in `cw_sim_climate` (pressure gradients, fronts) would make the gusts follow
+  the weather; today the direction is the climatology's.
+- The shadow passes do not sway (as before); with stronger storm winds the leaf shadows will lag
+  the leaves.
+- Stage 4: woodland particles (pollen, drifting leaves, midges in back-light) can reuse `Env.wind`.
+  For fauna cover and browsing, the bend actors already give the animals a footprint in the
+  vegetation, and `scatter_pick`/`ScatterKey` give browsing a way to address an item.

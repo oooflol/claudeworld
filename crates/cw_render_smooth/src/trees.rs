@@ -525,7 +525,8 @@ fn layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
 
 /// WGSL of the main pass: the terrain shader's lighting helpers plus the tree entry points.
 pub(crate) fn main_wgsl(terrain: &str) -> String {
-    format!("{terrain}\n{DEFORM_WGSL}\n{TREES_WGSL}")
+    let leaves = crate::foliage_tex::translucency_wgsl();
+    format!("{terrain}\n{DEFORM_WGSL}\n{leaves}\n{TREES_WGSL}")
 }
 
 /// WGSL of the shadow pass.

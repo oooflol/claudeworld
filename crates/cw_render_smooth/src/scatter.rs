@@ -15,15 +15,22 @@
 //!   shrinks away towards its own fade distance (closer for floor clutter, thinned with a per-item
 //!   share for the understory). Rock and deadwood cast shadows into the two nearest cascades, the
 //!   woody mid-story casts alpha-tested ones closer in.
+//! * **Motion** (`smooth_scatter.wgsl`): each mesh has a flexibility ([`motion`]) that scales the
+//!   coherent wind gusts and the push of bend actors (player, animals); rock, deadwood and floor
+//!   clutter stand still. A dark contact band at the foot grounds every item.
+//! * **Edits** (`edits`): picked berries and cleared shrubs, keyed per item ([`ScatterKey`]).
 
 mod canopy;
+mod edits;
 mod gpu;
 mod place;
 mod props;
 mod understory;
 
 pub use canopy::{ScatterCanopy, chunks_in_areas};
+pub use edits::{ScatterEdits, ScatterKey};
 pub(crate) use gpu::ScatterGpu;
+pub use gpu::ScatterHit;
 #[cfg(test)]
 pub(crate) use gpu::{scatter_wgsl, shadow_wgsl};
 pub use place::collect_scatter;
@@ -121,7 +128,41 @@ fn cast(slot: usize) -> Cast {
     }
 }
 
-// ---- Meshes ----
+/// How a mesh slot moves and meets the ground.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Motion {
+    /// 0 rigid .. 1 soft: scales the wind sway and the push of bend actors.
+    flex: f32,
+    /// Height of the dark contact band at the foot, m of the nominal mesh (0: none).
+    contact_m: f32,
+}
+
+fn motion(slot: usize) -> Motion {
+    let (flex, contact_m) = match slot {
+        s if s < 2 * BOULDER_VARIANTS => (0.0, 0.25),
+        MESH_LOG => (0.0, 0.18),
+        MESH_SNAG => (0.0, 0.35),
+        MESH_SHRUB | MESH_HAZEL => (0.35, 0.40),
+        MESH_JUNIPER => (0.15, 0.25),
+        MESH_BERRY | MESH_BERRY_FRUIT => (0.35, 0.30),
+        MESH_BRACKEN => (0.9, 0.20),
+        MESH_SAPLING => (0.5, 0.30),
+        MESH_SEDGE => (1.0, 0.15),
+        MESH_MOSS => (0.0, 0.06),
+        MESH_FUNGI => (0.0, 0.04),
+        _ => (0.0, 0.0),
+    };
+    Motion { flex, contact_m }
+}
+
+/// Whether the items of a mesh slot can be cleared away by the player (the woody mid-story and
+/// ferns; never rock or deadwood).
+pub(crate) fn clearable(mesh: u8) -> bool {
+    matches!(
+        usize::from(mesh),
+        MESH_SHRUB | MESH_HAZEL | MESH_JUNIPER | MESH_BERRY | MESH_BRACKEN | MESH_SAPLING
+    )
+}
 
 // ---- Meshes ----
 
@@ -435,5 +476,33 @@ mod tests {
         }
         assert_eq!(cast(MESH_BERRY_FRUIT), Cast::None);
         assert_eq!(cast(MESH_LOG), Cast::Opaque);
+    }
+
+    #[test]
+    fn soft_plants_sway_and_rigid_items_stand_still() {
+        use ScatterKind::*;
+        for kind in [
+            Boulder,
+            FallenLog,
+            Snag,
+            MossCushion,
+            FloorFungi,
+            LeafLitter,
+        ] {
+            assert_eq!(motion(look(kind).mesh).flex, 0.0, "{kind:?}");
+            assert!(!clearable(look(kind).mesh as u8), "{kind:?}");
+        }
+        let flex = |k| motion(look(k).mesh).flex;
+        assert!(flex(SedgeClump) > flex(HazelShrub) && flex(Bracken) > flex(Sapling));
+        assert!(flex(HazelShrub) > flex(JuniperShrub) && flex(JuniperShrub) > 0.0);
+        // The fruit moves exactly with its bush.
+        assert_eq!(motion(MESH_BERRY), motion(MESH_BERRY_FRUIT));
+        for kind in [HazelShrub, JuniperShrub, BerryBush, Bracken, Sapling] {
+            assert!(clearable(look(kind).mesh as u8), "{kind:?}");
+        }
+        for slot in 0..MESH_COUNT {
+            let m = motion(slot);
+            assert!((0.0..=1.0).contains(&m.flex) && (0.0..0.5).contains(&m.contact_m));
+        }
     }
 }
