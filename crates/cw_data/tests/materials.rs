@@ -73,10 +73,11 @@ fn bundled_assets_load_and_validate() {
         "conifer_needles",
         "light_foliage",
         "fern_frond",
+        "copper",
     ] {
         assert!(reg.id_of(name).is_some(), "missing bundled material {name}");
     }
-    assert_eq!(reg.len(), 34);
+    assert_eq!(reg.len(), 35);
 }
 
 #[test]
@@ -188,6 +189,78 @@ fn bad_hydraulic_values_are_rejected() {
         load("hydraulic: (hydraulic_conductivity_m_s: 1.0e-10, porosity: 0.1),"),
         None
     );
+}
+
+#[test]
+fn electrical_data_orders_the_conductors() {
+    let reg = MaterialRegistry::load_bundled().expect("load");
+    let conductors: Vec<_> = reg
+        .iter()
+        .filter_map(|(_, m)| m.electrical.map(|e| (m, e)))
+        .collect();
+    assert!(conductors.len() >= 3, "copper, iron and carbon conduct");
+    for (m, e) in &conductors {
+        assert_eq!(m.phase, Phase::Solid, "{}", m.name);
+        assert!(e.validate().is_ok(), "{}", m.name);
+    }
+    let e = |n: &str| {
+        reg.get(reg.id_of(n).expect("id"))
+            .and_then(|m| m.electrical)
+            .expect("electrical")
+    };
+    // Copper 1.68e-8 < iron 9.7e-8 << carbon 3.5e-5 ohm m (CRC Handbook).
+    assert!(e("copper").resistivity_ohm_m < e("iron_ingot").resistivity_ohm_m);
+    assert!(e("iron_ingot").resistivity_ohm_m * 100.0 < e("charcoal").resistivity_ohm_m);
+    assert!(e("charcoal").luminous_efficacy_lm_per_w > 0.0);
+    assert_eq!(e("copper").luminous_efficacy_lm_per_w, 0.0);
+    // Insulators carry no electrical block.
+    for n in ["granite", "oak_wood", "clay", "water"] {
+        assert!(
+            reg.get(reg.id_of(n).expect("id"))
+                .and_then(|m| m.electrical)
+                .is_none(),
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn bad_electrical_values_are_rejected() {
+    use ValidationKind as V;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bad_electrical");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let air = "(name: \"air\", display_name: \"Air\", phase: Gas, density_kg_m3: 1.2, color_srgb: (1, 2, 3), \
+               thermal: (specific_heat_j_kgk: 1000.0, conductivity_w_mk: 0.02), composition: [(\"N2\", 1.0)])";
+    let load = |elec: &str| {
+        let metal = format!(
+            "(name: \"metal\", display_name: \"M\", phase: Solid, density_kg_m3: 8000.0, color_srgb: (9, 9, 9), \
+             hardness_mohs: 3.0, strength: (compressive_pa: 1.0e8, tensile_pa: 1.0e8), \
+             hydraulic: (hydraulic_conductivity_m_s: 0.0, porosity: 0.0), {elec} \
+             thermal: (specific_heat_j_kgk: 400.0, conductivity_w_mk: 100.0), composition: [(\"Fe\", 1.0)])"
+        );
+        std::fs::write(
+            dir.join("m.ron"),
+            format!("#![enable(implicit_some)]\n[{air}, {metal}]"),
+        )
+        .expect("write");
+        match MaterialRegistry::load_dir(&dir) {
+            Err(DataError::Invalid { kind, .. }) => Some(kind),
+            Err(e) => panic!("unexpected error {e}"),
+            Ok(_) => None,
+        }
+    };
+    assert_eq!(load(""), None);
+    assert_eq!(
+        load("electrical: (resistivity_ohm_m: 1.0e-7, melt_temp_k: 1800.0),"),
+        None
+    );
+    for bad in [
+        "electrical: (resistivity_ohm_m: 0.0, melt_temp_k: 1800.0),",
+        "electrical: (resistivity_ohm_m: 1.0e-7, melt_temp_k: -1.0),",
+        "electrical: (resistivity_ohm_m: 1.0e-7, melt_temp_k: 1800.0, luminous_efficacy_lm_per_w: 700.0),",
+    ] {
+        assert!(matches!(load(bad), Some(V::BadElectrical(_))), "{bad}");
+    }
 }
 
 #[test]

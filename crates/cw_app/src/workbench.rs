@@ -1,0 +1,302 @@
+//! `--lab` Micro-Voxel Workbench (R5 Stage 5, ADR 0010): owns a 32^3 `MicroGrid`, applies the
+//! edits of the `cw_ui` window, compiles the black box and bakes its mesh on request, and runs
+//! the compiled component on the bench supply every frame.
+
+use cw_core::ids::MaterialId;
+use cw_data::{MaterialRegistry, Phase};
+use cw_sim_industry::{
+    BenchSupply, BlackBoxNode, Blueprint, CompiledBlackBox, MICRO_DIM, MicroGrid,
+    REFERENCE_AMBIENT_K, bake_micro_mesh, compile_blackbox,
+};
+use cw_ui::{
+    WorkbenchBench, WorkbenchBrush, WorkbenchCompiled, WorkbenchPanelData, WorkbenchPanelState,
+    WorkbenchTool as Tool,
+};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// `--set` key: blueprint loaded and compiled at start (1-based menu index; 0 = empty grid).
+pub const BLUEPRINT_KEY: &str = "wb_blueprint";
+/// `--set` key: bench supply voltage at start, V.
+pub const VOLTS_KEY: &str = "wb_volts";
+/// All `--set` keys of this module (so the render settings parser skips them).
+pub const KEYS: [&str; 2] = [BLUEPRINT_KEY, VOLTS_KEY];
+/// Longest bench step of one frame, s (a stalled frame does not jump the temperatures).
+const MAX_BENCH_STEP_S: f64 = 0.1;
+
+/// The workbench of the lab.
+pub struct WorkbenchTool {
+    registry: Arc<MaterialRegistry>,
+    grid: MicroGrid,
+    panel: WorkbenchPanelState,
+    brushes: Vec<WorkbenchBrush>,
+    brush_ids: Vec<MaterialId>,
+    /// Brush index of every material id.
+    brush_of: Vec<Option<usize>>,
+    compiled: Option<(Arc<CompiledBlackBox>, WorkbenchCompiled)>,
+    node: Option<BlackBoxNode>,
+    bench: Option<WorkbenchBench>,
+    stale: bool,
+    error: Option<String>,
+}
+
+impl WorkbenchTool {
+    /// A workbench with the brushes of `registry` (solid materials, conductors first by
+    /// resistivity) and the blueprint or voltage the `--set` overrides ask for.
+    pub fn new(registry: Arc<MaterialRegistry>, overrides: &[(String, f32)]) -> Self {
+        let mut solids: Vec<(MaterialId, Option<f32>)> = registry
+            .iter()
+            .filter(|(_, m)| m.phase == Phase::Solid)
+            .map(|(id, m)| (id, m.electrical.map(|e| e.resistivity_ohm_m)))
+            .collect();
+        // Conductors (ascending resistivity) first, then insulators in id order.
+        solids.sort_by(|a, b| match (a.1, b.1) {
+            (Some(x), Some(y)) => x.total_cmp(&y).then(a.0.cmp(&b.0)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.0.cmp(&b.0),
+        });
+        let mut brush_of = vec![None; registry.len()];
+        let mut brushes = Vec::new();
+        let mut brush_ids = Vec::new();
+        for (i, (id, rho)) in solids.iter().enumerate() {
+            if let Some(m) = registry.get(*id) {
+                brush_of[id.index()] = Some(i);
+                brushes.push(WorkbenchBrush {
+                    name: m.display_name.clone(),
+                    color_srgb: [m.color_srgb.0, m.color_srgb.1, m.color_srgb.2],
+                    conductor: rho.is_some(),
+                });
+                brush_ids.push(*id);
+            }
+        }
+        let value = |key| crate::sim_hydro::override_value(overrides, key);
+        let mut tool = Self {
+            grid: empty_grid(),
+            registry,
+            panel: WorkbenchPanelState {
+                voltage_v: value(VOLTS_KEY).unwrap_or(0.0).clamp(0.0, 24.0),
+                ..WorkbenchPanelState::default()
+            },
+            brushes,
+            brush_ids,
+            brush_of,
+            compiled: None,
+            node: None,
+            bench: None,
+            stale: false,
+            error: None,
+        };
+        let pick = value(BLUEPRINT_KEY).map_or(0, |v| v.round().max(0.0) as usize);
+        if let Some(i) = pick.checked_sub(1).filter(|i| *i < Blueprint::ALL.len()) {
+            tool.panel.blueprint = i;
+            tool.load(i);
+            tool.compile();
+        }
+        tool
+    }
+
+    fn load(&mut self, index: usize) {
+        let Some(bp) = Blueprint::ALL.get(index) else {
+            return;
+        };
+        match bp.build(&self.registry) {
+            Ok(g) => {
+                self.grid = g;
+                self.stale = true;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("blueprint: {e}")),
+        }
+    }
+
+    fn compile(&mut self) {
+        let started = Instant::now();
+        let result = compile_blackbox(&self.grid, &self.registry);
+        let mesh = bake_micro_mesh(&self.grid, &self.registry);
+        let compile_ms = started.elapsed().as_secs_f64() * 1e3;
+        match result {
+            Ok(bb) => {
+                let part = |n: Option<usize>| {
+                    n.and_then(|k| bb.nodes.get(k))
+                        .map_or_else(String::new, |node| {
+                            let name = self
+                                .registry
+                                .get(node.material)
+                                .map_or("?", |m| m.display_name.as_str());
+                            if node.hot_spot {
+                                format!("{name} hot spot")
+                            } else {
+                                name.to_owned()
+                            }
+                        })
+                };
+                let figures = WorkbenchCompiled {
+                    resistance_ohm: bb.port_to_port_resistance_ohm(0, 1),
+                    mass_g: bb.total_mass_kg * 1e3,
+                    triangles: mesh.triangle_count(),
+                    fuse_current_a: bb.fuse_current_a,
+                    fuse_part: part(bb.fuse_node),
+                    compile_ms,
+                    nodes: bb.nodes.len(),
+                    cg_iterations: bb.stats.cg_iterations,
+                    luminous_fraction: bb.luminous_fraction,
+                    hash: bb.compiled_hash,
+                };
+                tracing::info!(
+                    resistance_ohm = figures.resistance_ohm,
+                    mass_g = figures.mass_g,
+                    triangles = figures.triangles,
+                    fuse_a = ?figures.fuse_current_a,
+                    compile_ms,
+                    "workbench compiled"
+                );
+                let bb = Arc::new(bb);
+                self.node = Some(BlackBoxNode::new(
+                    Arc::clone(&bb),
+                    REFERENCE_AMBIENT_K as f32,
+                ));
+                self.compiled = Some((bb, figures));
+                self.stale = false;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("compile: {e}")),
+        }
+    }
+
+    /// Runs the bench for `dt_s` real seconds and draws the window.
+    pub fn ui(&mut self, ctx: &egui::Context, dt_s: f64) {
+        self.step_bench(dt_s);
+        let n = MICRO_DIM;
+        let z = self.panel.slice_z.min(n as u8 - 1);
+        let mut slice = vec![None; n * n];
+        let mut slice_ports = vec![None; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                slice[x + n * y] = self
+                    .grid
+                    .get((x as u8, y as u8, z))
+                    .and_then(|m| self.brush_of.get(m.index()).copied().flatten());
+            }
+        }
+        for (k, port) in self.grid.ports().iter().enumerate() {
+            for c in port.cells.iter().filter(|c| c.2 == z) {
+                slice_ports[usize::from(c.0) + n * usize::from(c.1)] = Some(k);
+            }
+        }
+        let port_names: Vec<String> = self.grid.ports().iter().map(|p| p.name.clone()).collect();
+        let labels: Vec<&str> = Blueprint::ALL.iter().map(|b| b.label()).collect();
+        let data = WorkbenchPanelData {
+            blueprints: &labels,
+            brushes: &self.brushes,
+            port_names: &port_names,
+            slice: &slice,
+            slice_ports: &slice_ports,
+            occupied: self.grid.occupied(),
+            compiled: self.compiled.as_ref().map(|(_, f)| f),
+            stale: self.stale,
+            error: self.error.as_deref(),
+            bench: self.bench.as_ref(),
+        };
+        let out = cw_ui::workbench_window(ctx, &mut self.panel, &data);
+        if let Some(i) = out.load_blueprint {
+            self.load(i);
+        }
+        if out.clear {
+            self.grid = empty_grid();
+            self.stale = true;
+        }
+        for e in &out.edits {
+            let p = (e.x, e.y, z);
+            let changed = match self.panel.tool {
+                Tool::Paint => {
+                    let m = e
+                        .add
+                        .then(|| self.brush_ids.get(self.panel.brush).copied())
+                        .flatten();
+                    let before = self.grid.get(p);
+                    before != m && self.grid.set(p, m).is_ok()
+                }
+                Tool::Port(k) => match self.grid.ports().get(k).map(|port| port.id) {
+                    Some(id) => self.grid.set_port_cell(id, p, e.add).is_ok(),
+                    None => false,
+                },
+            };
+            self.stale |= changed;
+        }
+        if out.compile {
+            self.compile();
+        }
+        if out.reset_bench
+            && let Some(node) = self.node.as_mut()
+        {
+            node.reset();
+        }
+    }
+
+    fn step_bench(&mut self, dt_s: f64) {
+        let Some(node) = self.node.as_mut() else {
+            self.bench = None;
+            return;
+        };
+        let supply = BenchSupply {
+            emf_v: f64::from(self.panel.voltage_v),
+            source_resistance_ohm: f64::from(self.panel.source_resistance_mohm) * 1e-3,
+        };
+        let r = node.step_bench(supply, dt_s.clamp(0.0, MAX_BENCH_STEP_S) as f32);
+        let failed_part = node
+            .state()
+            .failed_node
+            .and_then(|k| node.model().nodes.get(k))
+            .and_then(|n| self.registry.get(n.material))
+            .map_or_else(String::new, |m| m.display_name.clone());
+        self.bench = Some(WorkbenchBench {
+            terminal_v: r.terminal_voltage_v,
+            current_a: r.current_a,
+            power_w: r.eval.electrical_power_w,
+            heat_w: r.eval.heat_power_w,
+            light_lm: r.eval.luminous_flux_lm,
+            hot_spot_temp_k: r.eval.hot_spot_temp_k,
+            max_temp_k: r.eval.max_temp_k,
+            blown: r.eval.blown,
+            failed_part,
+            ledger_ok: node.invariants().is_ok(),
+        });
+    }
+}
+
+/// An empty 1 mm grid with the two ports A and B (no terminals yet).
+fn empty_grid() -> MicroGrid {
+    let mut g = MicroGrid::default();
+    for name in ["A", "B"] {
+        let _ = g.add_port(name);
+    }
+    g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workbench_loads_compiles_and_runs_the_lamp() {
+        let reg = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
+        let overrides = vec![
+            (BLUEPRINT_KEY.to_owned(), 3.0),
+            (VOLTS_KEY.to_owned(), 12.0),
+        ];
+        let mut wb = WorkbenchTool::new(reg, &overrides);
+        assert!(wb.error.is_none(), "{:?}", wb.error);
+        let (_, figures) = wb.compiled.as_ref().expect("compiled");
+        assert!(figures.resistance_ohm > 0.1 && figures.triangles > 0);
+        for _ in 0..120 {
+            wb.step_bench(1.0 / 60.0);
+        }
+        let b = wb.bench.as_ref().expect("bench");
+        assert!(
+            b.current_a > 1.0 && b.light_lm > 0.0 && b.ledger_ok,
+            "{b:?}"
+        );
+        assert!(wb.brushes.first().is_some_and(|b| b.conductor));
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "cw_sim_industry"
+description = "Micro-voxel components: 32^3 local grids compiled into reduced-order electrical and thermal black boxes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+cw_data.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

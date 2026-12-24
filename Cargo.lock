@@ -621,6 +621,7 @@ dependencies = [
  "cw_sim_fluid3d",
  "cw_sim_granular",
  "cw_sim_hydro",
+ "cw_sim_industry",
  "cw_sim_plants",
  "cw_sim_structural",
  "cw_stream",
@@ -915,6 +916,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wgpu",
+]
+
+[[package]]
+name = "cw_sim_industry"
+version = "0.1.0"
+dependencies = [
+ "cw_core",
+ "cw_data",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -34,6 +34,7 @@ mod smooth_trees;
 mod stats;
 mod survival;
 mod wet_soil;
+mod workbench;
 mod world;
 
 use anyhow::{Context, Result, anyhow, bail};

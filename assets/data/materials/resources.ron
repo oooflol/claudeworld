@@ -237,6 +237,14 @@
         elements: [("C", 0.900), ("H", 0.030), ("O", 0.040), ("N", 0.003)],
         tags: ["fuel", "combustible", "charcoal"],
         detail: (pattern: Grain, contrast: 0.08, roughness: 0.7),
+        // Carbonised (high-temperature) charcoal conducts like amorphous carbon: 3.5e-5 ohm m
+        // (amorphous carbon, Serway, Principles of Physics, table 21.1; wood charcoal carbonised
+        // above 1000 C reaches 1e-5 to 1e-4, Mochidzuki et al. 2003, Ind. Eng. Chem. Res. 42,
+        // 5140). Carbon does not melt at ambient pressure; it sublimes near 3900 K, taken as the
+        // failure temperature at 3800 K. The filament of the first electric lamps (Edison's
+        // carbonised bamboo, 1880) gave 1.4 lm/W and the carbon lamps of 1900 about 3.4 lm/W
+        // (Waymouth, Electric Discharge Lamps, 1971, ch. 1); 2.5 lm/W here.
+        electrical: (resistivity_ohm_m: 3.5e-5, melt_temp_k: 3800.0, luminous_efficacy_lm_per_w: 2.5),
     ),
     (
         // Quicklime (M8): calcined limestone, CaO with the impurities of the stone it came from
@@ -288,6 +296,35 @@
         elements: [("Fe", 0.99), ("C", 0.01)],
         tags: ["metal", "iron", "ingot"],
         detail: (pattern: Grain, contrast: 0.06, roughness: 0.35),
+        // Pure iron 9.71e-8 ohm m at 293 K (CRC Handbook, "Electrical resistivity of pure
+        // metals"); 1 % carbon would raise it towards 1.5e-7, not modelled. Fails open at its
+        // melting point.
+        electrical: (resistivity_ohm_m: 9.7e-8, melt_temp_k: 1811.0),
+    ),
+    (
+        // Copper: annealed electrolytic copper, the conductor of wires and busbars.
+        name: "copper",
+        display_name: "Copper",
+        phase: Solid,
+        density_kg_m3: 8960.0, // CRC Handbook, 293 K
+        color_srgb: (184, 115, 51),
+        hardness_mohs: 3.0,
+        // Strength: annealed copper yield 69 MPa, tensile 220 MPa (Callister, Materials Science
+        // and Engineering, table B.4); the compressive value is the yield (ductile metal).
+        hydraulic: (hydraulic_conductivity_m_s: 0.0, porosity: 0.0),
+        strength: (compressive_pa: 69.0e6, tensile_pa: 220.0e6),
+        thermal: (
+            specific_heat_j_kgk: 385.0, // CRC Handbook, 298 K
+            conductivity_w_mk: 401.0, // pure copper at 300 K (Incropera table A.1)
+            melting_point_k: 1357.8, // CRC Handbook
+            emissivity: 0.6, // oxidised copper 0.5-0.8; polished 0.03 (Incropera table A.11)
+        ),
+        composition: [("Cu", 1.0)],
+        tags: ["metal", "copper", "conductor"],
+        detail: (pattern: Grain, contrast: 0.05, roughness: 0.3),
+        // 1.68e-8 ohm m at 293 K (CRC Handbook; the IACS standard is 1.7241e-8 for annealed
+        // commercial copper). Fails open at its melting point.
+        electrical: (resistivity_ohm_m: 1.68e-8, melt_temp_k: 1358.0),
     ),
     (
         // Slag (M8): the glassy waste of smelting, the silicate and aluminate left when the iron

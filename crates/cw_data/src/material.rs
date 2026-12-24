@@ -310,6 +310,55 @@ impl Optics {
     }
 }
 
+/// Electrical properties of a conductor (metals, carbon). Materials without them are
+/// insulators: they carry no current in the micro-voxel compiler. Values are for the solid at
+/// room temperature (no temperature coefficient of resistance yet).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElectricalProps {
+    /// Electrical resistivity in ohm metres at 293 K, strictly positive.
+    pub resistivity_ohm_m: f32,
+    /// Temperature in kelvin at which a conductor of this material fails open (melts or
+    /// sublimes), strictly positive.
+    pub melt_temp_k: f32,
+    /// Visible light per watt of electrical power dissipated in the material once it glows
+    /// white-hot, in lm/W (0 for everything that is not an incandescent filament; at most the
+    /// 683 lm/W of an ideal 555 nm source).
+    #[serde(default)]
+    pub luminous_efficacy_lm_per_w: f32,
+}
+
+/// Luminous efficacy of an ideal 555 nm source in lm/W (the SI definition of the candela): no
+/// material can turn electrical power into more light than this.
+pub const MAX_LUMINOUS_EFFICACY_LM_PER_W: f32 = 683.0;
+
+impl ElectricalProps {
+    /// Checks that resistivity and failure temperature are positive and the efficacy lies in
+    /// `[0, 683]` lm/W.
+    pub fn validate(&self) -> Result<(), ValidationKind> {
+        let positive = |v: f32| v.is_finite() && v > 0.0;
+        if !positive(self.resistivity_ohm_m) {
+            return Err(ValidationKind::BadElectrical(format!(
+                "resistivity_ohm_m must be positive, got {}",
+                self.resistivity_ohm_m
+            )));
+        }
+        if !positive(self.melt_temp_k) {
+            return Err(ValidationKind::BadElectrical(format!(
+                "melt_temp_k must be positive, got {}",
+                self.melt_temp_k
+            )));
+        }
+        if !(0.0..=MAX_LUMINOUS_EFFICACY_LM_PER_W).contains(&self.luminous_efficacy_lm_per_w) {
+            return Err(ValidationKind::BadElectrical(format!(
+                "luminous_efficacy_lm_per_w must be within [0, {MAX_LUMINOUS_EFFICACY_LM_PER_W}], got {}",
+                self.luminous_efficacy_lm_per_w
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A material definition as authored in RON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -369,6 +418,9 @@ pub struct Material {
     /// Absorption and scattering of light in a transparent material (render only; liquids).
     #[serde(default)]
     pub optics: Option<Optics>,
+    /// Electrical properties of a conductor (`None`: an insulator). Solids only.
+    #[serde(default)]
+    pub electrical: Option<ElectricalProps>,
 }
 
 const COMPOSITION_TOLERANCE: f32 = 0.01;
@@ -624,6 +676,14 @@ impl Material {
                 return Err(V::BadOptics("optics are for liquids".into()));
             }
             o.validate()?;
+        }
+        if let Some(e) = &self.electrical {
+            if self.phase != Phase::Solid {
+                return Err(V::BadElectrical(
+                    "electrical properties are for solids".into(),
+                ));
+            }
+            e.validate()?;
         }
         Ok(())
     }

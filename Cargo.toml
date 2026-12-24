@@ -28,6 +28,7 @@ cw_sim_climate = { path = "crates/cw_sim_climate" }
 cw_sim_granular = { path = "crates/cw_sim_granular" }
 cw_sim_fluid3d = { path = "crates/cw_sim_fluid3d" }
 cw_sim_hydro = { path = "crates/cw_sim_hydro" }
+cw_sim_industry = { path = "crates/cw_sim_industry" }
 cw_sim_plants = { path = "crates/cw_sim_plants" }
 cw_sim_structural = { path = "crates/cw_sim_structural" }
 cw_ui = { path = "crates/cw_ui" }
