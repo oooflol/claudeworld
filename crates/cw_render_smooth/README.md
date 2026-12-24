@@ -6,15 +6,15 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
 - **Responsibility:** mesh `VoxelWorld` chunks (Surface Nets or Dual Contouring on one shared dual
   grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, a
   main pass without MSAA, a physical atmosphere, auto exposure and AgX.
-- **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `set_far_terrain`,
+- **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `pump_meshing`, `set_far_terrain`,
   `set_dynamic_boxes`, `set_fauna`, `set_water_grid`, `set_water_state`, `set_cloud_weather`, `cloud_data`,
   `set_cloud_data`, `set_point_lights`, `render`,
   `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `CloudWeather`, `WEATHER_SIZE`,
   `coverage_byte`, `MesherKind`, `SmoothStats`, `TreeDetailTier`,
-  `mesh_chunk`, `mesh_chunk_lod`, `MaterialTable`, `frustum::Frustum`, `far_worker::{FarJob, FarWorker, FarPoll}`, `fauna::{FaunaInstance,
+  `mesh_chunk`, `mesh_chunk_lod` (generic over `cw_voxel::VoxelRead`), `MaterialTable`, `chunk_mirror::{ChunkMirror, MirrorView}`, `mesh_worker::{MeshWorker, MeshJob, MeshResult, MeshContext}`, `frustum::Frustum`, `far_worker::{FarJob, FarWorker, FarPoll}`, `fauna::{FaunaInstance,
   Rig, pose, solve_2bone_ik, stride_m, mesh::build_mesh}`.
 - **Dependencies:** `cw_core`, `cw_data`, `cw_flora`, `cw_voxel`, `cw_render` (camera, settings, far terrain
-  and timing types only), `wgpu`, `rayon`, `png` (scan PNGs), `texpresso` (BC encode / decode of
+  and timing types only), `wgpu`, `rayon`, `rustc-hash`, `png` (scan PNGs), `texpresso` (BC encode / decode of
   the scan sets).
 - **Atmosphere (S1B):** `atmos.rs` + `smooth_atmos.wgsl` implement Hillaire 2020: transmittance and
   multi-scatter LUTs (built once), a per-frame cloud-free 192 x 108 sky view LUT, a 32^3 aerial perspective froxel LUT (replaces every hand-tuned fog formula) and
@@ -42,13 +42,33 @@ cracks between levels with boundary skirts (`append_boundary_skirts`, `0.65 * st
 deep). The main pass and the three shadow cascades cull chunk boxes against `Frustum` planes
 (Gribb-Hartmann).
 
-**Sync:** chunks to mesh wait in a `DirtyQueue` (`dirty_queue.rs`): a `BTreeSet` of (8 m distance
-bucket, chunk) popped nearest first, re-bucketed in slices only when the camera crossed an 8 m
-cell. When the camera enters another chunk column the meshed chunks are checked for a level change
-over 8 syncs. A budgeted sync bounds the whole call: re-bucketing takes at most a quarter of it,
-meshing jobs are not started when they would end past the deadline (they stay queued), and the
-region rebuild after meshing is held back from the budget. Trivial chunks (no surface) are never
-queued, and chunks the streamer unloads free their meshes at once.
+**Sync (async meshing):** chunks are meshed off the main thread. The renderer keeps its own
+copy-on-write copy of the loaded chunks (`chunk_mirror::ChunkMirror`, `Arc` slots in 4^3-chunk
+shards, updated from `take_dirty_chunks`); a job reads an immutable `MirrorView` (one `Arc` clone),
+so the simulation can edit the world while the workers mesh. `mesh_worker::MeshWorker` runs
+`cores - 2` threads that take `MeshJob`s (terrain, water, cover, scatter of one chunk) in
+submission order and send `MeshResult`s back; jobs are pure, so a worker gives exactly what
+`MeshJob::run` gives in place. Each job carries a generation: a result is stored only if it is the
+newest job of its chunk and the chunk was not unloaded since (an edit queues the chunk again and
+its next job supersedes the old one). A budgeted sync takes finished results, then pops the
+`DirtyQueue` and submits jobs until about 48 ms of work per thread is queued, within half the
+budget; a frame without the world (`pump_meshing`) does the same from the mirror. The unbudgeted
+`sync_world` meshes everything and waits for every job (tests, `--lab`, screenshots stay
+deterministic and identical to meshing in place).
+
+The `DirtyQueue` (`dirty_queue.rs`) is a `BTreeSet` of (8 m priority bucket, chunk): the priority is
+the 3D distance, except that beyond 12 m a chunk in the 60 degree view cone counts 0.3 of the
+distance past 12 m (the ground under the feet first, then what the camera looks at, then the rest;
+ties in chunk order). It is re-bucketed in slices when the camera crosses an 8 m cell or turns by
+more than about 23 degrees. When the camera enters another chunk column the meshed chunks are
+checked for a level change over 8 syncs. Trivial chunks (no surface) are never queued, and chunks
+the streamer unloads free their meshes at once. Before a job is made, `uniform_skip::surely_empty`
+checks the chunk's bricks and the neighbour voxels the mesher window reads at that level: a chunk of
+one solidity (no liquid, no cover) whose halo has the same solidity is recorded empty in
+microseconds. While more than 16 chunks are queued or in flight, a chunk without any mesh that
+wants level 0 or 1 is first meshed at level 2 (40 cm, no cover or scatter) and its full level is
+queued behind it. Region buffers are rebuilt in priority order in the rest of the budget (at least
+one per sync); the others wait for the next sync.
 
 **Instanced trees (Stage 2B):** `SmoothRenderer::set_trees(&[SmoothTreeInstance])` draws trees from
 0 to 900 m. Two archetypes (broadleaf, conifer) times three levels (under 90 m, 90 to 300 m, 300

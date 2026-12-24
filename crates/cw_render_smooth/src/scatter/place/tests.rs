@@ -2,7 +2,7 @@ use super::super::{MESH_BERRY, MESH_COUNT, MESH_SHRUB};
 use super::*;
 use crate::trees::SmoothTreeInstance;
 use cw_data::{MaterialRegistry, ScatterRegistry};
-use cw_voxel::{Voxel, VoxelBounds};
+use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
 
 /// Surface height of the test world: the top of voxel row 9.
 const GROUND_M: f32 = 1.0;

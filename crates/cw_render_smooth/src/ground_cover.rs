@@ -19,7 +19,7 @@ use crate::trees::{Bucket, GpuMesh, draw_instanced_prefix, upload_mesh};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{DVec3, Vec3};
-use cw_voxel::{Brick, ChunkSlot, VoxelWorld};
+use cw_voxel::{Brick, ChunkSlot, VoxelRead};
 use std::collections::BTreeMap;
 
 const COVER_WGSL: &str = include_str!("../assets/shaders/smooth_cover.wgsl");
@@ -116,7 +116,11 @@ fn unit(h: u32) -> f32 {
 }
 
 /// Spawn points of the cover voxels of chunk `pos`: one per 0.4 m cell, deterministic.
-pub fn collect_cover(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos) -> Vec<CoverPoint> {
+pub fn collect_cover<W: VoxelRead + ?Sized>(
+    world: &W,
+    table: &MaterialTable,
+    pos: ChunkPos,
+) -> Vec<CoverPoint> {
     let Some(ChunkSlot::Mixed(chunk)) = world.slot(pos) else {
         return Vec::new();
     };
@@ -183,8 +187,8 @@ pub fn collect_cover(world: &VoxelWorld, table: &MaterialTable, pos: ChunkPos) -
 /// surface of water. Like every cover point they are collected while the chunk meshes, so digging
 /// the bank away re-meshes the chunk and the reeds go with it. One reed clump per 0.4 m cell at
 /// most, thinned to about half, preferring the water's edge.
-fn collect_reeds(
-    world: &VoxelWorld,
+fn collect_reeds<W: VoxelRead + ?Sized>(
+    world: &W,
     table: &MaterialTable,
     pos: ChunkPos,
     out: &mut Vec<CoverPoint>,
@@ -817,7 +821,7 @@ impl CoverGpu {
 mod tests {
     use super::*;
     use cw_data::MaterialRegistry;
-    use cw_voxel::{Voxel, VoxelBounds};
+    use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
 
     #[test]
     fn mesh_budgets_and_validity() {

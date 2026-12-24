@@ -7,6 +7,7 @@ mod atmos;
 pub mod bodies;
 pub mod botanical;
 mod cascade_cache;
+pub mod chunk_mirror;
 pub mod clouds;
 mod dirty_queue;
 pub mod dynamic;
@@ -21,6 +22,7 @@ pub mod ground_cover;
 mod gtao;
 mod hydro_surface;
 pub mod impostors;
+pub mod mesh_worker;
 pub mod mesher;
 pub mod physical;
 mod post;
@@ -32,6 +34,7 @@ pub mod scatter;
 mod smoke;
 pub mod terrain_tex;
 pub mod trees;
+mod uniform_skip;
 pub mod water;
 pub mod wind;
 
@@ -101,8 +104,13 @@ pub struct SmoothStats {
     pub cascades_rendered: usize,
     /// Chunk meshes per level of detail (10, 20, 40, 80 cm cells).
     pub lod_counts: [usize; 4],
-    /// Chunks waiting to be (re-)meshed, including level-of-detail changes.
+    /// Chunks waiting to be (re-)meshed, including level-of-detail changes and the chunks being
+    /// meshed on the worker threads.
     pub pending_chunks: usize,
+    /// Of those, chunks being meshed on the worker threads.
+    pub in_flight_chunks: usize,
+    /// Chunks recorded as empty without meshing them (no surface can reach them).
+    pub skipped_uniform: u64,
     /// Chunk meshing jobs since the mesher was selected.
     pub mesh_jobs: u64,
     /// Mean single-thread meshing time of the most recent batch, in milliseconds per chunk.

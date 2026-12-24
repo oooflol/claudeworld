@@ -19,7 +19,7 @@ use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Mat3, UVec3, Vec3};
 use cw_data::{MaterialRegistry, MicroShape, Phase};
-use cw_voxel::{ChunkSlot, Voxel, VoxelBounds, VoxelWorld};
+use cw_voxel::{ChunkSlot, Voxel, VoxelBounds, VoxelRead};
 
 /// Voxels per chunk edge.
 const N: i32 = CHUNK_SIZE;
@@ -361,7 +361,7 @@ struct Sampler<'a> {
 }
 
 impl<'a> Sampler<'a> {
-    fn new(world: &'a VoxelWorld, pos: ChunkPos) -> Self {
+    fn new<W: VoxelRead + ?Sized>(world: &'a W, pos: ChunkPos) -> Self {
         let mut slots: [Option<&ChunkSlot>; 27] = [None; 27];
         for dz in -1..=1 {
             for dy in -1..=1 {
@@ -437,8 +437,8 @@ impl CellMask {
 
 /// Reads the padded grid of cells (`stride^3` voxels each) around `pos`. A cell never straddles
 /// two chunks because the stride divides the chunk size. Voxels in `mask` read as air.
-fn sample_window(
-    world: &VoxelWorld,
+fn sample_window<W: VoxelRead + ?Sized>(
+    world: &W,
     table: &MaterialTable,
     pos: ChunkPos,
     lod: u8,
@@ -784,8 +784,8 @@ fn liquid_fill(v: Voxel) -> f32 {
 /// gives the surface height (`y + fill` voxels). A vertex grid at the cell corners takes the
 /// mean height of the wet cells around it, so a sloping surface is continuous inside the chunk.
 /// A chunk without an exposed liquid top yields an empty mesh.
-pub fn mesh_chunk_water_lod(
-    world: &VoxelWorld,
+pub fn mesh_chunk_water_lod<W: VoxelRead + ?Sized>(
+    world: &W,
     table: &MaterialTable,
     pos: ChunkPos,
     lod: u8,
@@ -882,8 +882,8 @@ pub fn mesh_chunk_water_lod(
 }
 
 /// Meshes one chunk at full resolution (10 cm cells) with the chosen vertex placement.
-pub fn mesh_chunk(
-    world: &VoxelWorld,
+pub fn mesh_chunk<W: VoxelRead + ?Sized>(
+    world: &W,
     table: &MaterialTable,
     pos: ChunkPos,
     kind: MesherKind,
@@ -893,8 +893,8 @@ pub fn mesh_chunk(
 
 /// Meshes one chunk at level of detail `lod` (clamped to `0..=3`): cells of `2^lod` voxels, so
 /// 10, 20, 40 or 80 cm. Boundary skirts hide the cracks against neighbours of another level.
-pub fn mesh_chunk_lod(
-    world: &VoxelWorld,
+pub fn mesh_chunk_lod<W: VoxelRead + ?Sized>(
+    world: &W,
     table: &MaterialTable,
     pos: ChunkPos,
     kind: MesherKind,
@@ -988,8 +988,8 @@ pub(crate) fn unify_triangle_materials(mesh: &mut ChunkMesh) {
 }
 
 /// The chunk surface alone: neighbours of the same level share their seam vertices exactly.
-pub(crate) fn mesh_chunk_lod_no_skirts(
-    world: &VoxelWorld,
+pub(crate) fn mesh_chunk_lod_no_skirts<W: VoxelRead + ?Sized>(
+    world: &W,
     table: &MaterialTable,
     pos: ChunkPos,
     kind: MesherKind,
@@ -1000,8 +1000,8 @@ pub(crate) fn mesh_chunk_lod_no_skirts(
 }
 
 /// Like [`mesh_chunk_lod`], reading the voxels in `mask` as air.
-pub fn mesh_chunk_lod_masked(
-    world: &VoxelWorld,
+pub fn mesh_chunk_lod_masked<W: VoxelRead + ?Sized>(
+    world: &W,
     table: &MaterialTable,
     pos: ChunkPos,
     kind: MesherKind,
@@ -1249,7 +1249,7 @@ mod tests {
     use super::*;
     use cw_core::coords::VoxelPos;
     use cw_core::ids::MaterialId;
-    use cw_voxel::{Voxel, VoxelBounds};
+    use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
 
     #[test]
     fn exclude_trees_drops_wood_and_foliage_only() {
