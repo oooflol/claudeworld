@@ -106,3 +106,8 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 ## R5 Stage 5: electrical properties
 
 - `ElectricalProps` on a solid `Material` (`electrical: Some(..)`, forbidden on non-solids, `ValidationKind::BadElectrical`): `resistivity_ohm_m` (> 0, at 293 K), `melt_temp_k` (> 0, the temperature at which a conductor fails open) and `luminous_efficacy_lm_per_w` (default 0, at most `MAX_LUMINOUS_EFFICACY_LM_PER_W` = 683 lm/W). Materials without it are insulators. Bundled conductors: `copper` (new, 1.68e-8 ohm m, 1358 K), `iron_ingot` (9.7e-8, 1811 K) and carbonised `charcoal` (3.5e-5, 3800 K, 2.5 lm/W as an incandescent filament), cited in `resources.ron`. The micro-voxel compiler of `cw_sim_industry` reads only these properties. Tests: `tests/materials.rs` (`electrical_data_orders_the_conductors`, `bad_electrical_values_are_rejected`).
+
+## R6 Stage 1: understory scatter schema
+
+- `ScatterKind` adds `HazelShrub`, `JuniperShrub`, `BerryBush`, `Bracken`, `Sapling`, `MossCushion`, `FloorFungi`, `LeafLitter` and `SedgeClump`.
+- `ScatterRule` adds optional (`#[serde(default)]`, so older files load unchanged) predicates: `near_wood_m` and `near_rock_m` (both within `(0, MAX_NEAR_M]`, 32 m), `under_canopy: Option<bool>` (shade or open sky), `elevation_range_m` (min <= max), `cluster_count` + `cluster_radius_m` (given together; `1 <= min <= max <= MAX_CLUSTER_COUNT`, radius in `(0, MAX_CLUSTER_RADIUS_M]`) and a `style_layer` hint below `MAX_STYLE_LAYERS` (16). `ScatterRule::has_understory_predicates()`. Physical rules may not use them (worldgen does not evaluate them). Tests: `understory_kinds_and_predicates_parse_and_validate`, `bad_understory_values_are_rejected`.

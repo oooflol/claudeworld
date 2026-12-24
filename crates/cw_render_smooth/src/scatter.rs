@@ -140,7 +140,7 @@ impl ScatterMesh {
                 data: [
                     if leaf { PART_LEAF } else { PART_BARK },
                     f32::from(v.extra[2]) / 255.0 * 1.25,
-                    (f32::from(v.extra[1]) / 64.0).round(),
+                    f32::from(v.extra[1]),
                     0.0,
                 ],
             });
@@ -536,8 +536,10 @@ pub fn collect_scatter(
     let mut out = Vec::new();
     let mut surface_cache: BTreeMap<(i32, i32), Option<i32>> = BTreeMap::new();
     for (ri, resolved) in rules.iter().enumerate() {
-        // Physical props are voxels placed by worldgen; their proxies come from the plan.
-        if resolved.is_physical() {
+        // Physical props are voxels placed by worldgen; their proxies come from the plan. Rules
+        // this renderer cannot honour yet are skipped in place, so the indices (and the rolls)
+        // of the others stay put.
+        if resolved.is_physical() || !renders_rule(&resolved.rule) {
             continue;
         }
         let rule = &resolved.rule;
@@ -646,9 +648,7 @@ fn place(
     let color = rule.tint_srgb.map(|c| srgb_to_linear(c) * var);
     let mesh = match rule.kind {
         ScatterKind::Boulder => (hash(wx, wz, ri as i32, 0xB0) % BOULDER_VARIANTS as u32) as u8,
-        ScatterKind::FallenLog => MESH_LOG as u8,
-        ScatterKind::Snag => MESH_SNAG as u8,
-        ScatterKind::Shrub => MESH_SHRUB as u8,
+        kind => mesh_slot(kind)? as u8,
     };
     Some(ScatterPoint {
         pos_m: base.to_array(),
@@ -658,6 +658,35 @@ fn place(
         roughness: rule.roughness,
         mesh,
     })
+}
+
+/// Mesh slot of a non-boulder kind, or `None` for kinds without a mesh yet. The woody
+/// mid-story kinds stand in with the generic shrub until they get their own meshes; ferns,
+/// sedges and floor clutter are not drawn yet.
+fn mesh_slot(kind: ScatterKind) -> Option<usize> {
+    match kind {
+        ScatterKind::Boulder => None,
+        ScatterKind::FallenLog => Some(MESH_LOG),
+        ScatterKind::Snag => Some(MESH_SNAG),
+        ScatterKind::Shrub
+        | ScatterKind::HazelShrub
+        | ScatterKind::JuniperShrub
+        | ScatterKind::BerryBush
+        | ScatterKind::Sapling => Some(MESH_SHRUB),
+        ScatterKind::Bracken
+        | ScatterKind::MossCushion
+        | ScatterKind::FloorFungi
+        | ScatterKind::LeafLitter
+        | ScatterKind::SedgeClump => None,
+    }
+}
+
+/// Whether this renderer can place a render-only rule: its kind has a mesh and it uses none of
+/// the understory predicates (wood or rock nearby, canopy, elevation band, clustering), which
+/// are not evaluated yet. `style_layer` is only a hint and is ignored for now.
+pub(crate) fn renders_rule(rule: &cw_data::ScatterRule) -> bool {
+    (rule.kind == ScatterKind::Boulder || mesh_slot(rule.kind).is_some())
+        && !rule.has_understory_predicates()
 }
 
 /// Whether `f(x, z)` holds on a ring of `dirs` columns at one third, two thirds and the full
@@ -1199,6 +1228,45 @@ mod tests {
         }
         let kinds: std::collections::BTreeSet<u8> = all.iter().map(|p| p.mesh).collect();
         assert!(kinds.iter().all(|&k| usize::from(k) < MESH_COUNT));
+    }
+
+    #[test]
+    fn understory_rules_do_not_disturb_the_existing_ones() {
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        let (world, table, rules) = test_world(&reg);
+        let base = "surface_materials: [\"topsoil\"], slope_range_deg: (0.0, 30.0), density_per_100m2: 50.0, scale_range: (0.5, 1.0), align_to_normal: 0.5, sink_m: 0.1, tint_srgb: (100, 100, 100), roughness: 0.9";
+        let extra = cw_data::ScatterRegistry::parse(
+            &format!(
+                "(rules: [(name: \"a\", kind: Bracken, {base}), (name: \"b\", kind: HazelShrub, {base}), (name: \"c\", kind: BerryBush, {base}, cluster_count: Some((2, 4)), cluster_radius_m: Some(1.0))])"
+            ),
+            std::path::Path::new("test.ron"),
+        )
+        .expect("parse")
+        .resolve(&reg)
+        .expect("resolve");
+        let mut with = rules.clone();
+        with.extend(extra);
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for cx in 0..4 {
+            for cz in 0..4 {
+                let pos = ChunkPos::new(cx, 0, cz);
+                before.extend(collect_scatter(&world, &table, &rules, pos));
+                after.extend(collect_scatter(&world, &table, &with, pos));
+            }
+        }
+        // Bracken has no mesh yet and the clumping rule is not evaluated yet: neither places
+        // anything. The hazel stands in with the shrub mesh; the bundled rules are unchanged.
+        let shrubs = |v: &[ScatterPoint]| {
+            v.iter()
+                .filter(|p| usize::from(p.mesh) == MESH_SHRUB)
+                .count()
+        };
+        assert!(shrubs(&after) > shrubs(&before) + 20);
+        let old: Vec<_> = after.iter().filter(|p| before.contains(p)).collect();
+        assert_eq!(old.len(), before.len());
+        assert!(!renders_rule(&with[with.len() - 3].rule));
+        assert!(renders_rule(&with[with.len() - 2].rule));
+        assert!(!renders_rule(&with[with.len() - 1].rule));
     }
 
     #[test]

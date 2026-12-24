@@ -120,8 +120,8 @@ fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 
   the skeleton height) and meshes them at LOD 0 (under 55 m) and LOD 1 (to 200 m); LOD 2 (to 900 m)
   keeps the Stage 2B silhouettes. Wood is tapered tubes (8/6/5 sides by order, root flare 0.4 m
   below ground); foliage is alpha-tested leaf-sprig cards at terminal shoots with canopy normals
-  (60 % outward) and inner-crown darkening. Four procedural sprig styles (broadleaf, slender,
-  needles, drooping) are painted once on the CPU (256 x 256, 512 x 512 for hero, coverage-preserving
+  (60 % outward) and inner-crown darkening. Procedural sprig styles (broadleaf, slender,
+  needles, drooping, spray; see the R6 Stage 1 section for the understory layers) are painted once on the CPU (256 x 256, 512 x 512 for hero, coverage-preserving
   mips) and picked from `PlantMorphology` numbers only (`foliage_tex::leaf_style`). Wind sways
   branches and flutters leaf tips; cards cast alpha-tested cascade shadows (LOD 0 and 1).
 - **Tiers:** `TreeDetailTier::Game` (Tier B, default) and `Hero` (Tier C: 12/8-sided wood with bark
@@ -252,3 +252,10 @@ Voxels stay the truth; meshes here are proxies of them.
   roughen the ripples and dim the mirror.
 - Frame bind group: 21 cloud shadow map, 22 `Env` uniform, 23 hydro surface (the fragment stage now
   uses 17 sampled textures; `cw_gpu` requests 24).
+
+## R6 Stage 1: understory foliage atlas
+
+- The leaf-card array has `STYLE_COUNT` = 11 layers. Layers 0-4 (tree crowns) are unchanged bit for bit; 5-10 are painted in `foliage_tex/understory.rs`: `STYLE_BRACKEN`, `STYLE_HAZEL`, `STYLE_JUNIPER`, `STYLE_BERRY_CANE`, `STYLE_BERRY_FRUIT` and `STYLE_MEADOW_PLUME`. Fruit and flower texels are a cool accent shade (`b - r > ACCENT_BR_MIN`) so a later shader can tint them with a fruit or bloom colour; the current shaders treat them as leaf texels.
+- `BotVertex.extra[1]` now holds the layer index itself (was `style * 64`, which saturated at layer 4); the shaders decode `round(extra.y * 255.0)`.
+- `scatter.rs` maps `HazelShrub`, `JuniperShrub`, `BerryBush` and `Sapling` to the generic shrub mesh for now, and skips (in place, so other rules keep their rolls) bracken, sedge, floor-clutter kinds and any rule that uses the understory predicates; the renderer logs these rules at load.
+- `cargo test -p cw_render_smooth --release export_atlas_contact_sheet -- --ignored` writes every layer (albedo, tinted preview, normals) to `/tmp/cw_shots/r6_s1_atlas_sheet.png`.

@@ -1293,6 +1293,15 @@ impl SmoothRenderer {
                     Vec::new()
                 }),
         );
+        for r in scatter_rules
+            .iter()
+            .filter(|r| !r.is_physical() && !crate::scatter::renders_rule(&r.rule))
+        {
+            tracing::info!(
+                rule = %r.rule.name,
+                "scatter rule not drawn yet (understory kind or predicates)"
+            );
+        }
         let dynamic = DynamicGpu::new(
             device,
             hdr_format,
