@@ -139,6 +139,13 @@ pub struct ScatterRule {
     /// Stamp the props into the voxels at generation (worldgen) instead of drawing them only.
     #[serde(default)]
     pub physical: Option<PhysicalProp>,
+    /// Prey that seeks shrub cover may hide in these items (dense shrubs, fern beds). The app
+    /// hands them to the animal simulation as cover; nothing matches on the rule's name.
+    #[serde(default)]
+    pub animal_cover: bool,
+    /// Browsing animals may feed at these items (leafy shrubs, bramble canes, saplings).
+    #[serde(default)]
+    pub browse: bool,
 }
 
 impl ScatterRule {

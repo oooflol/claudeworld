@@ -20,6 +20,10 @@
 //   [Me03]  Mech and Boitani 2003, Wolves: adults 30 to 50 kg, pups 0.4 to 0.5 kg at birth,
 //           litters of 4 to 6, kills prey up to several times its own mass, needs 2 to 5 kg of
 //           meat a day on average; wild life 6 to 13 years.
+//   [Ho89]  Hofmann 1989, Oecologia 78:443: red and roe deer are intermediate feeders and
+//           browsers (shrub leaves, shoots and saplings make a large share of their diet).
+// Behaviour flags (optional, default false): seeks_shrub_cover (runs for understory cover when
+// fleeing and hides there), browses_shrubs (feeds at the edge of browseable shrubs and saplings).
 (
     species: [
         (
@@ -42,6 +46,7 @@
             repro_cooldown_days: 30.0, // gestation [Fe94]
             litter_size: 5, // [Fe94] 3 to 7
             prey_max_mass_kg: 0.0,
+            seeks_shrub_cover: true, // bolts for bramble, bracken and scrub, then freezes there
             c_frac: 0.15, // [Ste02]
             n_frac: 0.03,
             p_frac: 0.007,
@@ -105,6 +110,7 @@
             repro_cooldown_days: 120.0, // one calf per year [Ca87]
             litter_size: 1,
             prey_max_mass_kg: 0.0,
+            browses_shrubs: true, // [Ho89] intermediate feeder: grazes and browses shrubs and saplings
             c_frac: 0.15,
             n_frac: 0.03,
             p_frac: 0.009, // heavier skeleton than a rabbit
