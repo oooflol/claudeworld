@@ -1,0 +1,35 @@
+//! Micro-voxel components (ADR 0010): a local 32^3 grid of 1 mm (or 1 cm) cells is compiled
+//! into a reduced-order black box (port conductance matrix, lumped thermal network with Joule
+//! heat, light and a fuse, exact mass) plus a baked surface mesh, so the industry runs a
+//! component in microseconds per tick and never touches its cells again.
+
+mod bench;
+mod blueprints;
+mod error;
+mod fnv;
+mod micro_compile;
+mod micro_grid;
+mod micro_mesh;
+mod micro_solve;
+mod micro_thermal;
+
+pub use bench::{
+    BenchReading, BenchSupply, BlackBoxNode, DEFAULT_SOURCE_RESISTANCE_OHM, EnergyLedger,
+};
+pub use blueprints::{
+    BLUEPRINT_CELL_M, Blueprint, best_conductor, brightest_filament, heater_element,
+    refractory_insulator,
+};
+pub use error::{BlueprintError, CompileError, GridError};
+pub use micro_compile::{
+    CompileStats, CompiledBlackBox, HOT_SPOT_POWER_FRACTION, MAX_THERMAL_NODES, ThermalNode,
+    compile_blackbox,
+};
+pub use micro_grid::{
+    CellPos, MAX_PORTS, MICRO_CELLS, MICRO_DIM, MicroGrid, MicroPort, cell_index, cell_pos,
+};
+pub use micro_mesh::{MicroMesh, MicroVertex, bake_micro_mesh};
+pub use micro_thermal::{
+    BlackBoxState, DRAPER_POINT_K, Evaluation, FULL_GLOW_K, NATURAL_CONVECTION_W_M2K,
+    REFERENCE_AMBIENT_K, STEFAN_BOLTZMANN_W_M2K4, glow_factor,
+};

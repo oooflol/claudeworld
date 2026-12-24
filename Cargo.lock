@@ -918,6 +918,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cw_sim_industry"
+version = "0.1.0"
+dependencies = [
+ "cw_core",
+ "cw_data",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cw_sim_plants"
 version = "0.1.0"
 dependencies = [
