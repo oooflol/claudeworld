@@ -111,3 +111,9 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 
 - `ScatterKind` adds `HazelShrub`, `JuniperShrub`, `BerryBush`, `Bracken`, `Sapling`, `MossCushion`, `FloorFungi`, `LeafLitter` and `SedgeClump`.
 - `ScatterRule` adds optional (`#[serde(default)]`, so older files load unchanged) predicates: `near_wood_m` and `near_rock_m` (both within `(0, MAX_NEAR_M]`, 32 m), `under_canopy: Option<bool>` (shade or open sky), `elevation_range_m` (min <= max), `cluster_count` + `cluster_radius_m` (given together; `1 <= min <= max <= MAX_CLUSTER_COUNT`, radius in `(0, MAX_CLUSTER_RADIUS_M]`) and a `style_layer` hint below `MAX_STYLE_LAYERS` (16). `ScatterRule::has_understory_predicates()`. Physical rules may not use them (worldgen does not evaluate them). Tests: `understory_kinds_and_predicates_parse_and_validate`, `bad_understory_values_are_rejected`.
+
+## R6 Stage 2: understory rules
+
+- `ScatterRule::accent_tint_srgb: Option<[u8; 3]>` (`#[serde(default)]`): the colour of berries, florets and fungus stems; `accent_srgb()` falls back to `tint_srgb`.
+- `style_layer` now replaces the mesh's leaf-card layer (renderers clamp it to their atlas).
+- Bundled understory rules: `hazel_understory`, `woodland_bracken`, `woodland_saplings`, `conifer_saplings` (layer 4), `canopy_leaf_litter`, `root_moss_cushions`, `woodland_fungi` (under a canopy or near wood); `berry_bushes` (woodland edge: near wood but open sky, bilberry accent), `tall_meadow_plumes` and `meadow_lilac_plumes` (open sky, layer 10, cream or lilac accent); `rock_juniper`, `highland_juniper` (290 m and up), `rock_moss`; `riverbank_sedges` and `streamside_bracken` (near water). `elevation_range_m` is absolute world y (sea level is 80 m by default). With a clump, `density_per_100m2` counts clumps.

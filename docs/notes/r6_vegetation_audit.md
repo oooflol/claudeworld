@@ -62,3 +62,28 @@ Baseline: `main` at `d78e65d`, smooth renderer, game tier. Shots (not committed)
 - Contact AO and darkening where trunks, shrubs and logs meet the ground, plus shadows from
   mid-story shrubs in the near cascades.
 - Berry tint from data via the accent channel.
+
+## Stage 2 results
+
+Shots (not committed): `/tmp/cw_shots/r6_s2_lab_close.png`, `r6_s2_lab_stream.png` and
+`r6_s2_world_forest.png` (world seed 1, camera `2222,181.2,2634,80,-8`, a mixed stand above a ravine).
+
+- Gaps 1, 3, 4, 5 and 7 are addressed. The oak in the Lab now stands in hazel, bracken, saplings and
+  leaf litter. Juniper mounds sit on the outcrop and around rock, berry bushes along woodland edges,
+  sedge tussocks in clumps along the banks, and cream and lilac plumes in the meadow between the
+  grass and the shrubs.
+- Gap 2 is partly addressed: under crowns there is litter, moss at trunks and fungi near wood. The
+  ground texture under a canopy is still the meadow mix.
+- Gap 6 is partly addressed: the woody mid-story casts shadows. Contact darkening is left for Stage 3.
+- Worldgen forests are open (about 100 trees per hectare, crowns of 2-4 m radius), so shade covers
+  only part of a stand. A crown counts as shade out to 110 % of its radius, and the shade rules are
+  denser per shaded square metre to make up for it.
+
+Notes for Stage 3:
+- Backlit cards facing away from the sun render near black. This shows on the botanical trees
+  (worldgen's hazel species, the Lab oak), not on the scatter cards, which no longer flip their
+  normals. Transmission for thin leaves should fix both.
+- Harvest: clear `ScatterPoint::fruit` for a picked bush. Fruit is its own instance bucket
+  (`MESH_BERRY_FRUIT`), so nothing else changes.
+- Wind: scatter leaf cards still use the old height-scaled sway; stems and cards have no per-kind
+  stiffness yet.
