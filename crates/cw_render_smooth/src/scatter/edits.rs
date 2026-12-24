@@ -107,6 +107,8 @@ mod tests {
             style: None,
             fade_m: 100.0,
             fruit,
+            animal_cover: false,
+            browse: false,
         }
     }
 

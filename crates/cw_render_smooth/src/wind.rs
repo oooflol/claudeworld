@@ -114,6 +114,11 @@ impl WindState {
         self.input = wind;
     }
 
+    /// The wind clock of the last [`WindState::set`], s (unwrapped).
+    pub fn time_s(&self) -> f64 {
+        self.input.time_s
+    }
+
     /// The wind to aim for: the input, at least [`MIN_BREEZE_M_S`] (in its own direction, or the
     /// calm direction when it has none).
     fn target(&self) -> Vec2 {

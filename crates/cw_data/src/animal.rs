@@ -254,6 +254,13 @@ pub struct AnimalSpecies {
     /// Procedural anatomy of the smooth renderer (the default is a generic grazer).
     #[serde(default)]
     pub anatomy: QuadrupedAnatomy,
+    /// When fleeing, it runs for nearby shrub cover (understory spots) and hides there, where it
+    /// notices threats only at a shorter range.
+    #[serde(default)]
+    pub seeks_shrub_cover: bool,
+    /// When hungry, it walks to browseable shrubs and saplings and feeds at their edge.
+    #[serde(default)]
+    pub browses_shrubs: bool,
 }
 
 /// Contents of `animals.ron`.

@@ -30,7 +30,7 @@ mod understory;
 pub use canopy::{ScatterCanopy, chunks_in_areas};
 pub use edits::{ScatterEdits, ScatterKey};
 pub(crate) use gpu::ScatterGpu;
-pub use gpu::ScatterHit;
+pub use gpu::{ScatterHit, UnderstoryCover};
 #[cfg(test)]
 pub(crate) use gpu::{scatter_wgsl, shadow_wgsl};
 pub use place::collect_scatter;
@@ -357,6 +357,10 @@ pub struct ScatterPoint {
     pub fade_m: f32,
     /// Whether the companion fruit mesh is drawn with it (berry bushes until harvested).
     pub fruit: bool,
+    /// Animals may hide in it (the rule's `animal_cover`).
+    pub animal_cover: bool,
+    /// Browsers may feed at it (the rule's `browse`).
+    pub browse: bool,
 }
 
 impl ScatterPoint {
@@ -380,6 +384,8 @@ impl ScatterPoint {
             style: None,
             fade_m: CULL_DISTANCE_M,
             fruit: false,
+            animal_cover: false,
+            browse: false,
         }
     }
 }

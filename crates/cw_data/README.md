@@ -117,3 +117,8 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 - `ScatterRule::accent_tint_srgb: Option<[u8; 3]>` (`#[serde(default)]`): the colour of berries, florets and fungus stems; `accent_srgb()` falls back to `tint_srgb`.
 - `style_layer` now replaces the mesh's leaf-card layer (renderers clamp it to their atlas).
 - Bundled understory rules: `hazel_understory`, `woodland_bracken`, `woodland_saplings`, `conifer_saplings` (layer 4), `canopy_leaf_litter`, `root_moss_cushions`, `woodland_fungi` (under a canopy or near wood); `berry_bushes` (woodland edge: near wood but open sky, bilberry accent), `tall_meadow_plumes` and `meadow_lilac_plumes` (open sky, layer 10, cream or lilac accent); `rock_juniper`, `highland_juniper` (290 m and up), `rock_moss`; `riverbank_sedges` and `streamside_bracken` (near water). `elevation_range_m` is absolute world y (sea level is 80 m by default). With a clump, `density_per_100m2` counts clumps.
+
+## R6 Stage 4: cover and browse flags
+
+- `AnimalSpecies::seeks_shrub_cover` and `browses_shrubs` (`#[serde(default)]`, false): fleeing into shrub cover and browsing shrubs (see `cw_sim_animals`). Bundled: rabbit seeks cover, deer browses (Hofmann 1989, intermediate feeder).
+- `ScatterRule::animal_cover` and `browse` (`#[serde(default)]`, false): the rule's items count as cover or browse for animals. Bundled: woody shrubs, hazel and berry bushes are both; bracken and junipers are cover; saplings are browse.

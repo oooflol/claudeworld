@@ -1,10 +1,12 @@
-//! Needs-based decisions: a priority list (flee, drink, eat or hunt, wander) evaluated once per
-//! decision period per animal, from a spatial hash of the animals and cheap random look-outs
-//! for food and water. No pathfinding: movement steers straight at the goal.
+//! Needs-based decisions: a priority list (flee or hide, drink, eat or hunt, wander) evaluated
+//! once per decision period per animal, from a spatial hash of the animals, the understory spots
+//! and cheap random look-outs for food and water. No pathfinding: movement steers straight at
+//! the goal.
 
 use crate::agent::{Animal, AnimalId, BehaviorState, SpeciesInfo, cell_of};
 use crate::config::{AnimalsConfig, FORAGE_CELL_M};
 use crate::locomotion::{Terrain, ground_of, voxel_of};
+use crate::understory::{UnderstoryIndex, UnderstorySpot};
 use cw_core::rng::Pcg32;
 use cw_sim::ForageMap;
 use glam::{DVec2, DVec3};
@@ -72,6 +74,8 @@ pub struct Senses<'a> {
     pub hunters: &'a Grid,
     /// Every animal.
     pub everyone: &'a Grid,
+    /// Shrubs and saplings to hide in and browse at.
+    pub understory: &'a UnderstoryIndex,
     /// Settings.
     pub cfg: &'a AnimalsConfig,
 }
@@ -128,7 +132,8 @@ pub fn decide(s: &Senses<'_>, i: usize, rng: &mut Pcg32) -> Decision {
     let cfg = s.cfg;
     let here = xz(a.pos_m);
 
-    // 1. Flee from the nearest animal that hunts us.
+    // 1. Flee from the nearest animal that hunts us, to shrub cover if it seeks cover; an animal
+    //    hidden in cover stays put unless the threat comes close.
     if sp.spec.flee_radius_m > 0.0 {
         let r = f64::from(sp.spec.flee_radius_m);
         let mut best = None;
@@ -144,8 +149,20 @@ pub fn decide(s: &Senses<'_>, i: usize, rng: &mut Pcg32) -> Decision {
                 better(&mut best, d2, b.id, j);
             }
         });
-        if let Some((_, _, j)) = best {
-            let away = (here - xz(s.agents[j].pos_m)).try_normalize();
+        if let Some((d2, _, j)) = best {
+            let threat = xz(s.agents[j].pos_m);
+            let alert_r = r * cfg.hide_alert_frac;
+            if sp.spec.seeks_shrub_cover {
+                if let Some(spot) = s.understory.containing(a.pos_m, cfg.cover_margin_m)
+                    && d2 > alert_r * alert_r
+                {
+                    return Decision::to(BehaviorState::Hide, spot.centre());
+                }
+                if let Some(spot) = find_cover(s, a, threat, alert_r) {
+                    return Decision::to(BehaviorState::Flee, spot.centre());
+                }
+            }
+            let away = (here - threat).try_normalize();
             let dir = away.unwrap_or_else(|| DVec2::new(rng.next_f32().into(), 1.0).normalize());
             return Decision::to(BehaviorState::Flee, here + dir * r);
         }
@@ -166,7 +183,10 @@ pub fn decide(s: &Senses<'_>, i: usize, rng: &mut Pcg32) -> Decision {
     // 3. Eat or hunt.
     let feeding = matches!(
         a.state,
-        BehaviorState::SeekFood | BehaviorState::Graze | BehaviorState::Hunt
+        BehaviorState::SeekFood
+            | BehaviorState::Graze
+            | BehaviorState::Browse
+            | BehaviorState::Hunt
     );
     if a.energy_frac < cfg.hungry_frac || (feeding && a.energy_frac < cfg.satiated_frac) {
         if sp.hunts
@@ -176,6 +196,11 @@ pub fn decide(s: &Senses<'_>, i: usize, rng: &mut Pcg32) -> Decision {
             return d;
         }
         if sp.grazes {
+            if sp.spec.browses_shrubs
+                && let Some(d) = find_browse(s, a)
+            {
+                return d;
+            }
             return find_food(s, a, rng);
         }
     }
@@ -212,6 +237,69 @@ fn find_prey(s: &Senses<'_>, i: usize) -> Option<Decision> {
     best.map(|(_, id, _)| Decision {
         target: Some(id),
         ..Decision::new(BehaviorState::Hunt)
+    })
+}
+
+/// Shrub cover within `cover_search_m` that does not lie towards the threat and is farther than
+/// `alert_r` from it: the nearest such spot, ties to the lower index.
+fn find_cover<'s>(
+    s: &'s Senses<'_>,
+    a: &Animal,
+    threat: DVec2,
+    alert_r: f64,
+) -> Option<&'s UnderstorySpot> {
+    let cfg = s.cfg;
+    let here = xz(a.pos_m);
+    let to_threat = (threat - here).normalize_or_zero();
+    let mut best: Option<(f64, usize)> = None;
+    s.understory
+        .query(here, a.pos_m.y, cfg.cover_search_m, |k, spot| {
+            if !spot.cover {
+                return;
+            }
+            let to_spot = spot.centre() - here;
+            let d2 = to_spot.length_squared();
+            let towards = to_spot.normalize_or_zero().dot(to_threat);
+            let safe = (spot.centre() - threat).length() > alert_r + f64::from(spot.radius_m);
+            if towards < cfg.cover_max_threat_cos && safe && best.is_none_or(|(bd, _)| d2 < bd) {
+                best = Some((d2, k));
+            }
+        });
+    best.map(|(_, k)| &s.understory.spots()[k])
+}
+
+/// A browser at the edge of a browseable shrub feeds there; else it walks to the nearest edge
+/// within `browse_search_m` whose forage cell holds food. `None` when there is no such shrub.
+fn find_browse(s: &Senses<'_>, a: &Animal) -> Option<Decision> {
+    let cfg = s.cfg;
+    let here = xz(a.pos_m);
+    let edible = |p: DVec2| s.forage.edible_mg_at(cell_of(p.x, p.y)) >= cfg.min_graze_mg;
+    let mut best: Option<(f64, DVec2, bool)> = None;
+    s.understory
+        .query(here, a.pos_m.y, cfg.browse_search_m, |_, spot| {
+            if !spot.browseable {
+                return;
+            }
+            let c = spot.centre();
+            let r = f64::from(spot.radius_m);
+            let out = (here - c).try_normalize().unwrap_or(DVec2::X);
+            let edge = c + out * r;
+            let at_edge = (here - c).length() <= r + cfg.browse_reach_m;
+            let (goal, d2) = if at_edge {
+                (here, 0.0)
+            } else {
+                (edge, (edge - here).length_squared())
+            };
+            if edible(goal) && best.is_none_or(|(bd, _, _)| d2 < bd) {
+                best = Some((d2, goal, at_edge));
+            }
+        });
+    best.map(|(_, goal, at_edge)| {
+        if at_edge {
+            Decision::new(BehaviorState::Browse)
+        } else {
+            Decision::to(BehaviorState::SeekFood, goal)
+        }
     })
 }
 

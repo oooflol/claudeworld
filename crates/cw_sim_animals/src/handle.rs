@@ -3,6 +3,7 @@
 
 use crate::agent::{AnimalId, AnimalSpeciesId, BehaviorState};
 use crate::ledger::{AnimalLedger, AnimalStats, ELEMENTS};
+use crate::understory::UnderstorySpot;
 use cw_data::AnimalRegistry;
 use glam::DVec3;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -108,6 +109,7 @@ pub(crate) struct Shared {
     pub commands: Vec<Command>,
     pub new_registry: Option<Arc<AnimalRegistry>>,
     pub reload_result: Option<Result<(), String>>,
+    pub new_understory: Option<Vec<UnderstorySpot>>,
 }
 
 pub(crate) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -197,6 +199,12 @@ impl AnimalsHandle {
                 .map(|(_, id)| id)?
         };
         self.harvest_id(id)
+    }
+
+    /// Replaces the shrubs and saplings the animals hide in and browse at, from the next tick
+    /// (the newest list wins if several arrive between two ticks).
+    pub fn set_understory(&self, spots: Vec<UnderstorySpot>) {
+        lock(&self.shared).new_understory = Some(spots);
     }
 
     /// Hands the animals reloaded species data; the subsystem applies it at its next tick if the

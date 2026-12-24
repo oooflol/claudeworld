@@ -2342,6 +2342,11 @@ impl App {
                 );
                 smooth.set_fauna(animals.anatomy(), &fauna, dt_s);
                 crate::vegetation::bend_actors(feet, &fauna, animals.anatomy(), &mut bend);
+                // Shrubs and saplings to hide in and browse at (the scatter rules say which).
+                let centre = game.camera.position_m;
+                animals.refresh_understory(|| {
+                    smooth.understory_cover(centre, crate::sim_animals::UNDERSTORY_RADIUS_M)
+                });
             } else {
                 animals.append_boxes(game.camera.position_m, &mut game.dyn_boxes);
             }
@@ -3095,6 +3100,7 @@ impl App {
                     dynamic_boxes = st.dynamic_boxes,
                     fauna_animals = st.fauna_animals,
                     fauna_drawn = st.fauna_drawn,
+                    ambient_particles = st.ambient_particles,
                     fauna_triangles = st.fauna_triangles,
                     dynamic_drawn = st.dynamic_drawn,
                     point_lights = st.point_lights,

@@ -2,6 +2,7 @@
 //! Dual Contouring and draws it with three shadow cascades, the "look B" lighting of the ray
 //! marcher, a smooth far terrain and instanced multi-LOD trees, as a sibling of [`cw_render`] for side-by-side comparison.
 
+pub mod ambient_particles;
 mod atmos;
 pub mod bodies;
 pub mod botanical;
@@ -159,6 +160,8 @@ pub struct SmoothStats {
     pub fauna_animals: usize,
     /// Animals drawn by the last frame's main pass.
     pub fauna_drawn: usize,
+    /// Ambient particles (pollen, falling leaves, fireflies) drawn by the last frame.
+    pub ambient_particles: usize,
     /// Triangles of the animals drawn by the last frame's main pass.
     pub fauna_triangles: u64,
     /// Point lights in use.

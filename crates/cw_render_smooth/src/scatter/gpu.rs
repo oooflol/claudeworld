@@ -68,6 +68,20 @@ pub struct ScatterHit {
     pub fruiting: bool,
 }
 
+/// An intact understory item animals can hide in or browse at, found by
+/// [`ScatterGpu::understory_cover`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UnderstoryCover {
+    /// Foot of the item, world metres.
+    pub pos_m: [f32; 3],
+    /// Horizontal radius of its crown or bed, m.
+    pub radius_m: f32,
+    /// Animals may hide in it.
+    pub cover: bool,
+    /// Browsers may feed at it.
+    pub browse: bool,
+}
+
 /// WGSL of the main pass: the terrain and tree helpers plus the scatter entry points.
 pub(crate) fn scatter_wgsl(trees_main: &str) -> String {
     format!("{trees_main}\n{SCATTER_WGSL}")
@@ -95,6 +109,8 @@ pub(crate) struct ScatterGpu {
     /// Proxies of the intact physical props (ADR 0009).
     physical: Vec<ScatterPoint>,
     dirty: bool,
+    /// Bumped whenever the placed items change (chunks arrive or go, edits apply).
+    revision: u64,
     built_for: Option<(Mat4, DVec3)>,
     stats: ScatterStats,
 }
@@ -213,6 +229,7 @@ impl ScatterGpu {
             bounds,
             physical: Vec::new(),
             dirty: false,
+            revision: 0,
             built_for: None,
             stats: ScatterStats::default(),
         }
@@ -228,6 +245,7 @@ impl ScatterGpu {
 
     /// Sets the items of a chunk (empty removes it); picked and cleared items stay so.
     pub(crate) fn set_chunk(&mut self, pos: ChunkPos, mut points: Vec<ScatterPoint>) {
+        self.revision += 1;
         self.edits.apply(pos, &mut points);
         if points.is_empty() {
             self.dirty |= self.chunks.remove(&pos).is_some();
@@ -274,6 +292,56 @@ impl ScatterGpu {
         best
     }
 
+    /// Changes whenever the placed items change.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Calls `f` with every placed item whose chunk lies within `radius_m` of `centre`, in chunk
+    /// order (deterministic).
+    fn near(&self, centre: DVec3, radius_m: f64, mut f: impl FnMut(&ScatterPoint)) {
+        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+        for (pos, points) in &self.chunks {
+            let lo = pos.0.as_dvec3() * chunk_m;
+            let nearest = centre.clamp(lo, lo + DVec3::splat(chunk_m));
+            if nearest.distance(centre) <= radius_m {
+                points.iter().for_each(&mut f);
+            }
+        }
+    }
+
+    /// Appends the intact items within about `radius_m` of `centre` whose rule makes them animal
+    /// cover or browse (cleared shrubs are gone from the chunks already).
+    pub(crate) fn understory_cover(
+        &self,
+        centre: DVec3,
+        radius_m: f64,
+        out: &mut Vec<UnderstoryCover>,
+    ) {
+        self.near(centre, radius_m, |p| {
+            if !(p.animal_cover || p.browse) {
+                return;
+            }
+            let (lo, hi) = self.bounds[usize::from(p.mesh)];
+            let half = 0.5 * (hi.x - lo.x).max(hi.z - lo.z) * p.scale;
+            out.push(UnderstoryCover {
+                pos_m: p.pos_m,
+                radius_m: half,
+                cover: p.animal_cover,
+                browse: p.browse,
+            });
+        });
+    }
+
+    /// Appends the feet of the items within about `radius_m` of `centre` (where the ground is,
+    /// and what grows there: the ambient particles hover over them), as world positions with
+    /// the item's mesh slot.
+    pub(crate) fn ground_anchors(&self, centre: DVec3, radius_m: f64, out: &mut Vec<(Vec3, u8)>) {
+        self.near(centre, radius_m, |p| {
+            out.push((Vec3::from(p.pos_m), p.mesh))
+        });
+    }
+
     /// Takes the fruit off a berry bush; the bush stays. Returns whether something changed.
     pub(crate) fn mark_fruit_harvested(&mut self, key: ScatterKey) -> bool {
         self.edits.harvest(key);
@@ -295,6 +363,7 @@ impl ScatterGpu {
             self.chunks.remove(&chunk);
         }
         self.dirty |= changed;
+        self.revision += u64::from(changed);
         changed
     }
 
@@ -302,6 +371,7 @@ impl ScatterGpu {
         if !self.chunks.is_empty() {
             self.chunks.clear();
             self.dirty = true;
+            self.revision += 1;
         }
     }
 

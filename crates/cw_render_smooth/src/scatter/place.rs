@@ -395,6 +395,8 @@ fn item(
             .map(|s| s.min(STYLE_COUNT as u32 - 1) as u8),
         fade_m,
         fruit: usize::from(mesh) == MESH_BERRY,
+        animal_cover: rule.animal_cover,
+        browse: rule.browse,
     }
 }
 
