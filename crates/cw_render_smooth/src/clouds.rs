@@ -185,6 +185,36 @@ pub(crate) struct CloudsGpu {
     shadow_time_s: Option<f32>,
     shadow_origin: DVec2,
     shadow_params: ShadowParams,
+    /// How far the wind has carried the clouds (integrated, so a change of wind never jumps).
+    drift: CloudDrift,
+    /// The drift when the shadow map was last baked.
+    shadow_drift_m: DVec2,
+}
+
+/// Longest clock step the cloud drift integrates, s (a stalled frame does not fling the clouds).
+const MAX_DRIFT_STEP_S: f32 = 1.0;
+
+/// The distance the wind has carried the clouds, integrated frame by frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CloudDrift {
+    offset_m: DVec2,
+    last_s: Option<f32>,
+}
+
+impl CloudDrift {
+    /// Advances to clock `time_s` in the wind `wind_m_s` (x, z) and returns the drift, m. A
+    /// clock that goes back restarts the step without a jump.
+    pub(crate) fn advance(&mut self, wind_m_s: DVec2, time_s: f32) -> DVec2 {
+        let dt = self
+            .last_s
+            .map_or(0.0, |t| time_s - t)
+            .clamp(0.0, MAX_DRIFT_STEP_S);
+        self.last_s = Some(time_s);
+        if wind_m_s.is_finite() {
+            self.offset_m += wind_m_s * f64::from(dt);
+        }
+        self.offset_m
+    }
 }
 
 fn tex_entry(binding: u32, dim: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
@@ -579,6 +609,8 @@ impl CloudsGpu {
             shadow_time_s: None,
             shadow_origin: DVec2::ZERO,
             shadow_params: ShadowParams::default(),
+            drift: CloudDrift::default(),
+            shadow_drift_m: DVec2::ZERO,
         };
         clouds.set_weather(queue, &weather);
         clouds
@@ -755,7 +787,7 @@ impl CloudsGpu {
         let (quarter, march) = (t.quarter, t.march);
         let w = &self.weather;
         let wind = DVec2::new(f64::from(w.wind_m_s[0]), f64::from(w.wind_m_s[1]));
-        let wind_off = wind * f64::from(f.time_s);
+        let wind_off = self.drift.advance(wind, f.time_s);
         // Shadow map: rebake at 2 Hz, when the camera left its centre or the weather changed.
         let cam_xz = DVec2::new(f.cam.x, f.cam.z);
         let due = match self.shadow_time_s {
@@ -770,10 +802,11 @@ impl CloudsGpu {
         if due {
             self.shadow_origin = (cam_xz / texel).round() * texel;
             self.shadow_time_s = Some(f.time_s);
+            self.shadow_drift_m = wind_off;
         }
         self.bake_shadow = due;
         let shadow_min = self.shadow_origin - DVec2::splat(SHADOW_EXTENT_M * 0.5);
-        let drift = wind * f64::from(f.time_s - self.shadow_time_s.unwrap_or(f.time_s));
+        let drift = wind_off - self.shadow_drift_m;
         // Mean transmittance where the map does not reach: the climatological cover shading
         // about half the sun.
         let storm = f.storm.clamp(0.0, 1.0);
@@ -942,6 +975,22 @@ mod tests {
         )
         .validate(&module)
         .expect("validate");
+    }
+
+    #[test]
+    fn the_drift_integrates_the_wind_without_jumps() {
+        let mut d = CloudDrift::default();
+        assert_eq!(d.advance(DVec2::new(5.0, 0.0), 1000.0), DVec2::ZERO);
+        let a = d.advance(DVec2::new(5.0, 0.0), 1000.5);
+        assert!((a.x - 2.5).abs() < 1.0e-9);
+        // A new wind moves the clouds on from where they are, not from `wind * time`.
+        let b = d.advance(DVec2::new(0.0, 4.0), 1001.0);
+        assert!((b - DVec2::new(2.5, 2.0)).length() < 1.0e-9, "{b}");
+        // A stalled frame and a clock that goes back are bounded.
+        let c = d.advance(DVec2::new(0.0, 4.0), 1100.0);
+        assert!((c.y - b.y - 4.0 * f64::from(MAX_DRIFT_STEP_S)).abs() < 1.0e-9);
+        assert_eq!(d.advance(DVec2::new(9.0, 9.0), 10.0), c);
+        assert_eq!(d.advance(DVec2::new(f64::NAN, 0.0), 10.5), c);
     }
 
     #[test]

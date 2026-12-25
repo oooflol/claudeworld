@@ -740,6 +740,13 @@ impl PlayerTool {
         }
     }
 
+    /// Puts `mass_mg` of a material the player gathered into the inventory.
+    pub fn receive(&mut self, material: cw_core::ids::MaterialId, mass_mg: u64) {
+        if let Err(e) = self.player.inventory_mut().add(material, mass_mg) {
+            tracing::error!(?material, mass_mg, "cannot take the harvest: {e}");
+        }
+    }
+
     /// Takes the tool in hand: hand, then the tools of the inventory in turn.
     pub fn cycle_tool(&mut self) {
         self.player.cycle_tool();
@@ -1333,6 +1340,11 @@ impl SharedPlayer {
     /// See [`PlayerTool::hand_reach_m`].
     pub fn hand_reach_m(&self) -> f32 {
         self.tool().hand_reach_m()
+    }
+
+    /// See [`PlayerTool::receive`].
+    pub fn receive(&self, material: cw_core::ids::MaterialId, mass_mg: u64) {
+        self.tool().receive(material, mass_mg);
     }
 
     /// See [`PlayerTool::sample_input`].

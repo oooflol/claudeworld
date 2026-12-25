@@ -1,24 +1,26 @@
 //! The bridge from the world to the smooth renderer's living vegetation:
 //!
-//! * **Wind near the ground** ([`surface_wind_m_s`]): the climate has no wind field of its own, so
-//!   the wind of the cloud layer (`clouds.ron`, the 850 hPa level) is brought down to plant height
-//!   with the logarithmic wind profile, and strengthened in rain (convective downdraft gusts) from
-//!   the climate's precipitation under the camera. The renderer keeps at least a light breeze.
+//! * **Wind near the ground** ([`surface_wind_m_s`]): the climate's wind of the block under the
+//!   camera (synoptic wind, gusts, storm downdrafts, ridges and valleys). Without a climate (the
+//!   Lab) the climatological wind of the cloud layer (`clouds.ron`, the 850 hPa level) is brought
+//!   down to plant height with the logarithmic wind profile. The same profile carries the
+//!   climate's synoptic wind up to the clouds ([`cloud_wind_m_s`]). The renderer keeps at least a
+//!   light breeze.
 //! * **Bend actors** ([`bend_actors`]): the walking player and the drawn animals, so grass, ferns
 //!   and shrubs part around them.
-//! * **Harvesting** ([`HARVEST_KEY`], [`harvest_at`]): picks the berries off an understory berry
-//!   bush (the bush stays) or clears an understory shrub at the crosshair. The understory is
-//!   render-only clutter without voxels (ADR 0009), so this changes what is drawn and yields no
-//!   mass: inventory food comes from the berry voxels of the simulated plants.
+//! * **Harvesting** ([`HARVEST_KEY`], [`shrub_at`]): the understory shrub at the crosshair;
+//!   [`crate::understory`] harvests it.
 
 use cw_core::glam::{DVec3, Vec3};
 use cw_data::QuadrupedAnatomy;
 use cw_render_smooth::SmoothRenderer;
 use cw_render_smooth::fauna::FaunaInstance;
+use cw_render_smooth::scatter::ScatterHit;
 use cw_render_smooth::wind::BendActor;
+use cw_sim_climate::ClimateSnapshot;
 use winit::keyboard::KeyCode;
 
-/// Picks the berries off, or clears, the understory shrub at the crosshair.
+/// Harvests the understory shrub at the crosshair: its berries, or the whole shrub.
 pub const HARVEST_KEY: KeyCode = KeyCode::KeyH;
 /// Roughness length of vegetated ground (grass to low shrubs), m.
 const ROUGHNESS_M: f64 = 0.1;
@@ -26,23 +28,30 @@ const ROUGHNESS_M: f64 = 0.1;
 const PLANT_HEIGHT_M: f64 = 2.0;
 /// Height of the cloud-layer wind (about the 850 hPa level), m.
 const CLOUD_WIND_HEIGHT_M: f64 = 1500.0;
-/// Rain of this intensity doubles the wind near the ground, mm/h (gusts of convective
-/// downdrafts; a stylised factor, capped at [`MAX_RAIN_GUST`]).
-const RAIN_GUST_MM_H: f32 = 10.0;
-/// Largest rain gust factor.
-const MAX_RAIN_GUST: f32 = 2.0;
 
-/// Wind (x, z) at plant height in m/s, from the cloud-layer wind and the rain under the camera.
-pub fn surface_wind_m_s(cloud_wind_m_s: [f32; 2], rain_mm_h: f32) -> [f32; 2] {
-    let profile =
-        ((PLANT_HEIGHT_M / ROUGHNESS_M).ln() / (CLOUD_WIND_HEIGHT_M / ROUGHNESS_M).ln()) as f32;
-    let rain = if rain_mm_h.is_finite() {
-        rain_mm_h.max(0.0)
-    } else {
-        0.0
-    };
-    let gust = (1.0 + rain / RAIN_GUST_MM_H).min(MAX_RAIN_GUST);
-    cloud_wind_m_s.map(|w| w * profile * gust)
+/// Wind speed at plant height over that at the cloud layer (logarithmic wind profile).
+fn ground_share() -> f32 {
+    ((PLANT_HEIGHT_M / ROUGHNESS_M).ln() / (CLOUD_WIND_HEIGHT_M / ROUGHNESS_M).ln()) as f32
+}
+
+/// Wind (x, z) of the cloud layer in m/s above a synoptic wind near the ground.
+pub fn cloud_wind_m_s(synoptic_wind_m_s: [f32; 2]) -> [f32; 2] {
+    synoptic_wind_m_s.map(|w| w / ground_share())
+}
+
+/// Wind (x, z) at plant height in m/s at the world position `at_m` (x, z): the climate's, or
+/// without one (or before its first update) the climatological cloud wind brought down.
+pub fn surface_wind_m_s(
+    climate: Option<&ClimateSnapshot>,
+    at_m: (f64, f64),
+    climatology_cloud_wind_m_s: [f32; 2],
+) -> [f32; 2] {
+    match climate.filter(|s| !s.readings.is_empty()) {
+        Some(s) => s
+            .reading_at(at_m.0, at_m.1)
+            .map_or(s.synoptic_wind_xz, |r| r.wind_xz),
+        None => climatology_cloud_wind_m_s.map(|w| w * ground_share()),
+    }
 }
 
 /// Fills `out` with the bodies that push the vegetation aside: the walking player (feet and half
@@ -70,58 +79,59 @@ pub fn bend_actors(
     }));
 }
 
-/// What [`harvest_at`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Harvest {
-    /// Berries picked off a bush; the bush stays.
-    Picked,
-    /// A shrub cleared away.
-    Cleared,
-}
-
-/// Acts on the understory shrub the ray from `eye` along `forward` meets within `reach_m`, unless
-/// the terrain at `blocked_at_m` is nearer: a fruiting berry bush loses its berries, any other
-/// clearable shrub (or a picked bush) is cleared.
-pub fn harvest_at(
-    smooth: &mut SmoothRenderer,
+/// The understory berry bush or clearable shrub the ray from `eye` along `forward` meets within
+/// `reach_m`, unless the terrain at `blocked_at_m` is nearer.
+pub fn shrub_at(
+    smooth: &SmoothRenderer,
     eye: DVec3,
     forward: Vec3,
     reach_m: f32,
     blocked_at_m: Option<f32>,
-) -> Option<Harvest> {
-    let hit = smooth.scatter_pick(eye, forward.normalize_or(Vec3::NEG_Z), reach_m)?;
-    if blocked_at_m.is_some_and(|d| d < hit.distance_m) {
-        return None;
-    }
-    if hit.fruiting {
-        smooth
-            .mark_fruit_harvested(hit.key)
-            .then_some(Harvest::Picked)
-    } else {
-        smooth
-            .mark_shrub_cleared(hit.key)
-            .then_some(Harvest::Cleared)
-    }
+) -> Option<ScatterHit> {
+    smooth
+        .scatter_pick(eye, forward.normalize_or(Vec3::NEG_Z), reach_m)
+        .filter(|hit| blocked_at_m.is_none_or(|d| d >= hit.distance_m))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cw_sim_climate::{BLOCK_SIZE_M, BlockReading};
 
     #[test]
-    fn the_cloud_wind_slows_near_the_ground_and_gusts_in_rain() {
-        let dry = surface_wind_m_s([6.0, 2.5], 0.0);
-        let speed = dry[0].hypot(dry[1]);
+    fn without_a_climate_the_cloud_wind_slows_near_the_ground() {
+        let w = surface_wind_m_s(None, (0.0, 0.0), [6.0, 2.5]);
+        let speed = w[0].hypot(w[1]);
         // The log profile keeps about a third of the 850 hPa wind at plant height.
         assert!((1.5..3.0).contains(&speed), "{speed}");
-        assert!(
-            (dry[1] / dry[0] - 2.5 / 6.0).abs() < 1.0e-5,
-            "same direction"
+        assert!((w[1] / w[0] - 2.5 / 6.0).abs() < 1.0e-5, "same direction");
+        let up = cloud_wind_m_s(w);
+        assert!((up[0] - 6.0).abs() < 1.0e-4 && (up[1] - 2.5).abs() < 1.0e-4);
+        // A climate that has not run yet has no wind.
+        let empty = ClimateSnapshot::default();
+        assert_eq!(surface_wind_m_s(Some(&empty), (0.0, 0.0), [6.0, 2.5]), w);
+    }
+
+    #[test]
+    fn the_wind_is_that_of_the_block_under_the_camera() {
+        let block = |wind_xz| BlockReading {
+            wind_xz,
+            ..BlockReading::default()
+        };
+        let s = ClimateSnapshot {
+            blocks: (2, 1),
+            readings: vec![block([1.0, 0.0]), block([0.0, -7.0])],
+            synoptic_wind_xz: [3.0, 1.0],
+            ..ClimateSnapshot::default()
+        };
+        let at = |x: f64| surface_wind_m_s(Some(&s), (x, 1.0), [6.0, 2.5]);
+        assert_eq!(at(1.0), [1.0, 0.0]);
+        assert_eq!(at(BLOCK_SIZE_M + 1.0), [0.0, -7.0]);
+        assert_eq!(
+            at(-500.0),
+            [3.0, 1.0],
+            "outside the grid: the synoptic wind"
         );
-        let storm = surface_wind_m_s([6.0, 2.5], 80.0);
-        assert!((storm[0] / dry[0] - MAX_RAIN_GUST).abs() < 1.0e-5);
-        assert_eq!(surface_wind_m_s([6.0, 2.5], f32::NAN), dry);
-        assert_eq!(surface_wind_m_s([0.0, 0.0], 5.0), [0.0, 0.0]);
     }
 
     #[test]

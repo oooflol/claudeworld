@@ -112,11 +112,11 @@ same views are `r6_s3_before_*.png`.
   +0.10 ms total with +0.26 ms in the primary pass. Details are in the renderer README.
 
 Open points and notes for Stage 4:
-- Harvesting the understory yields nothing: it is render-only clutter (ADR 0009), and berries in
+- (Closed in R8 stage 3, see the `cw_app` README.) Harvesting the understory yields nothing: it is render-only clutter (ADR 0009), and berries in
   the inventory would be mass from nothing. Real yield needs voxel-backed understory, or for it to
   hand over to the simulated `cw_sim_plants` berry bushes. That is an architecture decision.
-- The edits live in the renderer only, so they are lost on reload.
-- A real wind field in `cw_sim_climate` (pressure gradients, fronts) would make the gusts follow
+- (Closed in R8 stage 3.) The edits live in the renderer only, so they are lost on reload.
+- (R8 stage 3 adds a closed-form one.) A real wind field in `cw_sim_climate` (pressure gradients, fronts) would make the gusts follow
   the weather; today the direction is the climatology's.
 - The shadow passes do not sway (as before); with stronger storm winds the leaf shadows will lag
   the leaves.

@@ -2369,10 +2369,28 @@ impl SmoothRenderer {
         self.scatter.pick(origin, dir, max_m)
     }
 
-    /// Picks the fruit off a berry bush of the understory: its fruit is no longer drawn, the bush
-    /// stays. Returns whether anything changed.
-    pub fn mark_fruit_harvested(&mut self, key: crate::scatter::ScatterKey) -> bool {
-        self.scatter.mark_fruit_harvested(key)
+    /// Picks the fruit off a berry bush of the understory on `game_day`: its fruit is no longer
+    /// drawn, the bush stays (until [`SmoothRenderer::regrow_understory_fruit`]). Returns whether
+    /// anything changed.
+    pub fn mark_fruit_harvested(&mut self, key: crate::scatter::ScatterKey, game_day: f64) -> bool {
+        self.scatter.mark_fruit_harvested(key, game_day)
+    }
+
+    /// What the player did to the understory (to save it).
+    pub fn understory_edits(&self) -> &crate::scatter::ScatterEdits {
+        self.scatter.edits()
+    }
+
+    /// Replaces the understory edits (a loaded save): cleared shrubs disappear and picked bushes
+    /// lose their fruit, also in chunks that are placed already.
+    pub fn set_understory_edits(&mut self, edits: crate::scatter::ScatterEdits) {
+        self.scatter.set_edits(edits);
+    }
+
+    /// Lets berry bushes picked `cooldown_days` or longer before `game_day` fruit again; returns
+    /// how many did.
+    pub fn regrow_understory_fruit(&mut self, game_day: f64, cooldown_days: f64) -> usize {
+        self.scatter.regrow_fruit(game_day, cooldown_days)
     }
 
     /// Clears a shrub of the understory away (with its fruit). Returns whether anything changed.

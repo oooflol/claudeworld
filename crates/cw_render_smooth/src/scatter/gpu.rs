@@ -62,6 +62,8 @@ pub(crate) struct ScatterStats {
 pub struct ScatterHit {
     /// The item.
     pub key: ScatterKey,
+    /// Foot of the item, world metres.
+    pub pos_m: [f32; 3],
     /// Distance along the ray to the item's bounding sphere, m.
     pub distance_m: f32,
     /// A berry bush that still carries fruit.
@@ -283,6 +285,7 @@ impl ScatterGpu {
                 if t <= max_m && best.is_none_or(|b| t < b.distance_m) {
                     best = Some(ScatterHit {
                         key: ScatterKey::of(*pos, p),
+                        pos_m: p.pos_m,
                         distance_m: t,
                         fruiting: fruiting(p),
                     });
@@ -342,10 +345,50 @@ impl ScatterGpu {
         });
     }
 
-    /// Takes the fruit off a berry bush; the bush stays. Returns whether something changed.
-    pub(crate) fn mark_fruit_harvested(&mut self, key: ScatterKey) -> bool {
-        self.edits.harvest(key);
+    /// Takes the fruit off a berry bush on `game_day`; the bush stays. Returns whether something
+    /// changed.
+    pub(crate) fn mark_fruit_harvested(&mut self, key: ScatterKey, game_day: f64) -> bool {
+        self.edits.harvest(key, game_day);
         self.reapply(key.chunk)
+    }
+
+    /// The edits made so far.
+    pub(crate) fn edits(&self) -> &ScatterEdits {
+        &self.edits
+    }
+
+    /// Replaces the edits (a loaded save) and applies them to the chunks already placed.
+    pub(crate) fn set_edits(&mut self, edits: ScatterEdits) {
+        self.edits = edits;
+        let chunks: Vec<ChunkPos> = self.chunks.keys().copied().collect();
+        for c in chunks {
+            self.reapply(c);
+        }
+    }
+
+    /// Lets the bushes picked `cooldown_days` or longer before `game_day` fruit again (see
+    /// [`ScatterEdits::regrow_fruit`]); the placed items of their chunks get their fruit back.
+    /// Returns how many bushes regrew.
+    pub(crate) fn regrow_fruit(&mut self, game_day: f64, cooldown_days: f64) -> usize {
+        let regrown = self.edits.regrow_fruit(game_day, cooldown_days);
+        let mut changed = false;
+        for key in &regrown {
+            let Some(points) = self.chunks.get_mut(&key.chunk) else {
+                continue;
+            };
+            for p in points.iter_mut() {
+                if usize::from(p.mesh) == super::MESH_BERRY
+                    && !p.fruit
+                    && ScatterKey::of(key.chunk, p) == *key
+                {
+                    p.fruit = true;
+                    changed = true;
+                }
+            }
+        }
+        self.dirty |= changed;
+        self.revision += u64::from(changed);
+        regrown.len()
     }
 
     /// Removes a clearable shrub (and its fruit). Returns whether something changed.
