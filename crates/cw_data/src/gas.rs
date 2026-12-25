@@ -32,6 +32,8 @@ const ATOMIC_MASS_G_MOL: &[(&str, f64)] = &[
     ("K", 39.098),
     ("Ca", 40.078),
     ("Fe", 55.845),
+    // Z = 29: the metal of the copper ore and of the wires.
+    ("Cu", 63.546),
 ];
 /// Atomic weight of an element in g/mol (`None` for an element the data does not know).
 pub fn atomic_mass_g_mol(element: &str) -> Option<f64> {

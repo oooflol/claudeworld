@@ -260,6 +260,41 @@
         rate_per_s: 0.005,
     )),
     Process((
+        // Smelting of copper ore in a bloomery: the carbon of the charcoal takes the oxygen
+        // of the malachite, the green copper carbonate. Per kg of malachite ore (Cu2CO3(OH)2
+        // 90 %, SiO2 6 %, Al2O3 2 %, CaO 2 %: Cu 51.73 %, O 37.27 %, C 4.89 %, H 0.82 %, Si
+        // 2.80 %, Al 1.06 %, Ca 1.43 %) and 0.0933 kg of charcoal: 0.5173 kg of copper (all of
+        // the copper of the ore), 0.1058 kg of slag (the oxides of the ore and the ash of the
+        // charcoal), CO2 4.070 mol (the carbon of the carbonate, driven off as the mineral
+        // decomposes), CO 6.991 mol (the carbon of the charcoal, which took the oxygen of the
+        // copper oxide: the Boudouard equilibrium holds the gas of a charcoal bed above 1200 K
+        // at 85-95 % CO, Biswas, Principles of Blast Furnace Ironmaking 1981, as for iron), the
+        // hydrogen of the ore and of the charcoal as water vapour (5.459 mol), the nitrogen as
+        // N2 (0.0100 mol). The atoms balance to 0.01 %; the 0.31 % by which the products
+        // outweigh the charge is the mineral matter of the charcoal inside the slag (2.7 % of it,
+        // no elements), which the books carry as mass and not as atoms.
+        name: "copper_smelting",
+        solid_reactants: [("malachite", 1.0), ("charcoal", 0.0933)],
+        gas_reactants: [],
+        solid_products: [("copper", 0.5173), ("slag", 0.1058)],
+        gas_products: [("CO2", 4.070), ("CO", 6.991), ("H2O", 5.459), ("N2", 0.0100)],
+        // Malachite decomposes to tenorite from 573-673 K and the carbon reduces the oxide from
+        // about 900 K; a bloomery holds 1200-1500 K. 1273 K is the floor of the iron smelting
+        // beside it, which a kiln cannot reach either (its fire holds 1188 K at most).
+        min_temp_k: 1273.0,
+        max_temp_k: 1700.0,
+        max_o2_fraction: 0.05,
+        power_w: 0.0,
+        // From the formation enthalpies (NIST/JANAF values, recalled, CHECK: malachite -1051.4
+        // kJ/mol, CO -110.5, CO2 -393.5, water vapour -241.8): 4.070 mol of malachite go to 4.070
+        // mol of CO2, 6.991 mol of CO and 5.459 mol of water vapour = -3695 kJ of products
+        // against -4279 kJ of ore = +585 kJ per batch. The reduction of the oxide by carbon to CO
+        // takes heat (the oxide reduced to CO2 alone would give it off); the fire supplies it.
+        enthalpy_j: 0.585e6,
+        // As the iron bloomery of the same size: 0.005 batch/s.
+        rate_per_s: 0.005,
+    )),
+    Process((
         // Electrolysis of water vapour: 2 H2O -> 2 H2 + O2, 10 mol of steam per batch (0.18 kg).
         // Steam, not liquid water: the liquid has no element analysis, and a boiler in the
         // chain makes it. Mass: 0.18015 kg in, 0.02016 + 0.15999 kg out.

@@ -42,6 +42,7 @@ fn the_bundled_process_reactions_load_and_balance() {
         "wood_pyrolysis",
         "limestone_calcination",
         "hematite_smelting",
+        "copper_smelting",
         "water_electrolysis",
     ] {
         assert!(reactions.process(name).is_some(), "missing {name}");
