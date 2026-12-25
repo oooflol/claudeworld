@@ -7,7 +7,9 @@
 //! Nothing here names a material, a species (apart from the `O2` the process rules themselves
 //! refer to) or a machine; the chemistry is in [`crate::reaction_engine`].
 
+use crate::charge::Charge;
 use crate::config::IndustryConfig;
+use crate::hearth::Hearth;
 use crate::ledger::Books;
 use crate::pipe::{self, PipeLink};
 use crate::power::PowerGrid;
@@ -46,6 +48,9 @@ pub enum ChemError {
     /// The data are inconsistent with what the engine needs.
     #[error("bad industry data: {0}")]
     BadData(String),
+    /// A save cannot be read or written.
+    #[error("bad industry save: {0}")]
+    Save(String),
 }
 
 /// Identity of a placed machine: monotonic, never reused.
@@ -79,7 +84,16 @@ pub struct Machine {
     pub power_out_w: f64,
     /// Whether the vent is open (the chamber releases gas above ambient pressure).
     pub vent_open: bool,
-    /// Heat the player feeds to a firebox, in W (clamped to the machine's `max_power_in_w`).
+    /// The materials it was built of, in mg (given back by [`Factory::remove`]; empty for a
+    /// machine that cost nothing).
+    pub built_of: Vec<(MaterialId, u64)>,
+    /// Its fire (kilns, furnaces and boilers).
+    pub hearth: Hearth,
+    /// Gas that left through the vent in the last step, in mol/s.
+    pub vent_mol_s: f64,
+    /// Of it, vapour of a liquid (steam).
+    pub vent_steam_mol_s: f64,
+    /// Heat fed to the firebox from outside without fuel, in W (clamped to the machine's `max_power_in_w`).
     pub firebox_w: f64,
     /// Electrical power an external tap on this machine's network asks for, in W (loads
     /// outside the factory, such as placed micro-components; set by
@@ -320,14 +334,20 @@ impl ChemTables {
                 continue;
             }
             m.gases_umol[s] -= *a;
-            books.ledger.vented_umol[s] += u128::from(*a);
-            if self.is_aerosol[s] {
-                // 1 g/mol is exactly 1 µg per µmol.
-                let ug = (*a as f64 * self.molar_mass_g_mol[s]).round() as u64;
-                if ug > 0 {
-                    *books.deposits.entry(cell).or_insert(0) += ug;
-                    books.ledger.pollution_ug += u128::from(ug);
-                }
+            self.book_vented(books, cell, s, *a);
+        }
+    }
+
+    /// Books `umol` of species `s` as released to the atmosphere over `cell`; an aerosol settles
+    /// there as soot.
+    pub(crate) fn book_vented(&self, books: &mut Books, cell: (i32, i32), s: usize, umol: u64) {
+        books.ledger.vented_umol[s] += u128::from(umol);
+        if self.is_aerosol[s] {
+            // 1 g/mol is exactly 1 µg per µmol.
+            let ug = (umol as f64 * self.molar_mass_g_mol[s]).round() as u64;
+            if ug > 0 {
+                *books.deposits.entry(cell).or_insert(0) += ug;
+                books.ledger.pollution_ug += u128::from(ug);
             }
         }
     }
@@ -350,6 +370,8 @@ pub struct Factory {
     power: PowerGrid,
     books: Books,
     tick: u64,
+    /// The next id: ids are never used again, not even those of removed machines.
+    next_id: u64,
 }
 
 impl Factory {
@@ -363,6 +385,7 @@ impl Factory {
             power: PowerGrid::default(),
             books,
             tick: 0,
+            next_id: 0,
         }
     }
 
@@ -414,7 +437,7 @@ impl Factory {
 
     /// The id the next machine placed by [`Factory::place`] gets.
     pub fn next_id(&self) -> MachineId {
-        MachineId(self.machines.last().map_or(0, |m| m.id.0 + 1))
+        MachineId(self.next_id)
     }
 
     /// Places a machine with the next id.
@@ -425,11 +448,10 @@ impl Factory {
 
     /// Places a machine with a given id (it must exceed every id so far: ids are monotonic).
     pub fn place_with_id(&mut self, id: MachineId, def_id: MachineDefId, pos: VoxelPos) -> bool {
-        if usize::from(def_id.0) >= self.tables.defs.len()
-            || self.machines.last().is_some_and(|m| m.id >= id)
-        {
+        if usize::from(def_id.0) >= self.tables.defs.len() || id.0 < self.next_id {
             return false;
         }
+        self.next_id = id.0 + 1;
         self.machines.push(Machine {
             id,
             def_id,
@@ -441,6 +463,10 @@ impl Factory {
             power_in_w: 0.0,
             power_out_w: 0.0,
             vent_open: false,
+            built_of: Vec::new(),
+            hearth: Hearth::default(),
+            vent_mol_s: 0.0,
+            vent_steam_mol_s: 0.0,
             firebox_w: 0.0,
             power_tap_w: 0.0,
             power_exported_w: 0.0,
@@ -450,6 +476,27 @@ impl Factory {
             shaft_j: 0.0,
         });
         true
+    }
+
+    /// Sets the state of a machine from a save and books what it holds as loaded.
+    pub(crate) fn fill(&mut self, id: MachineId, set: impl FnOnce(&mut Machine)) {
+        let Some(i) = self.index_of(id) else { return };
+        set(&mut self.machines[i]);
+        let m = &self.machines[i];
+        let solids: Vec<_> = (m.solids_mg.iter().chain(&m.hearth.solids_mg))
+            .map(|(id, mg)| (*id, *mg))
+            .collect();
+        for (gas, n) in m.gases_umol.iter().enumerate() {
+            self.books.ledger.loaded_gas_umol[gas] += u128::from(*n);
+        }
+        for (material, mg) in solids {
+            self.book_loaded(material, mg);
+        }
+    }
+
+    /// Leaves out every id below `next_id`.
+    pub(crate) fn skip_ids(&mut self, next_id: u64) {
+        self.next_id = self.next_id.max(next_id);
     }
 
     /// Connects two machines with a pipe of conductance `c` in mol/(s Pa). Returns whether the
@@ -486,6 +533,115 @@ impl Factory {
         true
     }
 
+    /// Takes the pipe and power links between two machines off. Returns whether there were any.
+    pub fn disconnect(&mut self, a: MachineId, b: MachineId) -> bool {
+        let (Some(ia), Some(ib)) = (self.index_of(a), self.index_of(b)) else {
+            return false;
+        };
+        let (lo, hi) = (ia.min(ib), ia.max(ib));
+        let before = self.pipes.len();
+        self.pipes.retain(|p| (p.ia, p.ib) != (lo, hi));
+        self.power.disconnect(lo, hi) || self.pipes.len() != before
+    }
+
+    /// Takes a machine apart: its links go, its gas escapes, and everything solid (the charge,
+    /// the hearth and what it was built of) is returned, in mg per material.
+    pub fn remove(&mut self, id: MachineId) -> Option<BTreeMap<MaterialId, u64>> {
+        let i = self.index_of(id)?;
+        let t = Arc::clone(&self.tables);
+        let mut m = self.machines.remove(i);
+        self.pipes.retain(|p| p.ia != i && p.ib != i);
+        for p in &mut self.pipes {
+            p.ia -= usize::from(p.ia > i);
+            p.ib -= usize::from(p.ib > i);
+        }
+        self.power.remove_machine(i);
+        let gas = m.gases_umol.clone();
+        t.release_gas(&mut m, &gas, &mut self.books);
+        let mut out = BTreeMap::new();
+        for (material, mg) in m.solids_mg.into_iter().chain(m.hearth.solids_mg) {
+            self.book_extracted(material, mg);
+            *out.entry(material).or_insert(0) += mg;
+        }
+        // The walls are not in the books of the chambers.
+        for (material, mg) in m.built_of {
+            *out.entry(material).or_insert(0) += mg;
+        }
+        Some(out)
+    }
+
+    /// Notes what a machine was built of (for [`Factory::remove`]).
+    pub fn set_built_of(&mut self, id: MachineId, parts: Vec<(MaterialId, u64)>) -> bool {
+        self.index_of(id)
+            .map(|i| self.machines[i].built_of = parts)
+            .is_some()
+    }
+
+    /// Puts a charge in (chamber and hearth) and lights the fire if there is fuel. Returns
+    /// whether it was done: nothing changes if the machine is gone or burst, or the fuel is none.
+    pub fn charge(&mut self, id: MachineId, charge: &Charge) -> bool {
+        let t = Arc::clone(&self.tables);
+        let Some(i) = self.index_of(id).filter(|i| !self.machines[*i].ruptured) else {
+            return false;
+        };
+        let has_fire = ChemTables::has_firebox(t.def(&self.machines[i]).role);
+        let known = |id: MaterialId| id.index() < t.specific_heat_j_kgk.len();
+        if !charge.chamber.iter().all(|c| known(c.0))
+            || !charge.hearth.iter().all(|c| has_fire && t.is_fuel(c.0))
+        {
+            return false;
+        }
+        for (material, mg) in &charge.chamber {
+            self.load_solid(id, *material, *mg);
+        }
+        for (material, mg) in &charge.hearth {
+            self.machines[i].hearth.add(*material, *mg);
+            self.book_loaded(*material, *mg);
+        }
+        self.set_lit(id, true);
+        true
+    }
+
+    /// Lights the fire (it needs fuel) or puts it out; returns whether it burns now.
+    pub fn set_lit(&mut self, id: MachineId, lit: bool) -> bool {
+        let t = Arc::clone(&self.tables);
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        let m = &mut self.machines[i];
+        m.hearth.lit = lit && !m.ruptured && t.hearth_fuel_mg(m) > 0;
+        m.hearth.lit
+    }
+
+    /// Takes the finished products out of the chamber and the ash out of the hearth; returns
+    /// exactly what was taken, in mg per material.
+    pub fn collect(&mut self, id: MachineId) -> BTreeMap<MaterialId, u64> {
+        let t = Arc::clone(&self.tables);
+        let mut out = BTreeMap::new();
+        let Some(i) = self.index_of(id) else {
+            return out;
+        };
+        for (material, mg) in t.products_mg(&self.machines[i]) {
+            *out.entry(material).or_insert(0) += self.extract_solid(id, material, mg);
+        }
+        for (material, mg) in t.ash_mg(&self.machines[i]) {
+            let taken = self.machines[i].hearth.take(material, mg);
+            self.book_extracted(material, taken);
+            *out.entry(material).or_insert(0) += taken;
+        }
+        out
+    }
+
+    fn book_loaded(&mut self, material: MaterialId, mg: u64) {
+        let books = &mut self.books.ledger.loaded_solid_mg;
+        *books.entry(material).or_default() += u128::from(mg);
+    }
+
+    fn book_extracted(&mut self, material: MaterialId, mg: u64) {
+        let books = &mut self.books.ledger.extracted_solid_mg;
+        *books.entry(material).or_default() += u128::from(mg);
+    }
+
     /// Puts solid (or liquid) matter into a machine. Returns whether it was done.
     pub fn load_solid(&mut self, id: MachineId, material: MaterialId, mg: u64) -> bool {
         let Some(i) = self.index_of(id) else {
@@ -495,12 +651,7 @@ impl Factory {
             return false;
         }
         self.machines[i].add_solid(material, mg);
-        *self
-            .books
-            .ledger
-            .loaded_solid_mg
-            .entry(material)
-            .or_default() += u128::from(mg);
+        self.book_loaded(material, mg);
         true
     }
 
@@ -529,12 +680,7 @@ impl Factory {
             .unwrap_or(0);
         let take = have.min(mg);
         self.machines[i].remove_solid(material, take);
-        *self
-            .books
-            .ledger
-            .extracted_solid_mg
-            .entry(material)
-            .or_default() += u128::from(take);
+        self.book_extracted(material, take);
         take
     }
 
@@ -630,7 +776,8 @@ impl Factory {
             h = mix(h, m.power_in_w.to_bits());
             h = mix(h, m.power_out_w.to_bits());
             h = mix(h, m.exported_j.to_bits());
-            for (id, mg) in &m.solids_mg {
+            h = mix(h, u64::from(m.hearth.lit));
+            for (id, mg) in m.solids_mg.iter().chain(&m.hearth.solids_mg) {
                 h = mix(h, id.index() as u64);
                 h = mix(h, *mg);
             }

@@ -850,6 +850,8 @@ dependencies = [
  "cw_sim",
  "cw_sim_plants",
  "cw_voxel",
+ "ron",
+ "serde",
  "thiserror 2.0.21",
  "tracing",
 ]

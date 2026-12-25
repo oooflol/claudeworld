@@ -38,6 +38,24 @@ impl PowerGrid {
         self.dirty = true;
     }
 
+    /// Takes a link out; returns whether it was there.
+    pub(crate) fn disconnect(&mut self, lo: usize, hi: usize) -> bool {
+        let before = self.links.len();
+        self.links.retain(|l| *l != (lo, hi));
+        self.dirty = true;
+        self.links.len() != before
+    }
+
+    /// Drops the links of machine `i` and renumbers those after it.
+    pub(crate) fn remove_machine(&mut self, i: usize) {
+        self.links.retain(|l| l.0 != i && l.1 != i);
+        for l in &mut self.links {
+            l.0 -= usize::from(l.0 > i);
+            l.1 -= usize::from(l.1 > i);
+        }
+        self.dirty = true;
+    }
+
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
