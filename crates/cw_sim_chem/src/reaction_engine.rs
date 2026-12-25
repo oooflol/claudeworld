@@ -181,7 +181,7 @@ pub(crate) fn compile_liquids(
 
 /// Adds `dq_j` of heat to the chamber (negative: removes), keeping the temperature above the
 /// floor.
-fn add_heat(t: &ChemTables, m: &mut Machine, dq_j: f64) {
+pub(crate) fn add_heat(t: &ChemTables, m: &mut Machine, dq_j: f64) {
     let c = t.heat_capacity_j_k(m);
     m.temp_k = (m.temp_k + dq_j / c).max(MIN_TEMP_K);
 }
@@ -193,6 +193,8 @@ pub(crate) fn step_machine(t: &ChemTables, m: &mut Machine, books: &mut Books, d
     let (max_power_in_w, efficiency) = (f64::from(def.max_power_in_w), f64::from(def.efficiency));
     let heat_loss_w_k = f64::from(def.heat_loss_w_k);
     m.power_demand_w = 0.0;
+    m.vent_mol_s = 0.0;
+    m.vent_steam_mol_s = 0.0;
     let has_matter = !m.solids_mg.is_empty() || m.gases_umol.iter().any(|n| *n > 0);
 
     if ChemTables::has_firebox(role) {
@@ -202,6 +204,7 @@ pub(crate) fn step_machine(t: &ChemTables, m: &mut Machine, books: &mut Books, d
             add_heat(t, m, q);
             books.energy.external_heat_j += q;
         }
+        crate::hearth::tend(t, m, books, dt_s);
         if has_matter {
             burn_fuel(t, m, books, dt_s, max_power_in_w, efficiency);
         }
@@ -387,7 +390,13 @@ fn run_processes(t: &ChemTables, m: &mut Machine, books: &mut Books, dt_s: f64, 
         } else {
             1.0
         };
-        let inc = (p.rate_per_s * power_factor * dt_s * MICRO).floor() as u64;
+        // A tended fire works at game time; what runs on power keeps the time of its supply.
+        let pace = if m.hearth.lit && p.power_w <= 0.0 {
+            t.config.fire_time_factor
+        } else {
+            1.0
+        };
+        let inc = (p.rate_per_s * power_factor * pace * dt_s * MICRO).floor() as u64;
         let cap = CREDIT_CAP_FLOOR_UBATCH.max(2 * inc);
         let credit = (m.credit_ubatch[ci] + inc).min(cap);
         let k = (credit / MILLI).min(k_avail);
@@ -447,6 +456,9 @@ fn vent(t: &ChemTables, m: &mut Machine, books: &mut Books, dt_s: f64, volume_m3
         any |= amounts[s] > 0;
     }
     if any {
+        let mol_s = |umol: u64| umol as f64 * 1.0e-6 / dt_s;
+        m.vent_mol_s = mol_s(amounts.iter().sum());
+        m.vent_steam_mol_s = mol_s(t.liquids.iter().map(|l| amounts[l.gas]).sum());
         t.release_gas(m, &amounts[..m.gases_umol.len().min(amounts.len())], books);
     }
 }

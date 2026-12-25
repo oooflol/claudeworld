@@ -14,6 +14,11 @@ pub struct IndustryConfig {
     /// Largest share of the amount that equalises the pressure of two chambers that one pipe
     /// moves in one tick (below 1 for a stable explicit step).
     pub pipe_equalisation_limit: f64,
+    /// How many times faster than physical a tended fire works: a lit hearth may burn at this
+    /// multiple of its rating while the chamber heats up, and the fired processes in the chamber
+    /// run at this multiple of their rate. The heat and the masses are the same, only sooner (the
+    /// game sets its day length factor, as for digging and crafting).
+    pub fire_time_factor: f64,
     /// A snapshot is published every this many ticks (at least 1).
     pub snapshot_every_ticks: u32,
     /// The ledgers are checked for the snapshot every this many ticks (at least 1).
@@ -28,6 +33,7 @@ impl Default for IndustryConfig {
             aerosol_vent_rate_per_s: 0.5,
             phase_relaxation: 0.3,
             pipe_equalisation_limit: 0.5,
+            fire_time_factor: 1.0,
             snapshot_every_ticks: 1,
             check_every_ticks: 20,
         }

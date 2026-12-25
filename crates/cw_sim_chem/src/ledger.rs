@@ -71,7 +71,7 @@ impl IndustryLedger {
         let mut solids: BTreeMap<MaterialId, u128> = BTreeMap::new();
         let mut gas = vec![0u128; self.loaded_gas_umol.len()];
         for m in machines {
-            for (id, mg) in &m.solids_mg {
+            for (id, mg) in m.solids_mg.iter().chain(&m.hearth.solids_mg) {
                 *solids.entry(*id).or_default() += u128::from(*mg);
             }
             for (s, n) in m.gases_umol.iter().enumerate() {

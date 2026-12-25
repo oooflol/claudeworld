@@ -114,6 +114,11 @@ impl WindState {
         self.input = wind;
     }
 
+    /// The smoothed wind velocity (x, z), m/s.
+    pub fn wind_m_s(&self) -> [f32; 2] {
+        self.wind.to_array()
+    }
+
     /// The wind clock of the last [`WindState::set`], s (unwrapped).
     pub fn time_s(&self) -> f64 {
         self.input.time_s

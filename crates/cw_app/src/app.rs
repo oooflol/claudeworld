@@ -243,6 +243,11 @@ struct Game {
     animals: Option<AnimalsTool>,
     /// The industry: machines, pipes and tanks (its soot goes to the plants).
     industry: Option<IndustryTool>,
+    /// Building and working the machines (`N`, `E`, `O`, `J`), and how they look.
+    build: crate::machine_build::BuildTool,
+    machine_visuals: crate::machine_visuals::MachineVisuals,
+    /// `--set industry_world_demo=1`: the scripted works.
+    industry_demo: Option<crate::industry_demo::IndustryDemo>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// The atmosphere window (persistent worlds only).
@@ -779,6 +784,9 @@ fn shutdown_and_save(g: &mut Game) -> Result<()> {
     }
     g.player.save(&g.camera);
     g.micro.save();
+    if let Some(industry) = g.industry.as_mut() {
+        industry.save();
+    }
     if let Some(s) = g.session.as_mut() {
         s.streamer
             .shutdown(lease.world())
@@ -897,6 +905,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_plants::KEYS.contains(&key.as_str())
             || sim_animals::KEYS.contains(&key.as_str())
             || sim_industry::KEYS.contains(&key.as_str())
+            || crate::industry_demo::KEYS.contains(&key.as_str())
             || crate::workbench::KEYS.contains(&key.as_str())
             || crate::night_lights::KEYS.contains(&key.as_str())
             || crate::micro_world::KEYS.contains(&key.as_str())
@@ -1252,7 +1261,11 @@ impl Game {
             None => None,
         };
         // The industry runs after the plants (its soot is posted for the next tick).
-        let industry = match sim_industry::create(&opts.overrides, &registry)? {
+        let site = sim_industry::Site {
+            dir: Some(&dir),
+            game_time_factor: player.game_time_factor(),
+        };
+        let industry = match sim_industry::create(&opts.overrides, &registry, site)? {
             Some((mut subsystem, tool)) => {
                 subsystem.set_pollution(pollution);
                 sim.add_subsystem(Box::new(subsystem))?;
@@ -1284,6 +1297,7 @@ impl Game {
             Some(&dir),
             &opts.overrides,
         );
+        let build_registry = Arc::clone(&registry);
         Ok(Self {
             registry,
             renderer,
@@ -1310,6 +1324,9 @@ impl Game {
             weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
             plants,
             animals,
+            build: crate::machine_build::BuildTool::new(Arc::clone(&build_registry)),
+            machine_visuals: Default::default(),
+            industry_demo: crate::industry_demo::IndustryDemo::from_overrides(&opts.overrides),
             industry,
             hydro,
             atmos,
@@ -1455,7 +1472,11 @@ impl Game {
         let brush = Brush::new(&registry);
         // The lab's industrial pad: a level gravel apron west of the stream (before the stats
         // and the edit log are taken, so it is part of the initial scene).
-        let industry_created = sim_industry::create(&opts.overrides, &registry)?;
+        let site = sim_industry::Site {
+            dir: None,
+            game_time_factor: player.game_time_factor(),
+        };
+        let industry_created = sim_industry::create(&opts.overrides, &registry, site)?;
         let pad_floor_y = match (
             opts.lab,
             industry_created.is_some(),
@@ -1562,6 +1583,7 @@ impl Game {
             crate::micro_world::MicroWorldTool::new(Arc::clone(&registry), None, &opts.overrides);
         let sculpt = crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
         let wiring = crate::micro_wiring::WiringTool::new(Arc::clone(&registry), &opts.overrides);
+        let build_registry = Arc::clone(&registry);
         Ok(Self {
             registry,
             renderer,
@@ -1588,6 +1610,9 @@ impl Game {
             weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
             plants,
             animals,
+            build: crate::machine_build::BuildTool::new(Arc::clone(&build_registry)),
+            machine_visuals: Default::default(),
+            industry_demo: crate::industry_demo::IndustryDemo::from_overrides(&opts.overrides),
             industry,
             hydro: None,
             atmos: None,
@@ -1742,6 +1767,32 @@ impl Game {
             atmos
                 .handle
                 .ignite_at([v.x, v.y, v.z], sim_atmos::IGNITE_RADIUS_VOXELS);
+        }
+    }
+
+    /// Works the machines at the crosshair with the loaded `world`, runs the scripted works, and
+    /// saves both sides of what changed hands.
+    fn work_machines(&mut self, world: &VoxelWorld, dt_s: f64) {
+        let settled = self.session.as_ref().is_none_or(Session::settled);
+        let Some(industry) = self.industry.as_mut() else {
+            return;
+        };
+        let free = self.lab.is_some();
+        let changed = self
+            .player
+            .with_hands(free, self.brush.material(), |hands| {
+                if let Some(demo) = self.industry_demo.as_mut().filter(|_| settled) {
+                    let as_player = hands.free;
+                    demo.frame(world, &self.camera, industry, &mut self.micro, hands, dt_s);
+                    hands.free = as_player;
+                }
+                (self.build).frame(world, &self.camera, industry, hands, dt_s as f32)
+            });
+        if changed {
+            industry.save();
+            self.player.save(&self.camera);
+        } else {
+            industry.frame(dt_s);
         }
     }
 
@@ -2546,10 +2597,18 @@ impl App {
         if let Some(smooth) = game.renderer.smooth_mut() {
             bend.extend(game.sculpt.bend_actor());
             bend.extend_from_slice(game.wiring.bend_actors());
+            if let Some(industry) = game.industry.as_ref() {
+                bend.extend(crate::machine_build::clearings(industry));
+            }
+            if let Some(demo) = game.industry_demo.as_ref() {
+                bend.extend_from_slice(demo.bend_actors());
+            }
             smooth.set_bend_actors(&bend);
         }
         if let Some(industry) = game.industry.as_ref() {
-            industry.append_boxes(&mut game.dyn_boxes);
+            let smooth = matches!(game.renderer, RenderBackend::Smooth(_));
+            industry.append_boxes(smooth, &mut game.dyn_boxes);
+            game.build.append_preview(industry, &mut game.dyn_boxes);
         }
         game.renderer
             .set_dynamic_boxes(&gfx.gpu.device, &game.dyn_boxes, demo_dt_s as f32);
@@ -2561,6 +2620,7 @@ impl App {
         // run on the turbines' taps or the bench battery, and the smooth renderer draws them
         // (their glowing ones become point lights there).
         if let Some(l) = lease.as_mut() {
+            game.work_machines(l.world(), demo_dt_s);
             game.micro.place_demo(l.world(), &game.camera);
             game.sculpt.update_world(
                 l.world(),
@@ -2604,8 +2664,18 @@ impl App {
         );
         game.micro.step(game.industry.as_ref(), demo_dt_s);
         game.micro.append_lights(&mut point_lights);
-        let micro_instances = game.micro.instances();
+        let mut micro_instances = game.micro.instances();
         if let Some(smooth) = game.renderer.smooth_mut() {
+            if let Some(industry) = game.industry.as_ref() {
+                game.machine_visuals.append(
+                    industry,
+                    &game.micro.feed_points(),
+                    game.micro.wire_stock().map(|s| s.material),
+                    &game.registry,
+                    &mut micro_instances,
+                );
+                smooth.set_plumes(&crate::machine_visuals::plumes(industry));
+            }
             smooth.set_micro_devices(&micro_instances);
             smooth.set_sculpt_overlay(game.sculpt.overlay());
         }
@@ -2826,6 +2896,9 @@ impl App {
             }
             game.sculpt.hud(&ctx, &game.micro);
             game.wiring.hud(&ctx);
+            if !sculpting {
+                game.build.hud(&ctx);
+            }
             game.player.hud(&ctx, game.industry.as_mut());
             game.understory.hud(&ctx, dt_s);
             if let Some(lab) = game.lab.as_mut().filter(|_| !sculpting) {
@@ -3278,6 +3351,9 @@ impl App {
                 .fell_demo
                 .as_ref()
                 .is_none_or(crate::fell_demo::FellDemo::shot_ready);
+        let demo_ready = demo_ready
+            && (game.industry_demo.as_ref())
+                .is_none_or(crate::industry_demo::IndustryDemo::shot_ready);
         let screenshot_ready = demo_ready
             && match (self.bench.as_ref(), game.session.as_ref()) {
                 // World benchmark: a frame of the flight (counted from the start of the flight).
@@ -3781,16 +3857,44 @@ impl App {
         true
     }
 
-    /// Drops the wire in hand; returns whether there was one.
+    /// Drops the wire in hand, or closes the machine picker; returns whether there was one.
     fn drop_wire(&mut self) -> bool {
-        self.game.as_mut().is_some_and(|g| g.wiring.cancel())
+        self.game
+            .as_mut()
+            .is_some_and(|g| g.wiring.cancel() || g.build.cancel())
+    }
+
+    /// Keys of the machines while the mouse is grabbed. Returns whether it took the key.
+    fn machine_key(&mut self, key: KeyCode) -> bool {
+        use crate::machine_build::{BUILD_KEY, BuildAction, LINK_KEY, USE_KEY, VENT_KEY};
+        let shift = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+        let shift = shift.iter().any(|k| self.input.keys.contains(k));
+        let Some(g) = self.game.as_mut().filter(|_| self.grabbed) else {
+            return false;
+        };
+        let Some(industry) = g.industry.as_ref() else {
+            return false;
+        };
+        match key {
+            BUILD_KEY if shift => g.build.request(BuildAction::Dismantle),
+            BUILD_KEY => g.build.pick_next(industry.definitions().iter().count()),
+            // Away from a machine these keys keep their other uses.
+            USE_KEY if g.build.is_aimed() => {
+                self.input.keys.remove(&key);
+                g.build.request(BuildAction::Use);
+            }
+            VENT_KEY => g.build.request(BuildAction::Vent),
+            LINK_KEY => g.build.request(BuildAction::Link),
+            _ => return false,
+        }
+        true
     }
 
     fn key_pressed(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
         if self.sculpt_key(key) {
             return;
         }
-        if self.lab_key(key) {
+        if self.lab_key(key) || self.machine_key(key) {
             return;
         }
         match key {
@@ -3976,8 +4080,9 @@ impl ApplicationHandler for App {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match event.state {
                         ElementState::Pressed => {
-                            self.input.keys.insert(code);
+                            // A key an action took stays taken while it is held.
                             if !event.repeat {
+                                self.input.keys.insert(code);
                                 self.key_pressed(event_loop, code);
                             }
                         }
@@ -3996,6 +4101,13 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if pressed && button == MouseButton::Right && self.drop_wire() {
+                    return;
+                }
+                if pressed
+                    && button == MouseButton::Left
+                    && let Some(g) = self.game.as_mut().filter(|g| g.build.is_picking())
+                {
+                    g.build.request(crate::machine_build::BuildAction::Place);
                     return;
                 }
                 match button {

@@ -12,6 +12,8 @@ cw_core.workspace = true
 cw_data.workspace = true
 cw_sim.workspace = true
 cw_voxel.workspace = true
+ron.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -10,10 +10,15 @@ mod editing;
 mod far_trees;
 mod fell_demo;
 mod gpu_bench;
+mod industry_demo;
 mod lab;
 mod lab_reload;
 mod m5_demo;
 mod m6_demo;
+mod machine_build;
+mod machine_links;
+mod machine_ops;
+mod machine_visuals;
 mod micro_sculpt;
 mod micro_wiring;
 mod micro_world;
@@ -106,6 +111,11 @@ claudeworld [options]
                              fps_cap=N limits the frame rate to N (0 = off: the display paces the frames),
                              sim_thread=0|1 runs the simulation inline or on its own thread (default: its own thread in
                              interactive play)
+                             machines: N picks one to build (again: the next; click places, right click closes),
+                             Shift+N takes the aimed one apart; within 4 m E collects or loads and lights it,
+                             O works its vent, J at two machines links or parts them; saved in
+                             <world>/machines.ron; industry_off=1; industry_world_demo=1 builds a bloomery, a
+                             boiler and a turbine that lights a micro-lamp ahead of the camera
                              voxel water: fluid_off=1, cave_at=F digs a tunnel F frames after the world is
                              ready (cave_x,cave_y,cave_z mouth floor in metres, cave_dir 0..3 = +x -x +z -z,
                              cave_len_m, cave_wait frames a screenshot waits after the dig)

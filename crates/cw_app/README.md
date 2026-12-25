@@ -170,3 +170,17 @@ Closing a switch in a circuit without a supply also switches its power and the b
   - The snow line comes from the sea-level temperature and the lapse rate.
   - The day of year comes from the climate snapshot.
 - `WeatherBridge` applies the overrides. `--set` keys: `weather_rain`, `weather_snow`, `weather_wetness`, `weather_snow_cover` (0..1), `weather_snow_line` (m) and `season_day` (days since the March equinox; summer peaks near 100). The debug panel "Weather & Season" has a checkbox and slider for each.
+
+**R10 Stage 1: machines in the world (`machine_build.rs`, `machine_ops.rs`, `machine_links.rs`, `machine_visuals.rs`, `industry_demo.rs`).** With the mouse grabbed:
+
+| Key | At the crosshair |
+| --- | --- |
+| `N` | open the machine picker, again for the next definition; left click places on the ground (green outline), right click or `Esc` closes |
+| `Shift+N` | take the aimed machine apart: its contents and what it was built of come back |
+| `E` | within 4 m: collect finished products, else load the matching ore, liquid and fuel and light the fire (elsewhere `E` still drinks) |
+| `O` | open or shut the vent (`V` stays the survival/fly toggle) |
+| `J` | at two machines in turn, up to 6 m apart: link them, or take the link off |
+
+A new machine links itself to the nearest partner its role goes with (boiler to turbine or electrolyzer, electrolyzer to tank, turbine to electrolyzer or crusher). In survival mode building costs a carried machine, else the inputs of its recipe in `recipes.ron`, and every load and collection is exact to the milligram; in fly mode and the lab it is free and nothing reaches the inventory. The machines are saved as `machines.ron` in the world directory after every action, every 10 s and at exit; a file that cannot be read is left as it is and nothing is saved over it. A turbine feeds the placed circuits within 12 m; the wire drawn to them shows that supply and costs no metal. The smooth renderer draws a mesh per role, pipes, fire glow, smoke and steam; the voxel renderer keeps the boxes. The player does not collide with machines.
+
+`--set industry_world_demo=1` builds a bloomery, a boiler and a turbine that lights a micro-lamp ahead of the camera (only the warm-up is skipped).

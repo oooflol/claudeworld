@@ -1,8 +1,10 @@
 //! Smooth smoke: the transparent pass that draws the atmosphere window's aerosols
 //! (`smooth_smoke.wgsl`). The simulation's GPU buffers are bound as they are and marched in the
 //! fragment shader (bounding box of the window, depth tested against a copy of the opaque
-//! depth); nothing is read back to the CPU.
+//! depth); nothing is read back to the CPU. The plumes of machines ([`crate::plumes`]) are drawn in
+//! the same pass.
 
+use crate::plumes::PlumeGpuState;
 use bytemuck::{Pod, Zeroable};
 use cw_core::glam::{DVec3, Vec3};
 use cw_render::SmokeGrid;
@@ -51,6 +53,9 @@ pub(crate) struct SmokeGpu {
     depth_bind: Option<wgpu::BindGroup>,
     uniform: wgpu::Buffer,
     grid: Option<(SmokeGrid, wgpu::BindGroup)>,
+    /// The window has something to draw this frame.
+    grid_active: bool,
+    pub(crate) plumes: PlumeGpuState,
 }
 
 impl SmokeGpu {
@@ -108,6 +113,12 @@ impl SmokeGpu {
             },
             alpha: wgpu::BlendComponent::OVER,
         };
+        let target = wgpu::ColorTargetState {
+            format,
+            blend: Some(blend),
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let plumes = PlumeGpuState::new(device, &module, target.clone(), frame_bgl, &depth_bgl);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("smooth smoke"),
             layout: Some(&layout),
@@ -124,11 +135,7 @@ impl SmokeGpu {
                 module: &module,
                 entry_point: Some("fs_smoke"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[Some(target)],
             }),
             multiview_mask: None,
             cache: None,
@@ -146,6 +153,8 @@ impl SmokeGpu {
             depth_bind: None,
             uniform,
             grid: None,
+            grid_active: false,
+            plumes,
         }
     }
 
@@ -208,6 +217,7 @@ impl SmokeGpu {
         enabled: bool,
         visible: impl FnOnce(Vec3, Vec3) -> bool,
     ) -> bool {
+        self.grid_active = false;
         let Some((grid, _)) = &self.grid else {
             return false;
         };
@@ -248,12 +258,17 @@ impl SmokeGpu {
             coef,
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
+        self.grid_active = true;
         true
     }
 
     /// Draws the smoke over the frame (inside a pass that loads the colour target).
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frame: &wgpu::BindGroup) {
-        let (Some((_, grid_bind)), Some(depth)) = (&self.grid, &self.depth_bind) else {
+        let Some(depth) = &self.depth_bind else {
+            return;
+        };
+        self.plumes.draw(pass, frame, depth);
+        let Some((_, grid_bind)) = self.grid.as_ref().filter(|_| self.grid_active) else {
             return;
         };
         pass.set_pipeline(&self.pipeline);

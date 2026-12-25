@@ -29,6 +29,7 @@ pub mod mesh_worker;
 pub mod mesher;
 pub mod micro_devices;
 pub mod physical;
+pub mod plumes;
 mod post;
 pub mod precip;
 pub mod renderer;
@@ -53,6 +54,7 @@ pub use mesher::{
     CellMask, ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, WaterMesh, WaterVertex,
     mesh_chunk, mesh_chunk_lod, mesh_chunk_lod_masked, mesh_chunk_water_lod,
 };
+pub use micro_devices::machines;
 pub use micro_devices::sculpt_overlay::{PORT_COLORS_SRGB, SculptHighlight, SculptOverlay};
 pub use micro_devices::wires::{WireMeshes, WireSpan};
 pub use micro_devices::{MaterialGlow, MicroDeviceInstance, MicroDeviceMesh, MicroDeviceVertex};

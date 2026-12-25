@@ -177,6 +177,10 @@ pub(crate) fn check_ruptures(
         let released_umol: u64 = amounts.iter().sum();
         t.release_gas(m, &amounts, books);
         m.ruptured = true;
+        m.hearth.lit = false;
+        m.hearth.burn_w = 0.0;
+        m.vent_mol_s = 0.0;
+        m.vent_steam_mol_s = 0.0;
         m.power_in_w = 0.0;
         m.power_out_w = 0.0;
         events.push(RuptureEvent {
