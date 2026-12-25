@@ -26,6 +26,34 @@
         detail: (pattern: Grain, contrast: 0.1, roughness: 0.55),
     ),
     (
+        // Malachite, the green copper carbonate of the weathered caps of copper ores: the ore the
+        // bloomery reduces to copper. The density is that of the mineral, 3990-4030 kg/m3
+        // (mindat; Dana's Manual of Mineralogy), for a massive block of 90 % malachite and 10 %
+        // silicate gangue; Mohs hardness of malachite 3.5-4.
+        name: "malachite",
+        display_name: "Malachite (copper ore)",
+        phase: Solid,
+        density_kg_m3: 4000.0,
+        color_srgb: (58, 132, 88),
+        hardness_mohs: 3.75,
+        // Strength: a soft, friable carbonate ore, UCS 20-60 MPa (mining rock mechanics tables;
+        // 40 here), tensile 3 MPa. Hydraulics: dense carbonate ore, as the hematite.
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-11, porosity: 0.05),
+        strength: (compressive_pa: 40.0e6, tensile_pa: 3.0e6),
+        thermal: (
+            specific_heat_j_kgk: 800.0, // carbonate mineral, as calcite (Incropera table A.3)
+            conductivity_w_mk: 3.5, // carbonate ore rock 3-4 W/(m K)
+            // Decomposes to tenorite (CuO) at 573-673 K; it does not melt at ambient pressure.
+        ),
+        composition: [("Cu2CO3(OH)2", 0.90), ("SiO2", 0.06), ("Al2O3", 0.02), ("CaO", 0.02)],
+        // Ultimate analysis of the composition above (mass fractions from the IUPAC 2021 atomic
+        // weights; the copper smelting balances against it): Cu 51.73 %, O 37.27 %, C 4.89 %,
+        // H 0.82 %, Si 2.80 %, Al 1.06 %, Ca 1.43 %.
+        elements: [("Cu", 0.5173), ("O", 0.3727), ("C", 0.0489), ("H", 0.0082), ("Si", 0.0280), ("Al", 0.0106), ("Ca", 0.0143)],
+        tags: ["ore", "copper", "carbonate"],
+        detail: (pattern: Grain, contrast: 0.12, roughness: 0.5),
+    ),
+    (
         name: "coal",
         display_name: "Coal",
         phase: Solid,
@@ -320,6 +348,8 @@
             emissivity: 0.6, // oxidised copper 0.5-0.8; polished 0.03 (Incropera table A.11)
         ),
         composition: [("Cu", 1.0)],
+        // Pure metal: the smelting of `reactions.ron` takes the copper of the ore into it.
+        elements: [("Cu", 1.0)],
         tags: ["metal", "copper", "conductor"],
         detail: (pattern: Grain, contrast: 0.05, roughness: 0.3),
         // 1.68e-8 ohm m at 293 K (CRC Handbook; the IACS standard is 1.7241e-8 for annealed

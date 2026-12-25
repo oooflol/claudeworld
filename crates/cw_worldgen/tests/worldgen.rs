@@ -458,7 +458,7 @@ fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x1c30d65b92680a4a, 0x4bfc1a99ff4ed347];
+    let expected: [u64; 2] = [0x54605e92fbcca73f, 0x5a56ad123e1aa985];
     assert_eq!(got, expected);
 }
 

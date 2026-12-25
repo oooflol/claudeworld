@@ -59,6 +59,7 @@ fn bundled_assets_load_and_validate() {
         "loam",
         "topsoil",
         "hematite",
+        "malachite",
         "coal",
         "oak_wood",
         "foliage",
@@ -77,7 +78,7 @@ fn bundled_assets_load_and_validate() {
     ] {
         assert!(reg.id_of(name).is_some(), "missing bundled material {name}");
     }
-    assert_eq!(reg.len(), 35);
+    assert_eq!(reg.len(), 36);
 }
 
 #[test]

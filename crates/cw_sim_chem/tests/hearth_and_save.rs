@@ -107,6 +107,74 @@ fn a_charged_bloomery_fires_itself_up_and_smelts_all_its_ore() {
 }
 
 #[test]
+fn a_bloomery_smelts_copper_ore_to_copper_and_the_books_close() {
+    let mut r = Rig::new();
+    let id = r.place("bloomery_furnace", 0);
+    r.f.set_vent(id, true);
+    let (ore, coal, copper) = (r.mat("malachite"), r.mat("charcoal"), r.mat("copper"));
+    // 50 g of ore (0.05 of a batch) and the 4.66 g of charcoal the rule takes for it, a little
+    // over; heat from a fire lit around the furnace stands in for a hearth, as in the iron test
+    // of the industry suite.
+    const ORE_MG: u64 = 50_000;
+    const COAL_MG: u64 = 6_000;
+    assert!(r.f.load_solid(id, ore, ORE_MG));
+    assert!(r.f.load_solid(id, coal, COAL_MG));
+    assert!(r.f.add_heat_j(id, 1.8e8));
+    r.run(600);
+    assert_eq!(
+        r.m(id).solids_mg.get(&ore).copied().unwrap_or(0),
+        0,
+        "all the ore is smelted"
+    );
+    let out = r.f.collect(id);
+    // The copper is the copper of the ore's ultimate analysis (51.73 %), which the rule takes
+    // whole. The engine works in whole milligrams per milli-batch, hence the few mg of slack.
+    let cu: f32 =
+        r.t.materials
+            .get(ore)
+            .expect("ore")
+            .elements
+            .iter()
+            .filter(|(e, _)| e == "Cu")
+            .map(|(_, f)| *f)
+            .sum();
+    let made = out[&copper];
+    let expected = (f64::from(cu) * ORE_MG as f64).round() as u64;
+    assert!(made.abs_diff(expected) <= 60, "{made} mg of copper");
+    // The slag is the gangue of the ore and the ash of the charcoal: 0.1058 kg per kg of ore.
+    assert!(out[&r.mat("slag")].abs_diff(5_290) <= 60, "{out:?}");
+    // The carbon of the carbonate left as CO2 and that of the charcoal as CO, the hydrogen as
+    // steam: the carbothermic path of the rule, read back from the vent.
+    for gas in ["CO2", "CO", "H2O"] {
+        let g = r.t.gases.id_of(gas).expect("gas");
+        assert!(r.f.books().ledger.vented_umol[g.index()] > 0, "{gas}");
+    }
+    // The books hold every milligram that came out.
+    assert_eq!(r.f.invariants(), Vec::<String>::new());
+    let books = &r.f.books().ledger.extracted_solid_mg;
+    assert!(out.iter().all(|(m, mg)| books[m] == u128::from(*mg)));
+    // Mass closes: the ore and the charcoal burnt are the copper, the slag and the gas that
+    // left or is still in the chamber (the mineral matter of the charcoal is the data's 0.3 %).
+    let burnt = COAL_MG - r.m(id).solids_mg.get(&coal).copied().unwrap_or(0);
+    let in_mg = (ORE_MG + burnt) as f64;
+    let ledger = &r.f.books().ledger;
+    let held = &r.m(id).gases_umol;
+    let gas_mg: f64 =
+        r.t.gases
+            .iter()
+            .map(|(g, d)| {
+                let umol = ledger.vented_umol[g.index()] + u128::from(held[g.index()]);
+                umol as f64 * 1.0e-3 * f64::from(d.molar_mass_g_mol)
+            })
+            .sum();
+    let out_mg = out.values().sum::<u64>() as f64 + gas_mg;
+    assert!(
+        ((in_mg - out_mg) / in_mg).abs() < 0.01,
+        "{in_mg} in, {out_mg} out"
+    );
+}
+
+#[test]
 fn a_kiln_shares_the_wood_between_charge_and_fire() {
     let mut r = Rig::new();
     let id = r.place("kiln", 0);
@@ -161,15 +229,17 @@ fn nothing_is_charged_that_does_not_help() {
     let ms = r.f.machines();
     assert!(r.t.plan_charge(&ms[0], &all, None).is_empty());
     assert!(r.t.plan_charge(&ms[1], &none, None).is_empty());
-    // The material in hand picks the process.
-    let (lime, ore) = (r.mat("limestone"), r.mat("hematite"));
+    // The material in hand picks the process: either ore charges the rule that smelts it, and
+    // with none in hand the hottest rule the vessel reaches wins (copper above iron).
+    let (lime, ore, cu_ore) = (r.mat("limestone"), r.mat("hematite"), r.mat("malachite"));
     let first = |prefer| r.t.plan_charge(&ms[1], &all, prefer).chamber[0].0;
-    assert_eq!((first(None), first(Some(lime))), (ore, lime));
+    assert_eq!((first(Some(ore)), first(Some(lime))), (ore, lime));
+    assert_eq!((first(Some(cu_ore)), first(None)), (cu_ore, cu_ore));
     // A process it cannot reach is left out: a kiln does not get hot enough to smelt.
     let mut r = Rig::new();
     let kiln = r.place("kiln", 0);
     let c = r.t.plan_charge(r.m(kiln), &all, Some(ore));
-    assert!(!c.chamber.iter().any(|(m, _)| *m == ore));
+    assert!(!c.chamber.iter().any(|(m, _)| *m == ore || *m == cu_ore));
 }
 
 #[test]
