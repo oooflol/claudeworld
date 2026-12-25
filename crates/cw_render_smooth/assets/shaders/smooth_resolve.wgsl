@@ -29,7 +29,7 @@ struct Resolve {
 }
 
 struct ExposureState {
-    // x = adapted exposure from the auto exposure pass
+    // x = adapted exposure from the auto exposure pass, y = mean scene luminance it adapted to
     v: vec4<f32>,
 }
 
@@ -45,6 +45,27 @@ struct ExposureState {
 // size) from smooth_post.wgsl.
 @group(0) @binding(8) var bloom_tex: texture_2d<f32>;
 @group(0) @binding(9) var shafts_tex: texture_2d<f32>;
+
+// Night vision (Purkinje shift): the eye adapted to a dark scene (mean luminance of the auto
+// exposure below the first value, fully below the second) sees dim pixels with its rods,
+// desaturated towards blue; pixels brighter than the second pixel luminance (lamp light) keep
+// their cone colour. Scene radiance in both.
+const SCOTOPIC_ADAPT: vec2<f32> = vec2<f32>(0.10, 0.02);
+const SCOTOPIC_PIXEL: vec2<f32> = vec2<f32>(0.004, 0.08);
+const SCOTOPIC_TINT: vec3<f32> = vec3<f32>(0.62, 0.76, 1.08);
+const SCOTOPIC_MAX: f32 = 0.8;
+
+fn purkinje(c: vec3<f32>) -> vec3<f32> {
+    let adapt = 1.0 - smoothstep(SCOTOPIC_ADAPT.y, SCOTOPIC_ADAPT.x, exposure_state.v.y);
+    if (adapt <= 0.0) {
+        return c;
+    }
+    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let w = adapt * SCOTOPIC_MAX * (1.0 - smoothstep(SCOTOPIC_PIXEL.x, SCOTOPIC_PIXEL.y, lum));
+    // Rods peak near 507 nm: blue-green weighs more than in the photopic luminance.
+    let rod = dot(c, vec3<f32>(0.05, 0.60, 0.35));
+    return mix(c, SCOTOPIC_TINT * rod, w);
+}
 
 const BLOOM_STRENGTH: f32 = 0.045;
 const SHAFT_STRENGTH: f32 = 0.35;
@@ -209,7 +230,8 @@ fn resolve_pixel(frag: vec2<f32>) -> ResolveOut {
     let fx = select(0.0, 1.0, r.misc.w > 0.0);
     let bloom = textureSampleLevel(bloom_tex, history_samp, uv, 0.0).rgb;
     let shafts = textureSampleLevel(shafts_tex, history_samp, uv, 0.0).rgb;
-    let lit = (col + shafts * (SHAFT_STRENGTH * fx)) * exposure + bloom * (BLOOM_STRENGTH * fx);
+    let seen = select(col, purkinje(col), r.misc.w > 0.0);
+    let lit = (seen + shafts * (SHAFT_STRENGTH * fx)) * exposure + bloom * (BLOOM_STRENGTH * fx);
     return ResolveOut(vec4<f32>(col, stored_depth), vec4<f32>(agx_srgb(lit), 1.0));
 }
 

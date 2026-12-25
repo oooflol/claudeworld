@@ -417,6 +417,14 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     }
     let sun_c = sun_color();
     let sky_irr = sky_irr_up();
+    // Local point lights: warm light scattered back out of the water body and off the foam, and
+    // their glints mirrored in the ripples.
+    var pl: PointLit;
+    pl.diffuse = vec3<f32>(0.0);
+    pl.spec = vec3<f32>(0.0);
+    if (NIGHT_FX) {
+        pl = point_lights(in.rel, n, -d, 0.12);
+    }
 
     // Inherent optics: the clear water of the material data plus the suspended sediment the
     // hydro carries in this column (scattering, and absorption a share of it).
@@ -429,7 +437,7 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     let k_down = (a + bb) * (1.0 / W_MU_DOWN);
     let trans = exp(-(a + b) * path - k_down * min(depth_m, W_MAX_PATH_M));
     // Body: light scattered back out of the column (Gordon), filling in what the bed loses.
-    let down_light = sun_c * (max(sun.y, 0.0) * sun_i * vis) + sky_irr;
+    let down_light = sun_c * (max(sun.y, 0.0) * sun_i * vis) + sky_irr + pl.diffuse;
     let body = W_GORDON_F * bb / (a + bb) * down_light * (vec3<f32>(1.0) - trans);
 
     // Wet film: where the column is thinner than a few centimetres the water has no sheen of its
@@ -480,7 +488,7 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     }
     let bed = textureSampleLevel(hdr_copy, hdr_samp, uv_r, 0.0).rgb;
 
-    var own = body * (1.0 - fres) + refl * fres;
+    var own = body * (1.0 - fres) + refl * fres + pl.spec * thin;
     var through = bed * trans * (1.0 - fres);
     // Transmittance as one number: how much of the haze in front belongs to the water.
     let trans_s = dot(trans, vec3<f32>(0.4, 0.4, 0.2));
@@ -488,7 +496,7 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     // The wet rim thins out to nothing instead of ending in a hard edge.
     let edge = smoothstep(0.0, 0.03, select(raw_path, min(raw_path, in.depth_h * 4.0), hydro)) * thin;
     if (foam > 0.0) {
-        let foam_lit = W_FOAM_ALBEDO * (sun_c * (max(n.y * sun.y, 0.0) * sun_i * vis) + sky_irr);
+        let foam_lit = W_FOAM_ALBEDO * (sun_c * (max(n.y * sun.y, 0.0) * sun_i * vis) + sky_irr + pl.diffuse);
         let k = foam * 0.9;
         own = mix(own, foam_lit, k);
         through *= 1.0 - k;

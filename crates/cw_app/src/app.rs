@@ -272,6 +272,8 @@ struct Game {
     lab: Option<LabState>,
     /// `--lab`: the Micro-Voxel Workbench (ADR 0010).
     workbench: Option<crate::workbench::WorkbenchTool>,
+    /// The player lantern, the workbench lamp and the demo lanterns.
+    night_lights: crate::night_lights::NightLights,
     /// The GPU simulation ticks (hydro, atmosphere) waiting to be submitted after a frame.
     sim_gpu: cw_gpu::SimSubmitQueue,
     /// Estimated GPU milliseconds of simulation work submitted after each frame.
@@ -458,6 +460,25 @@ fn taa_fused(opts: &Options) -> bool {
         .is_some_and(|(_, v)| *v > 0.5)
 }
 
+/// Where the Lab workbench lamp stands on the bench pad (voxels from its minimum corner, x z),
+/// clear of the machines.
+const LAB_LAMP_PAD_VOXEL: (i32, i32) = (60, 34);
+
+/// `--set` keys of the sun's elevation and azimuth (degrees; like `--sun`, they win over a lab
+/// preset's sun).
+const SUN_ELEVATION_KEY: &str = "sun_elevation";
+/// See [`SUN_ELEVATION_KEY`].
+const SUN_AZIMUTH_KEY: &str = "sun_azimuth";
+
+/// Re-applies the `--set` sun overrides (after a lab preset has set its own sun).
+fn apply_sun_overrides(settings: &mut RenderSettings, overrides: &[(String, f32)]) {
+    for (key, value) in overrides {
+        if key == SUN_ELEVATION_KEY || key == SUN_AZIMUTH_KEY {
+            apply_setting(settings, key, *value);
+        }
+    }
+}
+
 /// Applies one `--set key=value` override to the render settings. Returns whether the key is
 /// known. Booleans are 0 or 1.
 fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
@@ -477,6 +498,8 @@ fn apply_setting(settings: &mut RenderSettings, key: &str, value: f32) -> bool {
         "ambient" => settings.ambient = value,
         "exposure" => settings.exposure = value,
         "sun_intensity" => settings.sun_intensity = value,
+        SUN_ELEVATION_KEY => settings.sun_elevation_deg = value.clamp(-90.0, 90.0),
+        SUN_AZIMUTH_KEY => settings.sun_azimuth_deg = value.rem_euclid(360.0),
         "fog" => settings.fog_density_per_m = value,
         "water" => settings.water = value > 0.5,
         "look_mode" => settings.look_mode = value.max(0.0) as u32,
@@ -856,6 +879,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_animals::KEYS.contains(&key.as_str())
             || sim_industry::KEYS.contains(&key.as_str())
             || crate::workbench::KEYS.contains(&key.as_str())
+            || crate::night_lights::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -1280,6 +1304,7 @@ impl Game {
             smooth_trees: crate::smooth_trees::SmoothTreeFeed::new(tree_table),
             lab: None,
             workbench: None,
+            night_lights: crate::night_lights::NightLights::new(&opts.overrides, None, None),
             sim_gpu,
             sim_gpu_budget_ms,
             sim_gpu_max_age,
@@ -1365,6 +1390,7 @@ impl Game {
         let lab = opts.lab.then(|| {
             let mut lab = LabState::new();
             lab.apply_preset(opts.lab_preset.unwrap_or(1), &mut fly_camera, &mut settings);
+            apply_sun_overrides(&mut settings, &opts.overrides);
             if let Some(c) = opts.camera {
                 fly_camera =
                     FlyCamera::new(DVec3::from_array(c.position_m), c.yaw_deg, c.pitch_deg);
@@ -1403,6 +1429,22 @@ impl Game {
         let world_stats_initial = world.stats();
         // The generated scene is the initial state, not an edit: only edits wake chunks.
         let _ = world.take_edited_chunks();
+        // The workbench lamp stands at the end of the bench pad, the demo lanterns on the lab
+        // ground.
+        let night_lights = {
+            let ground = |x: f64, z: f64| terrain_top_m(&world, x, z);
+            let voxel_m = f64::from(VOXEL_SIZE_M);
+            let (x0, z0) = sim_industry::LAB_PAD.min_voxel;
+            let bench_lamp_m = pad_floor_y.map(|y| {
+                DVec3::new(
+                    f64::from(x0 + LAB_LAMP_PAD_VOXEL.0) * voxel_m,
+                    f64::from(y) * voxel_m + crate::night_lights::LAMP_HEIGHT_M,
+                    f64::from(z0 + LAB_LAMP_PAD_VOXEL.1) * voxel_m,
+                )
+            });
+            let lab_ground: Option<&dyn Fn(f64, f64) -> f64> = opts.lab.then_some(&ground);
+            crate::night_lights::NightLights::new(&opts.overrides, lab_ground, bench_lamp_m)
+        };
         // The lab fauna stands on the generated meadow; the animals graze what the plants offer,
         // so they are used only if the plants are (the plain test scene has no meadow).
         let forage = cw_sim::ForagePort::new();
@@ -1522,6 +1564,7 @@ impl Game {
             smooth_trees: crate::smooth_trees::SmoothTreeFeed::new(tree_table),
             session: None,
             workbench,
+            night_lights,
             lab,
             sim_gpu: cw_gpu::SimSubmitQueue::immediate(),
             sim_gpu_budget_ms: DEFAULT_SIM_GPU_BUDGET_MS,
@@ -2415,6 +2458,17 @@ impl App {
         if let Some(industry) = game.industry.as_ref() {
             industry.append_lights(&mut point_lights);
         }
+        let bench_lumens = game
+            .workbench
+            .as_ref()
+            .map_or(0.0, crate::workbench::WorkbenchTool::lamp_lumens);
+        game.night_lights.append(
+            demo_dt_s,
+            game.camera.position_m,
+            game.camera.forward(),
+            bench_lumens,
+            &mut point_lights,
+        );
         if let Some(atmos) = game.atmos.as_ref() {
             for (pos, count) in atmos.handle.fire_lights() {
                 let scale = (count as f32).sqrt().clamp(1.0, 6.0);
@@ -2428,6 +2482,8 @@ impl App {
             }
         }
         if point_lights.len() > cw_render::MAX_POINT_LIGHTS {
+            // The voxel renderer takes the first lights (the smooth one picks the nearest in view
+            // itself); nearest first, ties in the order they were added.
             let cam = game.camera.position_m;
             point_lights.sort_by(|a, b| {
                 let da = (DVec3::from_array(a.position_m) - cam).length_squared();
@@ -3558,6 +3614,11 @@ impl App {
             KeyCode::KeyP => {
                 if let Some(g) = self.game.as_mut() {
                     g.granular.pour_mode = !g.granular.pour_mode;
+                }
+            }
+            KeyCode::KeyL => {
+                if let Some(g) = self.game.as_mut() {
+                    g.night_lights.toggle_lantern();
                 }
             }
             KeyCode::KeyF => {

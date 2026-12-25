@@ -4,6 +4,9 @@
 //! particles' motion vectors, so the temporal upscaler keeps small moving specks.
 
 use super::{PARTICLE_COUNT, ParticleInstance};
+
+/// Instances the buffer holds: every ambient particle plus a flame glow per point light.
+const CAPACITY: usize = PARTICLE_COUNT + crate::lights::MAX_POINT_LIGHTS;
 use bytemuck::{Pod, Zeroable};
 
 const TERRAIN_WGSL: &str = include_str!("../../assets/shaders/smooth_terrain.wgsl");
@@ -137,7 +140,7 @@ impl ParticlesGpu {
         });
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smooth ambient particles"),
-            size: (PARTICLE_COUNT * size_of::<ParticleGpu>()) as u64,
+            size: (CAPACITY * size_of::<ParticleGpu>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -148,11 +151,11 @@ impl ParticlesGpu {
         }
     }
 
-    /// Uploads this frame's particles (at most [`PARTICLE_COUNT`]).
+    /// Uploads this frame's particles (at most [`CAPACITY`]).
     pub(crate) fn upload(&mut self, queue: &wgpu::Queue, particles: &[ParticleInstance]) {
         let data: Vec<ParticleGpu> = particles
             .iter()
-            .take(PARTICLE_COUNT)
+            .take(CAPACITY)
             .map(ParticleGpu::from)
             .collect();
         self.count = data.len() as u32;
@@ -173,7 +176,7 @@ impl ParticlesGpu {
 
     /// GPU bytes held (the instance buffer).
     pub(crate) fn bytes(&self) -> u64 {
-        (PARTICLE_COUNT * size_of::<ParticleGpu>()) as u64
+        (CAPACITY * size_of::<ParticleGpu>()) as u64
     }
 
     /// Draws the particles (inside a pass over the HDR frame with the opaque depth attached).

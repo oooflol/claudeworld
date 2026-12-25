@@ -10,7 +10,8 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   `set_dynamic_boxes`, `set_fauna`, `set_water_grid`, `set_water_state`, `set_cloud_weather`, `cloud_data`,
   `set_cloud_data`, `set_point_lights`, `render`,
   `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `CloudWeather`, `WEATHER_SIZE`,
-  `coverage_byte`, `MesherKind`, `SmoothStats`, `TreeDetailTier`,
+  `coverage_byte`, `celestial::{key_light, cloud_light, night_sky, moon_direction, KeyLight, NightSky}`,
+  `lights::{PointLight, MAX_POINT_LIGHTS, attenuation, flicker}`, `MesherKind`, `SmoothStats`, `TreeDetailTier`,
   `mesh_chunk`, `mesh_chunk_lod` (generic over `cw_voxel::VoxelRead`), `MaterialTable`, `chunk_mirror::{ChunkMirror, MirrorView}`, `mesh_worker::{MeshWorker, MeshJob, MeshResult, MeshContext}`, `frustum::Frustum`, `far_worker::{FarJob, FarWorker, FarPoll}`, `fauna::{FaunaInstance,
   Rig, pose, solve_2bone_ik, stride_m, mesh::build_mesh}`.
 - **Dependencies:** `cw_core`, `cw_data`, `cw_flora`, `cw_voxel`, `cw_render` (camera, settings, far terrain
@@ -90,7 +91,18 @@ mesh (`far_mesh::FarMesh`: terrain stays at bare `height_m`, water at `water_lev
 hydro grid (`set_water_grid`), drawn vertex-pulled from the simulation's GPU buffers with no
 readback, in a window of at most 512 x 512 patches around the camera. `DynamicBox`es are one
 instanced unit-cube draw (`dynamic.rs`), cast into cascades 0 and 1, and share the terrain's
-lighting (`shade_surface`). Up to 64 point lights add to terrain, trees and boxes.
+lighting (`shade_surface`). Point lights add to terrain, trees and boxes (see Night below).
+
+**Night, moon and local lights (R7):** `celestial.rs` holds a deterministic moon ephemeris
+(`moon_direction`), the directional key light (`key_light`: the sun by day, the cool moon by night,
+handed over at `HANDOFF_SUN_Y` where both are zero so the cascades never jump; `cloud_light` for the
+clouds) and `night_sky` (stars and Milky Way, moon disk, moonlit sky glow). `lights.rs` picks the
+nearest `MAX_POINT_LIGHTS` (32) lights that reach the view frustum, bakes their flicker on the CPU
+and packs them with `1 / radius^2` for a windowed inverse-square `attenuation`; terrain, wood and
+water get a GGX highlight from them, foliage and grass a wrapped and back-lit diffuse. The water
+pass compiles its night shading out by day (`NIGHT_FX` pipeline variant). Auto exposure uses a
+darker key under a dim scene so the night stays dark, and the resolve applies a Purkinje shift
+(dim pixels desaturate towards blue, lamp light keeps its colour) once the eye is dark adapted.
 
 ## Procedural fauna (`fauna.rs`, `fauna/mesh.rs`, `fauna/gpu.rs`)
 

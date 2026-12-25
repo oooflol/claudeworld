@@ -43,8 +43,8 @@ use cw_core::glam::{DVec3, IVec3, Mat4, Vec2, Vec3, Vec4};
 use cw_data::{MaterialRegistry, PlantRegistry, TextureSetRegistry};
 use cw_render::timing::{GpuTimer, smooth_slots};
 use cw_render::{
-    CameraView, DynamicBox, FarTerrainData, GpuTimings, MAX_POINT_LIGHTS, PointLight,
-    RenderSettings, SyncStats, ViewMode, WaterGrid, WaterState,
+    CameraView, DynamicBox, FarTerrainData, GpuTimings, PointLight, RenderSettings, SyncStats,
+    ViewMode, WaterGrid, WaterState,
 };
 use cw_voxel::{ChunkDelta, ChunkSlot, VoxelRead, VoxelWorld};
 use rayon::prelude::*;
@@ -481,8 +481,12 @@ struct FrameUniform {
     jitter: [f32; 4],
     /// x: frame index (0 without TAA), y: animation time step (s).
     taa_info: [f32; 4],
+    /// xyz: unit vector to the moon, w: visibility of the moon disk (0..1).
+    moon: [f32; 4],
+    /// x: stars (0..1), y: 1 when the key light (`sun`) is the moon, z: moonlit sky glow (0..1).
+    night: [f32; 4],
     /// Per light: camera-relative position and radius, then colour times intensity and flicker.
-    lights: [[f32; 4]; 2 * MAX_POINT_LIGHTS],
+    lights: [[f32; 4]; crate::lights::LIGHT_SLOTS],
 }
 
 /// One shadow cascade: its matrix (also what the CPU culls casters with) and uniform values.
@@ -789,6 +793,8 @@ pub struct SmoothRenderer {
     /// Bodies that push the vegetation aside (packed per frame around the camera).
     bend_actors: Vec<crate::wind::BendActor>,
     point_lights: Vec<PointLight>,
+    /// Point lights the last prepared frame shades.
+    point_lights_drawn: usize,
     /// The last prepared frame has water to draw (opaque depth is copied and the water drawn).
     water_active: bool,
     /// The last prepared frame draws smoke (opaque depth is copied and the smoke marched).
@@ -1635,6 +1641,7 @@ impl SmoothRenderer {
             precip,
             bend_actors: Vec::new(),
             point_lights: Vec::new(),
+            point_lights_drawn: 0,
             water_active: false,
             smoke_active: false,
             water_triangles_drawn: 0,
@@ -2361,12 +2368,12 @@ impl SmoothRenderer {
         self.scatter.mark_shrub_cleared(key)
     }
 
-    /// Sets the local point lights (fires, hot furnaces); at most [`MAX_POINT_LIGHTS`] are used.
-    /// They light the terrain, the trees and the dynamic boxes.
+    /// Sets the local point lights (lanterns, fires, hot machines, lamps). Each frame the nearest
+    /// [`crate::lights::MAX_POINT_LIGHTS`] whose reach touches the view are shaded on every
+    /// surface: terrain, trees, scatter, ground cover, water, animals, bodies and boxes.
     pub fn set_point_lights(&mut self, lights: &[PointLight]) {
         self.point_lights.clear();
-        self.point_lights
-            .extend_from_slice(&lights[..lights.len().min(MAX_POINT_LIGHTS)]);
+        self.point_lights.extend_from_slice(lights);
     }
 
     /// Time the last sync took, in milliseconds.
@@ -2448,7 +2455,7 @@ impl SmoothRenderer {
             ambient_particles: self.ambient_gpu.len(),
             precip_particles: self.precip.len() as usize,
             fauna_triangles: fauna.triangles,
-            point_lights: self.point_lights.len(),
+            point_lights: self.point_lights_drawn,
         }
     }
 
@@ -3687,7 +3694,13 @@ impl SmoothRenderer {
         let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
         let up = right.cross(forward);
         let tan_y = (settings.fov_y_deg.to_radians() * 0.5).tan();
-        let sun = settings.sun_direction();
+        // The real sun lights the atmosphere; the key light (the sun, or the moon at night) casts
+        // the shadows and is "the sun" of every scene shader.
+        let true_sun = settings.sun_direction();
+        let key = crate::celestial::key_light(true_sun, settings.sun_intensity);
+        let sun = key.dir;
+        let night = crate::celestial::night_sky(true_sun);
+        let moon = crate::celestial::moon_direction(true_sun);
         // Right-handed view looking down -z, then a reverse-Z projection with an infinite far plane.
         let view = Mat4::from_cols(
             Vec4::new(right.x, up.x, -forward.x, 0.0),
@@ -3784,7 +3797,7 @@ impl SmoothRenderer {
         self.exposure.write(
             queue,
             &ExposureUniform {
-                size: [w as f32, h as f32, 0.0, 0.0],
+                size: [w as f32, h as f32, exposure::NIGHT_KEY, 0.0],
                 key: [
                     exposure::KEY,
                     exposure::MIN_EXPOSURE,
@@ -4042,17 +4055,10 @@ impl SmoothRenderer {
             ViewMode::AoOnly => 3,
             ViewMode::Steps => 4,
         };
-        let mut lights = [[0.0f32; 4]; 2 * MAX_POINT_LIGHTS];
-        for (i, l) in self.point_lights.iter().enumerate() {
-            let rel = (DVec3::from_array(l.position_m) - cam).as_vec3();
-            lights[2 * i] = [rel.x, rel.y, rel.z, l.radius_m];
-            lights[2 * i + 1] = [
-                l.color[0] * l.intensity,
-                l.color[1] * l.intensity,
-                l.color[2] * l.intensity,
-                l.flicker.clamp(0.0, 1.0),
-            ];
-        }
+        let lights = crate::lights::pack(&self.point_lights, cam, Some(&main_frustum), anim_time_s);
+        self.point_lights_drawn = lights.count as usize;
+        self.water
+            .set_night_fx(lights.count > 0 || night.stars > 0.0 || night.moon_disk > 0.0);
         // 0..1 under the plan water surface (eases in over 25 cm so the surface crossing is soft).
         let underwater = self.far_data.as_ref().map_or(0.0, |d| {
             smoothstep(
@@ -4068,11 +4074,12 @@ impl SmoothRenderer {
             queue,
             &AtmosUniform {
                 sun: [
-                    sun.x,
-                    sun.y,
-                    sun.z,
+                    true_sun.x,
+                    true_sun.y,
+                    true_sun.z,
                     std::f32::consts::PI * settings.sun_intensity,
                 ],
+                key: [key.tint.x, key.tint.y, key.tint.z, key.dir.y],
                 cam: [
                     cam.x as f32,
                     cam.y as f32,
@@ -4088,10 +4095,12 @@ impl SmoothRenderer {
                         * (settings.fog_density_per_m * 700.0)
                         * (1.0 + STORM_HAZE * storm),
                     AERIAL_FAR_M,
-                    0.0,
+                    night.moon_sky,
                 ],
             },
         );
+        let cloud_light =
+            crate::celestial::cloud_light(true_sun, std::f32::consts::PI * settings.sun_intensity);
         self.clouds.prepare(
             queue,
             &CloudFrame {
@@ -4102,8 +4111,9 @@ impl SmoothRenderer {
                 tan_y,
                 aspect,
                 altitude_km: altitude_km(cam.y as f32),
-                sun,
-                sun_illuminance: std::f32::consts::PI * settings.sun_intensity,
+                sun: cloud_light.dir,
+                sun_illuminance: cloud_light.intensity,
+                sun_tint: cloud_light.tint,
                 prev_view_proj: cloud_prev_view_proj,
                 time_s: anim_time_s,
                 reset,
@@ -4120,7 +4130,13 @@ impl SmoothRenderer {
         let [absorb, scatter, suspended] = self.water_optics;
         let (bend, bend_count) = crate::wind::pack_bend_actors(cam, &self.bend_actors);
         let wind = self.wind.advance(bend_count);
-        self.prepare_ambient(queue, cam, sun, &wind, settings.view_mode == ViewMode::Lit);
+        self.prepare_ambient(
+            queue,
+            cam,
+            true_sun,
+            &wind,
+            settings.view_mode == ViewMode::Lit,
+        );
         self.precip.prepare(
             queue,
             &weather,
@@ -4148,12 +4164,7 @@ impl SmoothRenderer {
             shadow_vp,
             cascade: cascade_info,
             cam_pos: [cam.x as f32, cam.y as f32, cam.z as f32, 0.0],
-            sun: [
-                sun.x,
-                sun.y,
-                sun.z,
-                settings.sun_intensity * smoothstep(-0.02, 0.05, sun.y),
-            ],
+            sun: [sun.x, sun.y, sun.z, key.intensity],
             cam_fwd: [forward.x, forward.y, forward.z, tan_y],
             cam_right: [right.x, right.y, right.z, aspect],
             cam_up: [up.x, up.y, up.z, 0.0],
@@ -4161,7 +4172,7 @@ impl SmoothRenderer {
                 settings.exposure,
                 settings.fog_density_per_m,
                 settings.ambient,
-                smoothstep(-0.15, 0.12, sun.y),
+                smoothstep(-0.15, 0.12, true_sun.y),
             ],
             misc: [
                 view_mode,
@@ -4175,11 +4186,18 @@ impl SmoothRenderer {
                 underwater,
                 0.0,
             ],
-            lights_info: [self.point_lights.len() as u32, self.far_set, 0, 0],
+            lights_info: [lights.count, self.far_set, 0, 0],
             prev_view_proj: prev_view_proj.to_cols_array_2d(),
             jitter: [jitter_ndc[0], jitter_ndc[1], w as f32, h as f32],
             taa_info: [frame_index, anim_dt_s, 0.0, 0.0],
-            lights,
+            moon: [moon.x, moon.y, moon.z, night.moon_disk],
+            night: [
+                night.stars,
+                f32::from(u8::from(key.is_moon)),
+                night.moon_sky,
+                0.0,
+            ],
+            lights: lights.slots,
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
         self.last_view = Some((*camera, *settings));
@@ -4712,8 +4730,11 @@ impl SmoothRenderer {
             sun_elevation_deg: sun.y.clamp(-1.0, 1.0).asin().to_degrees(),
         };
         let particles = self.ambient.update(&conditions, &self.ambient_anchors);
+        // The flames of the point lights first (the buffer keeps the first particles).
+        let mut drawn = crate::lights::flame_glows(&self.point_lights, cam);
+        drawn.extend_from_slice(particles);
         self.ambient_gpu
-            .upload(queue, if lit { particles } else { &[] });
+            .upload(queue, if lit { &drawn } else { &[] });
         self.ambient_active = !self.ambient_gpu.is_empty();
     }
 

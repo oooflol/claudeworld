@@ -234,6 +234,15 @@ impl WorkbenchTool {
         }
     }
 
+    /// Luminous flux (lm) the component on the bench gave off in its last step (0 when nothing
+    /// runs or it blew).
+    pub fn lamp_lumens(&self) -> f64 {
+        self.bench
+            .as_ref()
+            .filter(|b| !b.blown)
+            .map_or(0.0, |b| b.light_lm)
+    }
+
     fn step_bench(&mut self, dt_s: f64) {
         let Some(node) = self.node.as_mut() else {
             self.bench = None;
