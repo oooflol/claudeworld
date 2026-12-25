@@ -135,6 +135,11 @@ const MAX_BEND_ACTORS: u32 = 16u;
 // Hydro surface (renderer.rs `HydroSurface`): r = soil saturation 0..1, g = scattering (1/m) of
 // the suspended sediment of the water column, over the drawn hydro window.
 @group(0) @binding(23) var hydro_surface: texture_2d<f32>;
+// Seam between the voxel terrain and the far clipmap (seam_field.rs): per far surface set the
+// final ring 0 vertex heights (header origin x, origin z, step, n; then n * n heights), then the
+// signed distance (m) from each chunk column centre to the edge of the loaded area (header first
+// column x, z, columns per side, valid; positive inside).
+@group(0) @binding(24) var<storage, read> seam: array<f32>;
 
 const NO_SCAN: u32 = 0xffffffffu;
 // Patched to `false` by the renderer when no photoscan set loaded: the scan code then never reaches
@@ -148,18 +153,37 @@ const PLANET_KM: f32 = 6360.0;
 const AP_FAR_M: f32 = 12000.0;
 const NIGHT_FLOOR: f32 = 0.1;
 const CHUNK_M: f32 = 3.2;
-// Far terrain over a loaded column is pushed down by this much (no z-fighting with the voxels).
+// Far terrain over the loaded columns is pushed down by this much (no z-fighting with the voxels).
 const FAR_DIP_M: f32 = 0.45;
+// Words of one far height set and the start of the seam field (keep in sync with seam_field.rs).
+const FAR_GRID_WORDS: u32 = 37253u;
+const SEAM_FIELD_BASE: u32 = 74506u;
+// The seam field saturates at this distance (m; seam_field.rs `FIELD_CLAMP_M`).
+const SEAM_CLAMP_M: f32 = 32.0;
+// The outer ring of the loaded voxel terrain morphs towards the far heights over this band (m;
+// keep in sync with renderer.rs).
+const SEAM_MORPH_BAND_M: f32 = 20.0;
+// Vertices this far (m) above or below the far surface morph fully / not at all, so only the
+// ground surface follows the far terrain (a riser of up to 16 m stays inside the first value's
+// reach of the filtered far surface).
+const SEAM_MORPH_REACH_M: vec2<f32> = vec2<f32>(9.0, 16.0);
+// The far terrain stays opaque this far into the loaded area (m), then dissolves by the second.
+const SEAM_KEEP_M: vec2<f32> = vec2<f32>(3.0, 12.0);
 const SHADOW_TEXELS: f32 = 2048.0;
 // Material slots lighter than this share of the pixel are not evaluated (the pattern samples are
 // the cost of a terrain pixel; a few percent of a second material is invisible).
 const MIN_SLOT_W: f32 = 0.08;
-// Far terrain dissolves into the voxel terrain over this band inside the loaded columns, metres.
-const SEAM_BAND_M: f32 = 7.0;
 // Edge of the far ring textures, texels (keep in sync with far_surface.rs).
 const FAR_TEXELS: f32 = 256.0;
 // Forest canopy shading fades in between these distances (m): the tree impostors fade out at 900.
 const CANOPY_FADE_M: vec2<f32> = vec2<f32>(450.0, 900.0);
+// The far terrain's own hill-scale shading (re-tiled pattern, macro cavity and roughness) fades in
+// between these distances (m): nothing of it at the edge of the loaded voxels (up to about 200 m
+// out), so far and voxel ground meet with the same tone.
+const FAR_MACRO_M: vec2<f32> = vec2<f32>(200.0, 450.0);
+// The far terrain uses the photoscan sets of the voxel terrain out to the first distance (m) and
+// the procedural pattern layers from the second on (cross-faded in between).
+const FAR_SCAN_M: vec2<f32> = vec2<f32>(200.0, 340.0);
 
 // Pixel position of the fragment being shaded (set by every fragment entry point), for the
 // screen-space shadow filter rotation.
@@ -654,7 +678,7 @@ struct VsOut {
     // Sine of the far terrain's horizon towards the sun (0..1), -2 where it is not baked.
     @location(7) horizon: f32,
     // Far terrain only: 1 = opaque, 0 = fully hidden by the voxel terrain over the loaded columns,
-    // dithered in between (the seam band, see `far_seam_fade`).
+    // dithered in between (the seam band, see `place_vertex`).
     @location(8) far_keep: f32,
 }
 
@@ -668,19 +692,68 @@ fn column_loaded(abs_xz: vec2<f32>) -> bool {
     return ((loaded_mask[bit >> 5u] >> (bit & 31u)) & 1u) != 0u;
 }
 
-// How deep a far vertex sits inside the loaded voxel columns: 0 outside and in the first
-// `SEAM_BAND_M` metres of the loaded area, up to 1 well inside. Taps the four diagonals.
-fn far_seam_fade(abs_xz: vec2<f32>) -> f32 {
-    if (!column_loaded(abs_xz)) {
+// Signed horizontal distance (m) from `abs_xz` to the edge of the loaded voxel area: positive
+// inside, bilinear between the chunk column centres of the seam field. Outside the field it is
+// the clamp value with the sign of the column's own loaded bit.
+fn seam_dist(abs_xz: vec2<f32>) -> f32 {
+    let fallback = select(-SEAM_CLAMP_M, SEAM_CLAMP_M, column_loaded(abs_xz));
+    let b = SEAM_FIELD_BASE;
+    if (seam[b + 3u] < 0.5) {
+        return fallback;
+    }
+    let n = seam[b + 2u];
+    let c = abs_xz / CHUNK_M - 0.5 - vec2<f32>(seam[b], seam[b + 1u]);
+    if (any(c < vec2<f32>(0.0)) || any(c > vec2<f32>(n - 1.0))) {
+        return fallback;
+    }
+    let ni = u32(n);
+    let i = min(vec2<u32>(floor(c)), vec2<u32>(ni - 2u));
+    let f = c - vec2<f32>(i);
+    let k = b + 4u + i.y * ni + i.x;
+    let top = mix(seam[k], seam[k + 1u], f.x);
+    let bottom = mix(seam[k + ni], seam[k + ni + 1u], f.x);
+    return mix(top, bottom, f.y);
+}
+
+// Height (m) of the drawn far clipmap's ring 0 at `abs_xz` (bilinear between its vertices; the
+// mesh splits the cells into two triangles, so the two agree exactly on the cell edges), or a
+// large negative value where there is none.
+fn far_height(abs_xz: vec2<f32>) -> f32 {
+    let b = frame.lights_info.y * FAR_GRID_WORDS;
+    let n = seam[b + 3u];
+    if (n < 2.0) {
+        return -1.0e9;
+    }
+    let c = (abs_xz - vec2<f32>(seam[b], seam[b + 1u])) / seam[b + 2u];
+    if (any(c < vec2<f32>(0.0)) || any(c > vec2<f32>(n - 1.0))) {
+        return -1.0e9;
+    }
+    let ni = u32(n);
+    let i = min(vec2<u32>(floor(c)), vec2<u32>(ni - 2u));
+    let f = c - vec2<f32>(i);
+    let k = b + 4u + i.y * ni + i.x;
+    let top = mix(seam[k], seam[k + 1u], f.x);
+    let bottom = mix(seam[k + ni], seam[k + ni + 1u], f.x);
+    return mix(top, bottom, f.y);
+}
+
+// Vertical offset (m) that tapers the outer ring of the loaded voxel terrain into the far
+// terrain: at the edge of the loaded area the ground surface lies on the far surface, and the
+// pull fades to exactly 0 `SEAM_MORPH_BAND_M` inside it (caves, overhangs and banks further in are
+// never touched). Vertices far above or below the far surface stay (`SEAM_MORPH_REACH_M`); the
+// pull falls off monotonically with that distance, so the column never folds over.
+fn seam_morph(wp: vec3<f32>) -> f32 {
+    let s = seam_dist(wp.xz);
+    if (s >= SEAM_MORPH_BAND_M) {
         return 0.0;
     }
-    let d = SEAM_BAND_M * 0.70710678;
-    var loaded = 0.0;
-    loaded += select(0.0, 1.0, column_loaded(abs_xz + vec2<f32>(d, d)));
-    loaded += select(0.0, 1.0, column_loaded(abs_xz + vec2<f32>(d, -d)));
-    loaded += select(0.0, 1.0, column_loaded(abs_xz + vec2<f32>(-d, d)));
-    loaded += select(0.0, 1.0, column_loaded(abs_xz + vec2<f32>(-d, -d)));
-    return smoothstep(0.55, 1.0, loaded * 0.25);
+    let f = far_height(wp.xz);
+    if (f < -1.0e8) {
+        return 0.0;
+    }
+    let e = 1.0 - smoothstep(0.0, SEAM_MORPH_BAND_M, s);
+    let k = e * (1.0 - smoothstep(SEAM_MORPH_REACH_M.x, SEAM_MORPH_REACH_M.y, abs(wp.y - f)));
+    return k * (f - wp.y);
 }
 
 fn place_vertex(
@@ -695,10 +768,14 @@ fn place_vertex(
     var rel = pos + o.xyz;
     var keep = 1.0;
     if (o.w > 0.5) {
-        // Far terrain sinks under the voxels and dissolves out over the loaded columns.
-        let fade = far_seam_fade(pos.xz);
-        rel.y -= FAR_DIP_M * fade;
-        keep = 1.0 - fade;
+        // Far terrain (absolute positions) sinks under the voxels at the edge of the loaded area
+        // and dissolves out further in.
+        let s = seam_dist(pos.xz);
+        rel.y -= FAR_DIP_M * smoothstep(-1.0, 1.0, s);
+        keep = 1.0 - smoothstep(SEAM_KEEP_M.x, SEAM_KEEP_M.y, s);
+    } else if (o.w < -0.5) {
+        // A chunk region in the outer ring of the loaded area: taper into the far terrain.
+        rel.y += seam_morph(rel + frame.cam_pos.xyz);
     }
     var out: VsOut;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
@@ -1104,7 +1181,9 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     // pattern's albedo and height do not: they stay, and past 40 m the hill-scale octaves of
     // `far_retile` take over from the tile scale.
     let df = 1.0 - smoothstep(60.0, 220.0, dist);
-    let far_mix = smoothstep(40.0, 220.0, dist);
+    let far_mix = smoothstep(FAR_MACRO_M.x, FAR_MACRO_M.y, dist);
+    // Share of the photoscan look for materials that have a scan set (1 on the voxel terrain).
+    let scan_w = select(1.0, 1.0 - smoothstep(FAR_SCAN_M.x, FAR_SCAN_M.y, dist), in.far_flag > 0.5);
     let dwx = dpdx(in.rel);
     let dwy = dpdy(in.rel);
     let tw = projection_weights(n_mesh);
@@ -1125,7 +1204,11 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
         let md = materials[(mat_ids >> (8u * dom)) & 255u];
         macro_p = far_retile(md.pattern_layer, md.scale_m, wp, dwx, dwy, dist);
     }
+    // Per slot: the photoscan sample (albedo, height) and the pattern sample, each taken only where
+    // its share `sw` / `1 - sw` is non-zero.
     var pat: array<vec4<f32>, 4>;
+    var scan: array<vec4<f32>, 4>;
+    var sws = vec4<f32>(0.0);
     var hs = vec4<f32>(0.0);
     var max_h = 0.0;
     for (var i = 0u; i < 4u; i++) {
@@ -1133,15 +1216,18 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
             continue;
         }
         let m = materials[(mat_ids >> (8u * i)) & 255u];
+        let sw = select(0.0, scan_w, SCAN_ENABLED && m.scan_layer != NO_SCAN);
+        sws[i] = sw;
         var h_val = 0.5;
-        if (SCAN_ENABLED && m.scan_layer != NO_SCAN && in.far_flag < 0.5) {
+        if (sw > 0.0) {
             let ah = tri_scan_ah(m, wp, dwx, dwy, tw);
-            pat[i] = ah;
+            scan[i] = ah;
             h_val = ah.a;
-        } else {
+        }
+        if (sw < 1.0) {
             let p = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
             pat[i] = p;
-            h_val = p.x;
+            h_val = mix(p.x, h_val, sw);
         }
         // The hill-scale height pushes neighbouring slots in opposite directions: material borders
         // break up into patches instead of following the coarse vertices. Steep bedded faces keep
@@ -1152,7 +1238,7 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     }
     // Height-blend sharpness: crisp near the camera, soft on the coarse far clipmap triangles
     // (8 to 16 m) where sharp boundaries would read as zebra stripes.
-    let blend_sharp = mix(0.18, 0.55, max(smoothstep(70.0, 160.0, dist), select(0.0, 1.0, in.far_flag > 0.5)));
+    let blend_sharp = mix(0.18, 0.55, max(smoothstep(70.0, 160.0, dist), far_mix));
     var hw = vec4<f32>(0.0);
     for (var i = 0u; i < 4u; i++) {
         if (w4[i] >= MIN_SLOT_W) {
@@ -1171,27 +1257,32 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
         }
         let m = materials[(mat_ids >> (8u * i)) & 255u];
         porosity += hw[i] * m.porosity;
-        let p = pat[i];
-        if (SCAN_ENABLED && m.scan_layer != NO_SCAN && in.far_flag < 0.5) {
+        let sw = sws[i];
+        let macro_cavity = mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
+        if (sw > 0.0) {
+            // The voxel terrain's photoscan shading (`shade_chunk`), as far as it reaches.
             var scan_ao = 1.0;
             var scan_r = m.roughness;
             if (df > 0.01) {
                 let nr = tri_scan_nr(m, wp, dwx, dwy, tw);
                 scan_ao = mix(1.0, nr.ao, df);
                 scan_r = mix(m.roughness, nr.rough, df);
-                tilt += (hw[i] * df) * nr.tilt;
+                tilt += (hw[i] * df * sw) * nr.tilt;
             }
-            let cavity = mix(0.45, 1.0, scan_ao) * mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
-            albedo += hw[i] * p.rgb * cavity;
-            rough += hw[i] * clamp(scan_r, 0.05, 1.0);
-        } else {
-            let cavity = mix(0.45, 1.0, p.z) * mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
+            let cavity = mix(0.45, 1.0, scan_ao) * macro_cavity;
+            albedo += (hw[i] * sw) * scan[i].rgb * cavity;
+            rough += (hw[i] * sw) * clamp(scan_r, 0.05, 1.0);
+        }
+        if (sw < 1.0) {
+            let p = pat[i];
+            let pw = hw[i] * (1.0 - sw);
+            let cavity = mix(0.45, 1.0, p.z) * macro_cavity;
             let contrast = 0.9 + 2.5 * m.contrast;
             let shade = (1.0 + (p.y - 0.5) * contrast) * (1.0 + (macro_p.y - 0.5) * contrast * 0.9 * far_mix);
-            albedo += hw[i] * m.albedo * (shade * cavity);
-            rough += hw[i] * clamp(m.roughness + (p.w - 0.5) * 0.5 + (macro_p.w - 0.5) * 0.3 * far_mix, 0.05, 1.0);
+            albedo += pw * m.albedo * (shade * cavity);
+            rough += pw * clamp(m.roughness + (p.w - 0.5) * 0.5 + (macro_p.w - 0.5) * 0.3 * far_mix, 0.05, 1.0);
             if (df > 0.01) {
-                tilt += (hw[i] * df * clamp(0.6 + 2.5 * m.contrast, 0.6, 1.4))
+                tilt += (pw * df * clamp(0.6 + 2.5 * m.contrast, 0.6, 1.4))
                     * tri_normal_delta(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
             }
         }

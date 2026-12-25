@@ -13,6 +13,7 @@ use crate::dirty_queue::{DIRTY_DATA, DIRTY_LOD, DirtyQueue, chunk_distance_m, pr
 use crate::dynamic::{self, DynamicGpu};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
 use crate::far_mesh::{FarClipmap, FarTile, REBUILD_DISTANCE_M, clipmap_centre};
+use crate::far_relief::SurfaceSampler;
 use crate::far_surface::FarSurfaceGpu;
 use crate::far_surface::SURFACE_SETS;
 use crate::far_worker::{FarJob, FarPoll, FarWorker};
@@ -29,6 +30,7 @@ use crate::resolve::{DISPLAY_FORMAT, HISTORY_FORMAT, ResolvePass, ResolveUniform
 use crate::resolve_fused::FusedTarget;
 use crate::scan_tex::ScanTextures;
 use crate::scatter::{ScatterCanopy, ScatterGpu, ScatterPoint, collect_scatter};
+use crate::seam_field::{self, SeamField};
 use crate::terrain_tex::{MATERIAL_SLOTS, MaterialGpu, TerrainTextures, material_gpu_table};
 use crate::trees::{SmoothTreeInstance, TreeGpu};
 use crate::uniform_skip::surely_empty;
@@ -118,16 +120,21 @@ const AMBIENT_ANCHOR_FRAMES: u32 = 30;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Chunk offset slots at the start (grown on demand). Slot 0 is the far terrain.
 const INITIAL_SLOTS: usize = 4096;
-/// Horizontal camera distance (to the chunk centre) where level of detail 1, 2 and 3 start.
-const LOD_THRESHOLDS_M: [f32; 3] = [32.0, 64.0, 96.0];
+/// Horizontal camera distance (to the chunk centre) where level of detail 1, 2 and 3 start. Level
+/// 0 (10 cm) stays a lean 32 m disc (triangles and shadow cost); the coarse levels reach further
+/// so the midground keeps detail out to the 160 m streaming edge, where level 3 takes over.
+const LOD_THRESHOLDS_M: [f32; 3] = [32.0, 64.0, 112.0];
+/// Width of the outer ring of the loaded voxel terrain that morphs towards the far terrain, m
+/// (keep in sync with `SEAM_MORPH_BAND_M` in smooth_terrain.wgsl).
+const SEAM_MORPH_BAND_M: f32 = 20.0;
 /// A meshed chunk keeps its level until the distance is this far past the threshold.
 const LOD_HYSTERESIS_M: f32 = 6.0;
 /// A level-of-detail scan of the meshed chunks is spread over this many syncs.
 const LOD_SCAN_FRAMES: usize = 8;
 /// Queue entries re-bucketed between budget checks.
 const REBUCKET_SLICE: usize = 1024;
-/// Coarsest chunk level of detail that collects landscape scatter (about 96 m out, so the woody
-/// mid-story reaches its fade distance; ground cover stops at level 1).
+/// Coarsest chunk level of detail that collects landscape scatter (112 m out, near the 120 m cull
+/// distance of the woody mid-story; ground cover stops at level 1, 64 m).
 const SCATTER_MAX_LOD: u8 = 2;
 /// Most chunks whose scatter is re-collected per sync after the trees changed.
 const SCATTER_REFRESH_BATCH: usize = 64;
@@ -589,6 +596,8 @@ struct EnvViews<'a> {
     cloud_shadow: &'a wgpu::TextureView,
     env: &'a wgpu::Buffer,
     hydro: &'a wgpu::TextureView,
+    /// Far ring 0 heights and the seam distance field (see [`crate::seam_field`]).
+    seam: &'a wgpu::Buffer,
 }
 
 /// Water optics for the water shader: the first liquid in the registry that carries measured
@@ -711,11 +720,17 @@ pub struct SmoothRenderer {
     offsets: Vec<[f32; 4]>,
     // Loaded-column mask for the far terrain.
     mask_cols: (u32, u32),
+    /// Distance to the edge of the loaded area per chunk column around the streaming centre.
+    seam_field: Option<SeamField>,
+    /// The seam field must be rebuilt (the loaded columns or the centre changed).
+    seam_dirty: bool,
     mask_words: Vec<u32>,
     column_counts: Vec<u16>,
     mask_dirty: bool,
     // Far clipmap: the plan data (kept for rebuilding), the camera it was built for, its tiles.
     far_data: Option<Arc<FarTerrainData>>,
+    /// The generator surface ring 0 of the far clipmap follows.
+    far_sampler: Option<Arc<dyn SurfaceSampler>>,
     /// Camera `(x, z)` the drawn clipmap was built for, and its centre.
     far_built_at: Option<(f64, f64)>,
     far_centre: Option<(f32, f32)>,
@@ -772,6 +787,8 @@ pub struct SmoothRenderer {
     frame_buffer: wgpu::Buffer,
     offsets_buffer: wgpu::Buffer,
     mask_buffer: wgpu::Buffer,
+    /// Far ring 0 heights per surface set and the seam distance field (see [`crate::seam_field`]).
+    seam_buffer: wgpu::Buffer,
     cascade_buffers: [wgpu::Buffer; CASCADES],
     cascade_binds: [wgpu::BindGroup; CASCADES],
     /// What cascades 1 and 2 hold (cascade 0 is redrawn every frame).
@@ -914,6 +931,12 @@ impl SmoothRenderer {
         let mask_buffer = buffer(
             "smooth loaded mask",
             (mask_words.len() * 4) as u64,
+            wgpu::BufferUsages::STORAGE,
+        );
+        // Zero-filled: no far heights (n = 0) and no seam field (valid = 0) until uploaded.
+        let seam_buffer = buffer(
+            "smooth seam",
+            (seam_field::buffer_words(SURFACE_SETS) * 4) as u64,
             wgpu::BufferUsages::STORAGE,
         );
         let cascade_buffers: [wgpu::Buffer; CASCADES] =
@@ -1178,6 +1201,7 @@ impl SmoothRenderer {
                     },
                     count: None,
                 },
+                storage_entry(24, wgpu::ShaderStages::VERTEX_FRAGMENT),
             ],
         });
         let offsets_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1264,6 +1288,7 @@ impl SmoothRenderer {
                 cloud_shadow: clouds.shadow_view(),
                 env: &env_buffer,
                 hydro: hydro_surface.view(),
+                seam: &seam_buffer,
             },
         );
         let offsets_bind = Self::make_offsets_bind(device, &offsets_bgl, &offsets_buffer);
@@ -1542,11 +1567,14 @@ impl SmoothRenderer {
             next_slot: 1,
             offsets: vec![[0.0; 4]; INITIAL_SLOTS],
             mask_cols: cols,
+            seam_field: None,
+            seam_dirty: true,
             mask_words,
             column_counts: vec![0; (cols.0 * cols.1) as usize],
             mask_dirty: false,
             smoke,
             far_data: None,
+            far_sampler: None,
             far_built_at: None,
             far_centre: None,
             far_worker: None,
@@ -1581,6 +1609,7 @@ impl SmoothRenderer {
             frame_buffer,
             offsets_buffer,
             mask_buffer,
+            seam_buffer,
             cascade_buffers,
             cascade_binds,
             cascade_cache: [None; CASCADES],
@@ -1782,6 +1811,10 @@ impl SmoothRenderer {
                 wgpu::BindGroupEntry {
                     binding: 23,
                     resource: wgpu::BindingResource::TextureView(env.hydro),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 24,
+                    resource: env.seam.as_entire_binding(),
                 },
             ],
         })
@@ -2407,6 +2440,12 @@ impl SmoothRenderer {
         self.centre = centre;
     }
 
+    /// The generator surface the finest far ring follows (cliff terraces and ledges, see
+    /// [`crate::far_relief`]). Takes effect with the next [`Self::set_far_terrain`].
+    pub fn set_far_surface_sampler(&mut self, sampler: Option<Arc<dyn SurfaceSampler>>) {
+        self.far_sampler = sampler;
+    }
+
     /// Keeps the plan height field and builds the far terrain and water clipmap from it around
     /// the camera. The clipmap is rebuilt as the camera moves.
     pub fn set_far_terrain(
@@ -2435,6 +2474,7 @@ impl SmoothRenderer {
         let job = FarJob {
             centre_m: clipmap_centre(cam.x, cam.z),
             data,
+            surface: self.far_sampler.clone(),
         };
         self.begin_far_upload(job.build(), (cam.x, cam.z));
         self.upload_far(device, queue, None);
@@ -2479,7 +2519,11 @@ impl SmoothRenderer {
             self.far_built_at = Some(at);
             return;
         }
-        let job = FarJob { centre_m, data };
+        let job = FarJob {
+            centre_m,
+            data,
+            surface: self.far_sampler.clone(),
+        };
         match &self.far_worker {
             Some(worker) => {
                 worker.request(job);
@@ -2541,6 +2585,13 @@ impl SmoothRenderer {
             }
             if !inc.surface_done {
                 used += self.far_surface.upload(queue, &inc.map.surface, next_set);
+                let heights = seam_field::far_grid_words(&inc.map.heights);
+                queue.write_buffer(
+                    &self.seam_buffer,
+                    (seam_field::far_grid_offset(next_set) * 4) as u64,
+                    bytemuck::cast_slice(&heights),
+                );
+                used += (heights.len() * 4) as u64;
                 inc.surface_done = true;
             } else if let Some(t) = inc.map.tiles.get(inc.tiles.len()) {
                 let (tile, bytes) = Self::upload_far_tile(device, t);
@@ -3167,7 +3218,48 @@ impl SmoothRenderer {
     fn flush_mask(&mut self, queue: &wgpu::Queue) {
         if std::mem::take(&mut self.mask_dirty) {
             queue.write_buffer(&self.mask_buffer, 0, bytemuck::cast_slice(&self.mask_words));
+            self.seam_dirty = true;
         }
+        self.flush_seam(queue);
+    }
+
+    /// Whether chunk column `(x, z)` holds loaded chunks.
+    fn column_loaded(&self, x: i32, z: i32) -> bool {
+        self.column_index(ChunkPos::new(x, 0, z))
+            .is_some_and(|c| self.mask_words[c / 32] & (1 << (c % 32)) != 0)
+    }
+
+    /// Rebuilds and uploads the seam distance field around the streaming centre when the loaded
+    /// columns changed (or the centre moved a quarter of the window).
+    fn flush_seam(&mut self, queue: &wgpu::Queue) {
+        let centre = (self.centre.0.x, self.centre.0.z);
+        let recentre = self.seam_field.as_ref().is_none_or(|f| {
+            let half = (seam_field::FIELD_COLS / 2) as i32;
+            let (cx, cz) = (f.origin.0 + half, f.origin.1 + half);
+            (centre.0 - cx).abs().max((centre.1 - cz).abs()) > half / 2
+        });
+        if !std::mem::take(&mut self.seam_dirty) && !recentre {
+            return;
+        }
+        let field = SeamField::build(centre, |x, z| self.column_loaded(x, z));
+        queue.write_buffer(
+            &self.seam_buffer,
+            (seam_field::field_offset(SURFACE_SETS) * 4) as u64,
+            bytemuck::cast_slice(&field.words()),
+        );
+        self.seam_field = Some(field);
+    }
+
+    /// Instance flag of a chunk region: `-1` where part of it lies within the morph band of the
+    /// edge of the loaded area (`vs_main` then morphs its vertices towards the far terrain),
+    /// `0` inside.
+    fn region_seam_flag(&self, rp: RegionPos) -> f32 {
+        let Some(field) = &self.seam_field else {
+            return 0.0;
+        };
+        let near = field.min_over(rp.0 * REGION_CHUNKS, rp.2 * REGION_CHUNKS, REGION_CHUNKS)
+            < SEAM_MORPH_BAND_M + CHUNK_SIZE as f32 * VOXEL_SIZE_M;
+        if near { -1.0 } else { 0.0 }
     }
 
     /// Frees the terrain and water meshes of a chunk.
@@ -3407,6 +3499,7 @@ impl SmoothRenderer {
                 cloud_shadow: self.clouds.shadow_view(),
                 env: &self.env_buffer,
                 hydro: self.hydro_surface.view(),
+                seam: &self.seam_buffer,
             },
         );
         self.offsets_bind =
@@ -3684,7 +3777,7 @@ impl SmoothRenderer {
         let mut rel: Vec<(RegionPos, Vec3)> = Vec::with_capacity(self.regions.len());
         for (rp, region) in &self.regions {
             let o = (region_origin(*rp) - cam).as_vec3();
-            self.offsets[region.slot as usize] = [o.x, o.y, o.z, 0.0];
+            self.offsets[region.slot as usize] = [o.x, o.y, o.z, self.region_seam_flag(*rp)];
             rel.push((*rp, o));
         }
         queue.write_buffer(&self.offsets_buffer, 0, bytemuck::cast_slice(&self.offsets));
@@ -4845,8 +4938,8 @@ mod tests {
             (32.0, 1),
             (63.9, 1),
             (64.0, 2),
-            (95.9, 2),
-            (96.0, 3),
+            (111.9, 2),
+            (112.0, 3),
             (900.0, 3),
         ] {
             assert_eq!(target_lod(d, None), lod, "fresh chunk at {d} m");
@@ -4856,10 +4949,10 @@ mod tests {
         assert_eq!(target_lod(38.0, Some(0)), 1);
         assert_eq!(target_lod(27.0, Some(1)), 1);
         assert_eq!(target_lod(25.9, Some(1)), 0);
-        assert_eq!(target_lod(101.0, Some(2)), 2);
-        assert_eq!(target_lod(102.0, Some(2)), 3);
-        assert_eq!(target_lod(91.0, Some(3)), 3);
-        assert_eq!(target_lod(89.0, Some(3)), 2);
+        assert_eq!(target_lod(117.0, Some(2)), 2);
+        assert_eq!(target_lod(118.0, Some(2)), 3);
+        assert_eq!(target_lod(107.0, Some(3)), 3);
+        assert_eq!(target_lod(105.0, Some(3)), 2);
         // A big jump skips levels.
         assert_eq!(target_lod(300.0, Some(0)), 3);
         assert_eq!(target_lod(0.0, Some(3)), 0);
@@ -5137,6 +5230,7 @@ mod tests {
             height_m: (0..w * h).map(|k| 20.0 + 0.05 * (k % w) as f32).collect(),
             water_level_m: Vec::new(),
             surface_material: vec![1; w * h],
+            ground_material: Vec::new(),
             water_material: 0,
             canopy_height_m: Vec::new(),
         };

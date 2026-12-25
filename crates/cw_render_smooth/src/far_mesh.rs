@@ -1,7 +1,7 @@
 //! Multi-resolution terrain and water clipmap of the plan height field ([`FarTerrainData`]).
 //!
 //! Four nested square rings centred on the camera (snapped to the coarsest grid step): 4 m cells
-//! out to 256 m, 8 m to 640 m, 16 m to 1536 m and 32 m to the world edge. Every ring is a hollow
+//! out to 384 m, 8 m to 640 m, 16 m to 1536 m and 32 m to the world edge. Every ring is a hollow
 //! square whose hole is filled by the finer ring inside it. Each ring is split into four
 //! quadrants (tiles) with their own bounding boxes so the renderer can cull them.
 //!
@@ -11,7 +11,14 @@
 //! vertices between two coarse vertices lie on the straight line between them, so the rings meet
 //! without cracks. Vertices hold absolute world metres; the renderer shifts the meshes by the
 //! (f64) camera position every frame.
+//!
+//! Ring 0 carries the meso-scale relief of the chunk generator (cliff terraces, ledges) when a
+//! [`SurfaceSampler`] is given, see [`crate::far_relief`]; its final vertex heights are exported
+//! as [`FarClipmap::heights`].
 
+use crate::far_relief::{
+    FarHeightGrid, MESH_TAPS, SurfaceSampler, filtered_surface_m, relief_weight,
+};
 use crate::far_surface::{FarSurface, bake_far_surface};
 use crate::mesher::{ChunkMesh, Vertex, WaterMesh, WaterVertex};
 use cw_core::glam::Vec3;
@@ -23,7 +30,7 @@ use rayon::prelude::*;
 pub const RING_STEPS_M: [f32; 4] = [4.0, 8.0, 16.0, 32.0];
 /// Half extent of the outer edge of rings 0 to 2 around the clipmap centre, in metres. The last
 /// ring reaches the world edge.
-pub const RING_EXTENTS_M: [f32; 3] = [256.0, 640.0, 1536.0];
+pub const RING_EXTENTS_M: [f32; 3] = [384.0, 640.0, 1536.0];
 /// The clipmap is rebuilt when the camera is this far (horizontally) from where it was built.
 pub const REBUILD_DISTANCE_M: f32 = 32.0;
 /// Number of rings.
@@ -68,6 +75,8 @@ pub struct FarClipmap {
     pub tiles: Vec<FarTile>,
     /// The per-ring surface textures `fs_far` samples (see [`crate::far_surface`]).
     pub surface: FarSurface,
+    /// Final vertex heights of ring 0 (what the voxel terrain morphs towards at its edge).
+    pub heights: FarHeightGrid,
 }
 
 impl FarClipmap {
@@ -281,29 +290,133 @@ fn tile_specs(centre_m: (f32, f32), size_m: (f32, f32)) -> Vec<TileSpec> {
     specs
 }
 
-/// Builds the clipmap around `centre_m` (see [`clipmap_centre`]). Returns no tiles when the data
-/// is degenerate. Tiles are meshed in parallel.
-pub fn build_clipmap(data: &FarTerrainData, centre_m: (f32, f32)) -> FarClipmap {
+/// Builds the clipmap around `centre_m` (see [`clipmap_centre`]). Ring 0 follows `surface` where
+/// given (see [`crate::far_relief`]). Returns no tiles when the data is degenerate. Tiles are
+/// meshed in parallel.
+pub fn build_clipmap(
+    data: &FarTerrainData,
+    centre_m: (f32, f32),
+    surface: Option<&dyn SurfaceSampler>,
+) -> FarClipmap {
     let (w, h) = data.cells;
     if w < 2 || h < 2 || data.height_m.len() != w * h || data.surface_material.len() != w * h {
         return FarClipmap {
             centre_m,
-            tiles: Vec::new(),
-            surface: FarSurface::default(),
+            ..FarClipmap::default()
         };
     }
     let size_m = (w as f32 * data.cell_m, h as f32 * data.cell_m);
     let specs = tile_specs(centre_m, size_m);
+    let ring0 = RingGrid::build(data, centre_m, size_m, surface);
     let tiles: Vec<FarTile> = specs
         .par_iter()
-        .map(|spec| build_tile(data, spec, size_m))
+        .map(|spec| build_tile(data, spec, size_m, (spec.ring == 0).then_some(&ring0)))
         .filter(|t| !t.terrain.is_empty())
         .collect();
     FarClipmap {
         centre_m,
         tiles,
-        surface: bake_far_surface(data, centre_m),
+        surface: bake_far_surface(data, centre_m, surface),
+        heights: ring0.export(),
     }
+}
+
+/// Ring 0 vertex heights (plan height blended with the filtered generator surface) on the whole
+/// square of the ring plus a one vertex margin for the normals.
+struct RingGrid {
+    /// Grid index of the first stored vertex (the margin) on both axes.
+    i0: i64,
+    j0: i64,
+    /// Stored vertices per side (the ring's `2 e + 1` plus the margin on both sides).
+    n: usize,
+    h: Vec<f32>,
+    /// Outer border of the ring in vertex indices (stitched to ring 1).
+    outer: (i64, i64, i64, i64),
+}
+
+impl RingGrid {
+    fn build(
+        data: &FarTerrainData,
+        centre_m: (f32, f32),
+        size_m: (f32, f32),
+        surface: Option<&dyn SurfaceSampler>,
+    ) -> Self {
+        let step = RING_STEPS_M[0];
+        let idx = |m: f32| (m / step).round() as i64;
+        let (ic, jc, e) = (idx(centre_m.0), idx(centre_m.1), idx(RING_EXTENTS_M[0]));
+        let n = (2 * e + 3) as usize;
+        let (i0, j0) = (ic - e - 1, jc - e - 1);
+        let mut h = vec![0.0f32; n * n];
+        h.par_chunks_mut(n).enumerate().for_each(|(row, out)| {
+            for (col, y) in out.iter_mut().enumerate() {
+                let x = ((i0 + col as i64) as f32 * step).min(size_m.0);
+                let z = ((j0 + row as i64) as f32 * step).min(size_m.1);
+                let plan = bilinear(data, &data.height_m, x, z);
+                let wt = relief_weight(centre_m, x, z);
+                *y = match surface {
+                    Some(s) if wt > 0.0 => {
+                        plan + wt * (filtered_surface_m(s, x, z, step, MESH_TAPS, size_m) - plan)
+                    }
+                    _ => plan,
+                };
+            }
+        });
+        Self {
+            i0,
+            j0,
+            n,
+            h,
+            outer: (ic - e, ic + e, jc - e, jc + e),
+        }
+    }
+
+    /// Height of vertex `(i, j)` (clamped to the stored square).
+    fn at(&self, i: i64, j: i64) -> f32 {
+        let last = self.n as i64 - 1;
+        let (c, r) = ((i - self.i0).clamp(0, last), (j - self.j0).clamp(0, last));
+        self.h[r as usize * self.n + c as usize]
+    }
+
+    /// The final (stitched) vertex heights of the ring without the margin.
+    fn export(&self) -> FarHeightGrid {
+        let step = RING_STEPS_M[0];
+        let n = self.n - 2;
+        let (oi, _, oj, _) = self.outer;
+        let height_m = (0..n * n)
+            .map(|k| {
+                let (i, j) = (oi + (k % n) as i64, oj + (k / n) as i64);
+                stitched_height(Some(self.outer), &|a, b| self.at(a, b), i, j)
+            })
+            .collect();
+        FarHeightGrid {
+            origin_m: (oi as f32 * step, oj as f32 * step),
+            step_m: step,
+            n,
+            height_m,
+        }
+    }
+}
+
+/// Height of vertex `(i, j)` from the per-vertex heights `h`: on the outer border of a ring
+/// (`outer`, vertex indices), vertices between two coarse-grid vertices lie on the straight line
+/// between them, which is the edge the coarser ring draws.
+fn stitched_height(
+    outer: Option<(i64, i64, i64, i64)>,
+    h: &dyn Fn(i64, i64) -> f32,
+    i: i64,
+    j: i64,
+) -> f32 {
+    if let Some((oi0, oi1, oj0, oj1)) = outer {
+        let on_x_edge = i == oi0 || i == oi1;
+        let on_z_edge = j == oj0 || j == oj1;
+        if on_x_edge && !on_z_edge && (j - oj0) % 2 != 0 {
+            return 0.5 * (h(i, j - 1) + h(i, j + 1));
+        }
+        if on_z_edge && !on_x_edge && (i - oi0) % 2 != 0 {
+            return 0.5 * (h(i - 1, j) + h(i + 1, j));
+        }
+    }
+    h(i, j)
 }
 
 /// Gentle concavity AO of the far terrain from the mean neighbour rise per cell width
@@ -313,7 +426,12 @@ fn far_ao(rise: f32) -> f32 {
     1.0 - 0.28 * (rise / 0.2).clamp(0.0, 1.0)
 }
 
-fn build_tile(data: &FarTerrainData, spec: &TileSpec, size_m: (f32, f32)) -> FarTile {
+fn build_tile(
+    data: &FarTerrainData,
+    spec: &TileSpec,
+    size_m: (f32, f32),
+    grid: Option<&RingGrid>,
+) -> FarTile {
     let step = spec.step_m;
     let pos_of = |i: i64, j: i64| {
         (
@@ -321,7 +439,14 @@ fn build_tile(data: &FarTerrainData, spec: &TileSpec, size_m: (f32, f32)) -> Far
             (j as f32 * step).min(size_m.1),
         )
     };
-    let height_at = |x: f32, z: f32| bilinear(data, &data.height_m, x, z);
+    // Height of grid vertex (i, j): ring 0 from its blended grid, the others from the plan.
+    let h = |i: i64, j: i64| match grid {
+        Some(g) => g.at(i, j),
+        None => {
+            let (x, z) = pos_of(i, j);
+            bilinear(data, &data.height_m, x, z)
+        }
+    };
     let (nx, nz) = (
         (spec.i1 - spec.i0 + 1) as usize,
         (spec.j1 - spec.j0 + 1) as usize,
@@ -333,33 +458,14 @@ fn build_tile(data: &FarTerrainData, spec: &TileSpec, size_m: (f32, f32)) -> Far
 
     let vertex = |i: i64, j: i64| {
         let (x, z) = pos_of(i, j);
-        let mut y = height_at(x, z);
-        if let Some((oi0, oi1, oj0, oj1)) = spec.outer {
-            // On the outer border, vertices between two coarse-grid vertices lie on the straight
-            // line between them: this is the edge the coarser ring draws.
-            let on_x_edge = i == oi0 || i == oi1;
-            let on_z_edge = j == oj0 || j == oj1;
-            if on_x_edge && !on_z_edge && (j - oj0) % 2 != 0 {
-                let (_, za) = pos_of(i, j - 1);
-                let (_, zb) = pos_of(i, j + 1);
-                y = 0.5 * (height_at(x, za) + height_at(x, zb));
-            } else if on_z_edge && !on_x_edge && (i - oi0) % 2 != 0 {
-                let (xa, _) = pos_of(i - 1, j);
-                let (xb, _) = pos_of(i + 1, j);
-                y = 0.5 * (height_at(xa, z) + height_at(xb, z));
-            }
-        }
-        let dx = height_at(x + step, z) - height_at(x - step, z);
-        let dz = height_at(x, z + step) - height_at(x, z - step);
+        let y = stitched_height(spec.outer, &h, i, j);
+        let dx = h(i + 1, j) - h(i - 1, j);
+        let dz = h(i, j + 1) - h(i, j - 1);
         let normal = Vec3::new(-dx / (2.0 * step), 1.0, -dz / (2.0 * step)).normalize();
         let (mat_ids, mat_weights) = ground_materials(data, x, z);
         // Concavity AO: a vertex below the mean of its four neighbours sits in a valley.
-        let avg = 0.25
-            * (height_at(x + step, z)
-                + height_at(x - step, z)
-                + height_at(x, z + step)
-                + height_at(x, z - step));
-        let ao = far_ao((avg - height_at(x, z)) / step);
+        let avg = 0.25 * (h(i + 1, j) + h(i - 1, j) + h(i, j + 1) + h(i, j - 1));
+        let ao = far_ao((avg - h(i, j)) / step);
         Vertex {
             pos: [x, y, z],
             normal: normal.to_array(),
@@ -491,6 +597,7 @@ mod tests {
             height_m,
             water_level_m,
             surface_material: vec![1; w * h],
+            ground_material: Vec::new(),
             water_material: 2,
             canopy_height_m: Vec::new(),
         }
@@ -520,7 +627,7 @@ mod tests {
     #[test]
     fn rings_are_valid_strictly_coarser_and_cover_the_world_once() {
         let data = world();
-        let map = build_clipmap(&data, clipmap_centre(2000.0, 2100.0));
+        let map = build_clipmap(&data, clipmap_centre(2000.0, 2100.0), None);
         assert!(!map.tiles.is_empty());
         // Every ring is present, with cells of exactly its step.
         for (ring, &step) in RING_STEPS_M.iter().enumerate() {
@@ -544,7 +651,7 @@ mod tests {
         assert!((area - 4096.0 * 4096.0).abs() < 1.0, "{area}");
         // Triangle counts stay in the intended range, far below the old 524k.
         let tris = map.terrain_triangles();
-        assert!(tris > 60_000 && tris < 160_000, "{tris}");
+        assert!(tris > 60_000 && tris < 200_000, "{tris}");
         // Finite values everywhere, every triangle faces up, bounds hold every vertex.
         for t in &map.tiles {
             for v in &t.terrain.vertices {
@@ -571,7 +678,7 @@ mod tests {
     fn rings_meet_without_cracks() {
         let data = world();
         let centre = clipmap_centre(2048.0, 2048.0);
-        let map = build_clipmap(&data, centre);
+        let map = build_clipmap(&data, centre, None);
         // Along the outer border of ring 0 every vertex lies on the line between the two
         // nearest vertices of the coarse grid (the edge ring 1 draws).
         let e = RING_EXTENTS_M[0];
@@ -599,7 +706,7 @@ mod tests {
     #[test]
     fn water_follows_the_wet_cells_and_the_camera_moves_the_rings() {
         let data = world();
-        let map = build_clipmap(&data, clipmap_centre(100.0, 100.0));
+        let map = build_clipmap(&data, clipmap_centre(100.0, 100.0), None);
         let water: Vec<&FarTile> = map.tiles.iter().filter(|t| !t.water.is_empty()).collect();
         assert!(!water.is_empty());
         for t in water {
@@ -635,7 +742,7 @@ mod tests {
         // The wall 120 m away rises 200 m: sin(atan(200 / 120)) is about 0.86.
         assert!(bytes[0] > 190 && bytes[0] < 240, "{bytes:?}");
         // The coarse rings carry horizons, the finest ring none.
-        let map = build_clipmap(&data, clipmap_centre(2048.0, 2048.0));
+        let map = build_clipmap(&data, clipmap_centre(2048.0, 2048.0), None);
         for t in &map.tiles {
             assert_eq!(t.horizon.len(), t.terrain.vertices.len());
             if t.ring < HORIZON_FIRST_RING {
@@ -654,9 +761,58 @@ mod tests {
     }
 
     #[test]
+    fn ring_zero_follows_the_sampled_surface_and_keeps_the_plan_at_its_edge() {
+        use crate::far_relief::tests::Stairs;
+        let data = world();
+        let centre = clipmap_centre(2048.0, 2048.0);
+        let map = build_clipmap(&data, centre, Some(&Stairs));
+        let g = &map.heights;
+        assert_eq!(g.n, 2 * (RING_EXTENTS_M[0] / RING_STEPS_M[0]) as usize + 1);
+        let world_m = (4096.0, 4096.0);
+        // Inside: the box-filtered sampled surface.
+        for (dx, dz) in [(0.0, 0.0), (8.0, -12.0), (-100.0, 200.0)] {
+            let (x, z) = (centre.0 + dx, centre.1 + dz);
+            let want = filtered_surface_m(&Stairs, x, z, RING_STEPS_M[0], MESH_TAPS, world_m);
+            let got = g.sample(x, z).unwrap_or(f32::NAN);
+            assert!((got - want).abs() < 1.0e-3, "{dx} {dz}: {got} {want}");
+        }
+        // The outer border is the plan (stitched), as without a sampler.
+        let plain = build_clipmap(&data, centre, None).heights;
+        for k in 0..g.n {
+            for idx in [k, (g.n - 1) * g.n + k, k * g.n, k * g.n + g.n - 1] {
+                assert!((g.height_m[idx] - plain.height_m[idx]).abs() < 1.0e-3);
+            }
+        }
+        // Every ring 0 vertex lies on the exported grid.
+        for t in map.tiles.iter().filter(|t| t.ring == 0) {
+            for v in &t.terrain.vertices {
+                let h = g.sample(v.pos[0], v.pos[2]).unwrap_or(f32::NAN);
+                assert!((h - v.pos[1]).abs() < 1.0e-3, "{v:?} {h}");
+            }
+        }
+        // Rings 1 and up are untouched.
+        for (a, b) in map
+            .tiles
+            .iter()
+            .zip(&build_clipmap(&data, centre, None).tiles)
+        {
+            if a.ring > 0 {
+                assert_eq!(a.terrain.vertices.len(), b.terrain.vertices.len());
+                assert!(
+                    a.terrain
+                        .vertices
+                        .iter()
+                        .zip(&b.terrain.vertices)
+                        .all(|(p, q)| p.pos == q.pos)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn degenerate_data_gives_no_tiles() {
         let mut data = world();
         data.cells = (1, 1);
-        assert!(build_clipmap(&data, (0.0, 0.0)).tiles.is_empty());
+        assert!(build_clipmap(&data, (0.0, 0.0), None).tiles.is_empty());
     }
 }

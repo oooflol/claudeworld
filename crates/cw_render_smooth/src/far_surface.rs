@@ -7,7 +7,9 @@
 //!
 //! * `normal` (RGBA8): world-space normal x and z (`0.5 + 0.5 n`, y is rebuilt), forest canopy
 //!   density and the share of the second material (filtered, so material borders are smooth). The normal comes from the bicubic
-//!   plan height plus deterministic, slope-weighted erosion detail.
+//!   plan height plus deterministic, slope-weighted erosion detail; in ring 0 from the generator's
+//!   own surface where a [`SurfaceSampler`] is given (cliff terraces, see [`crate::far_relief`]),
+//!   without the invented erosion detail.
 //! * `material` (RGBA8 uint): the two strongest surface materials of the plan cells around the
 //!   texel and the weight of the second (0..255), with the lookup position warped by noise so
 //!   material borders are organic instead of following the plan grid.
@@ -17,6 +19,7 @@
 //! to it in the frame the new clipmap tiles are swapped in.
 
 use crate::far_mesh::{RING_EXTENTS_M, RING_STEPS_M};
+use crate::far_relief::{SurfaceSampler, TEXEL_TAPS, filtered_surface_m, relief_weight};
 use cw_render::FarTerrainData;
 use rayon::prelude::*;
 
@@ -153,11 +156,11 @@ fn bilinear_cells(data: &FarTerrainData, map: &[f32], x: f32, z: f32) -> f32 {
     top * (1.0 - fv) + bottom * fv
 }
 
-/// The two strongest materials around `(x, z)` in ascending id order and the weight (0..255) of
-/// the second (higher) one. Cells within `radius` cells vote with a tent weight, so material
-/// borders (and thin strata that alternate from cell to cell) blend smoothly at the scale of the
-/// texel instead of flickering between two ids.
-fn top_two_materials(data: &FarTerrainData, x: f32, z: f32, radius: i64) -> [u8; 4] {
+/// The two strongest materials of the per-cell `map` around `(x, z)` in ascending id order and
+/// the weight (0..255) of the second (higher) one. Cells within `radius` cells vote with a tent
+/// weight, so material borders (and thin strata that alternate from cell to cell) blend smoothly
+/// at the scale of the texel instead of flickering between two ids.
+fn top_two_materials(data: &FarTerrainData, map: &[u16], x: f32, z: f32, radius: i64) -> [u8; 4] {
     let (w, h) = data.cells;
     let (ci, cj) = ((x / data.cell_m) as i64, (z / data.cell_m) as i64);
     // Distinct ids and their summed weights (a sorted small list: deterministic order).
@@ -168,7 +171,7 @@ fn top_two_materials(data: &FarTerrainData, x: f32, z: f32, radius: i64) -> [u8;
                 (ci + di).clamp(0, w as i64 - 1) as usize,
                 (cj + dj).clamp(0, h as i64 - 1) as usize,
             );
-            let id = u8::try_from(data.surface_material[j * w + i]).unwrap_or(0);
+            let id = u8::try_from(map[j * w + i]).unwrap_or(0);
             let wt = ((radius + 1 - di.abs()) * (radius + 1 - dj.abs())) as f32;
             match votes.binary_search_by_key(&id, |v| v.0) {
                 Ok(k) => votes[k].1 += wt,
@@ -193,8 +196,23 @@ fn top_two_materials(data: &FarTerrainData, x: f32, z: f32, radius: i64) -> [u8;
     [votes[lo].0, votes[hi].0, quantize(share), 0]
 }
 
-/// Bakes one ring's textures.
-fn bake_ring(data: &FarTerrainData, origin_m: (f32, f32), size_m: f32) -> RingSurface {
+/// Where a ring follows the generator surface: the sampler, the clipmap centre and the world size.
+#[derive(Clone, Copy)]
+struct Relief<'a> {
+    sampler: &'a dyn SurfaceSampler,
+    centre_m: (f32, f32),
+    world_m: (f32, f32),
+}
+
+/// Bakes one ring's textures from the per-cell `materials` (`relief` for the ring that carries
+/// the generator surface).
+fn bake_ring(
+    data: &FarTerrainData,
+    origin_m: (f32, f32),
+    size_m: f32,
+    materials: &[u16],
+    relief: Option<Relief<'_>>,
+) -> RingSurface {
     let n = SURFACE_SIZE;
     let texel = size_m / n as f32;
     let stride = n + 2;
@@ -205,6 +223,7 @@ fn bake_ring(data: &FarTerrainData, origin_m: (f32, f32), size_m: f32) -> RingSu
         )
     };
     // Heights and erosion detail on the texel grid plus a one texel border for the gradients.
+    // Where the generator surface replaces the plan, its erosion detail fades out with it.
     let mut height = vec![0.0f32; stride * stride];
     let mut erosion = vec![0.0f32; stride * stride];
     height
@@ -214,8 +233,17 @@ fn bake_ring(data: &FarTerrainData, origin_m: (f32, f32), size_m: f32) -> RingSu
         .for_each(|(row, (h_row, e_row))| {
             for col in 0..stride {
                 let (x, z) = pos(col as i64 - 1, row as i64 - 1);
-                h_row[col] = bicubic_height(data, x, z);
-                e_row[col] = erosion_height(x, z, texel);
+                let plan = bicubic_height(data, x, z);
+                let wt = relief.map_or(0.0, |r| relief_weight(r.centre_m, x, z));
+                h_row[col] = match relief {
+                    Some(r) if wt > 0.0 => {
+                        plan + wt
+                            * (filtered_surface_m(r.sampler, x, z, texel, TEXEL_TAPS, r.world_m)
+                                - plan)
+                    }
+                    _ => plan,
+                };
+                e_row[col] = (1.0 - wt) * erosion_height(x, z, texel);
             }
         });
     let mut normal = vec![[0u8; 4]; n * n];
@@ -224,6 +252,7 @@ fn bake_ring(data: &FarTerrainData, origin_m: (f32, f32), size_m: f32) -> RingSu
     // Votes span about one texel on each side (at least two cells).
     let vote_radius = ((texel / data.cell_m).ceil() as i64).max(2);
     let has_canopy = canopy.len() == data.cells.0 * data.cells.1;
+
     normal
         .par_chunks_mut(n)
         .zip(material.par_chunks_mut(n))
@@ -265,7 +294,7 @@ fn bake_ring(data: &FarTerrainData, origin_m: (f32, f32), size_m: f32) -> RingSu
                     warp * value_noise(x, z, 3.0 * data.cell_m, 51),
                     warp * value_noise(x, z, 3.0 * data.cell_m, 67),
                 );
-                m_row[i] = top_two_materials(data, x + wx, z + wz, vote_radius);
+                m_row[i] = top_two_materials(data, materials, x + wx, z + wz, vote_radius);
                 n_row[i][3] = m_row[i][2];
             }
         });
@@ -288,9 +317,14 @@ fn quantize(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// Bakes the surface textures of all rings for a clipmap centred at `centre_m`. Returns no rings
-/// when the data is degenerate. Rows are baked in parallel.
-pub fn bake_far_surface(data: &FarTerrainData, centre_m: (f32, f32)) -> FarSurface {
+/// Bakes the surface textures of all rings for a clipmap centred at `centre_m` (ring 0 following
+/// `surface` where given). Returns no rings when the data is degenerate. Rows are baked in
+/// parallel.
+pub fn bake_far_surface(
+    data: &FarTerrainData,
+    centre_m: (f32, f32),
+    surface: Option<&dyn SurfaceSampler>,
+) -> FarSurface {
     let (w, h) = data.cells;
     if w < 2 || h < 2 || data.height_m.len() != w * h || data.surface_material.len() != w * h {
         return FarSurface::default();
@@ -300,7 +334,19 @@ pub fn bake_far_surface(data: &FarTerrainData, centre_m: (f32, f32)) -> FarSurfa
         rings: (0..SURFACE_RINGS)
             .map(|r| {
                 let (origin, size) = ring_window(r, centre_m, world_m);
-                bake_ring(data, origin, size)
+                let relief = surface.filter(|_| r == 0).map(|sampler| Relief {
+                    sampler,
+                    centre_m,
+                    world_m,
+                });
+                // Ring 0, next to the voxel terrain, shows the ground the voxels show rather than
+                // the tree canopies (the instanced trees stand on it there).
+                let materials = if r == 0 && data.ground_material.len() == w * h {
+                    &data.ground_material
+                } else {
+                    &data.surface_material
+                };
+                bake_ring(data, origin, size, materials, relief)
             })
             .collect(),
     }
@@ -448,6 +494,7 @@ mod tests {
             surface_material: (0..w * h)
                 .map(|k| if k % w < 512 { 3 } else { 7 })
                 .collect(),
+            ground_material: Vec::new(),
             water_material: 1,
             canopy_height_m: (0..w * h)
                 .map(|k| {
@@ -464,7 +511,7 @@ mod tests {
     #[test]
     fn rings_cover_their_windows_and_the_last_one_the_world() {
         let data = world();
-        let s = bake_far_surface(&data, (2048.0, 2048.0));
+        let s = bake_far_surface(&data, (2048.0, 2048.0), None);
         assert_eq!(s.rings.len(), SURFACE_RINGS);
         for (r, ring) in s.rings.iter().enumerate() {
             assert_eq!(ring.normal.len(), SURFACE_SIZE * SURFACE_SIZE);
@@ -484,7 +531,7 @@ mod tests {
     #[test]
     fn normals_are_unit_lean_downhill_and_vary_below_the_mesh_scale() {
         let data = world();
-        let s = bake_far_surface(&data, (2048.0, 2048.0));
+        let s = bake_far_surface(&data, (2048.0, 2048.0), None);
         let ring = &s.rings[0];
         let (mut sum_x, mut distinct) = (0.0f32, std::collections::BTreeSet::new());
         for t in &ring.normal {
@@ -502,7 +549,7 @@ mod tests {
     #[test]
     fn materials_split_at_the_border_and_canopy_follows_the_forest() {
         let data = world();
-        let s = bake_far_surface(&data, (2048.0, 2048.0));
+        let s = bake_far_surface(&data, (2048.0, 2048.0), None);
         let ring = &s.rings[3];
         let texel = ring.size_m / SURFACE_SIZE as f32;
         let at = |x: f32, z: f32| {
@@ -528,14 +575,14 @@ mod tests {
     #[test]
     fn baking_is_deterministic_and_degenerate_data_bakes_nothing() {
         let data = world();
-        let a = bake_far_surface(&data, (1024.0, 1024.0));
-        let b = bake_far_surface(&data, (1024.0, 1024.0));
+        let a = bake_far_surface(&data, (1024.0, 1024.0), None);
+        let b = bake_far_surface(&data, (1024.0, 1024.0), None);
         for (x, y) in a.rings.iter().zip(&b.rings) {
             assert_eq!(x.normal, y.normal);
             assert_eq!(x.material, y.material);
         }
         let mut bad = world();
         bad.cells = (1, 1);
-        assert!(bake_far_surface(&bad, (0.0, 0.0)).rings.is_empty());
+        assert!(bake_far_surface(&bad, (0.0, 0.0), None).rings.is_empty());
     }
 }
