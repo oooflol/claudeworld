@@ -54,6 +54,7 @@ pub use mesher::{
     mesh_chunk, mesh_chunk_lod, mesh_chunk_lod_masked, mesh_chunk_water_lod,
 };
 pub use micro_devices::sculpt_overlay::{PORT_COLORS_SRGB, SculptHighlight, SculptOverlay};
+pub use micro_devices::wires::{WireMeshes, WireSpan};
 pub use micro_devices::{MaterialGlow, MicroDeviceInstance, MicroDeviceMesh, MicroDeviceVertex};
 pub use physical::{PhysicalProxy, prop_intact};
 pub use renderer::SmoothRenderer;
@@ -171,7 +172,7 @@ pub struct SmoothStats {
     pub bodies_drawn: usize,
     /// Voxel-body meshes cached.
     pub body_meshes: usize,
-    /// Placed micro-components handed to the renderer.
+    /// Placed micro-components and their wires handed to the renderer.
     pub micro_devices: usize,
     /// Of them, drawn by the last frame's main pass.
     pub micro_drawn: usize,

@@ -12,6 +12,7 @@
 pub mod blackbody;
 pub(crate) mod gpu;
 pub mod sculpt_overlay;
+pub mod wires;
 
 use crate::frustum::Frustum;
 pub use blackbody::{GLOW_FROM_K, GLOW_REFERENCE_K, blackbody_rgb, glow_brightness};
