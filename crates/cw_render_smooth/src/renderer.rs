@@ -766,6 +766,8 @@ pub struct SmoothRenderer {
     bodies: BodiesGpu,
     /// Placed micro-components and their point lights (R8 Stage 1).
     micro: crate::micro_devices::gpu::MicroDevicesGpu,
+    /// Guides of the in-world sculpting workspace (R9 Stage 1).
+    sculpt: crate::micro_devices::sculpt_overlay::SculptOverlayGpu,
     /// The table voxel bodies are meshed with: every solid, trees included.
     body_table: MaterialTable,
     /// Physical props and their intact states (proxy while intact, ADR 0009).
@@ -1530,6 +1532,16 @@ impl SmoothRenderer {
             &frame_bgl,
             &cascade_bgl,
         );
+        let sculpt = crate::micro_devices::sculpt_overlay::SculptOverlayGpu::new(
+            device,
+            hdr_format,
+            VELOCITY_FORMAT,
+            DEPTH_FORMAT,
+            SAMPLES,
+            TERRAIN_WGSL,
+            &frame_bgl,
+            exposure.state(),
+        );
         let fauna = FaunaGpu::new(
             device,
             hdr_format,
@@ -1637,6 +1649,7 @@ impl SmoothRenderer {
             dynamic,
             bodies,
             micro,
+            sculpt,
             body_table: MaterialTable::from_registry(registry),
             props: PropTracker::default(),
             props_revision: 0,
@@ -2403,6 +2416,14 @@ impl SmoothRenderer {
     /// top of [`SmoothRenderer::set_point_lights`]). An empty list costs nothing.
     pub fn set_micro_devices(&mut self, devices: &[crate::micro_devices::MicroDeviceInstance]) {
         self.micro.set_devices(&self.device, devices);
+    }
+
+    /// Sets the guides of the sculpting workspace; `None` (no workspace open) costs nothing.
+    pub fn set_sculpt_overlay(
+        &mut self,
+        overlay: Option<crate::micro_devices::sculpt_overlay::SculptOverlay>,
+    ) {
+        self.sculpt.set(overlay);
     }
 
     /// Sets the local point lights (lanterns, fires, hot machines, lamps). Each frame the nearest
@@ -3613,6 +3634,7 @@ impl SmoothRenderer {
             + self.dynamic.bytes()
             + self.bodies.bytes()
             + self.micro.bytes()
+            + self.sculpt.bytes()
             + self.fauna.stats().bytes
             + self.ambient_gpu.bytes()
             + self.trees.stats().bytes
@@ -3914,6 +3936,7 @@ impl SmoothRenderer {
             &main_frustum,
             &live_frustums[..crate::micro_devices::SHADOW_CASCADES],
         );
+        self.sculpt.prepare(&self.device, queue, cam);
         self.fauna.prepare(
             &self.device,
             queue,
@@ -4634,6 +4657,10 @@ impl SmoothRenderer {
                 stamps(Some(smooth_slots::PRECIP), Some(smooth_slots::PRECIP + 1)),
             );
         }
+        if self.sculpt.active() {
+            let mut pass = self.begin_over_pass(encoder, "smooth sculpt overlay", hdr, None);
+            self.sculpt.draw(&mut pass, &self.frame_bind);
+        }
         // Bloom and sun shafts of the finished frame (the resolve pass adds them).
         if !self.skip("post") {
             self.post.encode(encoder, &self.frame_bind);
@@ -4811,8 +4838,22 @@ impl SmoothRenderer {
         target: &wgpu::TextureView,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("smooth ambient particles"),
+        let mut pass =
+            self.begin_over_pass(encoder, "smooth ambient particles", target, timestamps);
+        self.ambient_gpu.draw(&mut pass, &self.frame_bind);
+    }
+
+    /// Begins a pass that blends over the lit frame `target` with motion vectors, depth tested
+    /// against the opaque scene (which the resolve pass still reads afterwards).
+    fn begin_over_pass<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        label: &str,
+        target: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> wgpu::RenderPass<'e> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
             color_attachments: &[
                 Some(wgpu::RenderPassColorAttachment {
                     view: target,
@@ -4837,7 +4878,6 @@ impl SmoothRenderer {
                 view: &self.targets.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    // The resolve pass reads the opaque depth afterwards.
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -4845,8 +4885,7 @@ impl SmoothRenderer {
             timestamp_writes: timestamps,
             occlusion_query_set: None,
             multiview_mask: None,
-        });
-        self.ambient_gpu.draw(&mut pass, &self.frame_bind);
+        })
     }
 
     /// The precipitation pass: one instanced draw of rain streaks and snowflakes over the lit
@@ -4857,40 +4896,7 @@ impl SmoothRenderer {
         target: &wgpu::TextureView,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("smooth precipitation"),
-            color_attachments: &[
-                Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.velocity,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                }),
-            ],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.targets.depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: timestamps,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = self.begin_over_pass(encoder, "smooth precipitation", target, timestamps);
         self.precip.draw(&mut pass, &self.frame_bind);
     }
 

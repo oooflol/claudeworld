@@ -153,6 +153,47 @@ impl MicroGrid {
         self.cells.iter().filter(|c| c.is_some()).count()
     }
 
+    /// Inclusive-exclusive corners of the box around the occupied cells (`None` if empty).
+    pub fn occupied_bounds(&self) -> Option<([u8; 3], [u8; 3])> {
+        let mut bounds: Option<([u8; 3], [u8; 3])> = None;
+        for (i, _) in self.cells.iter().enumerate().filter(|(_, c)| c.is_some()) {
+            let p = cell_pos(i);
+            let p = [p.0, p.1, p.2];
+            let (lo, hi) = bounds.get_or_insert((p, p));
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k] + 1);
+            }
+        }
+        bounds
+    }
+
+    /// The same component lowered until its lowest cell rests on `y = 0`, terminals included.
+    pub fn seated(&self) -> Self {
+        let drop = self.occupied_bounds().map_or(0, |(lo, _)| lo[1]);
+        let mut out = self.clone();
+        if drop == 0 {
+            return out;
+        }
+        out.cells.fill(None);
+        for (i, c) in self.cells.iter().enumerate().filter(|(_, c)| c.is_some()) {
+            let p = cell_pos(i);
+            out.cells[cell_index((p.0, p.1 - drop, p.2))] = *c;
+        }
+        for c in out.ports.iter_mut().flat_map(|p| &mut p.cells) {
+            c.1 -= drop;
+        }
+        out
+    }
+
+    /// The same cells without any port.
+    pub(crate) fn without_ports(&self) -> Self {
+        Self {
+            ports: Vec::new(),
+            ..self.clone()
+        }
+    }
+
     /// Adds a port named `name` (at most [`MAX_PORTS`]); returns its id.
     pub fn add_port(&mut self, name: &str) -> Result<u32, GridError> {
         if self.ports.len() >= MAX_PORTS {
@@ -267,5 +308,20 @@ mod tests {
         assert_ne!(g.content_hash(), before);
         assert!(g.set((32, 0, 0), m).is_err());
         assert!(MicroGrid::new(0.0).is_err());
+    }
+
+    #[test]
+    fn seating_lowers_cells_and_terminals_to_the_work_surface() {
+        assert_eq!(MicroGrid::default().occupied_bounds(), None);
+        let mut g = MicroGrid::default();
+        g.fill_box((3, 14, 5), (6, 18, 7), Some(MaterialId(3)));
+        let a = g.add_port("A").expect("port");
+        g.set_port_cell(a, (3, 15, 5), true).expect("terminal");
+        assert_eq!(g.occupied_bounds(), Some(([3, 14, 5], [6, 18, 7])));
+        let s = g.seated();
+        assert_eq!(s.occupied_bounds(), Some(([3, 0, 5], [6, 4, 7])));
+        assert_eq!(s.ports()[0].cells, vec![(3, 1, 5)]);
+        assert_eq!(s.occupied(), g.occupied());
+        assert_eq!(s.seated(), s);
     }
 }

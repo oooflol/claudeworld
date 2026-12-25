@@ -35,12 +35,12 @@ pub const WORKBENCH_KEY: winit::keyboard::KeyCode = winit::keyboard::KeyCode::Ke
 pub const SAVE_FILE: &str = "micro_devices.ron";
 /// Demo supplies: the lamp near full glow, the heater cherry red (its 20 mOhm battery limits
 /// the current below the fuse's 855 A).
-const DEMO_LAMP_V: f64 = 12.0;
+pub const DEMO_LAMP_V: f64 = 12.0;
 const DEMO_HEATER_V: f64 = 16.0;
 /// Simulated warm-up of the demo devices, s.
 const DEMO_WARM_S: f64 = 60.0;
 /// Where the demo devices stand: ahead of the eye (m) and to its side (m).
-const DEMO_AHEAD_M: f64 = 1.3;
+pub const DEMO_AHEAD_M: f64 = 1.3;
 const DEMO_SIDE_M: f64 = 0.36;
 /// How long the spark of a blown fuse lasts, s.
 const SPARK_S: f32 = 0.35;
@@ -120,6 +120,49 @@ impl MicroWorldTool {
         self.dirty = true;
         tracing::info!(id, pos = ?pose.pos_m, "micro-device placed");
         id
+    }
+
+    /// Swaps the component of device `id` (its supply and switch stay).
+    pub fn replace(
+        &mut self,
+        id: u32,
+        part: (Arc<MicroGrid>, Arc<CompiledBlackBox>, Arc<MicroMesh>),
+        pose: DevicePose,
+    ) -> bool {
+        self.dirty = true;
+        self.world.replace(id, part, pose)
+    }
+
+    /// Takes device `id` out of the world.
+    pub fn remove(&mut self, id: u32) {
+        self.dirty |= self.world.remove(id);
+    }
+
+    /// Switches device `id`; switching on turns the bench battery on as well, for devices no
+    /// turbine reaches.
+    pub fn set_power(&mut self, id: u32, on: bool) {
+        if let Some(d) = self.world.device_mut(id) {
+            d.powered = on;
+            self.world.bench_on |= on;
+            self.dirty = true;
+        }
+    }
+
+    /// Changes the supply of device `id`.
+    pub fn set_supply(&mut self, id: u32, supply: BenchSupply) {
+        if let Some(d) = self.world.device_mut(id) {
+            d.supply_v = supply.emf_v as f32;
+            d.source_r_ohm = supply.source_resistance_ohm as f32;
+            self.dirty = true;
+        }
+    }
+
+    /// Runs the devices for a minute on the bench battery (scripted scenes start warm).
+    pub fn warm_up(&mut self) {
+        let steps = (DEMO_WARM_S / f64::from(cw_sim_industry::MAX_DEVICE_STEP_S)).ceil() as usize;
+        for _ in 0..steps {
+            self.world.step(&[], cw_sim_industry::MAX_DEVICE_STEP_S);
+        }
     }
 
     /// Places `part` on the surface under the crosshair, facing the camera.
@@ -208,10 +251,7 @@ impl MicroWorldTool {
             self.dirty = false;
             return;
         }
-        let steps = (DEMO_WARM_S / f64::from(cw_sim_industry::MAX_DEVICE_STEP_S)).ceil() as usize;
-        for _ in 0..steps {
-            self.world.step(&[], cw_sim_industry::MAX_DEVICE_STEP_S);
-        }
+        self.warm_up();
         self.dirty = false;
     }
 
@@ -418,7 +458,7 @@ fn drawable_mesh(
 }
 
 /// Yaw that turns a device's +z towards the view direction `fwd` (its x side faces the eye).
-fn facing_yaw(fwd: Vec3) -> f32 {
+pub fn facing_yaw(fwd: Vec3) -> f32 {
     fwd.x.atan2(fwd.z)
 }
 
@@ -432,7 +472,7 @@ fn supports(registry: &MaterialRegistry, v: cw_voxel::Voxel) -> bool {
 }
 
 /// Top (m) of the highest supporting voxel at `(x, z)` at or below voxel row `from_y`.
-fn support_top_m(
+pub fn support_top_m(
     world: &VoxelWorld,
     registry: &MaterialRegistry,
     x_m: f64,

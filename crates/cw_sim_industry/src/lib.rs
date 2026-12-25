@@ -13,6 +13,7 @@ mod fnv;
 mod micro_compile;
 mod micro_grid;
 mod micro_mesh;
+mod micro_ray;
 mod micro_solve;
 mod micro_thermal;
 mod world_devices;
@@ -31,13 +32,14 @@ pub use device_save::{
 pub use error::{BlueprintError, CompileError, GridError};
 pub use micro_compile::{
     CompileStats, CompiledBlackBox, HOT_SPOT_POWER_FRACTION, MAX_THERMAL_NODES, ThermalNode,
-    compile_blackbox,
+    compile_blackbox, compile_or_inert,
 };
 pub use micro_grid::{
     CellPos, DEFAULT_CELL_M, MAX_PORTS, MICRO_CELLS, MICRO_DIM, MicroGrid, MicroPort, cell_index,
     cell_pos,
 };
 pub use micro_mesh::{MicroMesh, MicroVertex, bake_micro_mesh};
+pub use micro_ray::{MicroRayHit, raycast_micro_grid};
 pub use micro_thermal::{
     BlackBoxState, DRAPER_POINT_K, Evaluation, FULL_GLOW_K, NATURAL_CONVECTION_W_M2K,
     REFERENCE_AMBIENT_K, STEFAN_BOLTZMANN_W_M2K4, glow_factor,

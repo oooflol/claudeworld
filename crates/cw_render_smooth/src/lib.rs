@@ -53,6 +53,7 @@ pub use mesher::{
     CellMask, ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, WaterMesh, WaterVertex,
     mesh_chunk, mesh_chunk_lod, mesh_chunk_lod_masked, mesh_chunk_water_lod,
 };
+pub use micro_devices::sculpt_overlay::{PORT_COLORS_SRGB, SculptHighlight, SculptOverlay};
 pub use micro_devices::{MaterialGlow, MicroDeviceInstance, MicroDeviceMesh, MicroDeviceVertex};
 pub use physical::{PhysicalProxy, prop_intact};
 pub use renderer::SmoothRenderer;
