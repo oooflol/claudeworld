@@ -13,6 +13,9 @@
 //!
 //! **Circuits.** Devices joined by wires run as one circuit on one supply (`circuit_net`).
 //!
+//! **Thermal trip.** A device with a `trip_temp_k` is a thermostat: once its hot spot reaches
+//! that temperature it is an open switch, and it closes again [`TRIP_HYSTERESIS_K`] below.
+//!
 //! **Books.** `generator_in + bench_in = device_in + wire_loss + source_loss + dumped +
 //! buffered` exactly,
 //! and every device's own ledger closes (`electrical in = light + heat to ambient + stored`).
@@ -38,6 +41,9 @@ pub const WIRING_RANGE_M: f64 = 12.0;
 pub const BUS_BUFFER_S: f64 = 0.5;
 /// Longest step of one call, s (a stalled frame does not jump the temperatures).
 pub const MAX_DEVICE_STEP_S: f32 = 0.1;
+/// A tripped device closes again this far below its trip point, K: the band a thermostat keeps
+/// its hot spot in.
+pub const TRIP_HYSTERESIS_K: f32 = 30.0;
 /// Margin kept below the buffer when the bus voltage is clamped, so rounding never draws a
 /// buffer below zero.
 const CLAMP_MARGIN: f64 = 1.0e-12;
@@ -136,6 +142,13 @@ pub struct PlacedMicroDevice {
     pub powered: bool,
     /// It is flipped open: no current passes it (any device can serve as a switch).
     pub switch_open: bool,
+    /// It opens by itself once its hot spot is this hot, K, and closes again
+    /// [`TRIP_HYSTERESIS_K`] below (`None`: it never trips).
+    pub trip_temp_k: Option<f32>,
+    /// Its thermal trip is open: the hot spot reached `trip_temp_k` and has not cooled back
+    /// below the band. Like `switch_open` it passes no current; unlike a blown fuse it closes
+    /// again by itself. A device without a trip point is never tripped.
+    pub tripped: bool,
     /// Its terminals in grid edges from the foot of the device (`None`: no such port).
     pins: [Option<Vec3>; 2],
     node: BlackBoxNode,
@@ -205,7 +218,7 @@ impl PlacedMicroDevice {
     }
 
     /// Power the device would take from a supply at its set point now, W (the source loss
-    /// included; 0 when off or blown).
+    /// included; 0 when off, blown or tripped).
     fn nominal_power_w(&self) -> f64 {
         let y = self.conductance_s();
         let r = f64::from(self.source_r_ohm).max(0.0);
@@ -216,9 +229,10 @@ impl PlacedMicroDevice {
         v * v * y / (1.0 + r * y)
     }
 
-    /// Conductance from port A to port B now, S: 0 once blown or while its switch is open.
+    /// Conductance from port A to port B now, S: 0 once blown, while its switch is open or
+    /// while it is tripped.
     pub(crate) fn conductance_s(&self) -> f64 {
-        if self.node.state().blown || self.switch_open {
+        if self.node.state().blown || self.switch_open || self.tripped {
             0.0
         } else {
             self.compiled.conductance_s(0, 0).max(0.0)
@@ -236,10 +250,14 @@ impl PlacedMicroDevice {
         (device_j + loss_j, loss_j)
     }
 
-    /// Steps the device with `v` across it (port A against port B; an open switch takes no
-    /// current from it); returns the electrical energy it took, J.
+    /// Steps the device with `v` across it (port A against port B; an open switch or a tripped
+    /// device takes no current from it); returns the electrical energy it took, J.
     pub(crate) fn advance(&mut self, feed: Feed, v: f64, dt_s: f32) -> f64 {
-        let on_parts_v = if self.switch_open { 0.0 } else { v };
+        let on_parts_v = if self.switch_open || self.tripped {
+            0.0
+        } else {
+            v
+        };
         let e = self.node.step(&[on_parts_v, 0.0], dt_s);
         self.reading = DeviceReading {
             feed,
@@ -252,6 +270,20 @@ impl PlacedMicroDevice {
             max_k: e.max_temp_k,
             blown: e.blown,
             just_blew: e.just_blew,
+        };
+        // The trip follows the step it tripped in, which ran with the old currents like the step
+        // a fuse blows in: the hot spot it ended at decides the next one. Only a device with a
+        // trip point can be tripped, and a blown one is open for good without it.
+        self.tripped = match self.trip_temp_k {
+            Some(trip_k) if !e.blown => {
+                let hot_k = e.hot_spot_temp_k;
+                if self.tripped {
+                    hot_k > f64::from(trip_k - TRIP_HYSTERESIS_K)
+                } else {
+                    hot_k >= f64::from(trip_k)
+                }
+            }
+            _ => false,
         };
         e.electrical_power_w * f64::from(dt_s.max(0.0))
     }
@@ -406,6 +438,8 @@ impl MicroDeviceWorld {
             pose,
             pins: pins_of(&grid),
             switch_open: false,
+            trip_temp_k: None,
+            tripped: false,
             grid,
             compiled,
             mesh,
@@ -420,9 +454,9 @@ impl MicroDeviceWorld {
         &mut self.devices[at]
     }
 
-    /// Swaps the component of device `id` for a newly compiled one at `pose`; its supply and
-    /// switch and its wires stay, it starts cold with a closed fuse and fresh books. Returns whether the
-    /// device exists.
+    /// Swaps the component of device `id` for a newly compiled one at `pose`; its supply, switch
+    /// and trip point and its wires stay, it starts cold with a closed fuse, a closed trip and
+    /// fresh books. Returns whether the device exists.
     pub fn replace(
         &mut self,
         id: u32,
@@ -437,6 +471,8 @@ impl MicroDeviceWorld {
         d.pins = pins_of(&d.grid);
         d.pose = pose;
         d.node = BlackBoxNode::new(Arc::clone(&d.compiled), ambient_k);
+        // Cold again, so the trip is closed at once rather than one step later.
+        d.tripped = false;
         d.reading = DeviceReading::default();
         true
     }
@@ -477,10 +513,11 @@ impl MicroDeviceWorld {
         self.devices.iter().any(|d| d.powered)
     }
 
-    /// Cools every device and wire to ambient and closes its fuse.
+    /// Cools every device and wire to ambient and closes its fuse and its thermal trip.
     pub fn reset_all(&mut self) {
         for d in &mut self.devices {
             d.node.reset();
+            d.tripped = false;
             d.reading = DeviceReading::default();
         }
         self.net.cool(self.ambient_k);

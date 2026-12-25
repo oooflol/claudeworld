@@ -1,12 +1,13 @@
-//! Wired circuits against the textbook: series, parallel, rings, switches, fuses, the books and
-//! the save.
+//! Wired circuits against the textbook: series, parallel, rings, switches, fuses, the books, the
+//! save and a thermal relay.
 
 use cw_core::glam::DVec3;
 use cw_data::MaterialRegistry;
 use cw_sim_industry::{
     BenchSupply, Blueprint, DEFAULT_DEVICE_SCALE_M, DevicePose, DeviceReading, Feed, Generator,
-    MicroDeviceWorld, MicroWorldSave, Pin, PinRef, REFERENCE_AMBIENT_K, WIRE_CROSS_SECTION_M2,
-    WIRE_SLACK, WireError, WireStock, bake_micro_mesh, best_conductor, compile_blackbox,
+    MAX_DEVICE_STEP_S, MicroDeviceWorld, MicroWorldSave, Pin, PinRef, REFERENCE_AMBIENT_K,
+    THERMAL_RELAY_TRIP_TEMP_K, TRIP_HYSTERESIS_K, WIRE_CROSS_SECTION_M2, WIRE_SLACK, WireError,
+    WireStock, bake_micro_mesh, best_conductor, compile_blackbox,
 };
 use std::sync::Arc;
 
@@ -14,6 +15,10 @@ const AMBIENT_K: f32 = REFERENCE_AMBIENT_K as f32;
 const DT_S: f32 = 1.0 / 60.0;
 const SOURCE_OHM: f64 = 0.02;
 const VOLTS: f64 = 12.0;
+/// What the thermal relay promises: it opens at 420 K and closes again 30 K below. Written out
+/// here rather than read from the crate, so that the tests hold it to exactly that.
+const TRIP_K: f64 = 420.0;
+const RESET_K: f64 = TRIP_K - 30.0;
 
 struct Rig {
     reg: MaterialRegistry,
@@ -90,6 +95,63 @@ impl Rig {
 
     fn flip(&mut self, id: u32, open: bool) {
         self.world.device_mut(id).expect("device").switch_open = open;
+    }
+
+    /// One step at the longest step the world takes (a thermal relay needs about a minute of its
+    /// own current to trip), then the books.
+    fn long_step(&mut self) {
+        self.world.step(&[], MAX_DEVICE_STEP_S);
+        self.world.invariants().expect("books");
+    }
+
+    /// A thermal relay in series with a lamp, on the bench battery with its trip point set:
+    /// `(relay, lamp)`.
+    fn relay_and_lamp() -> (Self, [u32; 2]) {
+        let (mut r, ids) = Rig::with(&[Blueprint::ThermalRelay, Blueprint::MicroLamp]);
+        r.chain(&ids);
+        r.world.device_mut(ids[0]).expect("relay").trip_temp_k = Some(THERMAL_RELAY_TRIP_TEMP_K);
+        (r, [ids[0], ids[1]])
+    }
+
+    fn tripped(&self, id: u32) -> bool {
+        self.world.device(id).expect("device").tripped
+    }
+
+    /// Energy the device has taken so far, J.
+    fn taken_j(&self, id: u32) -> f64 {
+        self.world
+            .device(id)
+            .expect("device")
+            .ledger()
+            .electrical_in_j
+    }
+
+    /// Steps slowly until the thermal trip of device `id` leaves `open` (at most `limit` steps).
+    /// On the way it must hold that state exactly while its hot spot is beyond `edge_k`: the trip
+    /// point while closed, the reset point while open. Returns the steps it took.
+    fn until_trip_changes(&mut self, id: u32, open: bool, edge_k: f64, limit: usize) -> usize {
+        let state = |r: &Self| {
+            let d = r.world.device(id).expect("device");
+            (d.tripped, d.reading().hot_k)
+        };
+        let mut steps = 0;
+        while state(self).0 == open {
+            let hot_k = state(self).1;
+            let holds = if open { hot_k > edge_k } else { hot_k < edge_k };
+            assert!(
+                holds,
+                "{} at {hot_k} K, past {edge_k} K",
+                if open { "open" } else { "closed" }
+            );
+            self.long_step();
+            steps += 1;
+            assert!(
+                steps < limit,
+                "the relay stays {}",
+                if open { "open" } else { "closed" }
+            );
+        }
+        steps
     }
 }
 
@@ -380,4 +442,196 @@ fn the_save_keeps_wires_and_switches() {
         })
         .collect();
     assert_eq!(MicroWorldSave::from_ron(&old).expect("old save"), plain);
+}
+
+#[test]
+fn a_thermal_relay_opens_when_hot_and_closes_again_when_cool() {
+    let (mut r, [relay, lamp]) = Rig::relay_and_lamp();
+    let wires: f64 = r
+        .world
+        .wires()
+        .iter()
+        .map(|w| f64::from(w.resistance_ohm))
+        .sum();
+    let current = VOLTS / (r.ohm(relay) + r.ohm(lamp) + wires + SOURCE_OHM);
+    // Only the relay comes with a trip point, 420 K, and the device closes it again 30 K below.
+    for bp in Blueprint::ALL {
+        assert_eq!(
+            bp.trip_temp_k(),
+            (bp == Blueprint::ThermalRelay).then_some(THERMAL_RELAY_TRIP_TEMP_K),
+            "{bp:?}"
+        );
+    }
+    assert_eq!(
+        (THERMAL_RELAY_TRIP_TEMP_K, TRIP_HYSTERESIS_K),
+        (420.0, 30.0)
+    );
+    // Cool, the relay is a bar of 20 mOhm in series with the lamp: it conducts and the lamp burns.
+    r.run(60);
+    let lit = r.reading(lamp);
+    assert!(lit.light_lm > 100.0, "{lit:?}");
+    assert!(
+        close(lit.current_a, current, 1e-6) && close(r.reading(relay).current_a, current, 1e-6),
+        "{lit:?} for {current} A"
+    );
+    // Its own current warms the strip. Below the trip point the relay stays closed; there it opens.
+    let heating = r.until_trip_changes(relay, false, TRIP_K, 1500);
+    let hot = r.reading(relay);
+    assert!(
+        (TRIP_K..TRIP_K + 1.0).contains(&hot.hot_k),
+        "{hot:?} after {heating} steps"
+    );
+    // From the next step on the circuit is open: the lamp is dark, and the relay holds the whole
+    // supply across its bridge like a knife switch. Nothing blew.
+    r.long_step();
+    assert_eq!(
+        (r.reading(lamp).current_a, r.reading(lamp).light_lm),
+        (0.0, 0.0)
+    );
+    let open = r.reading(relay);
+    assert!(
+        open.current_a == 0.0 && close(open.terminal_v, VOLTS, 1e-9) && !open.blown,
+        "{open:?}"
+    );
+    // With the lamp off it cools, and stays open until the hot spot is back at the reset point.
+    let cooling = r.until_trip_changes(relay, true, RESET_K, 400);
+    let cool = r.reading(relay);
+    assert!(
+        (RESET_K - 1.0..=RESET_K).contains(&cool.hot_k),
+        "{cool:?} after {cooling} steps"
+    );
+    // Closed again: the lamp burns as before, and the relay warms up to open a second time,
+    // sooner now that it starts warm.
+    r.run(60);
+    let relit = r.reading(lamp);
+    assert!(
+        close(relit.light_lm, lit.light_lm, 1e-3) && close(relit.current_a, current, 1e-6),
+        "{relit:?}"
+    );
+    let again = r.until_trip_changes(relay, false, TRIP_K, 1500);
+    assert!(again < heating, "{again} steps against {heating}");
+    // With its trip point taken away while it is open, it closes again and stays closed.
+    r.world.device_mut(relay).expect("relay").trip_temp_k = None;
+    r.run(2);
+    assert!(!r.tripped(relay) && r.reading(lamp).light_lm > 0.0);
+}
+
+#[test]
+fn the_books_stay_closed_across_relay_cycles() {
+    let (mut r, [relay, lamp]) = Rig::relay_and_lamp();
+    // Every step checks the world's books and both devices' own.
+    for _ in 0..3 {
+        r.until_trip_changes(relay, false, TRIP_K, 1500);
+        // Open, the circuit takes nothing at all: not even rounding.
+        let dark = (
+            r.taken_j(relay),
+            r.taken_j(lamp),
+            r.world.ledger().bench_in_j,
+        );
+        r.long_step();
+        r.until_trip_changes(relay, true, RESET_K, 400);
+        assert_eq!(
+            (
+                r.taken_j(relay),
+                r.taken_j(lamp),
+                r.world.ledger().bench_in_j
+            ),
+            dark
+        );
+    }
+    // What the battery gave is in the devices, the wires and the source.
+    let l = *r.world.ledger();
+    assert!(l.generator_in_j == 0.0 && l.dumped_j == 0.0 && l.buffered_j == 0.0);
+    assert!(l.device_in_j > 0.0 && l.wire_loss_j > 0.0 && l.source_loss_j > 0.0);
+    let spent = l.device_in_j + l.wire_loss_j + l.source_loss_j;
+    assert!(close(l.bench_in_j, spent, 1e-9), "{l:?}");
+    let taken: f64 = (r.world.devices().iter())
+        .map(|d| d.ledger().electrical_in_j)
+        .sum();
+    assert!(close(taken, l.device_in_j, 1e-12));
+    for d in r.world.devices() {
+        let b = d.ledger();
+        assert!(close(
+            b.electrical_in_j,
+            b.light_out_j + b.heat_to_ambient_j + b.stored_heat_j,
+            1e-9
+        ));
+        // A trip is not a fuse: the relay came through three cycles intact.
+        assert!(!d.state().blown, "device {}", d.id);
+    }
+}
+
+#[test]
+fn the_save_keeps_the_relay_s_trip_point_and_state() {
+    let (mut r, [relay, lamp]) = Rig::relay_and_lamp();
+    r.until_trip_changes(relay, false, TRIP_K, 1500);
+    // Open, it saves with its set point and its heat, text and all.
+    let text = r.world.to_save(&r.reg).to_ron().expect("ron");
+    let parsed = MicroWorldSave::from_ron(&text).expect("parse");
+    let mut loaded = MicroDeviceWorld::from_save(&parsed, &r.reg, AMBIENT_K).expect("load");
+    assert_eq!(loaded.to_save(&r.reg).to_ron().expect("ron"), text);
+    let d = loaded.device(relay).expect("relay");
+    assert_eq!(
+        (d.trip_temp_k, d.tripped),
+        (Some(THERMAL_RELAY_TRIP_TEMP_K), true)
+    );
+    // Both now go on alike: the relay closes on the same step and opens again on the same step.
+    let together = |r: &mut Rig, loaded: &mut MicroDeviceWorld, open: bool| {
+        let mut steps = 0;
+        while r.tripped(relay) != open {
+            r.long_step();
+            loaded.step(&[], MAX_DEVICE_STEP_S);
+            loaded.invariants().expect("books");
+            for (a, b) in r.world.devices().iter().zip(loaded.devices()) {
+                assert_eq!(
+                    (a.trip_temp_k, a.tripped, a.reading(), a.state()),
+                    (b.trip_temp_k, b.tripped, b.reading(), b.state())
+                );
+            }
+            steps += 1;
+            assert!(
+                steps < 1500,
+                "the relay never becomes {}",
+                if open { "open" } else { "closed" }
+            );
+        }
+        assert_eq!(loaded.device(relay).expect("relay").tripped, open);
+    };
+    together(&mut r, &mut loaded, false);
+    // Closed, it saves as closed, the set point still on it.
+    let closed = r.world.to_save(&r.reg);
+    let closed_text = closed.to_ron().expect("ron");
+    let again = MicroWorldSave::from_ron(&closed_text).expect("parse");
+    let again = MicroDeviceWorld::from_save(&again, &r.reg, AMBIENT_K).expect("load");
+    assert_eq!(again.to_save(&r.reg).to_ron().expect("ron"), closed_text);
+    let d = again.device(relay).expect("relay");
+    assert_eq!(
+        (d.trip_temp_k, d.tripped),
+        (Some(THERMAL_RELAY_TRIP_TEMP_K), false)
+    );
+    together(&mut r, &mut loaded, true);
+    // A save from before there were trip points still loads, and its relay never opens: it
+    // takes its heat past the trip point of its twin above.
+    let mut plain = closed.clone();
+    for d in &mut plain.devices {
+        d.trip_temp_k = None;
+        d.tripped = false;
+    }
+    let old: String = (closed_text.lines())
+        .filter(|l| !["trip_temp_k:", "tripped:"].iter().any(|k| l.contains(k)))
+        .collect();
+    assert_eq!(MicroWorldSave::from_ron(&old).expect("old save"), plain);
+    let mut unarmed = MicroDeviceWorld::from_save(&plain, &r.reg, AMBIENT_K).expect("load");
+    for _ in 0..700 {
+        unarmed.step(&[], MAX_DEVICE_STEP_S);
+        unarmed.invariants().expect("books");
+    }
+    let d = unarmed.device(relay).expect("relay");
+    assert_eq!((d.trip_temp_k, d.tripped), (None, false));
+    assert!(
+        d.reading().hot_k > TRIP_K
+            && unarmed.device(lamp).expect("lamp").reading().light_lm > 100.0,
+        "{:?}",
+        d.reading()
+    );
 }

@@ -1,6 +1,7 @@
 //! Saving the placed micro-devices of a world: each device keeps its source grid (materials by
-//! name, cells run-length encoded), its pose, supply and switches, and its thermal state and fuse;
-//! each wire its ends and its length (its resistance follows from the registry).
+//! name, cells run-length encoded), its pose, supply, switches and trip point, and its thermal
+//! state with its fuse and trip; each wire its ends and its length (its resistance follows from
+//! the registry).
 //! Loading compiles and bakes the grids again (deterministic, so the compiled hash must match;
 //! otherwise the device starts cold).
 
@@ -56,6 +57,12 @@ pub struct MicroDeviceSave {
     /// Flipped open as a switch.
     #[serde(default)]
     pub switch_open: bool,
+    /// Opens by itself at this hot-spot temperature, K (`None`: never).
+    #[serde(default)]
+    pub trip_temp_k: Option<f32>,
+    /// The thermal trip is open.
+    #[serde(default)]
+    pub tripped: bool,
     /// Compiled hash when saved (the state is restored only if it matches).
     pub compiled_hash: u64,
     /// Node temperatures, K.
@@ -255,6 +262,8 @@ impl MicroDeviceWorld {
                         source_r_ohm: d.source_r_ohm,
                         powered: d.powered,
                         switch_open: d.switch_open,
+                        trip_temp_k: d.trip_temp_k,
+                        tripped: d.tripped,
                         compiled_hash: d.compiled.compiled_hash,
                         node_temp_k: s.node_temp_k.clone(),
                         blown: s.blown,
@@ -277,8 +286,8 @@ impl MicroDeviceWorld {
         }
     }
 
-    /// Rebuilds the devices of a save: grids compiled and baked once per distinct grid,
-    /// thermal state and fuse restored where the compiled model is unchanged.
+    /// Rebuilds the devices of a save: grids compiled and baked once per distinct grid, thermal
+    /// state, fuse and trip restored where the compiled model is unchanged.
     pub fn from_save(
         save: &MicroWorldSave,
         registry: &MaterialRegistry,
@@ -322,6 +331,7 @@ impl MicroDeviceWorld {
             device.supply_v = d.supply_v;
             device.source_r_ohm = d.source_r_ohm;
             device.switch_open = d.switch_open;
+            device.trip_temp_k = d.trip_temp_k;
             if same_model {
                 Self::restore_state(
                     device,
@@ -331,6 +341,9 @@ impl MicroDeviceWorld {
                         failed_node: d.failed_node,
                     },
                 );
+                // The trip belongs to the heat it kept; a device that starts cold starts
+                // closed. One saved open without a trip point closes again in its first step.
+                device.tripped = d.tripped;
             }
         }
         world.set_next_id(save.next_id);

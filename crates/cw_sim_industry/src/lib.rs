@@ -3,7 +3,9 @@
 //! heat, light and a fuse, exact mass) plus a baked surface mesh, so the industry runs a
 //! component in microseconds per tick and never touches its cells again. Compiled components
 //! are placed in the world ([`MicroDeviceWorld`]), powered by generator buses or a bench
-//! battery, wired into circuits, and saved with the world. [`compile_tool`] reads the same grid as a hand tool.
+//! battery, wired into circuits, and saved with the world. A device with a trip point opens like
+//! a switch once its hot spot gets there and closes again 30 K below. [`compile_tool`] reads the
+//! same grid as a hand tool.
 
 mod bench;
 mod blueprints;
@@ -24,8 +26,9 @@ pub use bench::{
     BenchReading, BenchSupply, BlackBoxNode, DEFAULT_SOURCE_RESISTANCE_OHM, EnergyLedger,
 };
 pub use blueprints::{
-    BLUEPRINT_CELL_M, Blueprint, best_conductor, best_handle, brightest_filament, hardest_rock,
-    heater_element, knife_switch, refractory_insulator, toughest_rock,
+    BLUEPRINT_CELL_M, Blueprint, THERMAL_RELAY_TRIP_TEMP_K, best_conductor, best_handle,
+    brightest_filament, hardest_rock, heater_element, knife_switch, refractory_insulator,
+    toughest_rock,
 };
 pub use circuit_net::{
     CopperWire, MAX_WIRE_SPAN_M, MicroDeviceId, Pin, PinRef, WIRE_CROSS_SECTION_M2, WIRE_SLACK,
@@ -53,5 +56,6 @@ pub use micro_thermal::{
 pub use micro_tool::{CompiledTool, TOOL_CELL_M, ToolArchetype, ToolMaterial, compile_tool};
 pub use world_devices::{
     BUS_BUFFER_S, DEFAULT_DEVICE_SCALE_M, DevicePose, DeviceReading, Feed, Generator,
-    MAX_DEVICE_STEP_S, MicroDeviceWorld, PlacedMicroDevice, TapDemand, WIRING_RANGE_M, WorldLedger,
+    MAX_DEVICE_STEP_S, MicroDeviceWorld, PlacedMicroDevice, TRIP_HYSTERESIS_K, TapDemand,
+    WIRING_RANGE_M, WorldLedger,
 };
