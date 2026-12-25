@@ -33,7 +33,7 @@ pub use felling::{BodyTarget, Felling, LiftBlock, chop_cells};
 pub use interaction::{
     ActiveTool, Aim, BodyBox, DigBlock, DigPlan, DigStatus, DisplaceLiquid, EVENT_MARGIN_VOXELS,
     Efficiency, Hands, IGNITE_INTERVAL_S, InteractEnv, Interaction, PLACE_INTERVAL_S, PlaceBlock,
-    PlaceRequest, footprint_cells, pick, plan_dig, voxel_dig_time_s,
+    PlaceRequest, dig_work_j, footprint_cells, pick, plan_dig, voxel_dig_time_s,
 };
 pub use inventory::{
     CraftJob, Crafted, HeldInput, Inventory, InventoryError, InventorySave, JobOutput, JobSave,

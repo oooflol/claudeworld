@@ -236,12 +236,7 @@ impl UnderstoryTool {
             return;
         }
         self.status_left_s -= dt_s;
-        egui::Area::new(egui::Id::new("understory_harvest"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 48.0))
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(&self.status));
-            });
+        cw_ui::crosshair_toast(ctx, "understory_harvest", &self.status);
     }
 }
 

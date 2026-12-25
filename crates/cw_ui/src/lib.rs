@@ -3,6 +3,7 @@
 mod animals_panel;
 mod industry_panel;
 mod lab_panel;
+mod player_hud;
 mod sculpt_hud;
 mod widgets;
 mod workbench_panel;
@@ -14,12 +15,16 @@ pub use industry_panel::{
     IndustryMachineRow, IndustryPanelData, IndustryPanelOutput, industry_section,
 };
 pub use lab_panel::{LabPanelOutput, LabPanelState};
+pub use player_hud::{
+    CONTROLS, ControlsOutput, HandTool, PlaceSlot, PlayerHudData, PlayerVitals, controls_card,
+    controls_hint, crosshair_prompt, crosshair_toast, player_hud,
+};
 pub use sculpt_hud::{
     SculptHudData, SculptHudOutput, SculptLive, SculptMode, SculptToolFigures, sculpt_hud,
 };
 pub use widgets::{
-    LedgerStatus, bar_gauge, format_quantity, gauge_fraction, ledger_badge, ledger_status,
-    section_header, stat_row,
+    LedgerStatus, bar_gauge, dark_glass, format_quantity, gauge_fraction, ledger_badge,
+    ledger_status, section_header, stat_row,
 };
 pub use workbench_panel::{
     CellEdit, WORKBENCH_DIM, WorkbenchBench, WorkbenchBrush, WorkbenchCompiled, WorkbenchPanelData,

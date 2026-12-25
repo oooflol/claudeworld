@@ -2,7 +2,7 @@
 //! material swatches, tools, undo, blueprints, the power switch and the live compiled figures.
 //! Data in, clicks out.
 
-use crate::widgets::format_quantity;
+use crate::widgets::{dark_glass, format_quantity};
 use crate::workbench_panel::{WorkbenchBrush, WorkbenchCompiled, format_si};
 use egui::{Align2, Color32, Context, CornerRadius, RichText, Sense, Stroke, Vec2};
 
@@ -121,19 +121,7 @@ pub fn sculpt_hud(ctx: &Context, data: &SculptHudData<'_>) -> SculptHudOutput {
     egui::Area::new(egui::Id::new("sculpt_hud"))
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
         .show(ctx, |ui| {
-            // Dark glass whatever the system theme: it sits on the landscape.
-            ui.set_style(egui::Style {
-                visuals: egui::Visuals {
-                    override_text_color: Some(Color32::from_gray(225)),
-                    ..egui::Visuals::dark()
-                },
-                ..(**ui.style()).clone()
-            });
-            let glass = egui::Frame::popup(ui.style())
-                .fill(Color32::from_black_alpha(215))
-                .stroke(Stroke::NONE)
-                .shadow(egui::Shadow::NONE);
-            glass.show(ui, |ui| {
+            dark_glass(ui).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (slot, material) in data.slots.iter().enumerate() {
                         if let Some(m) = data.materials.get(*material)

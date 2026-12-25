@@ -290,25 +290,18 @@ impl BuildTool {
         }
     }
 
-    /// Draws the picker, the line of the aimed machine and passing messages.
-    pub fn hud(&self, ctx: &egui::Context) {
-        let show = |id: &str, y: f32, text: &str| {
-            egui::Area::new(egui::Id::new(id))
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, y))
-                .interactable(false)
-                .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.add(egui::Label::new(text).extend());
-                    });
-                });
-        };
+    /// The line of the picker, or of the aimed machine, for the prompt under the crosshair.
+    pub fn line(&self) -> Option<&str> {
         if self.picking {
-            show("machine_picker", 96.0, &self.hint);
-        } else if let Some((_, line)) = &self.aimed {
-            show("machine_line", 34.0, line);
+            return Some(&self.hint);
         }
+        self.aimed.as_ref().map(|(_, line)| line.as_str())
+    }
+
+    /// Draws passing messages.
+    pub fn hud(&self, ctx: &egui::Context) {
         if self.toast_s > 0.0 {
-            show("machine_note", 66.0, &self.note);
+            cw_ui::crosshair_toast(ctx, "machine_note", &self.note);
         }
     }
 }

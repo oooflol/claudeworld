@@ -26,10 +26,25 @@
         // Preferred walking speed of adults, 1.3-1.4 m/s (Bohannon 1997: comfortable gait speed
         // 1.27-1.46 m/s by age and sex; Weidmann 1993 for pedestrians: 1.34 m/s).
         walk_speed_m_s: 1.4,
-        // 3 m/s is a jog (the walk-run transition is at about 2 m/s, a jog is 2.5-3.5 m/s).
-        // Called sprint because the stamina of a long run is not modelled. (An athlete sprints
-        // at 8-10 m/s.)
-        sprint_speed_m_s: 3.0,
+        // Sprinting speed as a multiple of the walking speed: 2.3 m/s, an easy jog (the walk-run
+        // transition is at about 2 m/s; an athlete sprints at 8-10 m/s). A game value.
+        sprint_speed_mult: 1.65,
+        // Metabolic rate of sprinting as a multiple of walking's (`needs.metabolism.activity`):
+        // 2.4 x 3.3 = 7.9 METs, the Compendium's figure for a jog at 8 km/h is about 8 (CHECK).
+        sprint_energy_mult: 2.4,
+        // At or below this fraction of the energy store the body is too exhausted to sprint. A
+        // game value.
+        sprint_min_energy_fraction: 0.05,
+        // How much the vertical field of view widens at a full sprint, in degrees.
+        sprint_fov_kick_deg: 6.0,
+        // How fast the feet change the speed on the ground, in m/s2: a walk is reached in 0.14 s
+        // and stops in 0.1 s. A person takes a step or two (0.5-1 s) for it; the values are
+        // tuned for responsive controls without the jerk of an instant change.
+        ground_accel_m_s2: 10.0,
+        ground_decel_m_s2: 14.0,
+        // A corner that catches at most this much of the body's width is slid past instead of
+        // stopping the walk: one and a half voxels.
+        corner_slide_m: 0.15,
         // Counter-movement jump height of untrained adults 0.3-0.5 m (the rise of the centre
         // of mass, measured on a force plate); the data takes the upper end.
         jump_height_m: 0.5,
@@ -78,7 +93,7 @@
         // pushed aside by the capsule, heavier ones are obstacles of the controller.
         max_push_mass_kg: 50.0,
         // The speed at which the capsule hands its motion to the bodies it touches is capped
-        // a little above the sprint (3 m/s) and the jump take-off (3.1 m/s) so that a step-up
+        // a little above the sprint (2.3 m/s) and the jump take-off (3.1 m/s) so that a step-up
         // (0.3 m in one tick is 6 m/s) or a push-out cannot fling a body. A design constant.
         capsule_max_speed_m_s: 4.0,
     ),
@@ -118,12 +133,12 @@
             // Respiratory quotient of a mixed diet at rest: 0.82-0.87 (CO2 produced per O2).
             respiratory_quotient: 0.85,
             // Multiples of the resting rate (METs, Ainsworth et al. 2011, Compendium of Physical
-            // Activities; CHECK the codes): standing quietly 1.3, walking 4.8 km/h 3.3, running
-            // 10.8 km/h 10.5, digging and spading soil 5-6 (CHECK), leisurely swimming 6.0.
+            // Activities; CHECK the codes): standing quietly 1.3, walking 4.8 km/h 3.3, digging
+            // and spading soil 5-6 (CHECK), leisurely swimming 6.0. Sprinting is a multiple of
+            // walking (`movement.sprint_energy_mult`).
             activity: (
                 idle: 1.3,
                 walking: 3.3,
-                sprinting: 10.5,
                 digging: 6.0,
                 swimming: 6.0,
             ),

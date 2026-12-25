@@ -190,6 +190,9 @@ fn walking_speed_is_the_data_speed() {
     let s = scene();
     let mut st = CharacterState::new(DVec3::new(2.0, floor_m(), 12.8));
     settle(&s, &mut st);
+    for _ in 0..10 {
+        tick(&s, &mut st, &walk_east());
+    }
     let x0 = st.position_m.x;
     for _ in 0..40 {
         tick(&s, &mut st, &walk_east());
@@ -199,22 +202,103 @@ fn walking_speed_is_the_data_speed() {
         (speed - f64::from(s.params.walk_speed_m_s)).abs() < 1e-4,
         "{speed}"
     );
+    let sprint = CharacterInput {
+        sprint: true,
+        ..walk_east()
+    };
+    for _ in 0..10 {
+        tick(&s, &mut st, &sprint);
+    }
     let x0 = st.position_m.x;
     for _ in 0..40 {
-        tick(
-            &s,
-            &mut st,
-            &CharacterInput {
-                sprint: true,
-                ..walk_east()
-            },
-        );
+        tick(&s, &mut st, &sprint);
     }
     let speed = (st.position_m.x - x0) / 2.0;
     assert!(
         (speed - f64::from(s.params.sprint_speed_m_s)).abs() < 1e-4,
         "{speed}"
     );
+}
+
+#[test]
+fn a_walk_starts_and_stops_within_a_few_ticks_but_not_in_one() {
+    let s = scene();
+    let mut st = CharacterState::new(DVec3::new(2.0, floor_m(), 12.8));
+    settle(&s, &mut st);
+    let walk = s.params.walk_speed_m_s;
+    let mut speeds = Vec::new();
+    for input in [walk_east(), CharacterInput::default()] {
+        for _ in 0..5 {
+            tick(&s, &mut st, &input);
+            speeds.push(st.velocity_m_s.x);
+        }
+    }
+    let (up, down) = speeds.split_at(5);
+    assert!(up[0] > 0.0 && up[0] < walk, "{up:?}");
+    assert!(up.is_sorted() && up[4] == walk, "{up:?}");
+    assert!(
+        down[0] > 0.0 && down[0] < walk && down[4] == 0.0,
+        "{down:?}"
+    );
+}
+
+#[test]
+fn a_corner_that_catches_the_edge_of_the_body_is_slid_past() {
+    // A pillar that overlaps the 0.6 m wide body walking east at z = 12.8 by `overlap` voxels.
+    let pass = |overlap: i32| {
+        let mut s = scene();
+        s.world.fill_box(
+            VoxelPos::new(100, FLOOR_TOP, 131 - overlap),
+            VoxelPos::new(110, FLOOR_TOP + 20, 150),
+            s.rock,
+        );
+        let mut st = CharacterState::new(DVec3::new(9.0, floor_m(), 12.8));
+        settle(&s, &mut st);
+        for _ in 0..60 {
+            tick(&s, &mut st, &walk_east());
+        }
+        st.position_m
+    };
+    let past = pass(1);
+    assert!(past.x > 12.5, "{past}");
+    assert!((past.z - 12.7).abs() < 0.01, "just out of the way: {past}");
+    let stopped = pass(3);
+    assert!((stopped.x - 9.7).abs() < 1e-3, "{stopped}");
+    assert!((stopped.z - 12.8).abs() < 1e-9, "{stopped}");
+}
+
+#[test]
+fn diagonal_stairs_do_not_snag() {
+    // A flight of 10 to 30 cm steps whose edges run diagonally, as a smooth slope has them.
+    for rise in 1..=3 {
+        let mut s = scene();
+        for x in 60..200 {
+            for z in 60..200 {
+                let step = ((x + z - 160) / 8).clamp(0, 12);
+                s.world.fill_box(
+                    VoxelPos::new(x, FLOOR_TOP, z),
+                    VoxelPos::new(x + 1, FLOOR_TOP + rise * step, z + 1),
+                    s.rock,
+                );
+            }
+        }
+        let mut st = CharacterState::new(DVec3::new(7.0, floor_m(), 7.0));
+        settle(&s, &mut st);
+        let up = CharacterInput {
+            wish: Vec2::ONE,
+            ..CharacterInput::default()
+        };
+        let mut ticks = 0;
+        let mut slow = 0;
+        while st.position_m.y < floor_m() + f64::from(12 * rise) * 0.1 - 1e-6 {
+            tick(&s, &mut st, &up);
+            ticks += 1;
+            let v = Vec2::new(st.velocity_m_s.x, st.velocity_m_s.z).length();
+            slow += i32::from(ticks > 5 && v < 0.99 * s.params.walk_speed_m_s);
+            assert!(ticks < 400, "stuck at {}", st.position_m);
+        }
+        assert_eq!(slow, 0, "ticks below the walking speed, rise {rise}");
+    }
 }
 
 #[test]

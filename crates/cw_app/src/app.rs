@@ -285,6 +285,8 @@ struct Game {
     sculpt: crate::micro_sculpt::SculptTool,
     /// Stringing wires between the components (`K`) and flipping switches (`U`).
     wiring: crate::micro_wiring::WiringTool,
+    /// The line under the crosshair.
+    prompt: crate::crosshair::Prompt,
     /// Harvests of the understory and their save (R8 stage 3).
     understory: crate::understory::UnderstoryTool,
     /// "Place in World" was clicked: placed at the crosshair in the next frame with the world.
@@ -383,6 +385,15 @@ struct App {
     screenshot_done: bool,
     /// The scripted M5 demo has finished.
     demo_done: bool,
+    /// The controls card is open.
+    controls_open: bool,
+    /// The inventory and crafting panels are open.
+    pack_open: bool,
+    /// The debug windows are shown or hidden (`None`: shown in fly mode only).
+    debug_open: Option<bool>,
+    /// The buttons of the controls card.
+    resume_requested: bool,
+    quit_requested: bool,
     /// GPU pass timings of the most recent frames while waiting for a screenshot.
     recent_gpu: std::collections::VecDeque<cw_render::GpuTimings>,
     /// Progress of `--bench-gpu-headless`.
@@ -714,6 +725,11 @@ pub fn run(opts: Options) -> Result<()> {
         started: Instant::now(),
         screenshot_done: false,
         demo_done: false,
+        controls_open: false,
+        pack_open: false,
+        debug_open: None,
+        resume_requested: false,
+        quit_requested: false,
         recent_gpu: std::collections::VecDeque::new(),
         gpu_bench: opts_gpu_bench.then(GpuBench::default),
     };
@@ -911,6 +927,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || crate::micro_world::KEYS.contains(&key.as_str())
             || crate::micro_sculpt::KEYS.contains(&key.as_str())
             || crate::micro_wiring::KEYS.contains(&key.as_str())
+            || crate::hud_demo::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -1363,6 +1380,7 @@ impl Game {
             sculpt: world_sculpt,
             wiring: world_wiring,
             understory,
+            prompt: Default::default(),
             micro_place_requested: false,
             sim_gpu,
             sim_gpu_budget_ms,
@@ -1578,7 +1596,12 @@ impl Game {
         );
         let workbench = lab
             .as_ref()
-            .map(|_| crate::workbench::WorkbenchTool::new(Arc::clone(&registry), &opts.overrides));
+            .map(|_| crate::workbench::WorkbenchTool::new(Arc::clone(&registry), &opts.overrides))
+            .map(|mut w| {
+                // A walking player opens it with its key.
+                w.visible &= player.is_fly();
+                w
+            });
         let scene_micro =
             crate::micro_world::MicroWorldTool::new(Arc::clone(&registry), None, &opts.overrides);
         let sculpt = crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
@@ -1640,6 +1663,7 @@ impl Game {
             sculpt,
             wiring,
             understory: Default::default(),
+            prompt: Default::default(),
             micro_place_requested: false,
             lab,
             sim_gpu: cw_gpu::SimSubmitQueue::immediate(),
@@ -1748,6 +1772,19 @@ impl Game {
             let plants = self.plants.as_ref().map(|p| &p.handle);
             self.understory.harvest(&hit, plants, smooth);
         }
+    }
+
+    /// Looks for something with keys of its own under the crosshair.
+    fn look_ahead(&mut self, world: &VoxelWorld) {
+        let reach_m = if self.player.is_fly() {
+            editing::PICK_DISTANCE_M
+        } else {
+            self.player.hand_reach_m()
+        };
+        let view = (self.camera.position_m, self.camera.forward());
+        let smooth = self.renderer.smooth_mut().map(|s| &*s);
+        self.prompt
+            .look(world, &self.registry, view, &self.micro, smooth, reach_m);
     }
 
     /// Ignite tool: lights the fuel around the voxel under the crosshair (a match held to it).
@@ -1952,6 +1989,8 @@ impl App {
                 return;
             }
             gfx.window.set_cursor_visible(false);
+            self.controls_open = false;
+            self.pack_open = false;
         } else {
             let _ = gfx.window.set_cursor_grab(CursorGrabMode::None);
             gfx.window.set_cursor_visible(true);
@@ -2047,7 +2086,10 @@ impl App {
                 if self.opts.smoke_test {
                     self.smoke_progress(event_loop);
                 }
-                if self.screenshot_done || self.demo_done {
+                if std::mem::take(&mut self.resume_requested) {
+                    self.set_grab(true);
+                }
+                if self.screenshot_done || self.demo_done || self.quit_requested {
                     event_loop.exit();
                 }
                 if self.bench.is_some() {
@@ -2638,6 +2680,7 @@ impl App {
                 &game.player.sculpt_hands(game.lab.is_some()),
                 demo_dt_s as f32,
             );
+            game.look_ahead(l.world());
             if std::mem::take(&mut game.micro_place_requested) {
                 match game
                     .workbench
@@ -2653,10 +2696,15 @@ impl App {
                 }
             }
         }
+        // The sprint widens the view that is drawn, not the setting.
+        let settings = RenderSettings {
+            fov_y_deg: game.settings.fov_y_deg + game.player.fov_kick_deg(),
+            ..game.settings
+        };
         game.sculpt.frame(
             demo_dt_s as f32,
             &self.input.keys,
-            game.settings.fov_y_deg,
+            settings.fov_y_deg,
             (gfx.gpu.config.width, gfx.gpu.config.height),
             &mut game.micro,
             game.workbench.as_mut(),
@@ -2887,6 +2935,8 @@ impl App {
         let mut mesher_choice: Option<MesherKind> = None;
         let mut tier = game.renderer.smooth_mut().map(|s| s.tree_tier());
         let tier_before = tier;
+        let debug_open = (self.debug_open).unwrap_or_else(|| game.player.is_fly());
+        let mut controls = cw_ui::ControlsOutput::default();
         let output = gfx.egui_ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
             // The workspace has the screen to itself: its strip, the workbench on request.
@@ -2898,10 +2948,19 @@ impl App {
             game.wiring.hud(&ctx);
             if !sculpting {
                 game.build.hud(&ctx);
+                game.player.hud(&ctx, game.industry.as_mut(), self.pack_open);
+                let hands = game.player.hand_prompt();
+                if let Some(line) = game.prompt.line(game.build.line(), hands.as_deref()) {
+                    cw_ui::crosshair_prompt(&ctx, line);
+                }
+                if self.controls_open {
+                    controls = cw_ui::controls_card(&ctx);
+                } else if !self.pack_open {
+                    cw_ui::controls_hint(&ctx);
+                }
             }
-            game.player.hud(&ctx, game.industry.as_mut());
             game.understory.hud(&ctx, dt_s);
-            if let Some(lab) = game.lab.as_mut().filter(|_| !sculpting) {
+            if let Some(lab) = game.lab.as_mut().filter(|_| !sculpting && debug_open) {
                 lab.ui(
                     &ctx,
                     &mut game.camera,
@@ -2924,7 +2983,7 @@ impl App {
                 game.micro_place_requested |= out.place;
                 game.micro.apply(&out);
             }
-            if sculpting {
+            if sculpting || !debug_open {
                 return;
             }
             let max_panel_h = (ctx.content_rect().height() - 48.0).max(240.0);
@@ -3217,6 +3276,8 @@ impl App {
             || self.opts.screenshot.is_some()
             || self.span.is_some()
             || demo_run;
+        self.resume_requested |= controls.resume;
+        self.quit_requested |= controls.quit;
         self.phases.egui_ms = egui_started.elapsed().as_secs_f64() * 1000.0;
         let acquire_started = Instant::now();
         // The headless GPU benchmark never touches the swapchain (no vsync, no occlusion), and
@@ -3295,7 +3356,7 @@ impl App {
             &mut encoder,
             &view,
             &game.sculpt.view(&game.camera),
-            &game.settings,
+            &settings,
         );
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3890,7 +3951,7 @@ impl App {
         true
     }
 
-    fn key_pressed(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
+    fn key_pressed(&mut self, key: KeyCode) {
         if self.sculpt_key(key) {
             return;
         }
@@ -3899,8 +3960,23 @@ impl App {
         }
         match key {
             KeyCode::Escape if self.drop_wire() => {}
-            KeyCode::Escape => event_loop.exit(),
-            KeyCode::Tab => self.set_grab(false),
+            KeyCode::Escape if self.controls_open => self.set_grab(true),
+            KeyCode::Escape => {
+                self.set_grab(false);
+                self.pack_open = false;
+                self.controls_open = true;
+            }
+            KeyCode::F1 => self.controls_open = !self.controls_open,
+            KeyCode::F3 => {
+                let fly = self.game.as_ref().is_some_and(|g| g.player.is_fly());
+                self.debug_open = Some(!self.debug_open.unwrap_or(fly));
+            }
+            KeyCode::Tab if self.pack_open => self.set_grab(true),
+            KeyCode::Tab => {
+                self.set_grab(false);
+                self.controls_open = false;
+                self.pack_open = true;
+            }
             _ if !self.grabbed => {}
             survival::TOGGLE_KEY => {
                 if let Some(g) = self.game.as_mut() {
@@ -4083,7 +4159,7 @@ impl ApplicationHandler for App {
                             // A key an action took stays taken while it is held.
                             if !event.repeat {
                                 self.input.keys.insert(code);
-                                self.key_pressed(event_loop, code);
+                                self.key_pressed(code);
                             }
                         }
                         ElementState::Released => {

@@ -19,6 +19,9 @@
 //!   horizontal move that is blocked tries to put the feet on the first voxel layer boundaries
 //!   up to the step height (3 voxels by default) and moves on if the box is free there, also
 //!   above the starting point.
+//! - On the ground the speed follows the wish with the acceleration and deceleration of the data.
+//!   A corner that catches only the edge of the box (`corner_slide_m`) does not stop a walk: the
+//!   body slides sideways past it.
 //! - Vertical motion is exact for constant acceleration inside a substep (the jump apex is that
 //!   of the continuous parabola). Water adds buoyancy `g f rho_liquid / rho_body` (`f` is the
 //!   immersed fraction of the body, which is treated as a prism of uniform density) and a linear
@@ -148,6 +151,12 @@ pub struct CharacterParams {
     pub walk_speed_m_s: f32,
     /// Sprinting speed in m/s.
     pub sprint_speed_m_s: f32,
+    /// Acceleration on the ground in m/s^2.
+    pub ground_accel_m_s2: f32,
+    /// Deceleration on the ground in m/s^2.
+    pub ground_decel_m_s2: f32,
+    /// A corner that overlaps the box by at most this is slid past, in metres.
+    pub corner_slide_m: f64,
     /// Take-off speed of a jump in m/s, `sqrt(2 g h)`.
     pub jump_speed_m_s: f32,
     /// Highest step climbed automatically, in metres.
@@ -170,7 +179,10 @@ impl CharacterParams {
             mass_kg: data.body.mass_kg,
             density_kg_m3: data.body.density_kg_m3,
             walk_speed_m_s: data.movement.walk_speed_m_s,
-            sprint_speed_m_s: data.movement.sprint_speed_m_s,
+            sprint_speed_m_s: data.movement.sprint_speed_m_s(),
+            ground_accel_m_s2: data.movement.ground_accel_m_s2,
+            ground_decel_m_s2: data.movement.ground_decel_m_s2,
+            corner_slide_m: f64::from(data.movement.corner_slide_m),
             jump_speed_m_s: (2.0 * GRAVITY_M_S2 * data.movement.jump_height_m).sqrt(),
             step_up_m: f64::from(data.movement.step_up_height_m),
             swim_speed_m_s: data.movement.swim_speed_m_s,
@@ -702,8 +714,8 @@ pub fn step_character(
     report.swimming = swimming;
     report.immersion = f;
 
-    // Horizontal velocity: instant on the ground, a little control in the air, drag towards the
-    // swimmer's own velocity in water.
+    // Horizontal velocity: quick but not instant on the ground, a little control in the air, drag
+    // towards the swimmer's own velocity in water.
     let wish = if input.wish.length_squared() > 1.0 {
         input.wish.normalize()
     } else {
@@ -722,15 +734,14 @@ pub fn step_character(
         let k = 1.0 - (-WATER_DRAG_PER_S * dt_s).exp();
         vh += (target - vh) * k;
     } else if state.grounded {
-        vh = target;
-    } else if wish != Vec2::ZERO {
-        let delta = target - vh;
-        let max = AIR_ACCEL_M_S2 * dt_s;
-        vh += if delta.length() > max {
-            delta.normalize() * max
+        let rate = if target.length_squared() < vh.length_squared() {
+            params.ground_decel_m_s2
         } else {
-            delta
+            params.ground_accel_m_s2
         };
+        vh = vh.move_towards(target, rate * dt_s);
+    } else if wish != Vec2::ZERO {
+        vh = vh.move_towards(target, AIR_ACCEL_M_S2 * dt_s);
     }
     state.velocity_m_s.x = vh.x;
     state.velocity_m_s.z = vh.y;
@@ -829,6 +840,24 @@ pub fn step_character(
                 continue;
             }
             add_axis(&mut pos, axis, moved);
+            if blocked
+                && grounded
+                && let Some((side, shift)) = corner_slide(
+                    &grid,
+                    &obs,
+                    params,
+                    &Box3::of(pos, params),
+                    axis,
+                    delta,
+                    vel,
+                )
+            {
+                // Sideways no faster than the walk that was stopped, which goes on.
+                let shift = shift.clamp(-delta.abs(), delta.abs());
+                let b = Box3::of(pos, params);
+                add_axis(&mut pos, side, sweep_all(&grid, &obs, side, shift, &b).0);
+                continue;
+            }
             if blocked {
                 if axis == 0 {
                     vel.x = 0.0;
@@ -905,6 +934,49 @@ fn add_axis(p: &mut DVec3, axis: usize, v: f64) {
         1 => p.y += v,
         _ => p.z += v,
     }
+}
+
+/// The way past a corner that catches the edge of the box moving by `delta_m` along `axis`: the
+/// side axis and the signed distance along it, at most `corner_slide_m`, from which the move is
+/// free or a step. `None` for a wall, and when the body already moves the other way.
+fn corner_slide(
+    grid: &Grid,
+    obs: &Obstacles,
+    p: &CharacterParams,
+    b: &Box3,
+    axis: usize,
+    delta_m: f64,
+    vel: Vec3,
+) -> Option<(usize, f64)> {
+    let vs = f64::from(VOXEL_SIZE_M);
+    let side = 2 - axis;
+    // Distances that put an edge of the box on a voxel face, so it leaves whole columns.
+    let to_face = [
+        b.max[side] - ((b.max[side] - SKIN_M) / vs).floor() * vs,
+        ((b.min[side] + SKIN_M) / vs).floor() * vs + vs - b.min[side],
+    ];
+    let passable = |shift: f64| {
+        let mut to = *b;
+        to.min[side] += shift;
+        to.max[side] += shift;
+        grid.box_free(&to)
+            && (obs.is_empty() || !obs.penetrates(&to))
+            && (!sweep_all(grid, obs, axis, delta_m, &to).1
+                || step_up(grid, obs, p, &to, axis, delta_m).is_some())
+    };
+    [-1.0, 1.0]
+        .into_iter()
+        .zip(to_face)
+        .filter(|(sign, _)| f64::from(vel[side]) * sign >= 0.0)
+        .filter_map(|(sign, first)| {
+            (0..)
+                .map(|column| first + f64::from(column) * vs)
+                .take_while(|d| *d <= p.corner_slide_m)
+                .find(|d| passable(sign * d))
+                .map(|d| (sign, d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(sign, d)| (side, sign * d))
 }
 
 /// The feet height of the first voxel layer boundary within the step height at which the box,

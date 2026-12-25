@@ -18,6 +18,14 @@
     // With 36 a loose-soil voxel takes about 0.7 s by hand and a granite voxel about 1.5 s with
     // the stone pick.
     game_time_factor: 36.0,
+    // What work wears a tool, in joules of its durability: per kg and Mohs of the solid it cuts,
+    // and per kg of the loose ground it scoops. A sculpted tool brings its durability with its
+    // shape; a tool below wears only if it has a `durability_j`. Game values: a knapped stone
+    // edge lasts for some hundred voxels of rock.
+    wear: (
+        solid_j_per_kg_mohs: 2.0,
+        granular_j_per_kg: 1.0,
+    ),
     hand: (
         // A fingernail scratches material up to Mohs 2.5 (the scale's own reference: 2.5 is a
         // fingernail, 3 a copper coin). The M6 spec fixes the hand at 2.5.

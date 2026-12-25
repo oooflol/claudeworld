@@ -14,6 +14,9 @@
 //!   rock or loose ground (1 for the hand and the tools of `tools.ron`);
 //! - liquids and gases are not dug (drinking is the water port of task C).
 //!
+//! **Wear.** Every voxel dug takes durability from the tool in hand ([`dig_work_j`]: its mass
+//! times its hardness, by `tools.ron`); [`crate::Player::wear_active_tool`] books it.
+//!
 //! **Footprint.** The tool takes `(a, b, d)` voxels: `a x b` in the plane of the face that was
 //! hit (placed so that the voxel under the crosshair is one of them, on the side of the hit
 //! point) and `d` deep. The progress is on the whole set: its time is the sum of the times of
@@ -150,6 +153,8 @@ pub struct ActiveTool {
     pub chop_radius_m: Option<f32>,
     /// Factors on the dig rate by the kind of ground.
     pub efficiency: Efficiency,
+    /// What is left of its durability, 1 fresh to 0 broken; `None` if it does not wear.
+    pub wear_fraction: Option<f32>,
 }
 
 impl ActiveTool {
@@ -163,6 +168,7 @@ impl ActiveTool {
             action: ToolAction::Dig,
             chop_radius_m: None,
             efficiency: Efficiency::default(),
+            wear_fraction: None,
         }
     }
 
@@ -182,6 +188,7 @@ impl ActiveTool {
                 action: ToolAction::Dig,
                 chop_radius_m: s.chop_radius_m,
                 efficiency: s.efficiency,
+                wear_fraction: item.wear_fraction(tools),
             });
         }
         let def = tools.tool(&item.tool)?;
@@ -194,6 +201,7 @@ impl ActiveTool {
             action: def.action,
             chop_radius_m: def.chop_radius_m,
             efficiency: Efficiency::default(),
+            wear_fraction: item.wear_fraction(tools),
         })
     }
 }
@@ -358,6 +366,14 @@ pub fn voxel_dig_time_s(
     }
 }
 
+/// Durability that digging one voxel of `material` takes from a tool, in joules.
+pub fn dig_work_j(registry: &MaterialRegistry, tools: &ToolsData, material: MaterialId) -> f64 {
+    let mass_kg = registry.voxel_mass_mg(material) as f64 / crate::inventory::MG_PER_KG;
+    registry
+        .get(material)
+        .map_or(0.0, |m| tools.wear.work_j(m, mass_kg))
+}
+
 /// The voxels of a footprint around `hit`, in the fixed order: the depth along the inward
 /// normal, then the first and the second axis of the face plane. `point_m` is the hit point,
 /// which decides on which side of the target a side of two voxels extends.
@@ -472,6 +488,8 @@ pub struct Interaction {
     place_cooldown_s: f32,
     last_place: Option<Result<VoxelPos, PlaceBlock>>,
     ignite_cooldown_s: f32,
+    /// Durability the finished digs took since [`Interaction::take_work_j`].
+    work_j: f64,
 }
 
 /// Seconds between two lightings while the button is held with a fire starter in hand.
@@ -486,6 +504,12 @@ impl Interaction {
     /// What the dig is doing, for the HUD.
     pub fn dig_status(&self) -> DigStatus {
         self.status
+    }
+
+    /// The wear of the digs finished since the last call, in joules of durability
+    /// ([`dig_work_j`]).
+    pub fn take_work_j(&mut self) -> f64 {
+        std::mem::take(&mut self.work_j)
     }
 
     /// The result of the last place attempt: the voxel placed or why not.
@@ -583,8 +607,9 @@ impl Interaction {
                 return None;
             }
         }
-        for &(pos, _) in &plan.voxels {
+        for &(pos, material) in &plan.voxels {
             hands.world.set(pos, Voxel::AIR);
+            self.work_j += dig_work_j(hands.env.registry, hands.env.tools, material);
         }
         self.reset_dig();
         event_region(plan.voxels.iter().map(|&(p, _)| p))

@@ -29,7 +29,7 @@ use cw_voxel::VoxelWorld;
 use orbit::{Glide, Lens, Orbit, START_PITCH_RAD};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-pub use tool::{Mass, SculptHands, refusal};
+pub use tool::{Mass, SculptHands, refusal, take as take_tool_item};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::KeyCode;
 pub use workspace::{REACH_M, aimed_device, aimed_surface, empty_grid};
@@ -769,9 +769,9 @@ impl SculptTool {
         let Some(s) = self.session.as_ref().filter(|s| !s.leaving) else {
             if self.toast_s > 0.0 {
                 egui::Area::new(egui::Id::new("sculpt_toast"))
-                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -60.0))
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -110.0))
                     .show(ctx, |ui| {
-                        egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(&self.note));
+                        cw_ui::dark_glass(ui).show(ui, |ui| ui.label(&self.note));
                     });
             }
             return;

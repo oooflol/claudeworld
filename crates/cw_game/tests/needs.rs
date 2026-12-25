@@ -855,7 +855,7 @@ fn a_crush_is_one_episode_and_a_fall_scales_with_the_speed() {
     };
     let mut hp = 0.0;
     for _ in 0..10 {
-        hp = hp_after(&mut life, &[crush]);
+        hp = hp_after(&mut life, std::slice::from_ref(&crush));
     }
     assert!((100.0 - hp - (30.0 + 2.5)).abs() < 0.1, "hp {hp}");
     // A fall at 12 m/s: (12 - 7.7) / (16 - 7.7) of the health.
@@ -1126,6 +1126,88 @@ fn the_energy_store_drains_at_the_physical_metabolic_rate_and_is_scaled_by_the_d
             assert!((full as f64 / used - 36.0e6 / 9.86e6).abs() < 0.05);
         }
     }
+}
+
+/// Walks or sprints forward for `ticks`; returns the distance in metres and the energy used in J.
+fn walk(r: &mut Rig, sprint: bool, ticks: u32) -> (f64, u64) {
+    let input = PlayerInput {
+        forward: 1.0,
+        sprint,
+        ..PlayerInput::default()
+    };
+    // Up to speed first.
+    for _ in 0..10 {
+        r.tick(&input);
+    }
+    let (from, energy) = (r.player.body().position_m, r.needs().energy_store_j);
+    for _ in 0..ticks {
+        r.tick(&input);
+    }
+    let way = r.player.body().position_m.distance(from);
+    (way, energy - r.needs().energy_store_j)
+}
+
+#[test]
+fn a_sprint_is_faster_and_costs_more_until_the_energy_is_gone() {
+    let mut r = rig(36.0, 1.0, 288.15, true);
+    let m = r.data.movement;
+    r.run(20);
+    let (walked, walk_j) = walk(&mut r, false, 40);
+    assert!(!r.player.is_sprinting());
+    let (sprinted, sprint_j) = walk(&mut r, true, 40);
+    assert!(r.player.is_sprinting());
+    let ratio = |a: f64, b: f64, want: f32| (a / b / f64::from(want) - 1.0).abs() < 0.02;
+    assert!(ratio(sprinted, walked, m.sprint_speed_mult));
+    assert!(
+        ratio(sprint_j as f64, walk_j as f64, m.sprint_energy_mult),
+        "{sprint_j} J sprinting, {walk_j} J walking"
+    );
+    // Exhausted: a walk, although the key is held, and also right after a small recovery.
+    let full = r.params.energy_store_full_j;
+    let set_energy = |r: &mut Rig, share: f64| {
+        let life = r.player.life_mut().expect("life");
+        life.needs_mut().energy_store_j = (full as f64 * share) as u64;
+    };
+    set_energy(&mut r, 0.04);
+    let (tired, _) = walk(&mut r, true, 40);
+    assert!(!r.player.is_sprinting());
+    assert!(ratio(tired, walked, 1.0), "{tired} m, {walked} m");
+    set_energy(&mut r, 0.5);
+    walk(&mut r, true, 1);
+    assert!(!r.player.is_sprinting(), "the key was never let go");
+    walk(&mut r, false, 1);
+    walk(&mut r, true, 1);
+    assert!(r.player.is_sprinting());
+}
+
+#[test]
+fn a_sprint_needs_the_ground_and_the_way_forward_and_lasts_through_a_jump() {
+    let mut r = rig(36.0, 1.0, 288.15, true);
+    r.run(20);
+    let sprint = |forward, right, jump| PlayerInput {
+        forward,
+        right,
+        jump,
+        sprint: true,
+        ..PlayerInput::default()
+    };
+    for (forward, right) in [(0.0, 0.0), (-1.0, 0.0), (0.0, 1.0)] {
+        r.tick(&sprint(forward, right, false));
+        assert!(!r.player.is_sprinting(), "{forward} {right}");
+    }
+    // From a standing jump there is none before the landing.
+    r.tick(&PlayerInput {
+        jump: true,
+        ..PlayerInput::default()
+    });
+    r.tick(&sprint(1.0, 0.0, false));
+    assert!(!r.player.body().grounded && !r.player.is_sprinting());
+    r.run(20);
+    r.tick(&sprint(1.0, 0.0, false));
+    assert!(r.player.is_sprinting());
+    r.tick(&sprint(1.0, 0.0, true));
+    r.tick(&sprint(1.0, 0.0, false));
+    assert!(!r.player.body().grounded && r.player.is_sprinting());
 }
 
 #[test]

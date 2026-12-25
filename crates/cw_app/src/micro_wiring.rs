@@ -281,9 +281,9 @@ impl WiringTool {
             (false, None) => return,
         };
         egui::Area::new(egui::Id::new("wiring_hint"))
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -96.0))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -110.0))
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(text));
+                cw_ui::dark_glass(ui).show(ui, |ui| ui.label(text));
             });
     }
 }

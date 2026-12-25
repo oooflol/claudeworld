@@ -733,10 +733,15 @@ fn the_carried_mass_slows_walking_linearly_to_zero_at_twice_the_limit() {
             yaw_rad: 0.0,
             ..PlayerInput::default()
         };
-        for _ in 0..20 {
+        // Up to speed, then a second of walking.
+        let mut from_z = floor_feet.z;
+        for t in 0..30 {
+            if t == 10 {
+                from_z = p.body().position_m.z;
+            }
             p.tick(&input, &world, &classes, &NoWater, &[], DT_S);
         }
-        (p.body().position_m.z - floor_feet.z, p.carry_speed_factor())
+        (p.body().position_m.z - from_z, p.carry_speed_factor())
     };
     let limit = f64::from(data.carry.limit_kg);
     let (free, f0) = walk(0.0);
@@ -811,6 +816,7 @@ fn fly_mode_has_no_hands() {
 fn a_tool_part_keeps_its_role_in_the_save() {
     // PartRole is part of the file format: it round-trips as written.
     let item = ToolItem {
+        worn_j: 0.0,
         tool: "x".to_string(),
         parts: vec![cw_game::ToolPart {
             role: PartRole::Handle,
