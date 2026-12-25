@@ -48,6 +48,8 @@ struct Clouds {
     // x = history valid (0/1), y = aerial perspective far (m), z = camera under water 0..1,
     // w = steps of the primary march
     misc: vec4<f32>,
+    // x = storm coverage floor (rain closes the deck), y = grey share of the sky light, zw unused
+    storm: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> cl: Clouds;
@@ -306,10 +308,10 @@ fn coverage_at(xz: vec2<f32>) -> f32 {
     let uv = (xz - cl.weather.xy) * cl.weather.z;
     let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
     if (edge <= 0.0) {
-        return cl.weather.w;
+        return max(cl.weather.w, cl.storm.x);
     }
     let c = textureSampleLevel(weather_tex, samp_clamp, uv, 0.0).r;
-    return mix(cl.weather.w, c, smoothstep(0.0, 0.06, edge));
+    return max(mix(cl.weather.w, c, smoothstep(0.0, 0.06, edge)), cl.storm.x);
 }
 
 // Height of the layer at coverage `cov`: denser cover builds taller cumulus.
@@ -437,6 +439,8 @@ fn lighting() -> Lighting {
         sky += clear_sky(vec3<f32>(0.866 * sin(a), 0.5, 0.866 * cos(a))) * 0.1;
         sky += clear_sky(vec3<f32>(0.985 * sin(a), 0.174, 0.985 * cos(a))) * 0.05;
     }
+    // Under a storm deck multiple scattering greys the sky light inside the cloud.
+    sky = mix(sky, vec3<f32>(dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722))), cl.storm.y);
     lt.sky = sky * cl.layer.w;
     // Light the sunlit ground reflects up: albedo / pi times its irradiance.
     let t_ground = sun_transmittance(max(cl.cam_up.w, 0.002), sun.y);

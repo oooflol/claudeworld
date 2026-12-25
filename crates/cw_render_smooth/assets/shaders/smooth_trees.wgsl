@@ -150,6 +150,41 @@ fn leaf_translucency(style: f32) -> f32 {
     return LEAF_TRANSLUCENCY[min(u32(max(style, 0.0)), LEAF_STYLE_COUNT - 1u)];
 }
 
+// Season class (`SEASON_*`) of a leaf-card style layer (generated from foliage_tex.rs); per vertex
+// like `leaf_translucency`.
+fn leaf_season(style: f32) -> u32 {
+    return LEAF_SEASON[min(u32(max(style, 0.0)), LEAF_STYLE_COUNT - 1u)];
+}
+
+// Rain and snow on a plant or scatter surface at `wp` with smooth normal `n0`: wet faces darken
+// and take a water film (`g_wet_gloss`, bark gets some on every face as rain runs down it), and
+// snow settles on upward faces (`snow_k` scales it: crowns hold less than the ground). Returns the
+// weathered albedo; `n` and `trans` (foliage translucency) are softened under the snow.
+fn weather_plant(albedo: vec3<f32>, wp: vec3<f32>, n0: vec3<f32>, n: ptr<function, vec3<f32>>,
+    trans: ptr<function, f32>, foliage: bool, bark: bool, snow_k: f32) -> vec3<f32> {
+    if (!weather_on(wp.y)) {
+        return albedo;
+    }
+    var a = albedo;
+    var snow = snow_amount(wp, n0.y) * snow_k;
+    if (foliage && snow > 0.0) {
+        // Snow lies in clumps on foliage, never as a white sheet over a whole card.
+        snow *= 0.7 * smoothstep(0.45, 0.75, vnoise3(wp * 7.0));
+    }
+    if (!foliage && env.weather.z > 0.0) {
+        let up = smoothstep(0.25, 0.75, n0.y);
+        let k = env.weather.z * select(up, mix(0.35, 1.0, up), bark) * (1.0 - snow);
+        a *= mix(1.0, WET_DARKEN, k);
+        g_wet_gloss = k;
+    }
+    if (snow > 0.0) {
+        a = mix(a, SNOW_ALBEDO, snow);
+        *n = normalize(mix(*n, n0, snow * 0.6));
+        *trans = *trans * (1.0 - 0.6 * snow);
+    }
+    return a;
+}
+
 // Shared lighting of every tree fragment: `n` faces the viewer, `tint` is the ambient shade and
 // `trans` the translucency of foliage (0 opaque .. 1 a thin leaf).
 fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, trans: f32, tint: f32) -> Lit {
@@ -197,7 +232,15 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tr
     }
 
     // Local point lights (fires, furnaces); foliage wraps the light around its edges.
-    let ambient_lit = albedo * ambient * shade + point_light_sum(rel, n, albedo, select(0.0, 0.35, foliage)) * shade;
+    var ambient_lit = albedo * ambient * shade + point_light_sum(rel, n, albedo, select(0.0, 0.35, foliage)) * shade;
+    if (g_wet_gloss > 0.0) {
+        // A water film: a tight sun highlight and the sky mirrored at grazing angles.
+        let r = reflect(d, n);
+        let fres = 0.04 + 0.96 * pow(1.0 - max(dot(n, -d), 0.0), 5.0);
+        let lobe = 9.9 * pow(max(dot(r, sun), 0.0), 60.0);
+        direct += sun_col * (lobe * fres * max(ndl, 0.0) * sun_i * vis * g_wet_gloss);
+        ambient_lit += sky_lut(r).rgb * (frame.params.z * fres * 0.6 * g_wet_gloss * shade);
+    }
     return Lit(direct, ambient_lit);
 }
 
@@ -259,8 +302,9 @@ fn vs_bot(v: BotIn) -> BotVs {
     out.normal = tree_rotate_y(normalize(v.normal.xyz), v.ia.w);
     out.uv = v.uv;
     out.bark = v.ic.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u));
-    out.leaf = v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue);
     out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 255.0));
+    out.leaf = season_foliage(v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue),
+        leaf_season(out.kind.y), tree_hash(seed ^ 0x2C1B3C6Du));
     out.tint = v.extra.z * 1.25;
     out.foot_h = v.pos.y * v.ib.x;
     out.trans = leaf_translucency(out.kind.y);
@@ -315,7 +359,10 @@ fn bot_frag(in: BotVs, clipped: bool) -> Opaque {
         n = detail;
     }
     albedo *= contact_shade(in.foot_h, TREE_CONTACT_M);
-    return tree_out(in.rel, n, albedo, is_leaf, in.trans, in.tint, motion_vector(in.pos, in.prev_clip));
+    var trans = in.trans;
+    albedo = weather_plant(albedo, frame.cam_pos.xyz + in.rel, n0, &n, &trans, is_leaf, !is_leaf,
+        select(1.0, 0.85, is_leaf));
+    return tree_out(in.rel, n, albedo, is_leaf, trans, in.tint, motion_vector(in.pos, in.prev_clip));
 }
 
 // ---- Felled-tree bodies (ADR 0009) ----
@@ -347,8 +394,9 @@ fn vs_bot_body(v: BotBodyIn) -> BotBodyVs {
     out.normal = body_rotate(v.bb, tree_rotate_y(normalize(v.normal.xyz), v.be.w));
     out.uv = v.uv;
     out.bark = v.bf.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u));
-    out.leaf = v.bg.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue);
     out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 255.0));
+    out.leaf = season_foliage(v.bg.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue),
+        leaf_season(out.kind.y), tree_hash(seed ^ 0x2C1B3C6Du));
     out.tint = v.extra.z * 1.25;
     // The body's own motion: the same vertex at the previous pose.
     out.prev_clip = frame.prev_view_proj * vec4<f32>(v.bc.xyz + body_rotate(v.bd, local), 1.0);

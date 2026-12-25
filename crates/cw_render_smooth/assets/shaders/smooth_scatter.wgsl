@@ -108,6 +108,12 @@ fn vs_scatter(v: ScIn) -> ScVs {
     out.trans = leaf_translucency(style);
     out.ambient = v.data.y;
     out.color = v.ic.xyz;
+    if (v.data.x == 2.0) {
+        // Leaf cards follow the season of their style; the instance's own orientation (fixed,
+        // unlike its camera-relative position) picks the colour.
+        let h = tree_hash(bitcast<u32>(v.iq.y) ^ (bitcast<u32>(v.iq.w) * 0x27D4EB2Fu));
+        out.color = season_foliage(out.color, leaf_season(style), h);
+    }
     out.accent = v.ia.xyz;
     out.aux = v.data.w;
     out.foot = vec2<f32>(v.pos.y, v.ifade.w);
@@ -199,5 +205,8 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
         n = normalize(n0 - k * (bump - n0 * dot(bump, n0)));
     }
     albedo *= contact_shade(in.foot.x, in.foot.y);
+    // Soft parts (moss, fungi) neither gloss nor hold much snow; bark wets on every face.
+    let snow_k = select(select(1.0, 0.85, foliage), 0.6, part > 3.5);
+    albedo = weather_plant(albedo, wp, n0, &n, &trans, foliage || part > 3.5, part > 0.5 && part < 1.5, snow_k);
     return tree_out(in.rel, n, albedo, foliage, trans, ambient, motion_vector(in.pos, in.prev_clip));
 }

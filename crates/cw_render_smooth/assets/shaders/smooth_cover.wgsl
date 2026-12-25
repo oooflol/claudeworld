@@ -26,6 +26,8 @@ struct CoverVs {
     @location(3) color: vec3<f32>,
     @location(4) @interpolate(flat) id: u32,
     @location(5) prev_clip: vec4<f32>,
+    // Snow lying at the plant's base, 0..1.
+    @location(6) snow: f32,
 }
 
 // Keep in sync with ground_cover.rs.
@@ -44,9 +46,18 @@ const COVER_SWAY_M: f32 = 0.16;
 // Ground cover translucency (thin blades and petals).
 const COVER_TRANSLUCENCY: f32 = 0.8;
 
+// Snow lying at the base of a plant (on flat ground).
+fn cover_snow(v: CoverIn) -> f32 {
+    if (!weather_on(v.ip.y)) {
+        return 0.0;
+    }
+    return snow_amount(v.ip.xyz, 1.0);
+}
+
 // Camera-relative position of a vertex in the wind `w`, pushed by the bend actors by `push`
-// (`bend_push` at the base, computed once per vertex).
-fn cover_place(v: CoverIn, w: Wind, push: vec2<f32>) -> vec3<f32> {
+// (`bend_push` at the base, computed once per vertex). Deep snow buries the plant (it shrinks
+// into the snow), and blossoms close out of season (autumn and winter).
+fn cover_place(v: CoverIn, w: Wind, push: vec2<f32>, snow: f32) -> vec3<f32> {
     let base = v.ip.xyz - frame.cam_pos.xyz;
     let dist = length(base);
     // Deterministic thinning rank from the yaw (the CPU uses the same), scaled out smoothly as
@@ -56,7 +67,7 @@ fn cover_place(v: CoverIn, w: Wind, push: vec2<f32>) -> vec3<f32> {
     let thin = clamp((keep - rank) * 8.0, 0.0, 1.0);
     let grow = mix(1.0, COVER_FAR_GROWTH, smoothstep(COVER_THIN_START_M, COVER_THIN_FULL_M, dist));
     let fade = thin * grow * (1.0 - smoothstep(COVER_FADE_START_M, COVER_FADE_END_M, dist));
-    let scale = v.ip.w * fade;
+    let scale = v.ip.w * fade * (1.0 - 0.8 * smoothstep(0.4, 1.0, snow));
     // Level of detail: as the kept share of blades drops past a blade's rank it shrinks to the
     // base; the survivors widen across their width (the strip side is up x normal).
     let t_half = smoothstep(COVER_LOD_HALF_M.x, COVER_LOD_HALF_M.y, dist);
@@ -65,7 +76,10 @@ fn cover_place(v: CoverIn, w: Wind, push: vec2<f32>) -> vec3<f32> {
     let blade = clamp((share - v.lod.x) * 8.0, 0.0, 1.0);
     let gain = mix(mix(1.0, v.lod.z, t_half), v.lod.w, t_quarter);
     let side = cross(vec3<f32>(0.0, 1.0, 0.0), v.normal);
-    let p = (v.pos + side * (v.data.z * v.lod.y * (gain - 1.0))) * blade;
+    var p = (v.pos + side * (v.data.z * v.lod.y * (gain - 1.0))) * blade;
+    if (v.data.y > 0.5 && v.data.y < 1.5) {
+        p *= clamp(1.0 - env.season.w - 0.7 * env.season.z, 0.0, 1.0);
+    }
     var local = tree_rotate_y(p * scale, v.ic.w);
     let foot_h = max(local.y, 0.0);
     // Wind: a lean with the travelling gusts plus a quicker flutter across the wind, growing with
@@ -86,16 +100,18 @@ fn cover_place(v: CoverIn, w: Wind, push: vec2<f32>) -> vec3<f32> {
 @vertex
 fn vs_cover(v: CoverIn) -> CoverVs {
     let push = bend_push(v.ip.xyz - frame.cam_pos.xyz);
-    let rel = cover_place(v, frame_wind(0.0), push);
+    let snow = cover_snow(v);
+    let rel = cover_place(v, frame_wind(0.0), push, snow);
     var out: CoverVs;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
     out.rel = rel;
     out.normal = tree_rotate_y(v.normal, v.ic.w);
     out.data = v.data;
-    out.color = v.ic.xyz;
     out.id = bitcast<u32>(v.ip.x * 13.0 + v.ip.z * 7.0);
+    out.color = season_foliage(v.ic.xyz, SEASON_GRASS, tree_hash(out.id));
+    out.snow = snow;
     // Exact sway motion: the same vertex one wind step ago, in this frame's camera space.
-    out.prev_clip = frame.prev_view_proj * vec4<f32>(cover_place(v, frame_wind(wind_step_s()), push), 1.0);
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(cover_place(v, frame_wind(wind_step_s()), push, snow), 1.0);
     return out;
 }
 
@@ -163,5 +179,7 @@ fn fs_cover(in: CoverVs) -> Opaque {
         }
         tint = mix(0.6, 1.0, h);
     }
+    // Snow dusts the plant, most at the tips that stick out of it.
+    albedo = mix(albedo, SNOW_ALBEDO, in.snow * mix(0.35, 0.85, h));
     return tree_out(in.rel, n, albedo, true, COVER_TRANSLUCENCY, tint, motion_vector(in.pos, in.prev_clip));
 }

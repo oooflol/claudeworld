@@ -27,6 +27,7 @@ pub mod mesh_worker;
 pub mod mesher;
 pub mod physical;
 mod post;
+pub mod precip;
 pub mod renderer;
 mod resolve;
 mod resolve_fused;
@@ -38,6 +39,7 @@ pub mod terrain_tex;
 pub mod trees;
 mod uniform_skip;
 pub mod water;
+pub mod weather;
 pub mod wind;
 
 pub use bodies::{BodyAppearance, BodyCell, BodyFrame, BodyInstance, TreeBody};
@@ -173,6 +175,8 @@ pub struct SmoothStats {
     pub fauna_drawn: usize,
     /// Ambient particles (pollen, falling leaves, fireflies) drawn by the last frame.
     pub ambient_particles: usize,
+    /// Rain streaks and snowflakes drawn.
+    pub precip_particles: usize,
     /// Triangles of the animals drawn by the last frame's main pass.
     pub fauna_triangles: u64,
     /// Point lights in use.

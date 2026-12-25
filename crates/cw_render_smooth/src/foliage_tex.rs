@@ -91,6 +91,43 @@ pub fn style_translucency(style: u32) -> f32 {
     }
 }
 
+/// Season class of an evergreen style: needles keep their colour all year.
+pub const SEASON_EVERGREEN: u32 = 0;
+/// Season class of deciduous leaf blades: fresh in spring, gold to russet in autumn, dormant brown
+/// in winter.
+pub const SEASON_LEAF: u32 = 1;
+/// Season class of fern fronds: they turn copper-russet in autumn.
+pub const SEASON_FERN: u32 = 2;
+/// Season class of meadow grass and herbs: golden olive in autumn, straw in winter.
+pub const SEASON_GRASS: u32 = 3;
+
+/// How the foliage of `style` follows the seasons (`SEASON_*`): needle styles
+/// ([`is_needle_style`], juniper included) are evergreen, the fern and meadow styles have their
+/// own autumn colours, every other leaf blade is deciduous.
+pub fn style_season(style: u32) -> u32 {
+    if is_needle_style(style) {
+        SEASON_EVERGREEN
+    } else if style == STYLE_BRACKEN {
+        SEASON_FERN
+    } else if style == STYLE_MEADOW_PLUME {
+        SEASON_GRASS
+    } else {
+        SEASON_LEAF
+    }
+}
+
+/// WGSL constant of [`style_season`] per layer (`LEAF_SEASON`; needs `LEAF_STYLE_COUNT` of
+/// [`translucency_wgsl`]).
+pub fn season_wgsl() -> String {
+    let values: Vec<String> = (0..STYLE_COUNT as u32)
+        .map(|s| format!("{}u", style_season(s)))
+        .collect();
+    format!(
+        "const LEAF_SEASON: array<u32, {STYLE_COUNT}> = array<u32, {STYLE_COUNT}>({});\n",
+        values.join(", ")
+    )
+}
+
 /// WGSL constants of [`style_translucency`] per layer (`LEAF_TRANSLUCENCY`, `LEAF_STYLE_COUNT`).
 pub fn translucency_wgsl() -> String {
     let values: Vec<String> = (0..STYLE_COUNT as u32)
@@ -1074,6 +1111,36 @@ mod tests {
         assert!(wgsl.contains(&format!("array<f32, {STYLE_COUNT}>")));
         let list = wgsl.rsplit('(').next().unwrap_or("");
         assert_eq!(list.matches(", ").count(), STYLE_COUNT - 1);
+    }
+
+    #[test]
+    fn needles_are_evergreen_and_leaves_follow_the_seasons() {
+        for s in 0..STYLE_COUNT as u32 {
+            assert_eq!(
+                style_season(s) == SEASON_EVERGREEN,
+                is_needle_style(s),
+                "style {s}"
+            );
+        }
+        assert_eq!(style_season(STYLE_JUNIPER), SEASON_EVERGREEN);
+        assert_eq!(style_season(STYLE_BROADLEAF), SEASON_LEAF);
+        assert_eq!(style_season(STYLE_BRACKEN), SEASON_FERN);
+        assert_eq!(style_season(STYLE_MEADOW_PLUME), SEASON_GRASS);
+        let wgsl = season_wgsl();
+        assert!(wgsl.contains(&format!("array<u32, {STYLE_COUNT}>")));
+        // The shader's class constants agree.
+        let terrain = include_str!("../assets/shaders/smooth_terrain.wgsl");
+        for (name, v) in [
+            ("SEASON_EVERGREEN", SEASON_EVERGREEN),
+            ("SEASON_LEAF", SEASON_LEAF),
+            ("SEASON_FERN", SEASON_FERN),
+            ("SEASON_GRASS", SEASON_GRASS),
+        ] {
+            assert!(
+                terrain.contains(&format!("const {name}: u32 = {v}u;")),
+                "{name}"
+            );
+        }
     }
 
     #[test]

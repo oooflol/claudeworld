@@ -331,3 +331,35 @@ Voxels stay the truth; meshes here are proxies of them.
 - `ambient_particles/gpu.rs` + `smooth_ambient_particles.wgsl`: one instanced draw of 4-vertex strips (64-byte instances, 43 KB), after smoke and before post. It reads the scene depth (reverse-Z, no depth writes) and writes premultiplied HDR plus motion vectors (the velocity target, blended by coverage); without motion vectors the TAA resolve averaged the small moving quads away. Billboards are at least 1 px wide, with brightness scaled down to conserve energy. GPU timestamp slot `smooth_slots::AMBIENT` (`GpuTimings::ambient_ms`), `CW_SMOOTH_SKIP=ambient`, `SmoothStats::ambient_particles`.
 - `SmoothRenderer::understory_cover(centre, radius_m) -> Vec<UnderstoryCover>`: the shrubs whose rule has `animal_cover` or `browse`, with their footprint radius (half the mesh's horizontal extent times scale), in a deterministic order. `ScatterGpu::revision()` tells callers when the set changed.
 - Cost (`--bench-gpu-headless`, 3200 x 1800, timestamps around the pass, p50 / p95): Lab dusk (`--lab-preset 1 --sun 250,3`) 0.017 / 0.018 ms, Lab day (`--camera 12,11.8,28,215,2 --sun 215,22`) 0.018 / 0.020 ms, world dusk (`2222,181.2,2634,80,-8 --sun 260,3`) 0.024 / 0.029 ms. Napkin bound: 672 quads (2 700 vertices) and a few thousand covered pixels at 32 bytes each (two blended targets) is well under a microsecond of work, so the measured ~0.02 ms is the fixed cost of a render pass and its timestamps. Target 0.15 ms: met.
+
+## R7 Stage 2: weather, rain, wetness, snow and seasons
+
+- `weather.rs`: `WeatherInput` (rain and snowfall in mm/h, snow depth, snow line, day of year, clock, `WeatherOverrides`) goes to `SmoothRenderer::set_weather`, and the renderer advances a `WeatherTracker` once per frame. The resulting `WeatherState` (`SmoothRenderer::weather`) holds `rain_intensity`, `snow_intensity`, `wetness`, `snow_cover`, `snow_line_y_m` and `season_phase`:
+  - Wetness and snow cover ramp up with exposure time and fade slowly: drying takes 420 s, melting 900 s.
+  - Overrides apply at once.
+  - The summer stretch of the season keys gives zero spring, autumn and winter weights, so clear summer renders identically to before (tested, and pixel-diffed against the previous build).
+  - The state reaches the shaders through two `Env` vec4s (`weather`, `season`).
+- `precip.rs` + `smooth_precip.wgsl`: one instanced, depth-tested draw writing HDR and motion vectors after the ambient particles:
+  - Up to 1200 wind-slanted rain streaks and 1000 fluttering snowflakes, placed procedurally in nested camera-centred boxes (rain 12/24/48 m, snow 6/12/24 m) that wrap with a wind drift.
+  - Draws nothing when nothing falls.
+  - Timestamp slot `smooth_slots::PRECIP` (`GpuTimings::precip_ms`), `CW_SMOOTH_SKIP=precip`, `SmoothStats::precip_particles`.
+- Wet ground (`weather_ground` / `weather_film` in smooth_terrain.wgsl):
+  - Upward faces darken (porous ones most) and get a smoother, glossy water film that mirrors the SH sky with Fresnel.
+  - Level ground holds noise-placed puddles in steady rain.
+  - Turf stays mostly matte.
+  - Wet bark, wood and rock get a sun highlight (`weather_plant`).
+  - Water shows three layers of expanding rain rings.
+  - A storm raises the cloud coverage floor, greys the sky and clouds, and thickens the aerial haze.
+- Snow:
+  - Combines the global cover with the alpine band around the snow line, settling only on gentle slopes and broken up by drift noise.
+  - Covers the terrain, far ground, boulders, logs and upper crowns, patchily on foliage.
+  - Grass and wildflowers shrink under deep snow, and snow in shade gets a cool fill.
+- Seasons (`foliage_tex.rs` `style_season`, read from the foliage style, no species names):
+  - Evergreen needles never change.
+  - Leaves turn gold, amber or russet per plant (some late), bracken turns copper, grass golden olive.
+  - Winter is dormant brown; spring is a fresher green.
+- Cost: the voxel terrain pipeline exists in 8 variants, built from the `WET_FX` / `SNOW_FX` / `SEASON_FX` override constants (`weather::GroundFx`). Each frame draws the variant with only the shading that can show, because dead weather code in the already register-heavy `fs_chunk` cost ≈0.3 ms through occupancy alone. `fs_chunk` stays discard-free.
+- Measured on an M1 Pro, 3200 × 1800 offscreen, lab preset 2, as interleaved pairs:
+  - Clear summer: ≈+0.1 ms over the previous build.
+  - Rain: ≈+0.32 ms over clear; snow: ≈+0.29 ms over clear.
+  - The precipitation pass alone: 0.06 ms in rain, 0.04 ms in snow.

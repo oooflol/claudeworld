@@ -304,8 +304,9 @@ pub(crate) struct ImpostorGpu {
     atlas: Option<Atlas>,
     main: Bucket,
     shadow: Bucket,
-    /// Species slots that can have an impostor, as (centre, radius) in unit-height tree space.
-    species: Vec<(Vec3, f32)>,
+    /// Species slots that can have an impostor, as (centre, radius) in unit-height tree space,
+    /// and the season class of their foliage.
+    species: Vec<(Vec3, f32, u32)>,
     resident: ResidentSet,
     /// Species that were asked for while not resident.
     pending: std::collections::BTreeSet<usize>,
@@ -552,7 +553,11 @@ impl ImpostorGpu {
                 let (lo, hi) = bot.bounds(slot);
                 let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
                 // The bounding sphere of the box, a little padded, so no yaw clips the tree.
-                ((lo + hi) * 0.5, (hi - lo).length() * 0.5 * 1.02)
+                (
+                    (lo + hi) * 0.5,
+                    (hi - lo).length() * 0.5 * 1.02,
+                    bot.season(slot),
+                )
             })
             .collect();
         self.resident.clear();
@@ -576,7 +581,7 @@ impl ImpostorGpu {
         let info: Vec<f32> = self
             .species
             .iter()
-            .flat_map(|&(c, r)| [c.x, c.y, c.z, r, 0.0, 0.0, 0.0, 0.0])
+            .flat_map(|&(c, r, season)| [c.x, c.y, c.z, r, 0.0, season as f32, 0.0, 0.0])
             .collect();
         let species_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smooth impostor species"),
@@ -761,7 +766,7 @@ impl ImpostorGpu {
         layer: usize,
     ) -> bool {
         let started = std::time::Instant::now();
-        let (Some(atlas), Some(mesh), Some(&(centre, radius))) = (
+        let (Some(atlas), Some(mesh), Some(&(centre, radius, season))) = (
             self.atlas.as_ref(),
             bot.bake_mesh(slot),
             self.species.get(slot),
@@ -913,7 +918,7 @@ impl ImpostorGpu {
             centre.z,
             radius,
             layer as f32,
-            0.0,
+            season as f32,
             0.0,
             0.0,
         ];
@@ -942,7 +947,7 @@ impl ImpostorGpu {
     /// Culling bounds of an impostor of species `slot` standing at `rel` (camera relative),
     /// scaled to `height_m`: `(min, max)`.
     pub(crate) fn bounds(&self, slot: usize, rel: Vec3, height_m: f32) -> (Vec3, Vec3) {
-        let (c, r) = self.species[slot];
+        let (c, r, _) = self.species[slot];
         let centre = rel + c * height_m;
         let reach = Vec3::splat(r * height_m * 1.05);
         (centre - reach, centre + reach)

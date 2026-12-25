@@ -35,6 +35,7 @@ use crate::terrain_tex::{MATERIAL_SLOTS, MaterialGpu, TerrainTextures, material_
 use crate::trees::{SmoothTreeInstance, TreeGpu};
 use crate::uniform_skip::surely_empty;
 use crate::water::WaterGpu;
+use crate::weather::GroundFx;
 use crate::{MesherKind, SmoothError, SmoothStats};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
@@ -76,6 +77,8 @@ const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 /// kilometres of terrain gain the haze of tens: the world is small compared to the real
 /// atmosphere's scale and would otherwise look crystal clear.
 const AERIAL_DISTANCE_SCALE: f32 = 12.0;
+/// In full rain the aerial perspective distances grow by this share (rain mist and spray).
+const STORM_HAZE: f32 = 1.4;
 const CAS_SHARPNESS: f32 = 0.45;
 /// A camera jump of more than this many metres in one frame drops the temporal history.
 const RESET_DISTANCE_M: f64 = 25.0;
@@ -589,6 +592,10 @@ struct EnvUniform {
     wind_clock: [f32; 4],
     /// Bend actors: camera-relative feet position and radius (m).
     bend: [[f32; 4]; crate::wind::MAX_BEND_ACTORS],
+    /// Rain, snowfall, wetness, snow cover (0..1).
+    weather: [f32; 4],
+    /// Snow line (m), spring, autumn and winter weights.
+    season: [f32; 4],
 }
 
 /// The environment resources of the frame bind group (bindings 21 to 23).
@@ -775,6 +782,10 @@ pub struct SmoothRenderer {
     ambient_active: bool,
     /// Wind near the ground and the gust phase of the vegetation.
     wind: crate::wind::WindState,
+    /// Rain, snow, wet surfaces and the season (smoothed from the application's input).
+    weather: crate::weather::WeatherTracker,
+    /// Rain streaks and snowflakes.
+    precip: crate::precip::PrecipGpu,
     /// Bodies that push the vegetation aside (packed per frame around the camera).
     bend_actors: Vec<crate::wind::BendActor>,
     point_lights: Vec<PointLight>,
@@ -819,7 +830,9 @@ pub struct SmoothRenderer {
     offsets_bind: wgpu::BindGroup,
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
-    terrain_pipeline: wgpu::RenderPipeline,
+    /// The voxel terrain, one pipeline per [`GroundFx`] variant (by `GroundFx::index`): each frame
+    /// draws the one with only the weather shading that can show.
+    terrain_pipelines: Vec<wgpu::RenderPipeline>,
     far_pipeline: wgpu::RenderPipeline,
     gtao: GtaoPass,
     hdr_format: wgpu::TextureFormat,
@@ -1344,37 +1357,46 @@ impl SmoothRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("smooth terrain"),
-            layout: Some(&main_layout),
-            vertex: wgpu::VertexState {
-                module: &terrain_module,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[vertex_layout()],
-            },
-            primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            // Reverse-Z with an infinite far plane.
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &terrain_module,
-                entry_point: Some("fs_chunk"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_target,
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        // The voxel terrain in one variant per subset of the weather shading (`GroundFx`).
+        let make_terrain = |label: &str, constants: &[(&str, f64)]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&main_layout),
+                vertex: wgpu::VertexState {
+                    module: &terrain_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[vertex_layout()],
+                },
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                // Reverse-Z with an infinite far plane.
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample,
+                fragment: Some(wgpu::FragmentState {
+                    module: &terrain_module,
+                    entry_point: Some("fs_chunk"),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
+                    targets: &color_target,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let terrain_pipelines: Vec<wgpu::RenderPipeline> = (0..GroundFx::COUNT)
+            .map(|i| make_terrain("smooth terrain", &GroundFx::from_index(i).constants()))
+            .collect();
         let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("smooth far terrain"),
             layout: Some(&main_layout),
@@ -1511,6 +1533,14 @@ impl SmoothRenderer {
             SAMPLES,
             &frame_bgl,
         );
+        let precip = crate::precip::PrecipGpu::new(
+            device,
+            hdr_format,
+            VELOCITY_FORMAT,
+            DEPTH_FORMAT,
+            SAMPLES,
+            &frame_bgl,
+        );
         let timer = device
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY)
@@ -1601,6 +1631,8 @@ impl SmoothRenderer {
             ambient_crowns: Vec::new(),
             ambient_active: false,
             wind: crate::wind::WindState::default(),
+            weather: crate::weather::WeatherTracker::default(),
+            precip,
             bend_actors: Vec::new(),
             point_lights: Vec::new(),
             water_active: false,
@@ -1634,7 +1666,7 @@ impl SmoothRenderer {
             offsets_bind,
             shadow_pipeline,
             sky_pipeline,
-            terrain_pipeline,
+            terrain_pipelines,
             far_pipeline,
             gtao,
             hdr_format,
@@ -2276,6 +2308,17 @@ impl SmoothRenderer {
         self.wind.set(wind);
     }
 
+    /// Sets the weather and the season the next frame draws (see [`crate::weather`]): rain,
+    /// snow, wet surfaces, snow cover, the snow line and the season of the foliage.
+    pub fn set_weather(&mut self, input: crate::weather::WeatherInput) {
+        self.weather.set(input);
+    }
+
+    /// The weather the last prepared frame drew.
+    pub fn weather(&self) -> crate::weather::WeatherState {
+        self.weather.state()
+    }
+
     /// Sets the bodies that push the vegetation aside this frame (the player, animals); the
     /// nearest [`crate::wind::MAX_BEND_ACTORS`] to the camera are used.
     pub fn set_bend_actors(&mut self, actors: &[crate::wind::BendActor]) {
@@ -2403,6 +2446,7 @@ impl SmoothRenderer {
             fauna_animals: fauna.total,
             fauna_drawn: fauna.drawn,
             ambient_particles: self.ambient_gpu.len(),
+            precip_particles: self.precip.len() as usize,
             fauna_triangles: fauna.triangles,
             point_lights: self.point_lights.len(),
         }
@@ -4017,6 +4061,9 @@ impl SmoothRenderer {
                 crate::far_mesh::plan_water_depth_m(d, cam.x, cam.z, cam.y),
             )
         });
+        // The weather of this frame: rain deepens the haze and closes the cloud deck.
+        let weather = self.weather.advance();
+        let storm = weather.rain_intensity.max(0.8 * weather.snow_intensity);
         self.atmos.write(
             queue,
             &AtmosUniform {
@@ -4037,7 +4084,9 @@ impl SmoothRenderer {
                 cam_up: [up.x, up.y, up.z, 0.0],
                 misc: [
                     self.water.state().time_s,
-                    AERIAL_DISTANCE_SCALE * (settings.fog_density_per_m * 700.0),
+                    AERIAL_DISTANCE_SCALE
+                        * (settings.fog_density_per_m * 700.0)
+                        * (1.0 + STORM_HAZE * storm),
                     AERIAL_FAR_M,
                     0.0,
                 ],
@@ -4060,6 +4109,7 @@ impl SmoothRenderer {
                 reset,
                 underwater,
                 aerial_far_m: AERIAL_FAR_M,
+                storm,
             },
         );
         let water_grid = self.water.grid().cloned();
@@ -4071,6 +4121,14 @@ impl SmoothRenderer {
         let (bend, bend_count) = crate::wind::pack_bend_actors(cam, &self.bend_actors);
         let wind = self.wind.advance(bend_count);
         self.prepare_ambient(queue, cam, sun, &wind, settings.view_mode == ViewMode::Lit);
+        self.precip.prepare(
+            queue,
+            &weather,
+            Vec2::new(wind.wind[0], wind.wind[1]) * wind.wind[2],
+            self.wind.time_s(),
+            settings.view_mode == ViewMode::Lit,
+        );
+        let weather_u = weather.uniform();
         let env = EnvUniform {
             cloud_map: shadow.map,
             cloud_drift: shadow.drift,
@@ -4081,6 +4139,8 @@ impl SmoothRenderer {
             wind: wind.wind,
             wind_clock: wind.clock,
             bend,
+            weather: weather_u.weather,
+            season: weather_u.season,
         };
         queue.write_buffer(&self.env_buffer, 0, bytemuck::bytes_of(&env));
         let uniform = FrameUniform {
@@ -4176,6 +4236,9 @@ impl SmoothRenderer {
         }
         if self.ambient_active && !self.skip("ambient") {
             mask |= both(smooth_slots::AMBIENT);
+        }
+        if self.precip.active() && !self.skip("precip") {
+            mask |= both(smooth_slots::PRECIP);
         }
         mask
     }
@@ -4375,7 +4438,16 @@ impl SmoothRenderer {
             pass.set_pipeline(&self.sky_pipeline);
             pass.draw(0..3, 0..1);
         }
-        pass.set_pipeline(&self.terrain_pipeline);
+        let top_y_m = self
+            .draw
+            .main
+            .iter()
+            .map(|rp| (rp.1 + 1) as f32 * REGION_M)
+            .fold(f32::MIN, f32::max);
+        let fx = self.weather.state().ground_fx(top_y_m);
+        if let Some(p) = self.terrain_pipelines.get(fx.index()) {
+            pass.set_pipeline(p);
+        }
         // Voxel regions first: they hide most of the far terrain under them, which then fails
         // the depth test before it is shaded.
         if !self.skip("chunks") {
@@ -4470,6 +4542,13 @@ impl SmoothRenderer {
                 encoder,
                 hdr,
                 stamps(Some(smooth_slots::AMBIENT), Some(smooth_slots::AMBIENT + 1)),
+            );
+        }
+        if self.precip.active() && !self.skip("precip") {
+            self.encode_precip(
+                encoder,
+                hdr,
+                stamps(Some(smooth_slots::PRECIP), Some(smooth_slots::PRECIP + 1)),
             );
         }
         // Bloom and sun shafts of the finished frame (the resolve pass adds them).
@@ -4682,6 +4761,51 @@ impl SmoothRenderer {
             multiview_mask: None,
         });
         self.ambient_gpu.draw(&mut pass, &self.frame_bind);
+    }
+
+    /// The precipitation pass: one instanced draw of rain streaks and snowflakes over the lit
+    /// frame, depth tested against the opaque scene, writing motion vectors.
+    fn encode_precip(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("smooth precipitation"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.velocity,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.precip.draw(&mut pass, &self.frame_bind);
     }
 
     /// The smoke pass: marches the atmosphere window over the finished frame.
