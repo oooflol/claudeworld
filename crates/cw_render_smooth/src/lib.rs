@@ -27,6 +27,7 @@ pub mod impostors;
 pub mod lights;
 pub mod mesh_worker;
 pub mod mesher;
+pub mod micro_devices;
 pub mod physical;
 mod post;
 pub mod precip;
@@ -51,6 +52,7 @@ pub use mesher::{
     CellMask, ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, WaterMesh, WaterVertex,
     mesh_chunk, mesh_chunk_lod, mesh_chunk_lod_masked, mesh_chunk_water_lod,
 };
+pub use micro_devices::{MaterialGlow, MicroDeviceInstance, MicroDeviceMesh, MicroDeviceVertex};
 pub use physical::{PhysicalProxy, prop_intact};
 pub use renderer::SmoothRenderer;
 pub use trees::{
@@ -167,6 +169,10 @@ pub struct SmoothStats {
     pub bodies_drawn: usize,
     /// Voxel-body meshes cached.
     pub body_meshes: usize,
+    /// Placed micro-components handed to the renderer.
+    pub micro_devices: usize,
+    /// Of them, drawn by the last frame's main pass.
+    pub micro_drawn: usize,
     /// Physical props tracked (ADR 0009).
     pub physical_props: usize,
     /// Physical props intact (drawn as proxies).
