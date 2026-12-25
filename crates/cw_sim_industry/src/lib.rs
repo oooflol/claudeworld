@@ -3,10 +3,11 @@
 //! heat, light and a fuse, exact mass) plus a baked surface mesh, so the industry runs a
 //! component in microseconds per tick and never touches its cells again. Compiled components
 //! are placed in the world ([`MicroDeviceWorld`]), powered by generator buses or a bench
-//! battery, and saved with the world. [`compile_tool`] reads the same grid as a hand tool.
+//! battery, wired into circuits, and saved with the world. [`compile_tool`] reads the same grid as a hand tool.
 
 mod bench;
 mod blueprints;
+mod circuit_net;
 mod device_save;
 mod error;
 mod fnv;
@@ -24,11 +25,15 @@ pub use bench::{
 };
 pub use blueprints::{
     BLUEPRINT_CELL_M, Blueprint, best_conductor, best_handle, brightest_filament, hardest_rock,
-    heater_element, refractory_insulator, toughest_rock,
+    heater_element, knife_switch, refractory_insulator, toughest_rock,
+};
+pub use circuit_net::{
+    CopperWire, MAX_WIRE_SPAN_M, MicroDeviceId, Pin, PinRef, WIRE_CROSS_SECTION_M2, WIRE_SLACK,
+    WireError, WireId, WireReading, WireStock,
 };
 pub use device_save::{
-    GridSave, MICRO_SAVE_VERSION, MicroDeviceSave, MicroWorldSave, PersistError, grid_from_save,
-    grid_to_save,
+    GridSave, MICRO_SAVE_VERSION, MicroDeviceSave, MicroWorldSave, PersistError, WireSave,
+    grid_from_save, grid_to_save,
 };
 pub use error::{BlueprintError, CompileError, GridError};
 pub use micro_compile::{
