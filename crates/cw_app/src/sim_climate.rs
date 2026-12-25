@@ -95,6 +95,8 @@ pub struct ClimateTool {
     texture: Option<egui::TextureHandle>,
     texture_tick: u64,
     cfg: ClimateConfig,
+    /// World height of sea level, m.
+    sea_level_y_m: f64,
     /// `--set climate_ui=0`: the frame thread does nothing for the climate (diagnostic).
     frame_on: bool,
 }
@@ -139,6 +141,7 @@ pub fn create(
         cfg.storm = ron::from_str::<WeatherConfig>(&text)
             .with_context(|| format!("cannot parse {}", weather_path.display()))?;
     }
+    let sea_level_y_m = f64::from(plan.config().sea_level_m);
     let climatology = Arc::new(PlanClimatology::new(plan, cfg.clone()));
     let (mut climate, handle) = Climate::new(cfg.clone(), climatology, seed);
     let port = ClimatePort::new();
@@ -178,6 +181,7 @@ pub fn create(
             texture: None,
             texture_tick: u64::MAX,
             cfg,
+            sea_level_y_m,
             frame_on: coupling_on(overrides, "climate_ui"),
         },
         port,
@@ -234,6 +238,14 @@ impl ClimateTool {
         std::fs::write(&tmp, bytes).with_context(|| format!("cannot write {}", tmp.display()))?;
         std::fs::rename(&tmp, &self.state_path)
             .with_context(|| format!("cannot replace {}", self.state_path.display()))
+    }
+
+    /// What the renderer's weather bridge needs of the climate (see [`crate::weather`]).
+    pub fn weather_params(&self) -> crate::weather::ClimateParams<'_> {
+        crate::weather::ClimateParams {
+            cfg: &self.cfg,
+            sea_level_y_m: self.sea_level_y_m,
+        }
     }
 
     /// Cloud water column (mm) at which a block counts as fully clouded.
