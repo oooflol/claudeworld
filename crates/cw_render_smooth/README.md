@@ -30,6 +30,7 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   (`far_mesh::horizon_bytes`, second vertex stream, `vs_far`) that shadow terrain beyond the last
   cascade. The sky pass draws the clear sky; the volumetric clouds are composited over the frame.
 - **Smoke:** `set_smoke_grid` binds the atmosphere window; `smooth_smoke.wgsl` marches it after the water pass.
+- **Machines:** `machines::{machine_mesh, pipe_mesh}` build a shape per machine role and the pipe between two machines as `MicroDeviceMesh`es in metres, drawn by `set_micro_devices`; `set_plumes(&[plumes::Plume])` draws their smoke and steam (at most 16) in the smoke pass.
 
 Both meshers share everything but the vertex placement: a blurred `[1, 2, 1]^3` density, one vertex
 per sign-change cell, one quad per sign-change edge, the chunk mesh depends only on a 36^3 voxel

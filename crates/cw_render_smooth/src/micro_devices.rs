@@ -11,6 +11,7 @@
 
 pub mod blackbody;
 pub(crate) mod gpu;
+pub mod machines;
 pub mod sculpt_overlay;
 pub mod wires;
 

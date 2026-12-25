@@ -175,3 +175,156 @@ fn fs_smoke(in: SkyOutS) -> @location(0) vec4<f32> {
     let lit = acc * ap.a + ap.rgb * alpha;
     return vec4<f32>(finish(lit).rgb, alpha);
 }
+
+// ---- Smoke and steam of machines (plumes.rs) ----
+// A cone that widens as it rises and leans with the wind, filled with drifting puffs. The box
+// around it is drawn (its far sides) and the ray marched between the box and the opaque scene.
+
+struct Plume {
+    // Camera-relative foot (m), radius there (m).
+    base: vec4<f32>,
+    // Lean at the top (x, z) (m), height (m), extinction in the middle at the foot (1/m).
+    shape: vec4<f32>,
+    // Albedo, rise speed (m/s), seed, 0.
+    look: vec4<f32>,
+}
+
+@group(2) @binding(3) var<uniform> pl: array<Plume, 16>;
+
+const PL_STEPS: i32 = 28;
+// The radius grows by this share of the height; the box also holds the soft edge and the sway.
+const PL_SPREAD: f32 = 0.17;
+const PL_BOX: f32 = 0.3;
+
+struct PlumeVs {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) rel: vec3<f32>,
+    @location(1) @interpolate(flat) id: u32,
+}
+
+fn pl_lo(p: Plume) -> vec3<f32> {
+    let wide = 1.3 * p.base.w + PL_BOX * p.shape.z;
+    let lean = min(vec2<f32>(0.0), p.shape.xy);
+    return p.base.xyz + vec3<f32>(lean.x - wide, 0.0, lean.y - wide);
+}
+
+fn pl_hi(p: Plume) -> vec3<f32> {
+    let wide = 1.3 * p.base.w + PL_BOX * p.shape.z;
+    let lean = max(vec2<f32>(0.0), p.shape.xy);
+    return p.base.xyz + vec3<f32>(lean.x + wide, p.shape.z, lean.y + wide);
+}
+
+@vertex
+fn vs_plume(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> PlumeVs {
+    // Two triangles per face, counter-clockwise from outside.
+    var quad = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0));
+    let face = i / 6u;
+    let q = quad[i % 6u];
+    let axis = face / 2u;
+    var c = vec3<f32>(0.0);
+    if (face % 2u == 0u) {
+        c = vec3<f32>(1.0, q.x, q.y);
+    } else {
+        c = vec3<f32>(0.0, q.y, q.x);
+    }
+    // Cyclic, so the winding stays.
+    if (axis == 1u) {
+        c = c.zxy;
+    } else if (axis == 2u) {
+        c = c.yzx;
+    }
+    let rel = mix(pl_lo(pl[k]), pl_hi(pl[k]), c);
+    return PlumeVs(frame.view_proj * vec4<f32>(rel, 1.0), rel, k);
+}
+
+// Extinction (1/m) of plume `p` at the camera-relative point `rel`.
+fn pl_density(p: Plume, rel: vec3<f32>) -> f32 {
+    let h = (rel.y - p.base.y) / p.shape.z;
+    if (h <= 0.0 || h >= 1.0) {
+        return 0.0;
+    }
+    let time = frame.extra.x;
+    let up = rel.y - p.base.y - time * p.look.y;
+    // The column snakes a little more the higher it is.
+    let sway = vec2<f32>(sin(up * 1.9 + p.look.z), cos(up * 1.6 + 1.7 * p.look.z)) * 0.07 * h * p.shape.z;
+    let mid = p.base.xz + p.shape.xy * pow(h, 1.5) + sway;
+    let r = p.base.w + PL_SPREAD * p.shape.z * h;
+    let q = length(rel.xz - mid) / r;
+    if (q >= 1.3) {
+        return 0.0;
+    }
+    // Puffs: noise in the frame that rises with the gas, coarser where the plume is wide. The
+    // folds near the middle drift faster than the edge, which curls them.
+    let curl = up + 0.35 * r * q * q;
+    let at = vec3<f32>(rel.x - mid.x, curl, rel.z - mid.y) + vec3<f32>(p.look.z);
+    let coarse = mix(vnoise3(at * 4.2), vnoise3(at * 1.9 + 7.0), smoothstep(0.1, 0.7, h));
+    let puff = coarse * 0.58 + vnoise3(at * 8.7) * 0.28 + vnoise3(at * 19.0) * 0.14;
+    let body = smoothstep(0.42, 0.78, puff + 0.42 * (1.0 - q * q) - 0.1 - 0.12 * h);
+    let thin = p.base.w / r;
+    return p.shape.w * body * exp(-1.1 * q * q) * pow(thin, 0.8) * (1.0 - h) * smoothstep(0.0, 0.03, h);
+}
+
+@fragment
+fn fs_plume(in: PlumeVs) -> @location(0) vec4<f32> {
+    if (frame.misc.x != 0u) {
+        discard;
+    }
+    let p = pl[in.id];
+    let d = normalize(in.rel);
+    let lo = pl_lo(p);
+    let hi = pl_hi(p);
+    let inv = 1.0 / select(d, vec3<f32>(1.0e-6), abs(d) < vec3<f32>(1.0e-6));
+    let ta = lo * inv;
+    let tb = hi * inv;
+    let tmin = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), max(min(ta.z, tb.z), 0.0));
+    var tmax = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
+    let od = textureLoad(depth_copy, vec2<i32>(in.pos.xy), 0);
+    if (od > 0.0) {
+        tmax = min(tmax, (SK_NEAR_M / od) / max(dot(d, frame.cam_fwd.xyz), 1.0e-3));
+    }
+    if (tmax <= tmin) {
+        discard;
+    }
+    let dt = (tmax - tmin) / f32(PL_STEPS);
+    let jitter = sk_hash(in.pos.xy + vec2<f32>(frame.taa_info.x % 61.0, 0.0));
+    let sun = frame.sun.xyz;
+    let phase = 0.35 + 1.6 * hg_phase(dot(d, sun));
+    let sun_light = sun_color() * (frame.sun.w * phase * 0.5);
+    let sky = sky_irr_up() * (0.65 + 0.35 * d.y);
+    let nlights = min(frame.lights_info.x, 8u);
+    var trans = 1.0;
+    var acc = vec3<f32>(0.0);
+    for (var i = 0; i < PL_STEPS; i++) {
+        let rel = d * (tmin + (f32(i) + jitter) * dt);
+        let dens = pl_density(p, rel);
+        if (dens <= 1.0e-3) {
+            continue;
+        }
+        var light = sky;
+        if (sun.y > -0.02) {
+            light += sun_light * exp(-0.5 * pl_density(p, rel + sun * 0.35));
+        }
+        for (var li = 0u; li < nlights; li++) {
+            let pr = frame.lights[2u * li];
+            let dist = length(pr.xyz - rel);
+            if (dist < pr.w) {
+                let fall = 1.0 - dist / pr.w;
+                light += frame.lights[2u * li + 1u].rgb * (fall * fall / (1.0 + 2.0 * dist * dist)) * 0.5;
+            }
+        }
+        let step_t = exp(-dens * dt);
+        acc += trans * p.look.x * light * (1.0 - step_t);
+        trans *= step_t;
+        if (trans < 0.02) {
+            break;
+        }
+    }
+    let alpha = 1.0 - trans;
+    if (alpha < 1.0e-3) {
+        discard;
+    }
+    let ap = aerial(d * tmin);
+    return vec4<f32>(finish(acc * ap.a + ap.rgb * alpha).rgb, alpha);
+}

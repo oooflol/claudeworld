@@ -2418,6 +2418,12 @@ impl SmoothRenderer {
         self.micro.set_devices(&self.device, devices);
     }
 
+    /// Replaces the smoke and steam plumes of machines drawn this frame (see [`crate::plumes`]);
+    /// an empty list costs nothing.
+    pub fn set_plumes(&mut self, plumes: &[crate::plumes::Plume]) {
+        self.smoke.plumes.set(plumes);
+    }
+
     /// Sets the guides of the sculpting workspace; `None` (no workspace open) costs nothing.
     pub fn set_sculpt_overlay(
         &mut self,
@@ -4113,6 +4119,11 @@ impl SmoothRenderer {
         self.smoke_active = self.smoke.prepare(queue, cam, settings.smoke, |lo, hi| {
             main_frustum.intersects_aabb(lo, hi)
         });
+        let wind = self.wind.wind_m_s();
+        self.smoke_active |=
+            (self.smoke.plumes).prepare(queue, cam, wind, settings.smoke, |lo, hi| {
+                main_frustum.intersects_aabb(lo, hi)
+            });
         self.water_active = !self.draw.water.is_empty()
             || !self.draw.far_water.is_empty()
             || (self.water.has_grid() && self.water.patches() > 0);
