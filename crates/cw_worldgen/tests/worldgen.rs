@@ -337,7 +337,10 @@ fn ores_exist_have_tonnage_and_only_replace_host_rock() {
 fn surface_materials_follow_the_biome_layers() {
     let f = fixture();
     // On dry land, the voxel under the surface is a soil, sand, gravel, snow or rock: never air
-    // or water, and soil layers never appear below rock.
+    // or water, and soil layers never appear below rock. The one exception is a cave mouth: air
+    // the caves carved (the generator without caves has ground there), on steep ground only.
+    let caves = &f.data.geology.caves;
+    let steep = caves.mouth_slope.0.min(f.data.geology.cliffs.slope_start);
     let mut checked = 0;
     for x in (200..1300).step_by(97) {
         for z in (200..1300).step_by(89) {
@@ -357,7 +360,21 @@ fn surface_materials_follow_the_biome_layers() {
                 j.rem_euclid(32) as u32,
                 vz.rem_euclid(32) as u32,
             ));
-            assert!(!v.is_air(), "hole under the surface at {x},{z}");
+            if v.is_air() {
+                let bare = without_caves().generate_chunk(p).map(|c| {
+                    c.get(UVec3::new(
+                        vx.rem_euclid(32) as u32,
+                        j.rem_euclid(32) as u32,
+                        vz.rem_euclid(32) as u32,
+                    ))
+                });
+                let slope = f.plan.slope(xm, zm);
+                assert!(
+                    bare.is_some_and(|b| !b.is_air()) && slope >= steep,
+                    "hole under the surface at {x},{z} (plan slope {slope})"
+                );
+                continue;
+            }
             checked += 1;
         }
     }
@@ -433,12 +450,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// Re-recorded for Round-5 Stage 5: the new `copper` material shifts the ids of the materials
 /// after it (ids follow sorted names); the terrain itself is unchanged (with copper renamed to
 /// sort last the old values still match).
+/// Re-recorded for Round-8 Stage 2 caves (`caves.rs`): the ridged tunnel network with chambers,
+/// flat floors and cliff grottoes replaces the old two-field caves, and the groundwater table
+/// now follows the lowest nearby water (both samples change).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0xdb729945668f7da1, 0x21387b4f032f5709];
+    let expected: [u64; 2] = [0x1c30d65b92680a4a, 0x4bfc1a99ff4ed347];
     assert_eq!(got, expected);
 }
 
@@ -968,4 +988,264 @@ fn tree_proxies_match_the_voxel_trees() {
         checked += 1;
     }
     assert!(checked > 5);
+}
+
+/// The same world without caves (every cave radius factor zero), to tell carved voxels apart.
+fn without_caves() -> &'static PlanChunkSource {
+    static S: OnceLock<PlanChunkSource> = OnceLock::new();
+    S.get_or_init(|| {
+        let f = fixture();
+        let mut data = f.data.clone();
+        data.geology.caves.default_factor = 0.0;
+        data.geology.caves.factors.clear();
+        data.geology.caves.tag_factors.clear();
+        PlanChunkSource::new(f.plan.clone(), &f.registry, &data).expect("source")
+    })
+}
+
+/// Voxels of a block of chunks, `[y][z][x]`, from both generators: `(with caves, without)`.
+struct Block {
+    n: [i32; 3],
+    with: Vec<Voxel>,
+    without: Vec<Voxel>,
+}
+
+impl Block {
+    /// Chunks `c0 ..= c0 + (nc - 1)` on each axis.
+    fn load(c0: [i32; 3], nc: [i32; 3]) -> Self {
+        let n = [nc[0] * 32, nc[1] * 32, nc[2] * 32];
+        let len = (n[0] * n[1] * n[2]) as usize;
+        let mut b = Block {
+            n,
+            with: vec![Voxel::AIR; len],
+            without: vec![Voxel::AIR; len],
+        };
+        for cz in 0..nc[2] {
+            for cy in 0..nc[1] {
+                for cx in 0..nc[0] {
+                    let p = ChunkPos::new(c0[0] + cx, c0[1] + cy, c0[2] + cz);
+                    for (src, which) in [(&fixture().source, 0), (without_caves(), 1)] {
+                        let Some(c) = src.generate_chunk(p) else {
+                            continue;
+                        };
+                        for ly in 0..32 {
+                            for lz in 0..32 {
+                                for lx in 0..32 {
+                                    let v = c.get(UVec3::new(lx, ly, lz));
+                                    let i = b.idx([
+                                        cx * 32 + lx as i32,
+                                        cy * 32 + ly as i32,
+                                        cz * 32 + lz as i32,
+                                    ]);
+                                    if which == 0 {
+                                        b.with[i] = v;
+                                    } else {
+                                        b.without[i] = v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b
+    }
+
+    fn idx(&self, l: [i32; 3]) -> usize {
+        ((l[1] * self.n[2] + l[2]) * self.n[0] + l[0]) as usize
+    }
+
+    fn inside(&self, l: [i32; 3]) -> bool {
+        (0..3).all(|k| l[k] >= 0 && l[k] < self.n[k])
+    }
+
+    /// Air carved by the caves (rock without them).
+    fn carved_air(&self, l: [i32; 3]) -> bool {
+        let i = self.idx(l);
+        self.with[i].is_air() && !self.without[i].is_air()
+    }
+}
+
+/// A chunk column with a large carved cave in the top 40 m of rock of the fixture world:
+/// `(cx, cz, lowest chunk y)`. Found by scanning a coarse grid of chunk columns.
+fn cave_site() -> (i32, i32, i32) {
+    use rayon::prelude::*;
+    static SITE: OnceLock<(i32, i32, i32)> = OnceLock::new();
+    *SITE.get_or_init(|| {
+        let f = fixture();
+        // Initialised outside the parallel scan: a rayon worker inside a `OnceLock`
+        // initialiser can steal a scan task that waits for the same lock.
+        let without = without_caves();
+        let cols: Vec<(i32, i32)> = (90..390)
+            .step_by(13)
+            .flat_map(|cz| (90..390).step_by(13).map(move |cx| (cx, cz)))
+            .collect();
+        let best = cols
+            .par_iter()
+            .map(|&(cx, cz)| {
+                let top = f
+                    .source
+                    .surface_height_m((cx as f32 + 0.5) * 3.2, (cz as f32 + 0.5) * 3.2);
+                let y0 = ((top - 40.0) / 3.2).floor() as i32;
+                let mut carved = 0u32;
+                for cy in y0..y0 + 12 {
+                    let p = ChunkPos::new(cx, cy, cz);
+                    let (Some(a), Some(b)) =
+                        (f.source.generate_chunk(p), without.generate_chunk(p))
+                    else {
+                        continue;
+                    };
+                    for i in 0..32 * 32 * 32u32 {
+                        let l = UVec3::new(i % 32, (i / 32) % 32, i / 1024);
+                        carved += u32::from(a.get(l).is_air() && !b.get(l).is_air());
+                    }
+                }
+                (carved, cx, cz, y0)
+            })
+            .max()
+            .expect("columns");
+        assert!(best.0 > 5_000, "no cave in the scanned columns: {best:?}");
+        (best.1, best.2, best.3)
+    })
+}
+
+/// Caves carve connected passages into the rock under hillsides: around the site found by the
+/// scan, the connected carved air reaching the site is tens of cubic metres, runs at least 8 m
+/// horizontally, lies under rock, and has walkable floor with 1.8 m of headroom.
+#[test]
+fn caves_carve_connected_walkable_passages_under_the_hills() {
+    let (cx, cz, y0) = cave_site();
+    let b = Block::load([cx - 2, y0, cz - 2], [5, 12, 5]);
+    let start = (0..b.n[1])
+        .flat_map(|y| (0..32).flat_map(move |z| (0..32).map(move |x| [x + 64, y, z + 64])))
+        .find(|&l| b.carved_air(l))
+        .expect("carved air in the site column");
+    let mut seen = vec![false; b.with.len()];
+    let mut queue = std::collections::VecDeque::from([start]);
+    seen[b.idx(start)] = true;
+    let (mut volume, mut floors) = (0usize, 0usize);
+    let (mut lo, mut hi) = (start, start);
+    while let Some(l) = queue.pop_front() {
+        volume += 1;
+        for k in [0, 2] {
+            lo[k] = lo[k].min(l[k]);
+            hi[k] = hi[k].max(l[k]);
+        }
+        let below = [l[0], l[1] - 1, l[2]];
+        if b.inside(below)
+            && !b.with[b.idx(below)].is_air()
+            && (0..18).all(|k| {
+                let u = [l[0], l[1] + k, l[2]];
+                b.inside(u) && b.with[b.idx(u)].is_air()
+            })
+        {
+            floors += 1;
+        }
+        for d in [
+            [1, 0, 0],
+            [-1, 0, 0],
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, 1],
+            [0, 0, -1],
+        ] {
+            let n = [l[0] + d[0], l[1] + d[1], l[2] + d[2]];
+            if b.inside(n) && !seen[b.idx(n)] && b.carved_air(n) {
+                seen[b.idx(n)] = true;
+                queue.push_back(n);
+            }
+        }
+    }
+    let extent_m = ((hi[0] - lo[0]).max(hi[2] - lo[2])) as f32 * 0.1;
+    assert!(volume > 20_000, "connected cave of {volume} voxels");
+    assert!(extent_m >= 8.0, "cave runs {extent_m} m");
+    assert!(floors > 2_000, "{floors} floor voxels with headroom");
+    // Under rock: the start column holds solid voxels above the cave.
+    let above = (start[1]..b.n[1]).any(|y| !b.with[b.idx([start[0], y, start[2]])].is_air());
+    assert!(above, "the cave lies under the ground");
+}
+
+/// Cave chunks are bit-identical whether generated on one thread or four, chunk by chunk or a
+/// column at a time.
+#[test]
+fn cave_chunks_are_identical_on_one_and_four_threads() {
+    use rayon::prelude::*;
+    let (cx, cz, y0) = cave_site();
+    let f = fixture();
+    let chunks: Vec<ChunkPos> = (cz - 1..=cz + 1)
+        .flat_map(|z| (cx - 1..=cx + 1).flat_map(move |x| (y0..y0 + 12).map(move |y| (x, y, z))))
+        .map(|(x, y, z)| ChunkPos::new(x, y, z))
+        .collect();
+    let hashes = |threads| {
+        in_pool(threads, || {
+            chunks
+                .par_iter()
+                .map(|&p| chunk_hash(&f.source.generate_chunk(p)))
+                .collect::<Vec<u64>>()
+        })
+    };
+    let one = hashes(1);
+    assert_eq!(one, hashes(4));
+    let differs = chunks
+        .iter()
+        .zip(&one)
+        .filter(|&(&p, h)| *h != chunk_hash(&without_caves().generate_chunk(p)))
+        .count();
+    assert!(differs > 5, "only {differs} chunks hold caves");
+    let ys: Vec<i32> = (y0..y0 + 12).collect();
+    let mut by_column = Vec::new();
+    f.source
+        .generate_column_chunks(cx, cz, &ys, &mut |_, c| by_column.push(chunk_hash(&c)));
+    let single: Vec<u64> = ys
+        .iter()
+        .map(|&y| chunk_hash(&f.source.generate_chunk(ChunkPos::new(cx, y, cz))))
+        .collect();
+    assert_eq!(by_column, single);
+}
+
+/// No cave comes near a river, lake or sea: under open water every voxel from `water_roof_m`
+/// below the bed up to the water surface is what the generator gives without caves.
+#[test]
+fn caves_keep_clear_of_river_lake_and_sea_beds() {
+    let f = fixture();
+    let roof = f.data.geology.caves.water_roof_m;
+    let mut checked = 0usize;
+    for p in surface_chunks() {
+        let (a, b) = (
+            f.source.generate_chunk(p),
+            without_caves().generate_chunk(p),
+        );
+        let (Some(a), Some(b)) = (a, b) else {
+            continue;
+        };
+        for lz in (0..32).step_by(2) {
+            for lx in (0..32).step_by(2) {
+                let xm = ((p.0.x * 32 + lx) as f32 + 0.5) * 0.1;
+                let zm = ((p.0.z * 32 + lz) as f32 + 0.5) * 0.1;
+                let wl = f.plan.water_level_m(xm, zm);
+                if wl.is_nan() {
+                    continue;
+                }
+                let bed = f.source.surface_height_m(xm, zm);
+                for ly in 0..32 {
+                    let ym = ((p.0.y * 32 + ly) as f32 + 0.5) * 0.1;
+                    if ym <= bed - roof + 0.5 || ym > wl {
+                        continue;
+                    }
+                    let l = UVec3::new(lx as u32, ly as u32, lz as u32);
+                    assert_eq!(
+                        a.get(l),
+                        b.get(l),
+                        "cave voxel near the bed at {xm},{ym},{zm}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        checked > 10_000,
+        "only {checked} voxels under water checked"
+    );
 }

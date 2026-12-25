@@ -926,8 +926,9 @@ pub struct GeologyData {
     pub province_warp_frequency_per_m: f32,
     /// The provinces.
     pub provinces: Vec<ProvinceData>,
-    /// Cave parameters.
-    pub caves: CavesData,
+    /// The cave network.
+    #[serde(default)]
+    pub caves: CaveConfig,
     /// Lateral variation of the strata (thickness, pinch-outs, dip).
     #[serde(default)]
     pub variation: VariationData,
@@ -1166,13 +1167,14 @@ impl Default for VariationData {
     }
 }
 
-/// Groundwater: the water table is the highest water surface (river, lake, sea) reaching a
-/// point minus a gradient per metre of distance; caves below it are flooded.
+/// Groundwater: under open water the water table is the water surface; elsewhere it is the
+/// lowest water surface (river, lake, sea) nearby plus a gradient per metre of distance, so it
+/// rises gently under hills. Caves below it are flooded.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GroundwaterData {
-    /// Fall of the water table per metre away from the nearest water surface; 0 floods only
-    /// the caves directly under open water.
+    /// Rise of the water table per metre away from water; 0 floods only the caves directly
+    /// under open water.
     pub gradient: f32,
 }
 
@@ -1217,25 +1219,182 @@ pub struct ProvinceData {
     pub fold_scale: f32,
 }
 
-/// Worm caves.
+/// The cave network (`geology.ron` `caves`): winding tunnels where the zero surfaces of two
+/// smooth, domain-warped 3D noise fields cross (`n1^2 + n2^2 < r^2`), widened into chambers in
+/// places, with flattened floors, kept under a rock roof on flat ground and opening as grottoes
+/// in cliffs and steep rocky slopes. Every missing field takes its default.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CavesData {
-    /// Noise frequency.
+#[serde(default, deny_unknown_fields)]
+pub struct CaveConfig {
+    /// Frequency of the two tunnel noise fields (1/m); tunnels lie roughly `0.5 / f` apart.
     pub frequency_per_m: f32,
-    /// Slab half-thickness in noise units.
-    pub threshold: f32,
-    /// Minimum rock above a cave.
+    /// Nominal horizontal tunnel radius in metres (scaled by the host rock factor and chambers).
+    pub radius_m: f32,
+    /// Vertical squash of the tunnel noise: above 1 the network runs flatter (fewer shafts).
+    pub vertical_scale: f32,
+    /// Height of a passage over its width (an elliptic cross section).
+    pub height_ratio: f32,
+    /// Amplitude (m) of the slow vertical wander of the network.
+    pub vertical_amplitude_m: f32,
+    /// Frequency (1/m) of the vertical wander.
+    pub vertical_frequency_per_m: f32,
+    /// Horizontal domain warp amplitude (m) that bends the passages.
+    pub warp_m: f32,
+    /// Frequency (1/m) of the domain warp.
+    pub warp_frequency_per_m: f32,
+    /// Frequency (1/m) of the chamber noise.
+    pub chamber_frequency_per_m: f32,
+    /// Chamber noise value (in `[-1, 1)`) above which passages widen.
+    pub chamber_threshold: f32,
+    /// Radius scale at the chamber noise maximum (>= 1).
+    pub chamber_scale: f32,
+    /// Share of the tunnel height at the bottom left solid, so the floor is flat and walkable.
+    pub floor_fill: f32,
+    /// Minimum cover (m) between a cave and the lowest ground within two plan cells, on flat
+    /// ground (no sinkholes in meadows).
     pub roof_m: f32,
-    /// Minimum rock between a cave and a river or lake bed.
+    /// Below the roof limit passages narrow to a rounded dome over this height (m).
+    pub taper_m: f32,
+    /// Plan slope range over which the roof requirement relaxes to the local surface, so tunnels
+    /// break out of steep rocky slopes as cave mouths.
+    pub mouth_slope: Range,
+    /// Cliff mask range (see `cliffs`) over which the roof requirement relaxes the same way.
+    pub mouth_cliff_mask: Range,
+    /// Minimum rock (m) left under any soil at a mouth (loose ground never hangs over a void).
+    pub mouth_soil_rock_m: f32,
+    /// Horizontal reach (m) of rivers, lakes and the sea that keeps caves away.
+    pub water_reach_m: f32,
+    /// Minimum rock (m) between a cave and a river, lake or sea bed within the reach.
     pub water_roof_m: f32,
-    /// Factor for materials not in `factors`.
+    /// Minimum height (m) of a cave above a water surface within the reach.
+    pub water_clearance_m: f32,
+    /// Radius factor for materials neither listed in `factors` nor tagged in `tag_factors`.
     pub default_factor: f32,
-    /// Radius factor by host material.
+    /// Radius factor by host material name (0 keeps the material uncarved).
     pub factors: Vec<(String, f32)>,
+    /// Radius factor by material tag (for materials not in `factors`; the largest match wins).
+    pub tag_factors: Vec<(String, f32)>,
     /// Flooding of caves below the water table.
-    #[serde(default)]
     pub groundwater: GroundwaterData,
+}
+
+impl Default for CaveConfig {
+    fn default() -> Self {
+        Self {
+            frequency_per_m: 0.012,
+            radius_m: 2.0,
+            vertical_scale: 2.0,
+            height_ratio: 0.8,
+            vertical_amplitude_m: 4.0,
+            vertical_frequency_per_m: 0.01,
+            warp_m: 6.0,
+            warp_frequency_per_m: 0.025,
+            chamber_frequency_per_m: 0.025,
+            chamber_threshold: 0.55,
+            chamber_scale: 1.6,
+            floor_fill: 0.25,
+            roof_m: 6.0,
+            taper_m: 2.5,
+            mouth_slope: (0.55, 0.95),
+            mouth_cliff_mask: (0.2, 0.6),
+            mouth_soil_rock_m: 0.6,
+            water_reach_m: 12.0,
+            water_roof_m: 9.0,
+            water_clearance_m: 2.5,
+            default_factor: 0.0,
+            factors: Vec::new(),
+            tag_factors: Vec::new(),
+            groundwater: GroundwaterData::default(),
+        }
+    }
+}
+
+impl CaveConfig {
+    fn validate(
+        &self,
+        file: &'static str,
+        registry: &MaterialRegistry,
+    ) -> Result<(), WorldgenError> {
+        for (what, v) in [
+            ("caves.frequency_per_m", self.frequency_per_m),
+            ("caves.radius_m", self.radius_m),
+            ("caves.vertical_scale", self.vertical_scale),
+            (
+                "caves.vertical_frequency_per_m",
+                self.vertical_frequency_per_m,
+            ),
+            ("caves.warp_frequency_per_m", self.warp_frequency_per_m),
+            (
+                "caves.chamber_frequency_per_m",
+                self.chamber_frequency_per_m,
+            ),
+        ] {
+            check_positive(file, what, v)?;
+        }
+        for (what, v) in [
+            ("caves.vertical_amplitude_m", self.vertical_amplitude_m),
+            ("caves.warp_m", self.warp_m),
+            ("caves.roof_m", self.roof_m),
+            ("caves.taper_m", self.taper_m),
+            ("caves.mouth_soil_rock_m", self.mouth_soil_rock_m),
+            ("caves.water_reach_m", self.water_reach_m),
+            ("caves.water_roof_m", self.water_roof_m),
+            ("caves.water_clearance_m", self.water_clearance_m),
+            ("caves.default_factor", self.default_factor),
+            ("caves.groundwater.gradient", self.groundwater.gradient),
+        ] {
+            if !v.is_finite() || v < 0.0 {
+                return Err(invalid(file, format!("{what} must be >= 0")));
+            }
+        }
+        if !(0.5..=8.0).contains(&self.radius_m) {
+            return Err(invalid(file, "caves.radius_m must be within 0.5..=8"));
+        }
+        if !(0.5..=4.0).contains(&self.vertical_scale) {
+            return Err(invalid(file, "caves.vertical_scale must be within 0.5..=4"));
+        }
+        if !(0.3..=2.0).contains(&self.height_ratio) {
+            return Err(invalid(file, "caves.height_ratio must be within 0.3..=2"));
+        }
+        if !(0.0..0.45).contains(&self.floor_fill) {
+            return Err(invalid(file, "caves.floor_fill must be within 0..0.45"));
+        }
+        if !(-1.0..1.0).contains(&self.chamber_threshold) {
+            return Err(invalid(
+                file,
+                "caves.chamber_threshold must be within -1..1",
+            ));
+        }
+        if !(1.0..=3.0).contains(&self.chamber_scale) {
+            return Err(invalid(file, "caves.chamber_scale must be within 1..=3"));
+        }
+        for (what, r) in [
+            ("caves.mouth_slope", self.mouth_slope),
+            ("caves.mouth_cliff_mask", self.mouth_cliff_mask),
+        ] {
+            if !(r.0.is_finite() && r.1.is_finite() && 0.0 <= r.0 && r.0 < r.1) {
+                return Err(invalid(file, format!("{what}: need 0 <= start < end")));
+            }
+        }
+        for (m, f) in &self.factors {
+            check_material(file, registry, m)?;
+            if !f.is_finite() || *f < 0.0 {
+                return Err(invalid(file, "cave factors must be >= 0"));
+            }
+        }
+        for (t, f) in &self.tag_factors {
+            if !registry.iter().any(|(_, m)| m.tags.contains(t)) {
+                return Err(invalid(
+                    file,
+                    format!("caves.tag_factors: no material is tagged `{t}`"),
+                ));
+            }
+            if !f.is_finite() || *f < 0.0 {
+                return Err(invalid(file, "cave tag factors must be >= 0"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CliffsData {
@@ -1330,8 +1489,6 @@ impl GeologyData {
             ("fold.frequency_per_m", self.fold.frequency_per_m),
             ("fold.amplitude_m", self.fold.amplitude_m),
             ("province_frequency_per_m", self.province_frequency_per_m),
-            ("caves.frequency_per_m", self.caves.frequency_per_m),
-            ("caves.threshold", self.caves.threshold),
         ] {
             check_positive(F, what, v)?;
         }
@@ -1368,10 +1525,6 @@ impl GeologyData {
         for (what, x) in [
             ("variation.thickness_amplitude", v.thickness_amplitude),
             ("variation.detail_amplitude", v.detail_amplitude),
-            (
-                "caves.groundwater.gradient",
-                self.caves.groundwater.gradient,
-            ),
         ] {
             if !x.is_finite() || x < 0.0 {
                 return Err(invalid(F, format!("{what} must be >= 0")));
@@ -1392,12 +1545,7 @@ impl GeologyData {
         if v.dip_deg.0 < 0.0 || v.dip_deg.1 > 30.0 {
             return Err(invalid(F, "variation.dip_deg must be within 0..=30"));
         }
-        for (m, f) in &self.caves.factors {
-            check_material(F, registry, m)?;
-            if !f.is_finite() || *f < 0.0 {
-                return Err(invalid(F, "cave factors must be >= 0"));
-            }
-        }
+        self.caves.validate(F, registry)?;
         Ok(())
     }
 }

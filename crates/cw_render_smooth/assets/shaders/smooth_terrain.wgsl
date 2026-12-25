@@ -782,9 +782,11 @@ struct VsOut {
     @location(6) prev_clip: vec4<f32>,
     // Sine of the far terrain's horizon towards the sun (0..1), -2 where it is not baked.
     @location(7) horizon: f32,
-    // Far terrain only: 1 = opaque, 0 = fully hidden by the voxel terrain over the loaded columns,
-    // dithered in between (the seam band, see `place_vertex`).
-    @location(8) far_keep: f32,
+    // Far terrain: 1 = opaque, 0 = fully hidden by the voxel terrain over the loaded columns,
+    // dithered in between (the seam band, see `place_vertex`). Voxel chunks: the baked sky
+    // visibility (sky_vis.rs: 1 under the open sky, about 0 deep in a cave). One varying serves
+    // both, so the chunk pass interpolates no extra value.
+    @location(8) keep_sky: f32,
 }
 
 fn column_loaded(abs_xz: vec2<f32>) -> bool {
@@ -866,12 +868,12 @@ fn place_vertex(
     normal: vec3<f32>,
     mat_ids: u32,
     mat_w: vec4<f32>,
-    ao: f32,
+    ao_sky: vec2<f32>,
     instance: u32,
 ) -> VsOut {
     let o = offsets[instance];
     var rel = pos + o.xyz;
-    var keep = 1.0;
+    var keep = ao_sky.y;
     if (o.w > 0.5) {
         // Far terrain (absolute positions) sinks under the voxels at the edge of the loaded area
         // and dissolves out further in.
@@ -889,10 +891,10 @@ fn place_vertex(
     out.mat_ids = mat_ids;
     out.mat_w = mat_w;
     out.far_flag = o.w;
-    out.ao = ao;
+    out.ao = ao_sky.x;
     out.prev_clip = frame.prev_view_proj * vec4<f32>(rel, 1.0);
     out.horizon = -2.0;
-    out.far_keep = keep;
+    out.keep_sky = keep;
     return out;
 }
 
@@ -902,10 +904,10 @@ fn vs_main(
     @location(1) normal: vec3<f32>,
     @location(2) mat_ids: u32,
     @location(3) mat_w: vec4<f32>,
-    @location(4) ao: f32,
+    @location(4) ao_sky: vec2<f32>,
     @builtin(instance_index) instance: u32,
 ) -> VsOut {
-    return place_vertex(pos, normal, mat_ids, mat_w, ao, instance);
+    return place_vertex(pos, normal, mat_ids, mat_w, ao_sky, instance);
 }
 
 // Far clipmap vertex: like `vs_main`, plus the baked horizon (sine of the elevation of the
@@ -916,11 +918,11 @@ fn vs_far(
     @location(1) normal: vec3<f32>,
     @location(2) mat_ids: u32,
     @location(3) mat_w: vec4<f32>,
-    @location(4) ao: f32,
+    @location(4) ao_sky: vec2<f32>,
     @location(5) horizon: vec2<u32>,
     @builtin(instance_index) instance: u32,
 ) -> VsOut {
-    var out = place_vertex(pos, normal, mat_ids, mat_w, ao, instance);
+    var out = place_vertex(pos, normal, mat_ids, mat_w, ao_sky, instance);
     let az = fract(atan2(frame.sun.z, frame.sun.x) * 0.15915494 + 1.0) * 8.0;
     let i0 = u32(floor(az)) & 7u;
     let i1 = (i0 + 1u) & 7u;
@@ -1090,6 +1092,20 @@ fn point_lights(rel: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32) -> Point
 // occludes them separately and applies the aerial perspective. `ng` is the geometric normal for
 // the shadow offset. `ao` (1 = open) scales the ambient light and the specular in cavities.
 fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>, rough: f32, ao: f32) -> Lit {
+    return shade_surface_sky(rel, n, ng, albedo, rough, ao, 1.0);
+}
+
+// Share of the sky and ground-bounce light that still reaches a surface with sky visibility
+// `sky` (1 open, 0 deep in a cave): a little stays, so cave walls remain faintly legible once the
+// eye has adapted.
+fn sky_ambient_scale(sky: f32) -> f32 {
+    return mix(0.03, 1.0, sky);
+}
+
+// `shade_surface` with the baked sky visibility of the terrain: it dims the sky and ground-bounce
+// ambient (and the rim) of caves and deep overhangs. The point lights (lanterns, lamps, furnaces)
+// are not touched, so they light a dark cave fully.
+fn shade_surface_sky(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>, rough: f32, ao: f32, sky: f32) -> Lit {
     let dist = length(rel);
     let d = rel / max(dist, 1.0e-4);
     let sun = frame.sun.xyz;
@@ -1100,7 +1116,8 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
         vis = sun_visibility(rel, ng, dot(rel, frame.cam_fwd.xyz), ndl) * cloud_sun_shadow(rel);
     }
     let sun_col = sun_color();
-    let ambient = ambient_light(n);
+    let sky_k = sky_ambient_scale(sky);
+    let ambient = ambient_light(n) * sky_k;
     let direct_diffuse = albedo * (sun_col * (max(ndl, 0.0) * sun_i * vis));
 
     // GGX specular + Fresnel rim, roughness from the material data.
@@ -1124,7 +1141,7 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     let pl = point_lights(rel, n, vdir, rough_aa);
     var l: Lit;
     l.direct = direct_diffuse + sun_col * spec;
-    l.ambient = albedo * ambient * ao + sky_irr_up() * albedo * rim * max(n.y * 0.5 + 0.5, 0.0) * ao
+    l.ambient = albedo * ambient * ao + sky_irr_up() * albedo * rim * max(n.y * 0.5 + 0.5, 0.0) * ao * sky_k
         + albedo * pl.diffuse + pl.spec * mix(0.4, 1.0, ao);
     return l;
 }
@@ -1137,14 +1154,14 @@ fn fs_chunk(in: VsOut) -> Opaque {
 }
 
 // Far clipmap: dissolves into the voxel terrain over the seam band inside the loaded columns
-// (dithered by `far_keep`, interleaved gradient noise) so carved riverbanks, caves and dug holes
+// (dithered by `keep_sky`, interleaved gradient noise) so carved riverbanks, caves and dug holes
 // never show the coarse far mesh poking through, and no hard rectangle marks the chunk border.
 // Columns that are not loaded always show the far terrain. The normal, the material pair and the
 // forest canopy come from the baked ring textures instead of the coarse vertices.
 @fragment
 fn fs_far(in: VsOut) -> Opaque {
     let abs_xz = (frame.cam_pos.xyz + in.rel).xz;
-    if (column_loaded(abs_xz) && in.far_keep <= ign(in.pos.xy)) {
+    if (column_loaded(abs_xz) && in.keep_sky <= ign(in.pos.xy)) {
         discard;
     }
     let s = far_surface(in, abs_xz);
@@ -1377,14 +1394,16 @@ struct Weathered {
 
 // Rain and snow on the ground (`ng` the smooth geometric normal, `grass` the share of turf):
 // upward faces darken and turn glossy while wet (turf less, its blades stay matte), nearly flat
-// ground holds level puddles in steady rain, and snow settles on top.
-fn weather_ground(albedo: vec3<f32>, rough: f32, n: vec3<f32>, ng: vec3<f32>, wp: vec3<f32>, grass: f32) -> Weathered {
+// ground holds level puddles in steady rain, and snow settles on top. `sky` is the baked sky
+// visibility: cave floors and deep overhangs stay dry and free of snow.
+fn weather_ground(albedo: vec3<f32>, rough: f32, n: vec3<f32>, ng: vec3<f32>, wp: vec3<f32>, grass: f32, sky: f32) -> Weathered {
     var w = Weathered(albedo, rough, n, 0.0, 0.0);
     if (!weather_on(wp.y)) {
         return w;
     }
-    let snow = snow_amount(wp, ng.y);
-    let wet = select(0.0, env.weather.z, WET_FX);
+    let exposed = smoothstep(0.35, 0.75, sky);
+    let snow = snow_amount(wp, ng.y) * exposed;
+    let wet = select(0.0, env.weather.z, WET_FX) * exposed;
     if (wet > 0.0) {
         var k = wet * smoothstep(0.25, 0.75, ng.y) * (1.0 - snow);
         // Rough porous surfaces darken the most, smooth ones (already dark and glossy) less.
@@ -1676,7 +1695,8 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     if (grass_w > 0.0) {
         albedo = mix(albedo, season_foliage(albedo, SEASON_GRASS, 0.5), grass_w);
     }
-    let wx = weather_ground(albedo, rough, n, n_geom, wp, grass_w);
+    // The far terrain has no caves: it is all under the open sky.
+    let wx = weather_ground(albedo, rough, n, n_geom, wp, grass_w, 1.0);
     albedo = wx.albedo;
     rough = wx.rough;
     n = wx.n;
@@ -1817,7 +1837,7 @@ fn shade_chunk(in: VsOut) -> Opaque {
     if (grass_w > 0.0) {
         albedo = mix(albedo, season_foliage(albedo, SEASON_GRASS, 0.5), grass_w);
     }
-    let wx = weather_ground(albedo, rough, n, n_geom, wp, grass_w);
+    let wx = weather_ground(albedo, rough, n, n_geom, wp, grass_w, in.keep_sky);
     albedo = wx.albedo;
     rough = wx.rough;
     n = wx.n;
@@ -1829,8 +1849,8 @@ fn shade_chunk(in: VsOut) -> Opaque {
     if (view == 1u) {
         return make_flat(albedo, n, vel);
     }
-    var lit = shade_surface(in.rel, n, n_geom, albedo, rough, in.ao);
-    lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao);
+    var lit = shade_surface_sky(in.rel, n, n_geom, albedo, rough, in.ao, in.keep_sky);
+    lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao * sky_ambient_scale(in.keep_sky));
     lit.ambient = lit.ambient * snow_shade_tint(wx.snow) + weather_film(wx.film, n_geom, in.rel) * in.ao;
     lit.direct *= 1.0 + snow_glint(wx.snow, n_geom, in.rel);
     return make_opaque(lit, n_geom, vel);

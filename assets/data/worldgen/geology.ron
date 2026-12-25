@@ -148,20 +148,44 @@
             freeboard_m: 0.3,
         ),
     ),
-    // 3D worm caves: the intersection of two noise zero-surfaces. Rock-specific factor scales the
-    // tube radius (limestone dissolves, granite barely does).
+    // The cave network: winding tunnels where the zero surfaces of two smooth, domain-warped 3D
+    // noise fields cross (round tubes of radius_m around the crossing line, height_ratio times as
+    // high as wide; vertical_scale flattens the network), widened into chambers in places. The
+    // lower floor_fill of each passage stays solid, so floors are flat and walkable. Under flat ground a
+    // cave keeps roof_m of cover below the lowest ground within two plan cells and closes in a
+    // dome over taper_m; on steep rocky slopes and cliffs (mouth_slope, mouth_cliff_mask) the
+    // limit relaxes to the base of the soil, so passages break out as cave mouths and grottoes.
+    // Near rivers, lakes and the sea (water_reach_m) no cave comes within water_roof_m below the
+    // bed or water_clearance_m above the water surface. Rock factors scale the radius
+    // (limestone dissolves, granite barely does); materials with factor 0 stay uncarved.
     caves: (
-        frequency_per_m: 0.010,
-        // Half-thickness of each noise slab; the tube radius is about threshold / (2 pi f).
-        threshold: 0.070,
-        // Minimum rock between a cave and the surface, and between a cave and a river or lake bed.
-        roof_m: 5.0,
+        frequency_per_m: 0.012,
+        radius_m: 2.0,
+        vertical_scale: 2.0,
+        height_ratio: 0.8,
+        vertical_amplitude_m: 4.0,
+        vertical_frequency_per_m: 0.01,
+        warp_m: 6.0,
+        warp_frequency_per_m: 0.025,
+        chamber_frequency_per_m: 0.025,
+        chamber_threshold: 0.55,
+        chamber_scale: 1.6,
+        floor_fill: 0.25,
+        roof_m: 6.0,
+        taper_m: 2.5,
+        mouth_slope: (0.55, 0.95),
+        mouth_cliff_mask: (0.2, 0.6),
+        mouth_soil_rock_m: 0.6,
+        water_reach_m: 12.0,
         water_roof_m: 9.0,
-        // Radius scale for materials not listed below.
+        water_clearance_m: 2.5,
         default_factor: 0.0,
-        factors: [("limestone", 1.8), ("sandstone", 0.9), ("shale", 0.6), ("granite", 0.5), ("basalt", 0.7)],
-        // Caves below the water table are flooded. The table is the highest river, lake or sea
-        // surface reaching a point, falling by `gradient` per metre of distance from it.
+        factors: [("limestone", 1.35), ("sandstone", 1.05), ("shale", 0.95), ("granite", 0.85), ("basalt", 0.95)],
+        // Ore bodies are cut like their host rock, so veins show on cave walls.
+        tag_factors: [("ore", 1.0)],
+        // Caves below the water table are flooded. Under open water the table is its surface;
+        // elsewhere it is the lowest river, lake or sea surface nearby plus `gradient` per metre
+        // of distance (it rises gently under hills).
         groundwater: (gradient: 0.02),
     ),
 )

@@ -7,10 +7,10 @@
 //!
 //! Per column: surface height (bicubic plan height plus at most 1 m of detail), water up to the
 //! plan water surface, then from the top down snow, biome soil, alluvium and the rock of the
-//! local province folded by the shared fold surface. Ore bodies replace host rock; caves are
-//! carved last and never come within a configurable roof thickness of the surface or any river,
-//! lake or sea bed.
+//! local province folded by the shared fold surface. Ore bodies replace host rock; caves (see
+//! the `caves` module) are carved after them, so veins and beds show on the cave walls.
 
+mod caves;
 mod cliffs;
 mod ores;
 mod props;
@@ -141,10 +141,8 @@ struct Column {
     top_j: i32,
     /// Highest water voxel index (global); below `top_j + 1` means no water.
     water_j: i32,
-    /// Highest voxel index in which caves may be carved.
-    ceiling_j: i32,
-    /// Highest voxel index of the water table (caves up to it are flooded).
-    groundwater_j: i32,
+    /// Where caves may be carved in this column.
+    cave: caves::CaveColumn,
     /// The undercut under the overhang of this column (bottom, top in metres), if any.
     notch: Option<(f32, f32)>,
     /// Thickness noise of the strata at this column.
@@ -200,22 +198,15 @@ pub struct PlanChunkSource {
     patch_noise: FastNoiseLite,
     cover_clumps: FastNoiseLite,
     cover_accent: FastNoiseLite,
-    /// Water table per plan cell (metres, `f32::MIN` = none).
-    groundwater_m: Vec<f32>,
     beds: BedsRt,
     alluvium: Vec<(f32, Voxel)>,
     alluvium_min_depth_m: f32,
     max_alluvium_m: f32,
-    cave_a: FastNoiseLite,
-    cave_b: FastNoiseLite,
+    caves: caves::Caves,
     cliffs_detail_scale: f32,
-    cave_threshold: f32,
-    cave_factor: Vec<f32>,
-    cave_max_factor: f32,
     detail: FastNoiseLite,
     edge_warp_x: FastNoiseLite,
     edge_warp_z: FastNoiseLite,
-    cave_ceiling_m: Vec<f32>,
     cliffs: Cliffs,
     /// Strength of each granular material (by material index) for the stability limit.
     soil_props: Vec<Option<SoilProps>>,
@@ -383,17 +374,7 @@ impl PlanChunkSource {
             .map(|(s, m)| Ok((*s, voxel_of(registry, "biomes.ron", m)?)))
             .collect::<Result<Vec<_>, WorldgenError>>()?;
 
-        let caves = &data.geology.caves;
-        let mut cave_factor = vec![caves.default_factor; registry.len()];
-        for (name, f) in &caves.factors {
-            if let Some(id) = registry.id_of(name) {
-                cave_factor[id.index()] = *f;
-            }
-        }
-        let cave_max_factor = cave_factor.iter().fold(0.0f32, |a, &b| a.max(b));
-        let cave_ceiling_m = cave_ceiling(&plan, caves.roof_m, caves.water_roof_m);
-        let groundwater_m = groundwater_table(&plan, caves.groundwater.gradient);
-
+        let caves = caves::Caves::new(&plan, &data.geology.caves, registry);
         let cliffs = Cliffs::new(&plan, &data.geology, registry, seed)?;
         let soil_props = registry
             .iter()
@@ -424,33 +405,15 @@ impl PlanChunkSource {
             ),
             cover_clumps: simplex(seed, stream::COVER_CLUMPS, 0.32, Fractal::None, 1),
             cover_accent: simplex(seed, stream::COVER_ACCENT, 0.42, Fractal::None, 1),
-            groundwater_m,
             beds,
             alluvium,
             alluvium_min_depth_m: data.biomes.alluvium.min_depth_m,
             max_alluvium_m: data.hydrology.max_alluvium_m,
-            cave_a: simplex(
-                seed,
-                stream::CAVE_A,
-                caves.frequency_per_m,
-                Fractal::None,
-                1,
-            ),
-            cave_b: simplex(
-                seed,
-                stream::CAVE_B,
-                caves.frequency_per_m,
-                Fractal::None,
-                1,
-            ),
+            caves,
             cliffs_detail_scale: data.geology.cliffs.detail_scale,
-            cave_threshold: caves.threshold,
-            cave_factor,
-            cave_max_factor,
             detail: simplex(seed, stream::DETAIL, 0.21, Fractal::Fbm, 4),
             edge_warp_x: simplex(seed, stream::EDGE_WARP_X, 0.09, Fractal::Fbm, 2),
             edge_warp_z: simplex(seed, stream::EDGE_WARP_Z, 0.09, Fractal::Fbm, 2),
-            cave_ceiling_m,
             cliffs,
             soil_props,
             fs_min: data.biomes.stability.min_factor_of_safety,
@@ -893,16 +856,20 @@ impl PlanChunkSource {
         {
             (bush_height, bush) = self.ground_cover_at(gc, vx, vz, xm, zm);
         }
-        let cell = self.plan.config().plan_cell_m;
-        let (w, _) = self.plan.cells();
-        let ci = ((xm / cell) as usize).min(w - 1);
-        let cj = ((zm / cell) as usize).min(self.cave_ceiling_m.len() / w - 1);
+        let cave = self.caves.column(caves::ColumnSite {
+            x_m: xm,
+            z_m: zm,
+            h_m,
+            soil_m: if n > 0 { layers[n - 1].0 } else { 0.0 },
+            slope,
+            cliff_mask: ter.mask,
+            wet,
+        });
         Column {
             h_m,
             top_j,
             water_j,
-            ceiling_j: (self.cave_ceiling_m[cj * w + ci] * 10.0).floor() as i32,
-            groundwater_j: (self.groundwater_m[cj * w + ci] * 10.0 - 0.5).floor() as i32,
+            cave,
             notch: if wet { None } else { ter.notch },
             variation,
             fold_m,
@@ -1052,75 +1019,6 @@ fn trilinear(lat: &[f32; LATTICE_LEN], x: (usize, f32), y: (usize, f32), z: (usi
     l(l(c00, c10, yt), l(c01, c11, yt), zt)
 }
 
-/// Lowest elevation (m) up to which caves may reach in each plan cell: the minimum terrain in
-/// a 5 x 5 neighbourhood minus the roof, with the thicker roof near any water.
-fn cave_ceiling(plan: &WorldPlan, roof_m: f32, water_roof_m: f32) -> Vec<f32> {
-    let (w, h) = plan.cells();
-    let (hg, wg) = (plan.height_grid(), plan.water_grid());
-    let mut out = vec![0.0f32; w * h];
-    out.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
-        for (i, o) in row.iter_mut().enumerate() {
-            let mut m = f32::MAX;
-            for dj in -2i64..=2 {
-                for di in -2i64..=2 {
-                    let (ii, jj) = (i as i64 + di, j as i64 + dj);
-                    let height = hg.at_clamped(ii, jj);
-                    let wet = !wg.at_clamped(ii, jj).is_nan();
-                    m = m.min(height - if wet { water_roof_m } else { roof_m });
-                }
-            }
-            *o = m;
-        }
-    });
-    out
-}
-
-/// Water table per plan cell: the highest water surface reaching the cell, falling by
-/// `gradient` per metre of distance (two chamfer sweeps; `f32::MIN` where none reaches). With a
-/// zero gradient only the cells holding open water have a table.
-fn groundwater_table(plan: &WorldPlan, gradient: f32) -> Vec<f32> {
-    let (w, h) = plan.cells();
-    let wg = plan.water_grid();
-    let mut g: Vec<f32> = (0..w * h)
-        .map(|c| {
-            let v = wg.at(c % w, c / w);
-            if v.is_nan() { f32::MIN } else { v }
-        })
-        .collect();
-    if gradient <= 0.0 {
-        return g;
-    }
-    let cell = plan.config().plan_cell_m;
-    let (straight, diagonal) = (gradient * cell, gradient * cell * std::f32::consts::SQRT_2);
-    let relax = |g: &mut Vec<f32>, c: usize, i: i64, j: i64, drop: f32| {
-        if i >= 0 && j >= 0 && (i as usize) < w && (j as usize) < h {
-            let n = g[j as usize * w + i as usize];
-            if n > f32::MIN / 2.0 {
-                g[c] = g[c].max(n - drop);
-            }
-        }
-    };
-    for j in 0..h as i64 {
-        for i in 0..w as i64 {
-            let c = j as usize * w + i as usize;
-            relax(&mut g, c, i - 1, j, straight);
-            relax(&mut g, c, i - 1, j - 1, diagonal);
-            relax(&mut g, c, i, j - 1, straight);
-            relax(&mut g, c, i + 1, j - 1, diagonal);
-        }
-    }
-    for j in (0..h as i64).rev() {
-        for i in (0..w as i64).rev() {
-            let c = j as usize * w + i as usize;
-            relax(&mut g, c, i + 1, j, straight);
-            relax(&mut g, c, i + 1, j + 1, diagonal);
-            relax(&mut g, c, i, j + 1, straight);
-            relax(&mut g, c, i - 1, j + 1, diagonal);
-        }
-    }
-    g
-}
-
 impl PlanChunkSource {
     fn in_world(&self, pos: ChunkPos) -> bool {
         let p = pos.0;
@@ -1162,7 +1060,6 @@ impl PlanChunkSource {
     fn generate_with_columns(&self, pos: ChunkPos, set: &ColumnSet) -> Option<Chunk> {
         let columns = &set.columns[..];
         let base_j = pos.0.y * CHUNK_SIZE;
-        let top_of_chunk_j = base_j + CHUNK_SIZE - 1;
 
         let highest = columns
             .iter()
@@ -1193,7 +1090,7 @@ impl PlanChunkSource {
         }
         let max_ceiling = columns
             .iter()
-            .map(|c| c.ceiling_j)
+            .map(|c| c.cave.top_j())
             .max()
             .unwrap_or(i32::MIN);
 
@@ -1243,7 +1140,7 @@ impl PlanChunkSource {
         trees::stamp_trees(&set.trees, pos, &mut buf);
         self.stamp_ores(pos, columns, &mut buf);
         if base_j <= max_ceiling {
-            self.carve_caves(pos, columns, &mut buf, max_ceiling.min(top_of_chunk_j));
+            self.caves.carve(pos, columns, &mut buf, self.water);
         }
         // Physical props last: nothing after them may change the voxels their proxy stands for.
         props::stamp_props(&set.props, pos, &mut buf);
@@ -1465,78 +1362,6 @@ impl PlanChunkSource {
                         let ym = y0 + (ly as f32 + 0.5) * VOXEL_SIZE_M;
                         if b.contains(xm, ym, zm, col.fold_raw_m) {
                             *slot = b.voxel;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn carve_caves(&self, pos: ChunkPos, columns: &[Column], buf: &mut [Voxel], max_j: i32) {
-        let mut la = [0.0f32; LATTICE_LEN];
-        let mut lb = [0.0f32; LATTICE_LEN];
-        fill_lattice(&self.cave_a, pos, 1.0, &mut la);
-        fill_lattice(&self.cave_b, pos, 1.0, &mut lb);
-        let w3 = axis_weights();
-        let base_j = pos.0.y * CHUNK_SIZE;
-        let thr_max = self.cave_threshold * self.cave_max_factor;
-        let bs = BRICK_SIZE as usize;
-        let cells_per_brick = bs / LATTICE_STEP;
-        for bz in 0..CS / bs {
-            for by in 0..CS / bs {
-                for bx in 0..CS / bs {
-                    // Cheap rejection: over the 3 x 3 x 3 lattice nodes touching the brick, one
-                    // of the two noise fields keeps one sign with magnitude above the maximum
-                    // threshold, so no voxel can be in a tube.
-                    let (mut min_a, mut max_a, mut min_b, mut max_b) =
-                        (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-                    for c in bz * cells_per_brick..=(bz + 1) * cells_per_brick {
-                        for b in by * cells_per_brick..=(by + 1) * cells_per_brick {
-                            for a in bx * cells_per_brick..=(bx + 1) * cells_per_brick {
-                                let i = (c * LATTICE_N + b) * LATTICE_N + a;
-                                min_a = min_a.min(la[i]);
-                                max_a = max_a.max(la[i]);
-                                min_b = min_b.min(lb[i]);
-                                max_b = max_b.max(lb[i]);
-                            }
-                        }
-                    }
-                    let clear = |lo: f32, hi: f32| lo >= thr_max || hi <= -thr_max;
-                    if clear(min_a, max_a) || clear(min_b, max_b) {
-                        continue;
-                    }
-                    for lz in bz * bs..(bz + 1) * bs {
-                        for lx in bx * bs..(bx + 1) * bs {
-                            let col = &columns[lz * CS + lx];
-                            for ly in by * bs..(by + 1) * bs {
-                                let j = base_j + ly as i32;
-                                if j > max_j.min(col.ceiling_j) {
-                                    break;
-                                }
-                                let slot = &mut buf[(lz * CS + lx) * CS + ly];
-                                let factor = self
-                                    .cave_factor
-                                    .get(slot.material().index())
-                                    .copied()
-                                    .unwrap_or(0.0);
-                                if factor <= 0.0 {
-                                    continue;
-                                }
-                                let thr = self.cave_threshold * factor;
-                                let a = trilinear(&la, w3[lx], w3[ly], w3[lz]);
-                                if a.abs() >= thr {
-                                    continue;
-                                }
-                                let b = trilinear(&lb, w3[lx], w3[ly], w3[lz]);
-                                if b.abs() < thr {
-                                    // Below the water table a cave is flooded.
-                                    *slot = if j <= col.groundwater_j {
-                                        self.water
-                                    } else {
-                                        Voxel::AIR
-                                    };
-                                }
-                            }
                         }
                     }
                 }

@@ -40,9 +40,9 @@ pub mod stream {
     pub const FOLD: u64 = 11;
     /// Fine bedding warp.
     pub const BEDDING: u64 = 12;
-    /// Cave slab A.
+    /// Cave tunnel field A.
     pub const CAVE_A: u64 = 13;
-    /// Cave slab B.
+    /// Cave tunnel field B.
     pub const CAVE_B: u64 = 14;
     /// Surface detail.
     pub const DETAIL: u64 = 15;
@@ -52,7 +52,7 @@ pub mod stream {
     pub const EDGE_WARP_Z: u64 = 17;
     /// Ore body enumeration.
     pub const ORES: u64 = 18;
-    /// Cave radius variation.
+    /// Cave chamber widening.
     pub const CAVE_WIDTH: u64 = 19;
     /// Regional thickness variation of the strata.
     pub const STRATA_THICKNESS: u64 = 20;
@@ -82,6 +82,12 @@ pub mod stream {
     pub const STRATA_LENS: u64 = 32;
     /// Local flexure (tilt) of the strata.
     pub const STRATA_FLEXURE: u64 = 33;
+    /// Horizontal domain warp of the cave tunnels (x offset).
+    pub const CAVE_WARP_X: u64 = 34;
+    /// Horizontal domain warp of the cave tunnels (z offset).
+    pub const CAVE_WARP_Z: u64 = 35;
+    /// Slow vertical wander of the cave network.
+    pub const CAVE_WANDER: u64 = 36;
 }
 
 /// Builds an OpenSimplex2 noise source.

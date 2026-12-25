@@ -634,7 +634,7 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 }
 
 const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Float32x3, 2 => Uint32, 3 => Unorm8x4, 4 => Float32
+    0 => Float32x3, 1 => Float32x3, 2 => Uint32, 3 => Unorm8x4, 4 => Unorm16x2
 ];
 
 fn vertex_layout() -> wgpu::VertexBufferLayout<'static> {
