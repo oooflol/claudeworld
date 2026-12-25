@@ -174,6 +174,18 @@ struct ColumnSet {
     props: Vec<PropSpawn>,
 }
 
+/// Per plan cell grids (x-fastest, the layout of the plan maps) for drawing distant terrain.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FarGrids {
+    /// What is seen from afar: canopy foliage where trees stand, otherwise the ground below.
+    pub surface_material: Vec<u16>,
+    /// The ground the voxel terrain shows (top soil, snow or rock) without tree canopies and the
+    /// shrubs and tall cover that stand on it.
+    pub ground_material: Vec<u16>,
+    /// Expected canopy height above the ground in metres (smoothed, 0 without forest).
+    pub canopy_height_m: Vec<f32>,
+}
+
 /// Deterministic generator of chunks from a [`WorldPlan`].
 pub struct PlanChunkSource {
     plan: Arc<WorldPlan>,
@@ -490,10 +502,17 @@ impl PlanChunkSource {
     /// metres above the ground (0 where there is no forest canopy: water, snow, steep slopes;
     /// smoothed so borders taper), from one walk over the plan. Returns `(surface_material, canopy_height_m)`.
     pub fn far_surface_grids(&self) -> (Vec<u16>, Vec<f32>) {
+        let g = self.far_grids();
+        (g.surface_material, g.canopy_height_m)
+    }
+
+    /// All per-plan-cell grids for drawing distant terrain, from one walk over the plan (see
+    /// [`PlanChunkSource::far_surface_grids`] and [`FarGrids`]).
+    pub fn far_grids(&self) -> FarGrids {
         let (w, h) = self.plan.cells();
         let cell = self.plan.config().plan_cell_m;
         let seed = self.plan.config().seed;
-        let cells: Vec<(u16, f32)> = (0..w * h)
+        let cells: Vec<(u16, u16, f32)> = (0..w * h)
             .into_par_iter()
             .map_init(Vec::new, |bounds, c| {
                 let (xm, zm) = (((c % w) as f32 + 0.5) * cell, ((c / w) as f32 + 0.5) * cell);
@@ -510,6 +529,18 @@ impl PlanChunkSource {
                 let n = usize::from(col.layer_count);
                 let dry_vegetated =
                     col.water_j <= col.top_j && n > 0 && col.layers[0].1 != self.snow;
+                // Just below the surface.
+                let depth = 0.05;
+                let soil = match col.layers[..n].iter().find(|l| depth < l.0) {
+                    Some(l) => l.1,
+                    None => {
+                        let province = usize::from(col.province);
+                        self.strata.bounds_into(province, col.variation, bounds);
+                        self.strata
+                            .rock_in(province, bounds, col.h_m - depth - col.fold_m)
+                    }
+                };
+                let ground = soil.material().0;
                 let mut canopy_m = 0.0;
                 if dry_vegetated {
                     let sf = self.surface(xm, zm);
@@ -520,28 +551,24 @@ impl PlanChunkSource {
                         let v = ((gh >> 11) as f64 / (1u64 << 53) as f64) as f32;
                         canopy_m = trees.far_canopy_height_m(sf.slope, v);
                         if let Some(foliage) = trees.far_foliage(sf.slope, u) {
-                            return (foliage.0, canopy_m);
+                            return (foliage.0, ground, canopy_m);
                         }
                     }
                     if col.bush_height > 0 {
-                        return (col.bush.material().0, canopy_m);
+                        return (col.bush.material().0, ground, canopy_m);
                     }
                 }
-                // Just below the surface.
-                let depth = 0.05;
-                let voxel = match col.layers[..n].iter().find(|l| depth < l.0) {
-                    Some(l) => l.1,
-                    None => {
-                        let province = usize::from(col.province);
-                        self.strata.bounds_into(province, col.variation, bounds);
-                        self.strata
-                            .rock_in(province, bounds, col.h_m - depth - col.fold_m)
-                    }
-                };
-                (voxel.material().0, canopy_m)
+                (ground, ground, canopy_m)
             })
             .collect();
-        let (material, mut canopy): (Vec<u16>, Vec<f32>) = cells.into_iter().unzip();
+        let mut material = Vec::with_capacity(cells.len());
+        let mut ground_material = Vec::with_capacity(cells.len());
+        let mut canopy = Vec::with_capacity(cells.len());
+        for (m, g, c) in cells {
+            material.push(m);
+            ground_material.push(g);
+            canopy.push(c);
+        }
         // Two [1, 2, 1] / 4 passes (horizontal, then vertical; edges clamped) taper forest
         // borders and cliff edges instead of leaving spikes and walls.
         for _ in 0..2 {
@@ -568,7 +595,11 @@ impl PlanChunkSource {
                 *m = 0.0;
             }
         }
-        (material, canopy)
+        FarGrids {
+            surface_material: material,
+            ground_material,
+            canopy_height_m: canopy,
+        }
     }
 
     /// The material water columns are filled with.

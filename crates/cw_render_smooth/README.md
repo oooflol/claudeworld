@@ -36,8 +36,10 @@ window so neighbouring chunks agree on their seams. The surface is the `-0.17` i
 density, so the blur does not erode convex corners.
 
 **Level of detail (Stage 2A):** `mesh_chunk_lod(.., lod)` meshes the same dual grid with cells of
-`2^lod` voxels (10/20/40/80 cm, box-averaged density, blurred only for lod 0 and 1). The renderer
-picks the level from the horizontal camera distance (32 / 64 / 96 m, +-6 m hysteresis) and hides
+`2^lod` voxels (10/20/40/80 cm, box-averaged density, blurred only for lod 0 and 1; a coarse cell's
+materials are its voxel majority with exposed voxels counted `stride^2` times, so a thin soil is not
+outvoted by the rock under it). The renderer picks the level from the horizontal camera distance
+(32 / 64 / 112 m, +-6 m hysteresis; level 3 runs to the streaming edge, 144 m in world mode) and hides
 cracks between levels with boundary skirts (`append_boundary_skirts`, `0.65 * stride` voxels
 deep). The main pass and the three shadow cascades cull chunk boxes against `Frustum` planes
 (Gribb-Hartmann).
@@ -119,7 +121,7 @@ fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 
 
 - Chunk meshes are batched per 4 x 4 x 4 chunk region (CPU meshes stay per chunk; a region is
   re-merged and re-uploaded when any of its chunks changes), so a frame draws ~100-200 regions.
-- The far terrain is a 4-ring clipmap (`far_mesh`: 4/8/16/32 m cells out to 256/640/1536 m/world
+- The far terrain is a 4-ring clipmap (`far_mesh`: 4/8/16/32 m cells out to 384/640/1536 m/world
   edge) in 4 quadrant tiles per ring, rebuilt when the camera moves 32 m; ring borders are stitched.
   Each rebuild also bakes per-ring 256 x 256 surface textures (`far_surface`: baked normals with
   erosion detail, a material pair per texel, forest canopy density; 2 MiB) that `fs_far` samples.
@@ -129,6 +131,21 @@ fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 
   surface into the set not drawn of the double-buffered textures) and swapped in whole: tiles,
   `far_set` (frame uniform `lights_info.y`) and `far_changed` in one frame. `fs_far` dither-fades over a 7 m band inside the loaded columns instead of a hard `discard`
   (`fs_chunk` stays discard-free).
+- **Seamless voxel-to-far seam (R7 Stage 1).** Ring 0 reaches 384 m and, given a
+  `SurfaceSampler` (`set_far_surface_sampler`; world mode passes the generator's surface height),
+  follows the box-filtered generator surface (cliff terraces and benches) instead of the smooth plan
+  out to 272 m, blending back to the plan by 368 m so the ring-1 stitch is unchanged (`far_relief`;
+  mesh 3 x 3 taps per 4 m vertex, surface texture 2 x 2 taps per texel). The nearest ring's
+  material texture reads the ground grid (`FarTerrainData::ground_material`: soil, snow or rock
+  without canopies and tall cover), the material the voxel ground shows. `seam_field` keeps a
+  192 x 192 column chamfer distance to the unloaded columns around the streaming centre and the
+  far height grid of the drawn clipmap in one storage buffer (binding 24). Regions within 23 m of
+  the unloaded edge get offset flag `w = -1`: their vertices morph toward the far height over the
+  outer 20 m (`seam_morph`: weight `1 - smoothstep(0, 20, d)`, damped where the far surface is
+  more than 9 to 16 m away so cliffs and overhangs never fold), zero inside. The far surface dips
+  0.45 m under the loaded columns and its dither keep fades over 3 to 12 m. `shade_ground` uses the
+  photoscan sets on the far terrain out to 200 m (fading by 340 m) and adds its hill-scale terms
+  only past 200 m, so both sides of the seam share the voxel look.
 - Shadow cascades 1 and 2 are cached (`cascade_cache`): re-rendered when the sun, their slice,
   trees/boxes or terrain inside change, at most one per frame; cascade 0 is drawn every frame.
 - `CW_SMOOTH_SKIP=far,water,hydro,depthcopy,sky,trees,chunks` leaves passes out for profiling.
@@ -287,7 +304,7 @@ Voxels stay the truth; meshes here are proxies of them.
 - Placement (`place.rs`): every predicate is evaluated per chunk and deterministically (no thread-order effects; tested with 1 and 4 threads). `under_canopy` and trunk proximity read `ScatterCanopy`, an 8 m grid of the instanced trees (`set_trees`), so the Lab and world mode behave the same and there are no seams at chunk borders. A crown shades out to 110 % of its radius. `near_wood_m` also counts wood voxels just above ground and the logs and snags of earlier rules in the chunk; `near_rock_m` counts rock voxels (tag `rock`) at or rising above ground level and earlier boulders. Every render-only item keeps out of trunks; plants (anything but boulders) do not stand in water. A clumping rule spawns `count - 1` more items within `cluster_radius_m`, each with its own ground, slope, surface, water and trunk check.
 - `MaterialTable::is_wood` / `is_rock` read the `wood` and `rock` material tags.
 - When the tree list changes, `ScatterCanopy::changed_areas` + `chunks_in_areas` queue the chunks near added or removed trees for a scatter-only re-collect (`refresh_scatter`, 64 chunks per sync), with no re-mesh.
-- Scatter is collected up to chunk level of detail 2 (about 96 m; ground cover stays at level 1), so the woody mid-story reaches its fade distance. Per-kind fade: 120 m for hazel and saplings, 100 m for juniper and berry bushes, 75 m for bracken and sedge, 40 to 45 m for moss, fungi and litter. Each understory item fades at 60 to 100 % of that (a per-item roll), so layers thin with distance. Items shrink over the last 20 m (at most 30 %) before their fade distance. `MAX_INSTANCES` is 48 000.
+- Scatter is collected up to chunk level of detail 2 (112 m; ground cover stays at level 1, 64 m), so the woody mid-story reaches its fade distance. Per-kind fade: 120 m for hazel and saplings, 100 m for juniper and berry bushes, 75 m for bracken and sedge, 40 to 45 m for moss, fungi and litter. Each understory item fades at 60 to 100 % of that (a per-item roll), so layers thin with distance. Items shrink over the last 20 m (at most 30 %) before their fade distance. `MAX_INSTANCES` is 48 000.
 - Instances (80 bytes) add the accent colour, a leaf-card layer override (`style_layer`, clamped below `STYLE_COUNT`; `-1` keeps the mesh's own) and the fade distance. A fruiting berry bush (`ScatterPoint::fruit`) also draws the fruit mesh with the same transform; Stage 3 can clear the flag on harvest.
 - `smooth_scatter.wgsl` tints accent texels (`b - r > ACCENT_BR_MIN`, checked against the Rust constant by a test) with the instance accent colour, shades `PART_SOFT` with a fine velvety grain, and keeps leaf cards' crown-outward normals from both sides like the botanical trees (it used to flip them on back faces, which blackened half the cards). Hazel, juniper, berry bush, sapling and shrub cast alpha-tested shadows into cascades 0 and 1 within 45 m (`vs_scatter_shadow_leafy` / `fs_scatter_shadow_leafy`); rock and deadwood keep the depth-only pipeline out to 90 m.
 - Cost (interleaved A/B with `CW_SMOOTH_SKIP=scatter`, 3 pairs, median of the differences, 3200 x 1800): Lab close-up +0.59 ms GPU (364 instances, 88 k triangles; shadows +0.20 ms); world forest edge +1.03 ms (865 instances, 330 k triangles; shadows +0.19 ms). `collect_scatter` with all 22 bundled rules takes about 0.2 ms per chunk under a full canopy (meshing a chunk takes about 1.3 ms).

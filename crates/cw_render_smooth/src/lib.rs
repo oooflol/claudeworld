@@ -13,6 +13,7 @@ mod dirty_queue;
 pub mod dynamic;
 mod exposure;
 pub mod far_mesh;
+pub mod far_relief;
 pub mod far_surface;
 pub mod far_worker;
 pub mod fauna;
@@ -31,6 +32,7 @@ mod resolve;
 mod resolve_fused;
 pub mod scan_tex;
 pub mod scatter;
+pub mod seam_field;
 mod smoke;
 pub mod terrain_tex;
 pub mod trees;
@@ -40,6 +42,7 @@ pub mod wind;
 
 pub use bodies::{BodyAppearance, BodyCell, BodyFrame, BodyInstance, TreeBody};
 pub use clouds::{CloudWeather, WEATHER_SIZE, coverage_byte};
+pub use far_relief::SurfaceSampler;
 pub use mesher::{
     CellMask, ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, WaterMesh, WaterVertex,
     mesh_chunk, mesh_chunk_lod, mesh_chunk_lod_masked, mesh_chunk_water_lod,

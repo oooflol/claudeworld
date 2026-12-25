@@ -8,6 +8,7 @@
 //! is bit-identical to building it in place.
 
 use crate::far_mesh::{FarClipmap, build_clipmap};
+use crate::far_relief::SurfaceSampler;
 use cw_render::FarTerrainData;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -20,12 +21,14 @@ pub struct FarJob {
     pub centre_m: (f32, f32),
     /// The plan height field.
     pub data: Arc<FarTerrainData>,
+    /// The generator surface ring 0 follows (see [`crate::far_relief`]), if any.
+    pub surface: Option<Arc<dyn SurfaceSampler>>,
 }
 
 impl FarJob {
     /// Builds the clipmap of this job.
     pub fn build(&self) -> FarClipmap {
-        build_clipmap(&self.data, self.centre_m)
+        build_clipmap(&self.data, self.centre_m, self.surface.as_deref())
     }
 }
 
@@ -119,7 +122,13 @@ fn run(slot: &(Mutex<Slot>, Condvar), send: &Sender<FarClipmap>) {
                 s = wake.wait(s).unwrap_or_else(PoisonError::into_inner);
             }
         };
-        if send.send(job.build()).is_err() {
+        let started = std::time::Instant::now();
+        let map = job.build();
+        tracing::debug!(
+            ms = started.elapsed().as_secs_f64() * 1000.0,
+            "far clipmap built"
+        );
+        if send.send(map).is_err() {
             return;
         }
     }
@@ -147,6 +156,7 @@ mod tests {
             surface_material: (0..w * h)
                 .map(|k| if k % w < 256 { 3 } else { 7 })
                 .collect(),
+            ground_material: Vec::new(),
             water_material: 1,
             canopy_height_m: Vec::new(),
         })
@@ -193,6 +203,7 @@ mod tests {
             let job = FarJob {
                 centre_m,
                 data: Arc::clone(&data),
+                surface: None,
             };
             worker.request(job.clone());
             let threaded = wait(&worker);
@@ -209,6 +220,7 @@ mod tests {
             worker.request(FarJob {
                 centre_m: (512.0 + 32.0 * i as f32, 1024.0),
                 data: Arc::clone(&data),
+                surface: None,
             });
         }
         // Whatever ran first, the last request is built last and its result is the newest.

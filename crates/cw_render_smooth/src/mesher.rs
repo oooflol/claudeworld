@@ -461,6 +461,10 @@ fn sample_window<W: VoxelRead + ?Sized>(
         any_air: false,
     };
     let volume = (stride * stride * stride) as f32;
+    // A coarse cell's materials are its voxels' majority, but an exposed voxel (air, liquid or
+    // ground cover above) counts `stride^2` times: a cell shows its skin, not the rock a thin
+    // soil lies on. At most half of a cell's voxels are exposed, so counts stay below `u16::MAX`.
+    let skin_weight = (stride * stride) as u16;
     for sz in 0..g {
         for sy in 0..g {
             for sx in 0..g {
@@ -484,16 +488,22 @@ fn sample_window<W: VoxelRead + ?Sized>(
                                 continue;
                             }
                             // Ground cover above tints the ground it grows on.
-                            if let Some(above) = sampler.material(l + IVec3::Y)
-                                && table.get(above).cover
+                            let above = sampler.material(l + IVec3::Y);
+                            let exposed = above.is_some_and(|a| {
+                                let a = table.get(a);
+                                a.cover || !a.solid
+                            });
+                            if let Some(a) = above
+                                && table.get(a).cover
                             {
-                                id = above;
+                                id = a;
                             }
                             count += 1;
+                            let weight = if exposed { skin_weight } else { 1 };
                             if let Some(e) = acc[..kinds].iter_mut().find(|e| e.0 == id) {
-                                e.1 += 1;
+                                e.1 += weight;
                             } else if kinds < acc.len() {
-                                acc[kinds] = (id, 1);
+                                acc[kinds] = (id, weight);
                                 kinds += 1;
                             }
                         }
@@ -1714,6 +1724,41 @@ mod tests {
                     wrong * 20 < bare.triangle_count(),
                     "{kind:?} lod {lod}: {wrong} of {} triangles face the solid",
                     bare.triangle_count()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_cells_show_the_thin_soil_not_the_rock_below() {
+        let t = table();
+        let mut w = empty_world();
+        fill(&mut w, [0, 0, 0], [96, 44, 96]);
+        // Two voxels (20 cm) of sand on the rock: a quarter of an 80 cm cell.
+        w.fill_box(
+            VoxelPos::new(0, 44, 0),
+            VoxelPos::new(96, 46, 96),
+            Voxel::from_material(MaterialId(2)),
+        );
+        for kind in KINDS {
+            for lod in 0..=MAX_LOD {
+                let m = mesh_chunk_lod_no_skirts(&w, &t, ChunkPos::new(1, 1, 1), kind, lod);
+                let share = |id: u8| -> u32 {
+                    m.vertices
+                        .iter()
+                        .flat_map(|v| {
+                            (0..4)
+                                .filter(move |&k| v.mat_ids[k] == id)
+                                .map(move |k| v.mat_weights[k])
+                        })
+                        .map(u32::from)
+                        .sum()
+                };
+                assert!(
+                    share(2) > 4 * share(1),
+                    "{kind:?} lod {lod}: sand {} rock {}",
+                    share(2),
+                    share(1)
                 );
             }
         }

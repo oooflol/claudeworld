@@ -32,6 +32,9 @@ pub struct FarTerrainData {
     pub water_level_m: Vec<f32>,
     /// Material of the top layer of dry ground per cell (index into the material table).
     pub surface_material: Vec<u16>,
+    /// The ground below any tree canopy per cell (what the voxel terrain shows); empty means the
+    /// same as `surface_material`. Only the smooth renderer's nearest far ring uses it.
+    pub ground_material: Vec<u16>,
     /// Material of water surfaces.
     pub water_material: u16,
     /// Canopy height above the terrain in metres (0 = bare ground). Empty means all zeros.
@@ -244,6 +247,7 @@ mod tests {
             height_m: vec![height; w * h],
             water_level_m: vec![water; w * h],
             surface_material: vec![3; w * h],
+            ground_material: Vec::new(),
             water_material: 7,
             canopy_height_m: Vec::new(),
         }
