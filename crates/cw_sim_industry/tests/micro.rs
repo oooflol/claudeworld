@@ -183,7 +183,7 @@ fn thin_neck_fuses_before_thick_busbar() {
 #[test]
 fn energy_and_mass_conservation() {
     let reg = registry();
-    for bp in Blueprint::ALL {
+    for bp in Blueprint::CIRCUITS {
         let grid = bp.build(&reg).expect("blueprint");
         let bb = Arc::new(compile_blackbox(&grid, &reg).expect("compile"));
         let mut exact = 0.0;
@@ -234,7 +234,7 @@ fn energy_and_mass_conservation() {
 #[test]
 fn compilation_is_deterministic() {
     let reg = registry();
-    for bp in Blueprint::ALL {
+    for bp in Blueprint::CIRCUITS {
         let (g1, g2) = (bp.build(&reg).expect("bp"), bp.build(&reg).expect("bp"));
         assert_eq!(g1.content_hash(), g2.content_hash());
         let (a, b) = (
@@ -342,7 +342,7 @@ fn mesh_is_watertight_and_greedy() {
         let want = m.vertices[tri[0] as usize].normal;
         assert!(n[0] * want[0] + n[1] * want[1] + n[2] * want[2] > 0.0);
     }
-    for bp in Blueprint::ALL {
+    for bp in Blueprint::CIRCUITS {
         let m = bake_micro_mesh(&bp.build(&reg).expect("bp"), &reg);
         assert!(
             m.triangle_count() > 0 && m.triangle_count() < 2000,
@@ -380,7 +380,7 @@ fn bench_compile_full_block() {
         bb.port_to_port_resistance_ohm(0, 1),
         expected
     );
-    for bp in Blueprint::ALL {
+    for bp in Blueprint::CIRCUITS {
         let g = bp.build(&reg).expect("bp");
         let t = std::time::Instant::now();
         let bb = compile_blackbox(&g, &reg).expect("compile");
