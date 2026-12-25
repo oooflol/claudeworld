@@ -47,7 +47,7 @@ pub const DUMP_KEY: &str = "gpu_bench_dump";
 
 /// One parseable line: `gpu_bench frames=N total_p50=.. total_p95=.. primary_p50=.. ...` (ms).
 pub fn report_line(samples: &[GpuTimings]) -> String {
-    let columns: [(&str, Column); 11] = [
+    let columns: [(&str, Column); 12] = [
         ("total", |t| t.total_ms),
         ("primary", |t| t.primary_ms),
         ("shadow", |t| t.shadow_ms),
@@ -58,6 +58,7 @@ pub fn report_line(samples: &[GpuTimings]) -> String {
         ("cloud", |t| t.cloud_ms),
         ("water", |t| t.water_ms),
         ("ambient", |t| t.ambient_ms),
+        ("precip", |t| t.precip_ms),
         ("gap", |t| t.gap_ms),
     ];
     let mut line = format!("gpu_bench frames={}", samples.len());
@@ -73,7 +74,7 @@ pub fn sample_lines(samples: &[GpuTimings]) -> impl Iterator<Item = String> + '_
     samples.iter().enumerate().map(|(i, t)| {
         format!(
             "gpu_bench_sample i={i} total={:.2} primary={:.2} shadow={:.2} lighting={:.2} \
-             taa={:.2} atmos={:.2} ao={:.2} cloud={:.2} water={:.2} ambient={:.2} gap={:.2}",
+             taa={:.2} atmos={:.2} ao={:.2} cloud={:.2} water={:.2} ambient={:.2} precip={:.2} gap={:.2}",
             t.total_ms,
             t.primary_ms,
             t.shadow_ms,
@@ -84,6 +85,7 @@ pub fn sample_lines(samples: &[GpuTimings]) -> impl Iterator<Item = String> + '_
             t.cloud_ms,
             t.water_ms,
             t.ambient_ms,
+            t.precip_ms,
             t.gap_ms
         )
     })

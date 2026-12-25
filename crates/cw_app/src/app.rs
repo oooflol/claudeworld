@@ -235,6 +235,8 @@ struct Game {
     climate: Option<ClimateTool>,
     /// Feeds the climate's cloud water to the smooth renderer's clouds.
     cloud_bridge: crate::cloud_weather::CloudWeatherBridge,
+    /// `--set` and debug panel overrides of the weather and season the renderer draws.
+    weather_bridge: crate::weather::WeatherBridge,
     /// The plants and the soil nutrients.
     plants: Option<PlantsTool>,
     /// The animals (they graze the plants, so they exist only with them).
@@ -849,6 +851,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == PERF_TO_TICK_KEY
             || sim_hydro::KEYS.contains(&key.as_str())
             || sim_climate::KEYS.contains(&key.as_str())
+            || crate::weather::KEYS.contains(&key.as_str())
             || sim_plants::KEYS.contains(&key.as_str())
             || sim_animals::KEYS.contains(&key.as_str())
             || sim_industry::KEYS.contains(&key.as_str())
@@ -1243,6 +1246,7 @@ impl Game {
             trench: Trench::from_overrides(&opts.overrides),
             climate,
             cloud_bridge: Default::default(),
+            weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
             plants,
             animals,
             industry,
@@ -1493,6 +1497,7 @@ impl Game {
             trench: Trench::from_overrides(&opts.overrides),
             climate: None,
             cloud_bridge: Default::default(),
+            weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
             plants,
             animals,
             industry,
@@ -2026,6 +2031,14 @@ impl App {
                 ),
                 time_s: self.started.elapsed().as_secs_f64(),
             });
+            // Rain, snow, wet surfaces, snow cover and the season.
+            let weather = crate::weather::from_climate(
+                snapshot.as_deref(),
+                game.climate.as_ref().map(ClimateTool::weather_params),
+                camera,
+                self.started.elapsed().as_secs_f64(),
+            );
+            smooth.set_weather(game.weather_bridge.apply(weather));
         }
         if let Some(hydro) = game.hydro.as_mut() {
             let hydro_started = Instant::now();
@@ -2645,6 +2658,9 @@ impl App {
                     game.sim.ui(ui);
                     if let Some(climate) = game.climate.as_mut() {
                         climate.ui(ui);
+                    }
+                    if let Some(smooth) = game.renderer.smooth_mut() {
+                        game.weather_bridge.ui(ui, smooth.weather());
                     }
                     if game.lab.is_none()
                         && let Some(plants) = game.plants.as_mut()

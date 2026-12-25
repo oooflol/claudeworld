@@ -38,7 +38,10 @@ fn vs_impostor(v: ImpIn, @builtin(vertex_index) vid: u32) -> ImpVs {
     out.q = p.q;
     out.view_local = p.view_local;
     out.misc = vec2<f32>(v.ia.w, p.slot);
-    out.leaf = v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue);
+    // The season class of the species rides in its info entry (impostors.rs).
+    let season = u32(imp_species[2u * u32(p.slot + 0.5) + 1u].y + 0.5);
+    out.leaf = season_foliage(v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue), season,
+        tree_hash(seed ^ 0x2C1B3C6Du));
     out.bark = v.ic.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u));
     out.prev_clip = frame.prev_view_proj * vec4<f32>(p.rel, 1.0);
     return out;
@@ -57,6 +60,9 @@ fn fs_impostor(in: ImpVs) -> Opaque {
     if (dot(n, to_eye) < 0.0) {
         n = -n;
     }
-    let albedo = s.rgb * mix(in.bark, in.leaf, s.leaf);
-    return tree_out(in.rel, n, albedo, s.leaf > 0.5, SIMPLE_LEAF_TRANSLUCENCY, s.tint * 1.25, motion_vector(in.pos, in.prev_clip));
+    var albedo = s.rgb * mix(in.bark, in.leaf, s.leaf);
+    // Snow on the upper crown (the baked normal faces out of the crown).
+    var trans = SIMPLE_LEAF_TRANSLUCENCY;
+    albedo = weather_plant(albedo, frame.cam_pos.xyz + in.rel, n, &n, &trans, true, false, 0.85);
+    return tree_out(in.rel, n, albedo, s.leaf > 0.5, trans, s.tint * 1.25, motion_vector(in.pos, in.prev_clip));
 }

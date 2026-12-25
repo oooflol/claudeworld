@@ -1141,6 +1141,16 @@ impl BotanicalGpu {
         self.build(device, queue, sources, tier);
     }
 
+    /// Season class (`foliage_tex::SEASON_*`) of the foliage of `slot`, from its leaf style
+    /// (evergreen for an unknown slot).
+    pub(crate) fn season(&self, slot: usize) -> u32 {
+        self.sources
+            .get(slot)
+            .map_or(crate::foliage_tex::SEASON_EVERGREEN, |(_, m)| {
+                crate::foliage_tex::style_season(leaf_style(m))
+            })
+    }
+
     /// Number of species with meshes (slots are `0..slot_count()`).
     pub(crate) fn slot_count(&self) -> usize {
         self.meshes.len()

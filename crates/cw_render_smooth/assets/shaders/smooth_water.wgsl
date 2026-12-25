@@ -112,6 +112,48 @@ fn wv_ripple_slope(p: vec2<f32>, v: vec2<f32>, t: f32, freq: f32) -> vec2<f32> {
     return acc * freq;
 }
 
+// Raindrop rings: one drop per cell of `cell_m` per period, at a random point of the cell's middle
+// (so its ring never leaves the cell and one cell lookup is enough), expanding and fading; a cell
+// only rings in a period with probability `rain`. Returns the surface slope (d height / d x, z).
+const W_RAIN_PERIOD_S: f32 = 0.85;
+// Ring profile: radius reached at the end of a period (share of the cell), ring sharpness (1 /
+// share of the cell) and peak slope.
+const W_RAIN_RING_R: f32 = 0.25;
+const W_RAIN_RING_K: f32 = 20.0;
+const W_RAIN_RING_SLOPE: f32 = 0.7;
+// Rings fade out between these distances (m), before they shrink below a pixel.
+const W_RAIN_FADE_M: vec2<f32> = vec2<f32>(9.0, 24.0);
+
+fn wv_rain_ring(p: vec2<f32>, t: f32, cell_m: f32, seed: i32, rain: f32) -> vec2<f32> {
+    let q = p / cell_m;
+    let c = floor(q);
+    let ci = vec2<i32>(c);
+    let h = wv_hash(ci + vec2<i32>(seed, 3 * seed));
+    let cycle = t / W_RAIN_PERIOD_S + h;
+    let n = floor(cycle);
+    let age = cycle - n;
+    // A new drop position and a new chance to fall every period.
+    let k = ci * 7 + vec2<i32>(i32(n) * 13, seed);
+    if (wv_hash(k + vec2<i32>(91, 17)) > rain) {
+        return vec2<f32>(0.0);
+    }
+    let centre = c + 0.25 + 0.5 * vec2<f32>(wv_hash(k), wv_hash(k + vec2<i32>(5, 11)));
+    let off = q - centre;
+    let d = length(off);
+    let x = (d - age * W_RAIN_RING_R) * W_RAIN_RING_K;
+    // Derivative of a Gaussian bump: the ring's leading and trailing slopes, fading as it spreads.
+    let fade = (1.0 - age) * (1.0 - age);
+    let s = -2.0 * x * exp(-x * x) * fade * W_RAIN_RING_SLOPE;
+    return off / max(d, 1.0e-4) * s;
+}
+
+// Three offset layers of raindrop rings at `p`, scaled by the rain intensity.
+fn wv_rain_slope(p: vec2<f32>, t: f32, rain: f32) -> vec2<f32> {
+    return wv_rain_ring(p, t, 0.55, 1, rain)
+        + wv_rain_ring(p + vec2<f32>(0.21, 0.37), t + 0.31, 0.43, 2, rain)
+        + wv_rain_ring(p + vec2<f32>(0.47, 0.13), t + 0.62, 0.71, 3, rain) * 0.8;
+}
+
 fn wv_foam_pattern(p: vec2<f32>, v: vec2<f32>, t: f32) -> f32 {
     var acc = 0.0;
     for (var k = 0; k < 2; k++) {
@@ -297,7 +339,8 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     }
     let view = frame.misc.x;
     let t = frame.extra.x;
-    let rain = frame.extra.y;
+    // The hydro's rain or the weather's (weather.rs), whichever is heavier.
+    let rain = max(frame.extra.y, env.weather.x);
     let dist = length(in.rel);
     let d = in.rel / max(dist, 1.0e-4);
 
@@ -331,6 +374,11 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
             slope += wv_ripple_slope(abs_xz + vec2<f32>(5.3, 1.9), drift * 1.3, t, 7.0)
                 * (amp * 0.35 * (1.0 - dist / W_RIPPLE_DETAIL_M));
         }
+    }
+    // Raindrop rings near the camera.
+    let rain_fade = env.weather.x * (1.0 - smoothstep(W_RAIN_FADE_M.x, W_RAIN_FADE_M.y, dist));
+    if (rain_fade > 0.0) {
+        slope += wv_rain_slope(abs_xz, t, env.weather.x) * rain_fade;
     }
     let n = normalize(vec3<f32>(-slope.x * fade, 1.0, -slope.y * fade));
     if (view == 2u) {

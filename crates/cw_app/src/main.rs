@@ -34,6 +34,7 @@ mod smooth_trees;
 mod stats;
 mod survival;
 mod vegetation;
+mod weather;
 mod wet_soil;
 mod workbench;
 mod world;

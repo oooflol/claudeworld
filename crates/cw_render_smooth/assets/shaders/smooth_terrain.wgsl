@@ -128,6 +128,11 @@ struct Env {
     wind_clock: vec4<f32>,
     // Bend actors (player, animals): camera-relative feet position (m) and radius (m).
     bend: array<vec4<f32>, MAX_BEND_ACTORS>,
+    // Weather (weather.rs): rain intensity, snowfall intensity, surface wetness, snow cover (0..1).
+    weather: vec4<f32>,
+    // Snow line (world height, m), spring, autumn and winter weights (summer is the rest: all
+    // zero through the summer, which is the unchanged look).
+    season: vec4<f32>,
 }
 // Keep in sync with wind.rs.
 const MAX_BEND_ACTORS: u32 = 16u;
@@ -191,6 +196,16 @@ var<private> g_frag_xy: vec2<f32>;
 // Share of the sun the far terrain's own horizon leaves visible at the fragment being shaded
 // (1 where there is no baked horizon): replaces the shadow cascades beyond the last one.
 var<private> g_far_vis: f32 = 1.0;
+// Wet gloss of the fragment being shaded by `tree_shade` (0 dry): wet bark, rock and wood catch a
+// sun highlight and reflect the sky. Set by the scatter and tree fragments before `tree_out`.
+var<private> g_wet_gloss: f32 = 0.0;
+// Pipeline constants that compile parts of the weather shading out: the water film of wet ground,
+// lying snow and the seasonal foliage tint. The voxel terrain draws the variant with only what can
+// show this frame (weather.rs `GroundFx`), so code that cannot take effect costs it nothing; every
+// other pipeline keeps all of it.
+override WET_FX: bool = true;
+override SNOW_FX: bool = true;
+override SEASON_FX: bool = true;
 
 // What an opaque fragment writes.
 struct Opaque {
@@ -495,7 +510,15 @@ fn fs_sky(in: SkyOut) -> Opaque {
     if (frame.misc.x != 0u) {
         return make_flat(vec3<f32>(0.02), vec3<f32>(0.0, 1.0, 0.0), vel);
     }
-    return make_flat(apply_underwater(sky_crisp(dir), dir * 400.0), vec3<f32>(0.0, 1.0, 0.0), vel);
+    var col = sky_crisp(dir);
+    // A storm greys the sky behind the clouds, most towards the horizon where the cloud march
+    // does not reach (weather.rs).
+    let storm = max(env.weather.x, 0.8 * env.weather.y);
+    if (storm > 0.0) {
+        let k = storm * mix(0.8, 0.5, smoothstep(0.0, 0.6, dir.y));
+        col = mix(col, vec3<f32>(luma(col) * 0.8), k);
+    }
+    return make_flat(apply_underwater(col, dir * 400.0), vec3<f32>(0.0, 1.0, 0.0), vel);
 }
 
 // ---- noise ----
@@ -1162,6 +1185,184 @@ fn wet_ground(albedo: vec3<f32>, rough: ptr<function, f32>, wp: vec3<f32>, poros
     return albedo * (1.0 - 0.45 * wet * porosity);
 }
 
+// ---- Weather and season (weather.rs; `env.weather`, `env.season`) ----
+
+// Fresh snow: bright, cool white and matte.
+const SNOW_ALBEDO: vec3<f32> = vec3<f32>(0.86, 0.90, 0.96);
+const SNOW_ROUGHNESS: f32 = 0.75;
+// A soaked porous surface keeps this share of its albedo (water fills the pores) and this share
+// of its roughness (a water film smooths it).
+const WET_DARKEN: f32 = 0.62;
+const WET_ROUGHNESS: f32 = 0.38;
+// Roughness of standing water in puddles, and the least roughness of a wet surface elsewhere (a
+// smoother film would mirror the facets of the terrain mesh).
+const PUDDLE_ROUGHNESS: f32 = 0.1;
+const WET_MIN_ROUGHNESS: f32 = 0.34;
+// The alpine snow fades in over this band around the snow line (m below, m above).
+const SNOW_LINE_BAND_M: vec2<f32> = vec2<f32>(12.0, 18.0);
+
+// Whether the weather can change a fragment at world height `y` (wet, snow cover, or near the
+// snow line). False all through a dry summer, so the clear look costs one branch.
+fn weather_on(y: f32) -> bool {
+    return (WET_FX && env.weather.z > 0.0)
+        || (SNOW_FX && (env.weather.w > 0.0 || y > env.season.x - SNOW_LINE_BAND_M.x));
+}
+
+// Snow lying on a surface at `wp` whose normal points `ny` up: the global cover and the alpine
+// snow above the snow line, settling on flats and gentle slopes only (steep faces stay bare rock)
+// and broken by world-space noise, so a thin cover gathers in drifts and hollows first.
+fn snow_amount(wp: vec3<f32>, ny: f32) -> f32 {
+    if (!SNOW_FX) {
+        return 0.0;
+    }
+    let alpine = smoothstep(env.season.x - SNOW_LINE_BAND_M.x, env.season.x + SNOW_LINE_BAND_M.y, wp.y);
+    let s = max(env.weather.w, alpine) * smoothstep(0.55, 0.85, ny);
+    if (s <= 0.0) {
+        return 0.0;
+    }
+    let drift = vnoise2(wp.xz * 0.35) * 0.65 + vnoise2(wp.xz * 1.7 + vec2<f32>(11.0, 3.0)) * 0.35;
+    return smoothstep(0.25, 0.6, s + (drift - 0.5) * 0.6 * (1.0 - s * s)) * min(s * 4.0, 1.0);
+}
+
+// A surface after the weather: albedo, roughness and normal, how strongly it mirrors the sky like
+// a water film (`film`, the wet share times the smoothness of the film) and the snow on it.
+struct Weathered {
+    albedo: vec3<f32>,
+    rough: f32,
+    n: vec3<f32>,
+    film: f32,
+    snow: f32,
+}
+
+// Rain and snow on the ground (`ng` the smooth geometric normal, `grass` the share of turf):
+// upward faces darken and turn glossy while wet (turf less, its blades stay matte), nearly flat
+// ground holds level puddles in steady rain, and snow settles on top.
+fn weather_ground(albedo: vec3<f32>, rough: f32, n: vec3<f32>, ng: vec3<f32>, wp: vec3<f32>, grass: f32) -> Weathered {
+    var w = Weathered(albedo, rough, n, 0.0, 0.0);
+    if (!weather_on(wp.y)) {
+        return w;
+    }
+    let snow = snow_amount(wp, ng.y);
+    let wet = select(0.0, env.weather.z, WET_FX);
+    if (wet > 0.0) {
+        var k = wet * smoothstep(0.25, 0.75, ng.y) * (1.0 - snow);
+        // Rough porous surfaces darken the most, smooth ones (already dark and glossy) less.
+        let porous = mix(0.45, 1.0, smoothstep(0.3, 0.8, rough));
+        w.albedo *= mix(1.0, WET_DARKEN, k * porous);
+        k *= 1.0 - 0.7 * grass;
+        w.rough = mix(rough, max(rough * WET_ROUGHNESS, min(rough, WET_MIN_ROUGHNESS)), k);
+        if (wet > 0.5 && ng.y > 0.96) {
+            let p = smoothstep(0.68, 0.78, vnoise2(wp.xz * 0.33 + vec2<f32>(5.0, 9.0)))
+                * smoothstep(0.96, 0.99, ng.y) * smoothstep(0.5, 0.85, wet) * (1.0 - snow);
+            w.rough = mix(w.rough, PUDDLE_ROUGHNESS, p);
+            w.albedo *= mix(1.0, 0.8, p);
+            w.n = normalize(mix(w.n, vec3<f32>(0.0, 1.0, 0.0), p));
+            k = max(k, p);
+        }
+        w.film = k * pow(1.0 - w.rough, 4.0);
+    }
+    if (snow > 0.0) {
+        let grain = vnoise2(wp.xz * 3.1);
+        w.albedo = mix(w.albedo, SNOW_ALBEDO * (0.93 + 0.07 * grain), snow);
+        w.rough = mix(w.rough, SNOW_ROUGHNESS, snow);
+        // Snow buries the small relief of the ground under it.
+        w.n = normalize(mix(w.n, ng, snow * 0.75));
+        w.snow = snow;
+    }
+    return w;
+}
+
+// Sky light a water film mirrors at a surface with geometric normal `ng` (Fresnel), `film` the
+// wet share times the film's smoothness (`Weathered.film`); add it to the ambient light. Returns
+// a value rather than writing through a `Lit` pointer, so `Lit` stays in registers on Metal.
+fn weather_film(film: f32, ng: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
+    if (film <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let d = normalize(rel);
+    // The film levels out the small facets of gentle ground: it mirrors a flatter normal.
+    let nf = normalize(mix(ng, vec3<f32>(0.0, 1.0, 0.0), 0.6 * smoothstep(0.6, 0.9, ng.y)));
+    let ndv = max(dot(nf, -d), 0.0);
+    let fres = min(0.02 + 0.98 * pow(1.0 - ndv, 5.0), 0.45);
+    var r = reflect(d, nf);
+    r = normalize(vec3<f32>(r.x, max(r.y, 0.03), r.z));
+    return eval_sky_sh(r) * (frame.params.z * fres * film);
+}
+
+// Sparkle of sunlit snow near the camera: the factor the direct light gains (0 off snow and
+// beyond 14 m), from a sparse world-space grid of crystals facing the sun.
+fn snow_glint(snow: f32, ng: vec3<f32>, rel: vec3<f32>) -> f32 {
+    let dist = length(rel);
+    let fade = 1.0 - smoothstep(6.0, 14.0, dist);
+    if (snow <= 0.0 || fade <= 0.0) {
+        return 0.0;
+    }
+    let cell = vec3<i32>(floor((frame.cam_pos.xyz + rel) * 28.0));
+    let facing = smoothstep(0.75, 1.0, dot(reflect(rel / max(dist, 1.0e-4), ng), frame.sun.xyz));
+    return 3.0 * step(0.993, hash3(cell)) * facing * fade * snow;
+}
+
+// Cool blue tint of the shade on snow (`snow` the cover share): multiplies the ambient light.
+fn snow_shade_tint(snow: f32) -> vec3<f32> {
+    return mix(vec3<f32>(1.0), vec3<f32>(0.94, 0.98, 1.06), snow);
+}
+
+// ---- Seasonal foliage (weather.rs `season_weights`, foliage_tex.rs `style_season`) ----
+
+// Season classes of a foliage style: evergreen needles never change colour.
+const SEASON_EVERGREEN: u32 = 0u;
+const SEASON_LEAF: u32 = 1u;
+const SEASON_FERN: u32 = 2u;
+const SEASON_GRASS: u32 = 3u;
+
+// Linear luminance.
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// The hue `tgt` at the brightness of `c` times `gain`.
+fn hue_like(tgt: vec3<f32>, c: vec3<f32>, gain: f32) -> vec3<f32> {
+    return tgt * (luma(c) * gain / max(luma(tgt), 1.0e-4));
+}
+
+// Foliage colour `c` of season class `kind` in the current season; `h` (0..1) is a per-plant
+// hash that picks the autumn colour (gold, amber or russet) and staggers the turning. Returns `c`
+// unchanged in summer and for evergreens.
+fn season_foliage(c: vec3<f32>, kind: u32, h: f32) -> vec3<f32> {
+    let spring = env.season.y;
+    let autumn = env.season.z;
+    let winter = env.season.w;
+    if (!SEASON_FX || kind == SEASON_EVERGREEN || spring + autumn + winter <= 0.0) {
+        return c;
+    }
+    // Spring: fresh, brighter yellow-green flush.
+    var fresh = hue_like(vec3<f32>(0.40, 0.62, 0.12), c, 1.25);
+    // Autumn: a tapestry per plant; ferns turn copper, grass golden olive.
+    var turned: vec3<f32>;
+    var dormant: vec3<f32>;
+    var turn_k = 1.0;
+    if (kind == SEASON_FERN) {
+        turned = hue_like(vec3<f32>(0.55, 0.22, 0.07), c, 1.35);
+        dormant = hue_like(vec3<f32>(0.36, 0.20, 0.10), c, 1.0);
+    } else if (kind == SEASON_GRASS) {
+        turned = mix(c, hue_like(vec3<f32>(0.50, 0.42, 0.14), c, 1.15), 0.7);
+        dormant = hue_like(vec3<f32>(0.42, 0.36, 0.20), c, 1.1);
+        fresh = mix(c, fresh, 0.6);
+    } else {
+        let gold = vec3<f32>(0.70, 0.48, 0.05);
+        let amber = vec3<f32>(0.66, 0.28, 0.04);
+        let russet = vec3<f32>(0.48, 0.13, 0.04);
+        let pick = fract(h * 7.31);
+        turned = select(select(russet, amber, pick < 0.72), gold, pick < 0.40);
+        turned = hue_like(turned, c, 1.6);
+        dormant = hue_like(vec3<f32>(0.32, 0.24, 0.12), c, 0.9);
+        // Some trees turn late and keep a green tinge.
+        turn_k = mix(0.55, 1.0, smoothstep(0.1, 0.35, h));
+    }
+    let summer = max(1.0 - spring - autumn - winter, 0.0);
+    return c * summer + fresh * spring + mix(c, turned, turn_k) * autumn + dormant * winter;
+}
+
 fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, canopy: f32) -> Opaque {
     g_frag_xy = in.pos.xy;
     if (in.horizon > -1.0) {
@@ -1330,6 +1531,14 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     if (canopy > 0.02 && canopy_fade > 0.0) {
         far_canopy(canopy, canopy_fade, wp, &albedo, &rough, &n);
     }
+    // The turf follows the season like the grass tufts on it.
+    if (grass_w > 0.0) {
+        albedo = mix(albedo, season_foliage(albedo, SEASON_GRASS, 0.5), grass_w);
+    }
+    let wx = weather_ground(albedo, rough, n, n_geom, wp, grass_w);
+    albedo = wx.albedo;
+    rough = wx.rough;
+    n = wx.n;
     let vel = motion_vector(in.pos, in.prev_clip);
     let view = frame.misc.x;
     if (view == 2u) {
@@ -1343,6 +1552,8 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     var lit = shade_surface(in.rel, n, n_geom, albedo, rough, in.ao);
     // Ashikhmin/Charlie-style grazing sheen of the grass carpet, lit by the sky.
     lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao);
+    lit.ambient = lit.ambient * snow_shade_tint(wx.snow) + weather_film(wx.film, n_geom, in.rel) * in.ao;
+    lit.direct *= 1.0 + snow_glint(wx.snow, n_geom, in.rel);
     return make_opaque(lit, n_geom, vel);
 }
 
@@ -1461,6 +1672,14 @@ fn shade_chunk(in: VsOut) -> Opaque {
         albedo *= 1.0 - 0.28 * carpet * pow(1.0 - ndv_c, 2.0) - 0.14 * carpet * (1.0 - turf.z);
         rough = mix(rough, max(rough, 0.82), 0.6 * carpet);
     }
+    // The turf follows the season like the grass tufts on it.
+    if (grass_w > 0.0) {
+        albedo = mix(albedo, season_foliage(albedo, SEASON_GRASS, 0.5), grass_w);
+    }
+    let wx = weather_ground(albedo, rough, n, n_geom, wp, grass_w);
+    albedo = wx.albedo;
+    rough = wx.rough;
+    n = wx.n;
     let vel = motion_vector(in.pos, in.prev_clip);
     let view = frame.misc.x;
     if (view == 2u) {
@@ -1471,5 +1690,7 @@ fn shade_chunk(in: VsOut) -> Opaque {
     }
     var lit = shade_surface(in.rel, n, n_geom, albedo, rough, in.ao);
     lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao);
+    lit.ambient = lit.ambient * snow_shade_tint(wx.snow) + weather_film(wx.film, n_geom, in.rel) * in.ao;
+    lit.direct *= 1.0 + snow_glint(wx.snow, n_geom, in.rel);
     return make_opaque(lit, n_geom, vel);
 }

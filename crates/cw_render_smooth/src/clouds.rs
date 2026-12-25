@@ -28,6 +28,14 @@ const SHADOW_PERIOD_S: f32 = 0.5;
 const SHADOW_RECENTRE_M: f64 = 1000.0;
 /// Primary march steps (the pass gate of the spec: at most 48).
 const MARCH_STEPS: f32 = 48.0;
+/// In a full storm the cloud cover is at least this everywhere (a closed rain deck).
+const STORM_COVERAGE: f32 = 0.9;
+/// A full storm's clouds are this much denser (dark, heavy bases)...
+const STORM_EXTINCTION: f32 = 0.8;
+/// ...and their sky-lit ambient this much dimmer.
+const STORM_DARKENING: f32 = 0.15;
+/// A full storm's sky light inside the clouds is this much grey (overcast is colourless).
+const STORM_GREY: f32 = 0.8;
 /// Format of the march and history targets.
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -85,6 +93,7 @@ struct CloudUniform {
     shadow: [f32; 4],
     sizes: [f32; 4],
     misc: [f32; 4],
+    storm: [f32; 4],
 }
 
 /// What the scene shaders need to sample the cloud shadow map (see `EnvUniform` in renderer.rs).
@@ -116,6 +125,8 @@ pub(crate) struct CloudFrame {
     pub reset: bool,
     pub underwater: f32,
     pub aerial_far_m: f32,
+    /// Storm strength 0..1 (rain, heavy snow): the deck closes, thickens and darkens.
+    pub storm: f32,
 }
 
 struct Stage {
@@ -761,7 +772,9 @@ impl CloudsGpu {
         let drift = wind * f64::from(f.time_s - self.shadow_time_s.unwrap_or(f.time_s));
         // Mean transmittance where the map does not reach: the climatological cover shading
         // about half the sun.
-        let mean_t = 1.0 - 0.5 * self.data.climatology_coverage;
+        let storm = f.storm.clamp(0.0, 1.0);
+        let floor = STORM_COVERAGE * storm;
+        let mean_t = 1.0 - 0.5 * self.data.climatology_coverage.max(floor);
         self.shadow_params = ShadowParams {
             map: [
                 shadow_min.x as f32,
@@ -788,7 +801,12 @@ impl CloudsGpu {
             cam_up: [f.up.x, f.up.y, f.up.z, f.altitude_km],
             sun: [f.sun.x, f.sun.y, f.sun.z, f.sun_illuminance],
             prev_view_proj: f.prev_view_proj.to_cols_array_2d(),
-            layer: [w.base_m, w.top_m, d.extinction_per_m, d.ambient_scale],
+            layer: [
+                w.base_m,
+                w.top_m,
+                d.extinction_per_m * (1.0 + STORM_EXTINCTION * storm),
+                d.ambient_scale * (1.0 - STORM_DARKENING * storm),
+            ],
             phase: [
                 d.phase_forward_g,
                 d.phase_back_g,
@@ -825,6 +843,7 @@ impl CloudsGpu {
                 f.underwater,
                 MARCH_STEPS,
             ],
+            storm: [floor, STORM_GREY * storm, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     }
@@ -922,8 +941,8 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_shader_layout() {
-        // 12 vec4 and one mat4x4.
-        assert_eq!(size_of::<CloudUniform>(), 12 * 16 + 64);
+        // 13 vec4 and one mat4x4.
+        assert_eq!(size_of::<CloudUniform>(), 13 * 16 + 64);
     }
 
     #[test]
