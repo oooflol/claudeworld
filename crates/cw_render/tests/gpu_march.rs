@@ -565,6 +565,7 @@ fn far_data(cells: usize, height: impl Fn(f32, f32) -> f32, material: u16) -> Fa
         height_m: h,
         water_level_m: vec![f32::NAN; cells * cells],
         surface_material: vec![material; cells * cells],
+        ground_material: Vec::new(),
         canopy_height_m: Vec::new(),
         water_material: material,
     }
