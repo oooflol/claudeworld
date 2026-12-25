@@ -1,6 +1,7 @@
 //! The "Micro-Voxel Workbench" window: blueprint loader, a 2D z-slice editor of the 32^3 grid
-//! (paint, erase, port terminals), the black-box compile figures and the live bench tester.
-//! Data in, clicks and edits out; the app owns the grid and the compiler.
+//! (paint, erase, port terminals), the black-box compile figures, the live bench tester and the
+//! devices placed in the world (place, power, readout). Data in, clicks and edits out; the app
+//! owns the grid, the compiler and the placed devices.
 
 use crate::widgets::{format_quantity, section_header};
 use egui::{Color32, Context, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -118,6 +119,25 @@ pub struct WorkbenchBench {
     pub ledger_ok: bool,
 }
 
+/// One device placed in the world.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkbenchPlaced {
+    /// Device id.
+    pub id: u32,
+    /// What feeds it (`"bench 12.0 V"`, `"turbine #3"`, `"off"`, `"blown"`).
+    pub feed: String,
+    /// Current, A.
+    pub current_a: f64,
+    /// Electrical power, W.
+    pub power_w: f64,
+    /// Luminous flux, lm.
+    pub light_lm: f64,
+    /// Hot-spot temperature, K.
+    pub hot_spot_k: f64,
+    /// The fuse has blown.
+    pub blown: bool,
+}
+
 /// What the window shows.
 #[derive(Clone, Debug, Default)]
 pub struct WorkbenchPanelData<'a> {
@@ -141,6 +161,12 @@ pub struct WorkbenchPanelData<'a> {
     pub error: Option<&'a str>,
     /// Bench reading (with a compiled component).
     pub bench: Option<&'a WorkbenchBench>,
+    /// Devices placed in the world.
+    pub placed: &'a [WorkbenchPlaced],
+    /// The portable bench battery that feeds placed devices away from a turbine is on.
+    pub bench_supply_on: bool,
+    /// Last placement or fuse message.
+    pub world_status: &'a str,
 }
 
 /// One cell edit of the slice.
@@ -167,6 +193,16 @@ pub struct WorkbenchPanelOutput {
     pub compile: bool,
     /// Cool the component and close the fuse.
     pub reset_bench: bool,
+    /// Place the compiled component on the surface under the crosshair.
+    pub place: bool,
+    /// Remove every placed device.
+    pub clear_placed: bool,
+    /// Switch every placed device on (or off if any is on).
+    pub toggle_power: bool,
+    /// Switch the portable bench battery on or off.
+    pub toggle_bench_supply: bool,
+    /// Cool the placed devices and close their fuses.
+    pub reset_placed: bool,
 }
 
 /// Engineering notation with three significant digits and an `n`, `u`, `m`, `k` or `M`
@@ -274,8 +310,73 @@ pub fn workbench_window(
                 ui.separator();
                 bench_tester(ui, state, b, &mut out);
             }
+            ui.separator();
+            placed_devices(ui, data, &mut out);
         });
     out
+}
+
+fn placed_devices(
+    ui: &mut egui::Ui,
+    data: &WorkbenchPanelData<'_>,
+    out: &mut WorkbenchPanelOutput,
+) {
+    section_header(ui, "Placed in world");
+    ui.horizontal_wrapped(|ui| {
+        out.place |= ui
+            .add_enabled(data.compiled.is_some(), egui::Button::new("Place in World"))
+            .on_hover_text("at the crosshair, on the bench supply settings above")
+            .clicked();
+        out.toggle_power |= ui.button("Toggle Power").clicked();
+        out.reset_placed |= ui.button("Reset").clicked();
+        out.clear_placed |= ui.button("Clear Placed").clicked();
+    });
+    let mut bench = data.bench_supply_on;
+    if ui
+        .checkbox(&mut bench, "bench battery (devices out of turbine reach)")
+        .changed()
+    {
+        out.toggle_bench_supply = true;
+    }
+    if !data.world_status.is_empty() {
+        ui.label(RichText::new(data.world_status).small().weak());
+    }
+    if data.placed.is_empty() {
+        ui.label(RichText::new("none placed").weak());
+        return;
+    }
+    egui::Grid::new("wb_placed")
+        .num_columns(6)
+        .striped(true)
+        .show(ui, |ui| {
+            for h in ["#", "feed", "I", "P", "light", "hot"] {
+                ui.label(RichText::new(h).small().strong());
+            }
+            ui.end_row();
+            for p in data.placed {
+                ui.label(format!("{}", p.id));
+                if p.blown {
+                    ui.label(
+                        RichText::new("FUSE BLOWN")
+                            .color(Color32::WHITE)
+                            .background_color(Color32::from_rgb(170, 20, 20)),
+                    );
+                } else {
+                    ui.label(&p.feed);
+                }
+                let mono = |v: String| RichText::new(v).monospace();
+                ui.label(mono(format_si(p.current_a, "A")));
+                ui.label(mono(format_si(p.power_w, "W")));
+                ui.label(mono(format_quantity(p.light_lm, "lm", 0)));
+                let hot = RichText::new(format_quantity(p.hot_spot_k, "K", 0)).monospace();
+                ui.label(if p.hot_spot_k > 798.0 && !p.blown {
+                    hot.color(Color32::from_rgb(255, 150, 60))
+                } else {
+                    hot
+                });
+                ui.end_row();
+            }
+        });
 }
 
 fn brush_picker(ui: &mut egui::Ui, state: &mut WorkbenchPanelState, brushes: &[WorkbenchBrush]) {
@@ -506,6 +607,14 @@ mod tests {
             stale: true,
             error: None,
             bench: Some(&bench),
+            placed: &[WorkbenchPlaced {
+                id: 1,
+                feed: "bench 12.0 V".into(),
+                blown: true,
+                ..WorkbenchPlaced::default()
+            }],
+            bench_supply_on: true,
+            world_status: "placed device 1",
         };
         let mut state = WorkbenchPanelState::default();
         let mut out = None;

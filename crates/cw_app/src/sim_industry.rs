@@ -525,6 +525,42 @@ impl IndustryTool {
         append_machine_boxes(&snap, &self.skins, &self.palette, self.ambient_k, out);
     }
 
+    /// The power producers placed micro-devices can be wired to: every machine that makes
+    /// power now or has fed a tap before (so its bus stays known), at the centre of its body,
+    /// with the energy its tap delivered so far.
+    pub fn generators(&self) -> Vec<cw_sim_industry::Generator> {
+        let snap = self.handle.snapshot();
+        snap.machines
+            .iter()
+            .filter(|m| !m.ruptured && (m.power_out_w > 0.0 || m.exported_j > 0.0))
+            .map(|m| {
+                let half = self
+                    .skins
+                    .get(usize::from(m.def_id.0))
+                    .map_or(Vec3::ZERO, |s| s.half_m);
+                let corner = DVec3::new(
+                    f64::from(m.pos_voxel.0.x),
+                    f64::from(m.pos_voxel.0.y),
+                    f64::from(m.pos_voxel.0.z),
+                ) * f64::from(VOXEL_SIZE_M);
+                cw_sim_industry::Generator {
+                    id: m.id.0,
+                    pos_m: corner + half.as_dvec3(),
+                    output_w: m.power_out_w,
+                    delivered_j: m.exported_j,
+                }
+            })
+            .collect()
+    }
+
+    /// Asks each generator's power tap for what the placed micro-devices want.
+    pub fn set_power_taps(&self, taps: &[cw_sim_industry::TapDemand]) {
+        for t in taps {
+            self.handle
+                .set_power_tap_w(MachineId(t.generator), t.demand_w);
+        }
+    }
+
     /// Appends local emissive point lights for hot operating machines (furnaces, kilns, boilers):
     /// above [`GLOW_FROM_K`] a machine glows dull red, turning orange-yellow, brighter and wider as
     /// it heats.

@@ -274,6 +274,10 @@ struct Game {
     workbench: Option<crate::workbench::WorkbenchTool>,
     /// The player lantern, the workbench lamp and the demo lanterns.
     night_lights: crate::night_lights::NightLights,
+    /// Compiled micro-components placed in the world (R8 Stage 1).
+    micro: crate::micro_world::MicroWorldTool,
+    /// "Place in World" was clicked: placed at the crosshair in the next frame with the world.
+    micro_place_requested: bool,
     /// The GPU simulation ticks (hydro, atmosphere) waiting to be submitted after a frame.
     sim_gpu: cw_gpu::SimSubmitQueue,
     /// Estimated GPU milliseconds of simulation work submitted after each frame.
@@ -760,6 +764,7 @@ fn shutdown_and_save(g: &mut Game) -> Result<()> {
         }
     }
     g.player.save(&g.camera);
+    g.micro.save();
     if let Some(s) = g.session.as_mut() {
         s.streamer
             .shutdown(lease.world())
@@ -880,6 +885,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_industry::KEYS.contains(&key.as_str())
             || crate::workbench::KEYS.contains(&key.as_str())
             || crate::night_lights::KEYS.contains(&key.as_str())
+            || crate::micro_world::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -1247,6 +1253,16 @@ impl Game {
         );
         let demo6 =
             crate::m6_demo::from_overrides(&opts.overrides, &registry, opts.demo_out.as_deref())?;
+        // The workbench is hidden in a world until `M` opens it; placed devices are saved with
+        // the world.
+        let mut world_workbench =
+            crate::workbench::WorkbenchTool::new(Arc::clone(&registry), &opts.overrides);
+        world_workbench.visible = false;
+        let world_micro = crate::micro_world::MicroWorldTool::new(
+            Arc::clone(&registry),
+            Some(&dir),
+            &opts.overrides,
+        );
         Ok(Self {
             registry,
             renderer,
@@ -1303,8 +1319,10 @@ impl Game {
             },
             smooth_trees: crate::smooth_trees::SmoothTreeFeed::new(tree_table),
             lab: None,
-            workbench: None,
+            workbench: Some(world_workbench),
             night_lights: crate::night_lights::NightLights::new(&opts.overrides, None, None),
+            micro: world_micro,
+            micro_place_requested: false,
             sim_gpu,
             sim_gpu_budget_ms,
             sim_gpu_max_age,
@@ -1516,6 +1534,8 @@ impl Game {
         let workbench = lab
             .as_ref()
             .map(|_| crate::workbench::WorkbenchTool::new(Arc::clone(&registry), &opts.overrides));
+        let scene_micro =
+            crate::micro_world::MicroWorldTool::new(Arc::clone(&registry), None, &opts.overrides);
         Ok(Self {
             registry,
             renderer,
@@ -1565,6 +1585,8 @@ impl Game {
             session: None,
             workbench,
             night_lights,
+            micro: scene_micro,
+            micro_place_requested: false,
             lab,
             sim_gpu: cw_gpu::SimSubmitQueue::immediate(),
             sim_gpu_budget_ms: DEFAULT_SIM_GPU_BUDGET_MS,
@@ -2458,6 +2480,32 @@ impl App {
         if let Some(industry) = game.industry.as_ref() {
             industry.append_lights(&mut point_lights);
         }
+        // Placed micro-components: the scripted demo and "Place in World" need the world; they
+        // run on the turbines' taps or the bench battery, and the smooth renderer draws them
+        // (their glowing ones become point lights there).
+        if let Some(l) = lease.as_mut() {
+            game.micro.place_demo(l.world(), &game.camera);
+            if std::mem::take(&mut game.micro_place_requested) {
+                match game
+                    .workbench
+                    .as_ref()
+                    .and_then(|w| w.compiled_part().map(|p| (p, w.supply())))
+                {
+                    Some((part, supply)) => {
+                        game.micro
+                            .place_at_crosshair(l.world(), &game.camera, part, supply);
+                        game.micro.save_if_dirty();
+                    }
+                    None => game.micro.status = "compile a component first".into(),
+                }
+            }
+        }
+        game.micro.step(game.industry.as_ref(), demo_dt_s);
+        game.micro.append_lights(&mut point_lights);
+        let micro_instances = game.micro.instances();
+        if let Some(smooth) = game.renderer.smooth_mut() {
+            smooth.set_micro_devices(&micro_instances);
+        }
         let bench_lumens = game
             .workbench
             .as_ref()
@@ -2682,7 +2730,16 @@ impl App {
                 );
             }
             if let Some(workbench) = game.workbench.as_mut() {
-                workbench.ui(&ctx, demo_dt_s);
+                let rows = game.micro.rows();
+                let out = workbench.ui(
+                    &ctx,
+                    demo_dt_s,
+                    &rows,
+                    game.micro.world().bench_on,
+                    &game.micro.status,
+                );
+                game.micro_place_requested |= out.place;
+                game.micro.apply(&out);
             }
             let max_panel_h = (ctx.content_rect().height() - 48.0).max(240.0);
             egui::Window::new("Debug")
@@ -3619,6 +3676,11 @@ impl App {
             KeyCode::KeyL => {
                 if let Some(g) = self.game.as_mut() {
                     g.night_lights.toggle_lantern();
+                }
+            }
+            crate::micro_world::WORKBENCH_KEY => {
+                if let Some(w) = self.game.as_mut().and_then(|g| g.workbench.as_mut()) {
+                    w.visible = !w.visible;
                 }
             }
             KeyCode::KeyF => {
