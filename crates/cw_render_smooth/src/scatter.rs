@@ -28,7 +28,9 @@ mod props;
 mod understory;
 
 pub use canopy::{ScatterCanopy, chunks_in_areas};
-pub use edits::{ScatterEdits, ScatterKey};
+pub use edits::{
+    EDITS_VERSION, EditsError, SavedKey, SavedPick, ScatterEdits, ScatterKey, UnderstoryEditsSave,
+};
 pub(crate) use gpu::ScatterGpu;
 pub use gpu::{ScatterHit, UnderstoryCover};
 #[cfg(test)]

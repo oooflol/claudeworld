@@ -276,6 +276,8 @@ struct Game {
     night_lights: crate::night_lights::NightLights,
     /// Compiled micro-components placed in the world (R8 Stage 1).
     micro: crate::micro_world::MicroWorldTool,
+    /// Harvests of the understory and their save (R8 stage 3).
+    understory: crate::understory::UnderstoryTool,
     /// "Place in World" was clicked: placed at the crosshair in the next frame with the world.
     micro_place_requested: bool,
     /// The GPU simulation ticks (hydro, atmosphere) waiting to be submitted after a frame.
@@ -762,6 +764,14 @@ fn shutdown_and_save(g: &mut Game) -> Result<()> {
         if let Err(e) = atmos.save_state() {
             tracing::error!("cannot save the atmosphere state: {e:#}");
         }
+    }
+    // A harvest asked for in the last frame still reaches the inventory.
+    if g.understory.is_waiting() {
+        lease.run_ticks(1);
+    }
+    g.collect_harvests();
+    if let Some(smooth) = g.renderer.smooth_mut() {
+        g.understory.save(smooth);
     }
     g.player.save(&g.camera);
     g.micro.save();
@@ -1258,6 +1268,7 @@ impl Game {
         let mut world_workbench =
             crate::workbench::WorkbenchTool::new(Arc::clone(&registry), &opts.overrides);
         world_workbench.visible = false;
+        let understory = crate::understory::UnderstoryTool::new(Some(&dir), renderer.smooth_mut());
         let world_micro = crate::micro_world::MicroWorldTool::new(
             Arc::clone(&registry),
             Some(&dir),
@@ -1322,6 +1333,7 @@ impl Game {
             workbench: Some(world_workbench),
             night_lights: crate::night_lights::NightLights::new(&opts.overrides, None, None),
             micro: world_micro,
+            understory,
             micro_place_requested: false,
             sim_gpu,
             sim_gpu_budget_ms,
@@ -1586,6 +1598,7 @@ impl Game {
             workbench,
             night_lights,
             micro: scene_micro,
+            understory: Default::default(),
             micro_place_requested: false,
             lab,
             sim_gpu: cw_gpu::SimSubmitQueue::immediate(),
@@ -1627,9 +1640,50 @@ impl Game {
         }
     }
 
-    /// Harvest key: picks the berries off, or clears, the understory shrub at the crosshair
-    /// (smooth renderer only; within the hand's reach when walking). Render-only clutter: no
-    /// mass moves (see `vegetation`).
+    /// The game day that dates the pickings: the climate's (saved with the world), else the
+    /// plants' (the Lab). `None` until one of them has run.
+    fn game_day(&self) -> Option<f64> {
+        if let Some(climate) = self.climate.as_ref() {
+            let s = climate.handle.snapshot();
+            return (s.tick > 0).then_some(s.game_day);
+        }
+        let s = self.plants.as_ref()?.handle.snapshot();
+        (s.periods > 0).then_some(s.game_days)
+    }
+
+    /// Moves the biomass of the served understory harvests into the inventory.
+    fn collect_harvests(&mut self) {
+        // Before the clock is known (the first second) a picking lies in the future, which starts
+        // its cooldown at the first known day (`ScatterEdits::regrow_fruit`).
+        let day = self.game_day().unwrap_or(f64::MAX);
+        if let Some(plants) = self.plants.as_ref() {
+            self.understory.collect(
+                &plants.handle,
+                &self.player,
+                &self.registry,
+                self.renderer.smooth_mut(),
+                day,
+            );
+        }
+    }
+
+    /// Lets the berry bushes picked a season ago fruit again.
+    fn regrow_berries(&mut self) {
+        let Some(day) = self.game_day() else {
+            return;
+        };
+        let cooldown = self.climate.as_ref().map_or(
+            crate::understory::DEFAULT_REGROW_DAYS,
+            ClimateTool::season_days,
+        );
+        if let Some(smooth) = self.renderer.smooth_mut() {
+            self.understory.regrow(smooth, day, cooldown);
+        }
+    }
+
+    /// Harvest key: asks the simulated plants for the berries, or the whole, of the understory
+    /// shrub at the crosshair (smooth renderer only; within the hand's reach when walking). The
+    /// biomass arrives with the next tick (see `understory`).
     fn harvest_understory(&mut self, lease: &mut Lease<'_>) {
         let eye = self.camera.position_m;
         let forward = self.camera.forward();
@@ -1649,8 +1703,9 @@ impl Game {
             return;
         };
         let blocked = terrain.map(|h| h.distance_m);
-        if let Some(done) = crate::vegetation::harvest_at(smooth, eye, forward, reach_m, blocked) {
-            tracing::info!(?done, "understory shrub at the crosshair");
+        if let Some(hit) = crate::vegetation::shrub_at(smooth, eye, forward, reach_m, blocked) {
+            let plants = self.plants.as_ref().map(|p| &p.handle);
+            self.understory.harvest(&hit, plants, smooth);
         }
     }
 
@@ -2071,6 +2126,8 @@ impl App {
         if let Some(climate) = game.climate.as_mut() {
             climate.frame(game.camera.position_m.x, game.camera.position_m.z);
         }
+        game.collect_harvests();
+        game.regrow_berries();
         if let Some(smooth) = game.renderer.smooth_mut() {
             let snapshot = game.climate.as_ref().map(|c| c.handle.snapshot());
             let full_mm = game
@@ -2085,14 +2142,11 @@ impl App {
                 smooth.set_cloud_weather(&gfx.gpu.queue, &weather);
             }
             // The wind near the ground sways the vegetation (the renderer keeps a light breeze).
-            let rain_mm_h = snapshot
-                .as_deref()
-                .and_then(|s| s.reading_at(camera.0, camera.1))
-                .map_or(0.0, |r| r.precipitation_mm_h);
             smooth.set_surface_wind(cw_render_smooth::wind::SurfaceWind {
                 wind_m_s: crate::vegetation::surface_wind_m_s(
+                    snapshot.as_deref(),
+                    camera,
                     smooth.cloud_data().wind_m_s,
-                    rain_mm_h,
                 ),
                 time_s: self.started.elapsed().as_secs_f64(),
             });
@@ -2718,6 +2772,7 @@ impl App {
             let ctx = ui.ctx().clone();
             draw_crosshair(&ctx);
             game.player.hud(&ctx, game.industry.as_mut());
+            game.understory.hud(&ctx, dt_s);
             if let Some(lab) = game.lab.as_mut() {
                 lab.ui(
                     &ctx,

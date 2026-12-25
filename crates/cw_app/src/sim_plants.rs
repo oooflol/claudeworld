@@ -180,50 +180,79 @@ const WORLD_FORAGE_STRIDE: i32 = 2;
 /// Initial dry biomass per seeded world forage column, mg (~0.06 kg/m^2).
 const WORLD_FORAGE_BIOMASS_MG: u64 = 10_000;
 
-/// Attaches the world-plan habitat and seeds live herbaceous forage (`plant_without_voxels`, so
-/// worldgen's micro-voxel ground cover is untouched) around `spawn_m` for real-world wildlife.
-pub fn populate_world(plants: &mut Plants, plan: Arc<WorldPlan>, spawn_m: DVec3) -> usize {
-    let herb_id = {
-        let reg = plants.layer().registry();
-        reg.iter()
-            .find(|(_, s)| s.edible_fraction > 0.0 && s.trunk_material.is_none())
-            .map(|(id, _)| id)
-    };
-    let habitat = WorldHabitat(Arc::clone(&plan));
-    let mut planted = 0usize;
-    if let Some(id) = herb_id {
-        let r = (WORLD_FORAGE_RADIUS_M / CELL_M).ceil() as i32;
-        let (cx, cz) = (
-            (spawn_m.x as f32 / CELL_M).floor() as i32,
-            (spawn_m.z as f32 / CELL_M).floor() as i32,
-        );
-        let r2 = WORLD_FORAGE_RADIUS_M * WORLD_FORAGE_RADIUS_M;
-        let mut dz = -r;
-        while dz <= r {
-            let mut dx = -r;
-            while dx <= r {
-                let (x, z) = (cx + dx, cz + dz);
-                let (mx, mz) = (
-                    (x as f32 + 0.5) * CELL_M - spawn_m.x as f32,
-                    (z as f32 + 0.5) * CELL_M - spawn_m.z as f32,
-                );
-                if mx * mx + mz * mz <= r2
-                    && habitat.is_habitable((x, z))
-                    && plants
-                        .layer_mut()
-                        .plant_without_voxels((x, z), id, WORLD_FORAGE_BIOMASS_MG)
-                        > 0
-                {
-                    planted += 1;
-                }
-                dx += WORLD_FORAGE_STRIDE;
+/// Stride in hydro cells of the fruit bushes seeded in the world (2 m): the hand picking a drawn
+/// berry bush reaches one or two of them.
+const WORLD_BUSH_STRIDE: i32 = 5;
+/// Initial dry biomass of a seeded bush, mg (the nitrogen of its 0.16 m^2 of soil allows a little
+/// more next to the forage).
+const WORLD_BUSH_BIOMASS_MG: u64 = 30_000;
+
+/// Plants `biomass_mg` of a species in every `stride`-th habitable cell within the forage radius
+/// of `spawn_m`, without voxels. Returns the number of cells planted.
+fn seed_around(
+    plants: &mut Plants,
+    habitat: &dyn Habitat,
+    spawn_m: DVec3,
+    id: cw_data::SpeciesId,
+    stride: i32,
+    biomass_mg: u64,
+) -> usize {
+    let r = (WORLD_FORAGE_RADIUS_M / CELL_M).ceil() as i32;
+    let (cx, cz) = (
+        (spawn_m.x as f32 / CELL_M).floor() as i32,
+        (spawn_m.z as f32 / CELL_M).floor() as i32,
+    );
+    let r2 = WORLD_FORAGE_RADIUS_M * WORLD_FORAGE_RADIUS_M;
+    let mut planted = 0;
+    for z in (cz - r..=cz + r).step_by(stride.max(1) as usize) {
+        for x in (cx - r..=cx + r).step_by(stride.max(1) as usize) {
+            let (mx, mz) = (
+                (x as f32 + 0.5) * CELL_M - spawn_m.x as f32,
+                (z as f32 + 0.5) * CELL_M - spawn_m.z as f32,
+            );
+            if mx * mx + mz * mz <= r2
+                && habitat.is_habitable((x, z))
+                && plants
+                    .layer_mut()
+                    .plant_without_voxels((x, z), id, biomass_mg)
+                    > 0
+            {
+                planted += 1;
             }
-            dz += WORLD_FORAGE_STRIDE;
         }
     }
-    plants.set_habitat(Some(Arc::new(habitat)));
-    tracing::info!(planted, "world forage columns seeded near spawn");
     planted
+}
+
+/// Attaches the world-plan habitat and seeds live herbaceous forage (`plant_without_voxels`, so
+/// worldgen's micro-voxel ground cover is untouched) around `spawn_m` for real-world wildlife, and
+/// the fruit bushes behind the berry bushes the renderer draws there (what `H` picks).
+pub fn populate_world(plants: &mut Plants, plan: Arc<WorldPlan>, spawn_m: DVec3) -> usize {
+    let (herb, bush) = {
+        let reg = plants.layer().registry();
+        let first = |f: &dyn Fn(&cw_data::PlantSpecies) -> bool| {
+            reg.iter().find(|(_, s)| f(s)).map(|(id, _)| id)
+        };
+        (
+            first(&|s| s.edible_fraction > 0.0 && s.trunk_material.is_none()),
+            first(&|s| s.fruit_material.is_some()),
+        )
+    };
+    let habitat = WorldHabitat(plan);
+    let mut seed = |id: Option<cw_data::SpeciesId>, stride, biomass_mg| {
+        id.map_or(0, |id| {
+            seed_around(plants, &habitat, spawn_m, id, stride, biomass_mg)
+        })
+    };
+    let forage = seed(herb, WORLD_FORAGE_STRIDE, WORLD_FORAGE_BIOMASS_MG);
+    let bushes = seed(bush, WORLD_BUSH_STRIDE, WORLD_BUSH_BIOMASS_MG);
+    plants.set_habitat(Some(Arc::new(habitat)));
+    tracing::info!(
+        forage,
+        bushes,
+        "world forage and fruit bushes seeded near spawn"
+    );
+    forage + bushes
 }
 
 /// The plants as the app uses them.
@@ -386,6 +415,44 @@ impl PlantsTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Everywhere;
+    impl Habitat for Everywhere {
+        fn is_habitable(&self, _cell: Cell) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn every_place_near_the_spawn_has_a_fruit_bush_within_reach() {
+        let materials = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
+        let (mut plants, _tool) = create(&[], &materials, false)
+            .expect("create")
+            .expect("on by default");
+        let bush = plants.layer().registry().id_of("berry_bush").expect("bush");
+        let spawn = DVec3::new(2000.3, 180.0, 1999.9);
+        let n = seed_around(
+            &mut plants,
+            &Everywhere,
+            spawn,
+            bush,
+            WORLD_BUSH_STRIDE,
+            WORLD_BUSH_BIOMASS_MG,
+        );
+        assert!((7_000..9_000).contains(&n), "{n}");
+        for (dx, dz) in [(0.0, 0.0), (31.3, -20.7), (-64.9, 5.2), (1.1, 88.8)] {
+            let h = plants.layer_mut().harvest_understory_at(
+                &materials,
+                spawn.x + dx,
+                spawn.z + dz,
+                1.5,
+                0.25,
+                true,
+            );
+            assert!(h.mass_mg() > 1_000, "{h:?}");
+        }
+        assert!(plants.layer().check().is_empty());
+    }
 
     #[test]
     fn lab_patches_name_real_species_and_plant_on_the_meadow() {

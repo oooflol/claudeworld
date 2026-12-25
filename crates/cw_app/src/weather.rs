@@ -191,6 +191,8 @@ mod tests {
         ClimateSnapshot {
             tick: 1,
             time_s: 0.0,
+            game_day: 0.0,
+            synoptic_wind_xz: [0.0; 2],
             day_of_year: 200.0,
             hour: 12.0,
             season: "autumn",

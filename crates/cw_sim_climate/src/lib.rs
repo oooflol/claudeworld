@@ -14,6 +14,7 @@ mod handle;
 mod state;
 mod subsystem;
 pub mod weather;
+pub mod wind;
 
 pub use air::{
     Climatology, FREEZING_POINT_K, SolarTime, UniformClimatology, cloud_fraction, outside_humidity,
@@ -22,7 +23,9 @@ pub use air::{
 pub use climate::{
     BLOCK_SIZE_M, BlockReading, CELLS_PER_BLOCK, Climate, HU_PER_MM, Ledger, Stores,
 };
-pub use config::{ClimateConfig, ClimateError, CloudburstConfig, DroughtConfig, WeatherConfig};
+pub use config::{
+    ClimateConfig, ClimateError, CloudburstConfig, DroughtConfig, WeatherConfig, WindConfig,
+};
 pub use events::{EventId, EventKind, EventSchedule, Footprint, WeatherEvent};
 pub use handle::{CHECKPOINT_INTERVAL_TICKS, ClimateHandle, ClimateSnapshot};
 pub use state::VERSION as STATE_VERSION;

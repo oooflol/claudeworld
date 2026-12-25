@@ -1,7 +1,8 @@
 //! The bridge from the climate to the smooth renderer's clouds: turns the cloud water of the
 //! climate window ([`ClimateSnapshot`]) into the coverage map of [`CloudWeather`]. The renderer
 //! never sees the climate; outside the climate window the cover is the climatology of
-//! `assets/data/clouds.ron`.
+//! `assets/data/clouds.ron`. The clouds drift with the climate's synoptic wind, brought up to
+//! the cloud layer.
 
 use cw_data::CloudsData;
 use cw_render_smooth::{CloudWeather, WEATHER_SIZE, coverage_byte};
@@ -26,7 +27,8 @@ pub fn centre_for(x_m: f64, z_m: f64) -> [f64; 2] {
 /// Cloud cover of the climate around a map centre: inside the window the cloud fraction of the
 /// blocks under each cell (`cloud_mm / cloud_full_mm`), mixed with the climatology by
 /// `data.climate_weight`; outside it the window's mean cover fades into the climatology over
-/// [`FADE_M`]. Without a snapshot (no climate, the lab) the cover is the climatology.
+/// [`FADE_M`]. The wind is the synoptic wind at cloud height. Without a snapshot (no climate, the
+/// lab) cover and wind are the climatology.
 pub fn from_climate(
     data: &CloudsData,
     centre_m: [f64; 2],
@@ -38,6 +40,7 @@ pub fn from_climate(
     else {
         return weather;
     };
+    weather.wind_m_s = crate::vegetation::cloud_wind_m_s(s.synoptic_wind_xz);
     let full_mm = cloud_full_mm.max(1e-6);
     let fraction = |mm: f32| (f64::from(mm) / full_mm).clamp(0.0, 1.0);
     let mean =
@@ -117,6 +120,8 @@ mod tests {
         ClimateSnapshot {
             tick: 7,
             time_s: 0.0,
+            game_day: 0.0,
+            synoptic_wind_xz: [3.0, -1.0],
             day_of_year: 0.0,
             hour: 12.0,
             season: "spring",
@@ -150,6 +155,20 @@ mod tests {
         assert_eq!(w.coverage.len(), WEATHER_SIZE * WEATHER_SIZE);
         let c = coverage_byte(data.climatology_coverage);
         assert!(w.coverage.iter().all(|&b| b == c));
+        assert_eq!(w.wind_m_s, data.wind_m_s);
+    }
+
+    #[test]
+    fn the_clouds_drift_with_the_synoptic_wind() {
+        let s = snapshot(0.0);
+        let w = from_climate(&CloudsData::default(), [2048.0, 2048.0], Some(&s), 1.0);
+        // The same direction, about three times faster than at plant height.
+        assert!((w.wind_m_s[1] / w.wind_m_s[0] + 1.0 / 3.0).abs() < 1.0e-5);
+        assert!(
+            (2.5..4.0).contains(&(w.wind_m_s[0] / 3.0)),
+            "{:?}",
+            w.wind_m_s
+        );
     }
 
     #[test]

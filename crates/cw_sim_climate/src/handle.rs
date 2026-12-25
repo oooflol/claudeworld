@@ -16,6 +16,11 @@ pub struct ClimateSnapshot {
     pub tick: u64,
     /// Climate clock in simulated seconds.
     pub time_s: f64,
+    /// Game days since the start of the world (the climate clock over the day length).
+    pub game_day: f64,
+    /// The synoptic wind over the window (x, z) in m/s, before gusts, storms and terrain: the
+    /// wind the clouds drift with.
+    pub synoptic_wind_xz: [f32; 2],
     /// Days since the March equinox.
     pub day_of_year: f64,
     /// Solar hour, 0 to 24.

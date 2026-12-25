@@ -12,6 +12,7 @@ use crate::air::{
 use crate::config::ClimateConfig;
 use crate::events::{EventId, EventKind, EventSchedule, Footprint, WeatherEvent};
 use crate::handle::{ClimateHandle, ClimateSnapshot, Shared};
+use crate::wind::{BlockTerrain, block_wind_m_s, gust_m_s, synoptic_wind_m_s};
 use cw_core::time::TICK_DT_S;
 use cw_sim::climate::{
     AmbientAir, BLOCK_CELLS, BlockFlow, ClimatePort, ClimateWindow, SourceField,
@@ -129,6 +130,9 @@ pub struct BlockReading {
     pub evaporation_mm_day: f32,
     /// Sunlight at the ground in W/m2 (0 at night).
     pub insolation_w_m2: f32,
+    /// Surface wind (x, z) in m/s: the synoptic wind with gusts, storm downdrafts and the
+    /// channelling of the terrain (see `crate::wind`).
+    pub wind_xz: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +142,7 @@ struct Block {
     latitude_deg: f64,
     mean_t_k: f64,
     ground_m: f64,
+    terrain: BlockTerrain,
     wet_factor: f64,
     rh_outside: f64,
     // State (saved).
@@ -459,6 +464,12 @@ impl Climate {
             latitude_deg: cl.latitude_deg(centre.0, centre.1),
             mean_t_k: cl.mean_temperature_k(centre.0, centre.1),
             ground_m,
+            terrain: BlockTerrain::sample(
+                |x, z| cl.ground_height_m(x, z),
+                centre.0,
+                centre.1,
+                BLOCK_SIZE_M,
+            ),
             wet_factor: (precip / self.cfg.wetness_reference_mm)
                 .max(0.0)
                 .sqrt()
@@ -681,6 +692,7 @@ impl Climate {
         let anomaly_k = 1.0 - (-dt_s / cfg.anomaly_relax_time_s).exp();
         let threshold_hu = cfg.cloud_threshold_mm * HU_PER_MM;
         let ddf_hu_per_k_s = cfg.degree_day_mm_per_k_day / cfg.day_length_s * HU_PER_MM;
+        let synoptic = synoptic_wind_m_s(&cfg.wind, self.seed, t_mid / cfg.day_length_s);
         // Drought factors are the same everywhere.
         let (mut rain_scale, mut humidity_scale, mut evap_scale, mut drought) =
             (1.0f64, 1.0f64, 1.0f64, 0.0f64);
@@ -818,15 +830,23 @@ impl Climate {
             field
                 .evap_um
                 .push((evap_mm_day * 1000.0 / 86_400.0 * TICK_DT_S) as f32);
+            let precipitation_mm_h = (liquid + snow_event) / HU_PER_MM / (dt_s / 3600.0);
+            let wind = block_wind_m_s(
+                &cfg.wind,
+                synoptic,
+                gust_m_s(&cfg.wind, self.seed, id, t_mid),
+                precipitation_mm_h,
+                &b.terrain,
+            );
             b.reading = BlockReading {
                 temperature_k: b.temp_k as f32,
                 relative_humidity: rh as f32,
                 cloud_mm: (b.cloud_hu as f64 / HU_PER_MM) as f32,
                 snow_mm: (b.snow_hu as f64 / HU_PER_MM) as f32,
-                precipitation_mm_h: ((liquid + snow_event + 0.0) / HU_PER_MM / (dt_s / 3600.0))
-                    as f32,
+                precipitation_mm_h: precipitation_mm_h as f32,
                 evaporation_mm_day: evap_mm_day as f32,
                 insolation_w_m2: insolation as f32,
+                wind_xz: [wind[0] as f32, wind[1] as f32],
             };
             if !hydro_attached {
                 // Without a hydro the water lands on nothing: settle it exactly as commanded
@@ -884,15 +904,16 @@ impl Climate {
                 relative_humidity: rh,
             });
         }
-        let time = SolarTime::at(
-            &self.cfg,
-            t_s + 0.5 * f64::from(self.cfg.update_interval_ticks) * TICK_DT_S,
-        );
+        let t_mid = t_s + 0.5 * f64::from(self.cfg.update_interval_ticks) * TICK_DT_S;
+        let time = SolarTime::at(&self.cfg, t_mid);
         let latitude = self.grid.blocks.first().map_or(45.0, |b| b.latitude_deg);
         let (window, block0, size, readings) = self.readings();
+        let synoptic = synoptic_wind_m_s(&self.cfg.wind, self.seed, t_mid / self.cfg.day_length_s);
         let snapshot = ClimateSnapshot {
             tick: self.ticks,
             time_s: t_s,
+            game_day: t_s / self.cfg.day_length_s,
+            synoptic_wind_xz: [synoptic[0] as f32, synoptic[1] as f32],
             day_of_year: time.day_of_year,
             hour: time.hour,
             season: time.season_name(&self.cfg, latitude),

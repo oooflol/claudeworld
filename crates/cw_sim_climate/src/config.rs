@@ -98,6 +98,109 @@ pub struct DroughtConfig {
     pub evaporation_factor: f64,
 }
 
+/// The surface wind of the climate blocks: a slowly turning synoptic wind, gusts, storm
+/// downdrafts and the channelling of the terrain (see `crate::wind`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindConfig {
+    /// Synoptic (large-scale) wind near the ground at the start of the world, (x, z) in m/s.
+    pub base_wind_m_s: [f32; 2],
+    /// Game days in which the synoptic wind turns once around the compass (0 = never turns).
+    pub rotation_period_days: f64,
+    /// Relative swing of the synoptic speed over the days (0 = steady, 0.5 = 50 to 150 %).
+    pub speed_swing: f64,
+    /// Amplitude of the gusts in m/s (a few minutes period, a phase per block).
+    pub gust_amp_m_s: f64,
+    /// Extra wind under heavy precipitation (convective downdrafts) in m/s.
+    pub storm_boost_m_s: f64,
+    /// Precipitation in mm/h at which the storm boost is complete.
+    pub storm_reference_mm_h: f64,
+    /// Speed-up of an exposed ridge: the wind is multiplied by up to `1 + ridge_factor`.
+    pub ridge_factor: f64,
+    /// Sheltering of a valley: the wind is multiplied by down to `1 - valley_shelter`.
+    pub valley_shelter: f64,
+    /// Height above (or below) the mean of the four neighbouring blocks at which the ridge or
+    /// valley effect is about three quarters complete, m (a `tanh` ramp).
+    pub relief_scale_m: f64,
+    /// Share of the up- or downslope part of the wind that steep terrain turns along the
+    /// contours (0 = none, 1 = all at full steepness).
+    pub contour_deflection: f64,
+    /// Slope (rise over run) at which the deflection is about three quarters complete.
+    pub slope_scale: f64,
+    /// Upper bound of the wind speed in m/s.
+    pub max_wind_m_s: f64,
+}
+
+impl Default for WindConfig {
+    fn default() -> Self {
+        Self {
+            base_wind_m_s: [3.0, 1.2],
+            rotation_period_days: 9.0,
+            speed_swing: 0.35,
+            gust_amp_m_s: 1.0,
+            storm_boost_m_s: 6.0,
+            storm_reference_mm_h: 20.0,
+            ridge_factor: 0.6,
+            valley_shelter: 0.55,
+            relief_scale_m: 12.0,
+            contour_deflection: 0.6,
+            slope_scale: 0.4,
+            max_wind_m_s: 25.0,
+        }
+    }
+}
+
+impl WindConfig {
+    /// Checks the values.
+    pub fn validate(&self) -> Result<(), ClimateError> {
+        let bad = |m: &str| Err(ClimateError::Invalid(format!("wind: {m}")));
+        let finite = self.base_wind_m_s.iter().all(|v| v.is_finite())
+            && [
+                self.rotation_period_days,
+                self.speed_swing,
+                self.gust_amp_m_s,
+                self.storm_boost_m_s,
+                self.storm_reference_mm_h,
+                self.ridge_factor,
+                self.valley_shelter,
+                self.relief_scale_m,
+                self.contour_deflection,
+                self.slope_scale,
+                self.max_wind_m_s,
+            ]
+            .iter()
+            .all(|v| v.is_finite());
+        if !finite {
+            return bad("values must be finite");
+        }
+        if self.rotation_period_days < 0.0
+            || self.gust_amp_m_s < 0.0
+            || self.storm_boost_m_s < 0.0
+            || self.ridge_factor < 0.0
+        {
+            return bad(
+                "rotation period, gusts, storm boost and ridge factor must not be negative",
+            );
+        }
+        if !(0.0..=1.0).contains(&self.speed_swing)
+            || !(0.0..=1.0).contains(&self.valley_shelter)
+            || !(0.0..=1.0).contains(&self.contour_deflection)
+        {
+            return bad("speed_swing, valley_shelter and contour_deflection must be within 0..=1");
+        }
+        if !(self.storm_reference_mm_h > 0.0
+            && self.relief_scale_m > 0.0
+            && self.slope_scale > 0.0
+            && self.max_wind_m_s > 0.0)
+        {
+            return bad(
+                "reference precipitation, relief and slope scales, max wind must be positive",
+            );
+        }
+        Ok(())
+    }
+}
+
 /// One point of the table of annual temperature amplitude against latitude.
 pub type AmplitudePoint = (f64, f64);
 
@@ -198,6 +301,9 @@ pub struct ClimateConfig {
     pub wetness_reference_mm: f64,
     /// Ticks between updates of the grid.
     pub update_interval_ticks: u32,
+    /// The surface wind (optional in the data file: the defaults of [`WindConfig`]).
+    #[serde(default)]
+    pub wind: WindConfig,
 }
 
 impl ClimateConfig {
@@ -262,7 +368,7 @@ impl ClimateConfig {
         {
             return bad("storm schedule values must be positive");
         }
-        Ok(())
+        self.wind.validate()
     }
 
     /// Latitude in degrees at the world position `z_m` of a world that is `size_z_m` deep.
@@ -313,6 +419,27 @@ mod tests {
         assert_eq!(c.year_s(), 288_000.0);
         // The storm of the data file equals the built-in default of the hydro fallback.
         assert_eq!(c.storm, WeatherConfig::default());
+        assert_eq!(c.wind, WindConfig::default());
+    }
+
+    #[test]
+    fn the_wind_section_may_be_left_out_but_is_checked() {
+        let without = BUNDLED.replace("wind: (", "unused_wind: (");
+        assert!(
+            ClimateConfig::from_ron(&without).is_err(),
+            "unknown fields are refused"
+        );
+        let start = BUNDLED.find("    wind: (").expect("wind section");
+        let end = start
+            + BUNDLED[start..]
+                .find("\n    ),")
+                .expect("end of the section")
+            + 7;
+        let trimmed = format!("{}{}", &BUNDLED[..start], &BUNDLED[end..]);
+        let c = ClimateConfig::from_ron(&trimmed).expect("defaults fill in");
+        assert_eq!(c.wind, WindConfig::default());
+        let wild = BUNDLED.replace("max_wind_m_s: 25.0", "max_wind_m_s: -1.0");
+        assert!(ClimateConfig::from_ron(&wild).is_err());
     }
 
     #[test]

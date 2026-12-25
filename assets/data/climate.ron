@@ -137,4 +137,27 @@
     // Ticks between updates of the grid (1 s). Seasons and the daily cycle are far slower; storms
     // are hours long.
     update_interval_ticks: 20,
+
+    // Surface wind of the blocks (R8 stage 3; optional: every value has a default). A synoptic
+    // wind near the ground (3.2 m/s, a gentle breeze, Beaufort 3) that turns once around the
+    // compass in 9 game days as weather systems pass and swings 35 % in speed, plus gusts of a
+    // few minutes, downdrafts under heavy rain (up to 6 m/s more at 20 mm/h; check), and the
+    // terrain: a block 12 m above the mean of its four neighbours is about 45 % windier (hill
+    // speed-up, Jackson and Hunt 1975: 50 to 100 % on a crest; check), one 12 m below about
+    // 40 % calmer, and steep slopes turn the up- and downslope part of the wind along the
+    // contours.
+    wind: (
+        base_wind_m_s: (3.0, 1.2),
+        rotation_period_days: 9.0,
+        speed_swing: 0.35,
+        gust_amp_m_s: 1.0,
+        storm_boost_m_s: 6.0,
+        storm_reference_mm_h: 20.0,
+        ridge_factor: 0.6,
+        valley_shelter: 0.55,
+        relief_scale_m: 12.0,
+        contour_deflection: 0.6,
+        slope_scale: 0.4,
+        max_wind_m_s: 25.0,
+    ),
 )

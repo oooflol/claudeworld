@@ -35,6 +35,7 @@ mod sim_structural;
 mod smooth_trees;
 mod stats;
 mod survival;
+mod understory;
 mod vegetation;
 mod weather;
 mod wet_soil;

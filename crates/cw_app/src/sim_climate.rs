@@ -216,6 +216,21 @@ fn colour(mode: u8, r: &cw_sim_climate::BlockReading) -> [u8; 4] {
     }
 }
 
+/// The wind readout: speed and the compass point it blows from, here and over the window.
+fn wind_text(here: Option<[f32; 2]>, synoptic: [f32; 2]) -> String {
+    let one = |w: [f32; 2]| {
+        format!(
+            "{:.1} m/s from {}",
+            w[0].hypot(w[1]),
+            cw_sim_climate::wind::compass_from(w)
+        )
+    };
+    match here {
+        Some(w) => format!("wind here: {}; synoptic {}", one(w), one(synoptic)),
+        None => format!("wind: synoptic {}", one(synoptic)),
+    }
+}
+
 impl ClimateTool {
     /// Once per rendered frame: tells the climate where the player is and writes the periodic
     /// checkpoint next to the autosave.
@@ -251,6 +266,11 @@ impl ClimateTool {
     /// Cloud water column (mm) at which a block counts as fully clouded.
     pub fn cloud_full_mm(&self) -> f64 {
         self.cfg.cloud_full_mm
+    }
+
+    /// Game days a picked berry bush takes to fruit again: one season.
+    pub fn season_days(&self) -> f64 {
+        self.cfg.year_days / 4.0
     }
 
     /// Asks for a checkpoint; call `save` after the next tick has run.
@@ -309,6 +329,10 @@ impl ClimateTool {
             )),
             None => ui.label("  here: outside the climate grid"),
         };
+        ui.label(format!(
+            "  {}",
+            wind_text(here.map(|r| r.wind_xz), s.synoptic_wind_xz)
+        ));
         let l = &s.ledger;
         let m3 = |hu: u64| hu as f64 * cw_sim::units::HU_M3;
         let ledger_ok =
@@ -359,5 +383,22 @@ impl ClimateTool {
                 ui.image((tex.id(), egui::vec2(186.0, 186.0)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wind_readout_names_speed_and_origin() {
+        assert_eq!(
+            wind_text(Some([3.0, 4.0]), [2.0, 0.0]),
+            "wind here: 5.0 m/s from NW; synoptic 2.0 m/s from W"
+        );
+        assert_eq!(
+            wind_text(None, [0.0, 0.0]),
+            "wind: synoptic 0.0 m/s from calm"
+        );
     }
 }

@@ -20,6 +20,8 @@ rustc-hash.workspace = true
 png.workspace = true
 texpresso.workspace = true
 thiserror.workspace = true
+serde.workspace = true
+ron.workspace = true
 tracing.workspace = true
 pollster.workspace = true
 
