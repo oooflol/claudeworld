@@ -278,6 +278,8 @@ struct Game {
     micro: crate::micro_world::MicroWorldTool,
     /// The in-world sculpting workspace (`Z`).
     sculpt: crate::micro_sculpt::SculptTool,
+    /// Stringing wires between the components (`K`) and flipping switches (`U`).
+    wiring: crate::micro_wiring::WiringTool,
     /// Harvests of the understory and their save (R8 stage 3).
     understory: crate::understory::UnderstoryTool,
     /// "Place in World" was clicked: placed at the crosshair in the next frame with the world.
@@ -899,6 +901,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || crate::night_lights::KEYS.contains(&key.as_str())
             || crate::micro_world::KEYS.contains(&key.as_str())
             || crate::micro_sculpt::KEYS.contains(&key.as_str())
+            || crate::micro_wiring::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -1274,6 +1277,8 @@ impl Game {
         let understory = crate::understory::UnderstoryTool::new(Some(&dir), renderer.smooth_mut());
         let world_sculpt =
             crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
+        let world_wiring =
+            crate::micro_wiring::WiringTool::new(Arc::clone(&registry), &opts.overrides);
         let world_micro = crate::micro_world::MicroWorldTool::new(
             Arc::clone(&registry),
             Some(&dir),
@@ -1339,6 +1344,7 @@ impl Game {
             night_lights: crate::night_lights::NightLights::new(&opts.overrides, None, None),
             micro: world_micro,
             sculpt: world_sculpt,
+            wiring: world_wiring,
             understory,
             micro_place_requested: false,
             sim_gpu,
@@ -1555,6 +1561,7 @@ impl Game {
         let scene_micro =
             crate::micro_world::MicroWorldTool::new(Arc::clone(&registry), None, &opts.overrides);
         let sculpt = crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
+        let wiring = crate::micro_wiring::WiringTool::new(Arc::clone(&registry), &opts.overrides);
         Ok(Self {
             registry,
             renderer,
@@ -1606,6 +1613,7 @@ impl Game {
             night_lights,
             micro: scene_micro,
             sculpt,
+            wiring,
             understory: Default::default(),
             micro_place_requested: false,
             lab,
@@ -2537,6 +2545,7 @@ impl App {
         }
         if let Some(smooth) = game.renderer.smooth_mut() {
             bend.extend(game.sculpt.bend_actor());
+            bend.extend_from_slice(game.wiring.bend_actors());
             smooth.set_bend_actors(&bend);
         }
         if let Some(industry) = game.industry.as_ref() {
@@ -2558,6 +2567,16 @@ impl App {
                 &game.camera,
                 &mut game.micro,
                 game.workbench.as_mut(),
+            );
+            if game.sculpt.captures_input() {
+                game.wiring.cancel();
+            }
+            game.wiring.frame(
+                l.world(),
+                &game.camera,
+                &mut game.micro,
+                &game.player.sculpt_hands(game.lab.is_some()),
+                demo_dt_s as f32,
             );
             if std::mem::take(&mut game.micro_place_requested) {
                 match game
@@ -2806,6 +2825,7 @@ impl App {
                 draw_crosshair(&ctx);
             }
             game.sculpt.hud(&ctx, &game.micro);
+            game.wiring.hud(&ctx);
             game.player.hud(&ctx, game.industry.as_mut());
             game.understory.hud(&ctx, dt_s);
             if let Some(lab) = game.lab.as_mut().filter(|_| !sculpting) {
@@ -3761,6 +3781,11 @@ impl App {
         true
     }
 
+    /// Drops the wire in hand; returns whether there was one.
+    fn drop_wire(&mut self) -> bool {
+        self.game.as_mut().is_some_and(|g| g.wiring.cancel())
+    }
+
     fn key_pressed(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
         if self.sculpt_key(key) {
             return;
@@ -3769,6 +3794,7 @@ impl App {
             return;
         }
         match key {
+            KeyCode::Escape if self.drop_wire() => {}
             KeyCode::Escape => event_loop.exit(),
             KeyCode::Tab => self.set_grab(false),
             _ if !self.grabbed => {}
@@ -3811,6 +3837,21 @@ impl App {
                 if let Some(g) = self.game.as_mut() {
                     let drawable = g.renderer.smooth_mut().is_some();
                     g.sculpt.request_enter(drawable);
+                }
+            }
+            crate::micro_wiring::WIRE_KEY | crate::micro_wiring::SWITCH_KEY => {
+                use crate::micro_wiring::WireAction;
+                let keys = &self.input.keys;
+                let shift =
+                    keys.contains(&KeyCode::ShiftLeft) || keys.contains(&KeyCode::ShiftRight);
+                let action = match (key, shift) {
+                    (crate::micro_wiring::SWITCH_KEY, _) => WireAction::Flip,
+                    (_, true) => WireAction::Remove,
+                    (_, false) => WireAction::String,
+                };
+                if let Some(g) = self.game.as_mut() {
+                    let drawable = g.renderer.smooth_mut().is_some();
+                    g.wiring.request(action, drawable);
                 }
             }
             KeyCode::KeyF => {
@@ -3952,6 +3993,9 @@ impl ApplicationHandler for App {
                     if pressed && button == MouseButton::Left && !egui_wants_pointer {
                         self.set_grab(true);
                     }
+                    return;
+                }
+                if pressed && button == MouseButton::Right && self.drop_wire() {
                     return;
                 }
                 match button {

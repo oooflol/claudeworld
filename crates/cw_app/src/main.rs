@@ -15,6 +15,7 @@ mod lab_reload;
 mod m5_demo;
 mod m6_demo;
 mod micro_sculpt;
+mod micro_wiring;
 mod micro_world;
 mod needs_world;
 mod night_lights;
