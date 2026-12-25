@@ -34,6 +34,10 @@ pub struct MachineSnapshot {
     pub power_in_w: f64,
     /// Shaft power it gives out in W.
     pub power_out_w: f64,
+    /// Power handed to the external tap on it this tick, in W.
+    pub power_exported_w: f64,
+    /// Energy handed to that tap since the machine was placed, in J.
+    pub exported_j: f64,
     /// Solids inside, in mg per material (sorted by material).
     pub solids_mg: Vec<(MaterialId, u64)>,
     /// Gas inside, in µmol per species.
@@ -127,6 +131,10 @@ pub(crate) enum Command {
         id: MachineId,
         joules: f64,
     },
+    SetPowerTap {
+        id: MachineId,
+        watts: f64,
+    },
 }
 
 impl Command {
@@ -151,6 +159,7 @@ impl Command {
             Self::SetVent { id, open } => f.set_vent(id, open),
             Self::SetFirebox { id, watts } => f.set_firebox_w(id, watts),
             Self::AddHeat { id, joules } => f.add_heat_j(id, joules),
+            Self::SetPowerTap { id, watts } => f.set_power_tap_w(id, watts),
         }
     }
 }
@@ -301,6 +310,13 @@ impl IndustryHandle {
     /// Sets the heat fed to a firebox in W (limited by the machine's rating).
     pub fn set_firebox_w(&self, id: MachineId, watts: f64) {
         self.push(Command::SetFirebox { id, watts });
+    }
+
+    /// Sets the power an external tap on the network of machine `id` asks for, in W (0 closes
+    /// it). Each tick the tap is served first from what the network's producers made; the
+    /// snapshot reports what it got (`power_exported_w`, cumulative `exported_j`).
+    pub fn set_power_tap_w(&self, id: MachineId, watts: f64) {
+        self.push(Command::SetPowerTap { id, watts });
     }
 
     /// Puts `joules` of heat into a machine from outside (preheating, a fire around it).

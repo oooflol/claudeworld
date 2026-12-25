@@ -81,6 +81,14 @@ pub struct Machine {
     pub vent_open: bool,
     /// Heat the player feeds to a firebox, in W (clamped to the machine's `max_power_in_w`).
     pub firebox_w: f64,
+    /// Electrical power an external tap on this machine's network asks for, in W (loads
+    /// outside the factory, such as placed micro-components; set by
+    /// [`Factory::set_power_tap_w`]).
+    pub power_tap_w: f64,
+    /// Of it, the power the network handed to the tap this tick, in W.
+    pub power_exported_w: f64,
+    /// Energy handed to the tap since the machine was placed, in J.
+    pub exported_j: f64,
     /// Batches accumulated per process rule, in µbatches (rate limiter).
     pub(crate) credit_ubatch: Vec<u64>,
     /// Power the reactions that could run now would draw, in W.
@@ -434,6 +442,9 @@ impl Factory {
             power_out_w: 0.0,
             vent_open: false,
             firebox_w: 0.0,
+            power_tap_w: 0.0,
+            power_exported_w: 0.0,
+            exported_j: 0.0,
             credit_ubatch: vec![0; self.tables.processes.len()],
             power_demand_w: 0.0,
             shaft_j: 0.0,
@@ -541,6 +552,19 @@ impl Factory {
             .is_some()
     }
 
+    /// Sets the power an external tap on the machine's power network asks for, in W (0 closes
+    /// the tap). Taps are served first each step, from what the network's producers made.
+    pub fn set_power_tap_w(&mut self, id: MachineId, watts: f64) -> bool {
+        let w = if watts.is_finite() {
+            watts.max(0.0)
+        } else {
+            0.0
+        };
+        self.index_of(id)
+            .map(|i| self.machines[i].power_tap_w = w)
+            .is_some()
+    }
+
     /// Puts `joules` of heat into a machine from outside (a fire lit around it, preheating) and
     /// books them as external heat.
     pub fn add_heat_j(&mut self, id: MachineId, joules: f64) -> bool {
@@ -605,6 +629,7 @@ impl Factory {
             h = mix(h, u64::from(m.ruptured) | u64::from(m.vent_open) << 1);
             h = mix(h, m.power_in_w.to_bits());
             h = mix(h, m.power_out_w.to_bits());
+            h = mix(h, m.exported_j.to_bits());
             for (id, mg) in &m.solids_mg {
                 h = mix(h, id.index() as u64);
                 h = mix(h, *mg);

@@ -19,5 +19,6 @@ pub use widgets::{
 };
 pub use workbench_panel::{
     CellEdit, WORKBENCH_DIM, WorkbenchBench, WorkbenchBrush, WorkbenchCompiled, WorkbenchPanelData,
-    WorkbenchPanelOutput, WorkbenchPanelState, WorkbenchTool, format_si, workbench_window,
+    WorkbenchPanelOutput, WorkbenchPanelState, WorkbenchPlaced, WorkbenchTool, format_si,
+    workbench_window,
 };

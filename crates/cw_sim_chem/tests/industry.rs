@@ -368,6 +368,38 @@ fn steam_drives_a_turbine_that_powers_the_electrolyzer() {
 }
 
 #[test]
+fn a_power_tap_never_gets_more_than_the_turbine_makes_and_is_booked() {
+    let mut r = Rig::new();
+    let c = build_chain(&r);
+    // Far more than the 12 kW turbine can give: the tap takes all of it, the electrolyzer none.
+    r.h.set_power_tap_w(c.electrolyzer, 1.0e9);
+    r.run(600);
+    let s = r.snap();
+    let t = s.machine(c.turbine).expect("turbine");
+    let el = s.machine(c.electrolyzer).expect("electrolyzer");
+    assert!(t.power_out_w > 0.0, "the turbine runs");
+    assert!(
+        (el.power_exported_w - t.power_out_w).abs() <= 1e-9 * t.power_out_w,
+        "the tap gets exactly what the network made: {} of {} W",
+        el.power_exported_w,
+        t.power_out_w
+    );
+    assert_eq!(el.power_in_w, 0.0, "taps are served first");
+    let e = s.energy;
+    assert!(e.power_exported_j > 0.0);
+    assert!((e.power_exported_j - el.exported_j).abs() <= 1e-9 * e.power_exported_j);
+    assert!(e.power_allocated_j + e.power_exported_j <= e.shaft_generated_j * (1.0 + 1e-9) + 1e-6);
+    // A small tap leaves the rest to the electrolyzer.
+    r.h.set_power_tap_w(c.electrolyzer, 25.0);
+    r.run(200);
+    let s = r.snap();
+    let el = s.machine(c.electrolyzer).expect("electrolyzer");
+    assert_eq!(el.power_exported_w, 25.0);
+    assert!(el.power_in_w > 0.0, "the electrolyzer takes the rest");
+    r.assert_exact();
+}
+
+#[test]
 fn overpressure_ruptures_a_sealed_tank_and_vents_exactly() {
     let mut r = Rig::new();
     let tank = r.place("pressure_tank", 0);

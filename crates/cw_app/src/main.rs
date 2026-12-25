@@ -14,6 +14,7 @@ mod lab;
 mod lab_reload;
 mod m5_demo;
 mod m6_demo;
+mod micro_world;
 mod needs_world;
 mod night_lights;
 mod png;

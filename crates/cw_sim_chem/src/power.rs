@@ -2,7 +2,9 @@
 //! consumers (electrolysers, crushers) joined by undirected links.
 //!
 //! The links split the machines into connected networks (union-find, rebuilt when a link is
-//! added). Each step a network offers the shaft power its turbines produced this step; the
+//! added). Each step a network offers the shaft power its turbines produced this step. External
+//! taps (loads outside the factory, set with `Factory::set_power_tap_w` on any machine of the
+//! network) are served first, in id order: they are small auxiliary loads. Then the
 //! consumers, in id order, take what they ask for (the power their runnable reactions need, at
 //! most the machine's `max_power_in_w`) until it is used up. The energy handed out never exceeds
 //! the energy generated; a consumer in turn can only use the energy it was handed (see the rate
@@ -74,10 +76,24 @@ impl PowerGrid {
         self.remaining_w.resize(n, 0.0);
         for (i, m) in machines.iter_mut().enumerate() {
             m.power_in_w = 0.0;
+            m.power_exported_w = 0.0;
             if m.shaft_j > 0.0 {
                 m.power_out_w = m.shaft_j / dt_s;
                 books.energy.shaft_generated_j += m.shaft_j;
                 self.remaining_w[self.network[i]] += m.power_out_w;
+            }
+        }
+        for (i, m) in machines.iter_mut().enumerate() {
+            if m.power_tap_w <= 0.0 {
+                continue;
+            }
+            let left = &mut self.remaining_w[self.network[i]];
+            let given = m.power_tap_w.min(*left);
+            if given > 0.0 {
+                *left -= given;
+                m.power_exported_w = given;
+                m.exported_j += given * dt_s;
+                books.energy.power_exported_j += given * dt_s;
             }
         }
         for (i, m) in machines.iter_mut().enumerate() {

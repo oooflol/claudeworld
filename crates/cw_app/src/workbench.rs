@@ -1,16 +1,17 @@
 //! `--lab` Micro-Voxel Workbench (R5 Stage 5, ADR 0010): owns a 32^3 `MicroGrid`, applies the
 //! edits of the `cw_ui` window, compiles the black box and bakes its mesh on request, and runs
-//! the compiled component on the bench supply every frame.
+//! the compiled component on the bench supply every frame. Its "Placed in world" section places
+//! the compiled component in the world (`crate::micro_world`).
 
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
 use cw_sim_industry::{
-    BenchSupply, BlackBoxNode, Blueprint, CompiledBlackBox, MICRO_DIM, MicroGrid,
+    BenchSupply, BlackBoxNode, Blueprint, CompiledBlackBox, MICRO_DIM, MicroGrid, MicroMesh,
     REFERENCE_AMBIENT_K, bake_micro_mesh, compile_blackbox,
 };
 use cw_ui::{
-    WorkbenchBench, WorkbenchBrush, WorkbenchCompiled, WorkbenchPanelData, WorkbenchPanelState,
-    WorkbenchTool as Tool,
+    WorkbenchBench, WorkbenchBrush, WorkbenchCompiled, WorkbenchPanelData, WorkbenchPanelOutput,
+    WorkbenchPanelState, WorkbenchPlaced, WorkbenchTool as Tool,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -34,6 +35,10 @@ pub struct WorkbenchTool {
     /// Brush index of every material id.
     brush_of: Vec<Option<usize>>,
     compiled: Option<(Arc<CompiledBlackBox>, WorkbenchCompiled)>,
+    /// The grid and baked mesh of the last compilation (what "Place in World" places).
+    compiled_part: Option<(Arc<MicroGrid>, Arc<MicroMesh>)>,
+    /// The window is shown (always in the lab; `M` toggles it in a world).
+    pub visible: bool,
     node: Option<BlackBoxNode>,
     bench: Option<WorkbenchBench>,
     stale: bool,
@@ -82,6 +87,8 @@ impl WorkbenchTool {
             brush_ids,
             brush_of,
             compiled: None,
+            compiled_part: None,
+            visible: true,
             node: None,
             bench: None,
             stale: false,
@@ -152,6 +159,7 @@ impl WorkbenchTool {
                     "workbench compiled"
                 );
                 let bb = Arc::new(bb);
+                self.compiled_part = Some((Arc::new(self.grid.clone()), Arc::new(mesh)));
                 self.node = Some(BlackBoxNode::new(
                     Arc::clone(&bb),
                     REFERENCE_AMBIENT_K as f32,
@@ -164,9 +172,35 @@ impl WorkbenchTool {
         }
     }
 
-    /// Runs the bench for `dt_s` real seconds and draws the window.
-    pub fn ui(&mut self, ctx: &egui::Context, dt_s: f64) {
+    /// The last compiled component (grid, model, mesh), if any.
+    pub fn compiled_part(&self) -> Option<(Arc<MicroGrid>, Arc<CompiledBlackBox>, Arc<MicroMesh>)> {
+        let (bb, _) = self.compiled.as_ref()?;
+        let (grid, mesh) = self.compiled_part.as_ref()?;
+        Some((Arc::clone(grid), Arc::clone(bb), Arc::clone(mesh)))
+    }
+
+    /// The bench supply settings of the window.
+    pub fn supply(&self) -> BenchSupply {
+        BenchSupply {
+            emf_v: f64::from(self.panel.voltage_v),
+            source_resistance_ohm: f64::from(self.panel.source_resistance_mohm) * 1e-3,
+        }
+    }
+
+    /// Runs the bench for `dt_s` real seconds and draws the window (when visible) with the
+    /// placed devices `placed`; returns the window's requests for them.
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        dt_s: f64,
+        placed: &[WorkbenchPlaced],
+        bench_supply_on: bool,
+        world_status: &str,
+    ) -> WorkbenchPanelOutput {
         self.step_bench(dt_s);
+        if !self.visible {
+            return WorkbenchPanelOutput::default();
+        }
         let n = MICRO_DIM;
         let z = self.panel.slice_z.min(n as u8 - 1);
         let mut slice = vec![None; n * n];
@@ -197,6 +231,9 @@ impl WorkbenchTool {
             stale: self.stale,
             error: self.error.as_deref(),
             bench: self.bench.as_ref(),
+            placed,
+            bench_supply_on,
+            world_status,
         };
         let out = cw_ui::workbench_window(ctx, &mut self.panel, &data);
         if let Some(i) = out.load_blueprint {
@@ -232,6 +269,7 @@ impl WorkbenchTool {
         {
             node.reset();
         }
+        out
     }
 
     /// Luminous flux (lm) the component on the bench gave off in its last step (0 when nothing

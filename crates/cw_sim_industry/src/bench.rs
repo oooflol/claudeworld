@@ -104,6 +104,16 @@ impl BlackBoxNode {
         self.ledger = EnergyLedger::default();
     }
 
+    /// Replaces the node temperatures and the fuse (a restored save of the same model); the
+    /// books count from here.
+    pub fn set_state(&mut self, state: BlackBoxState) {
+        self.state = state;
+        self.state
+            .node_temp_k
+            .resize(self.model.nodes.len(), f64::from(self.ambient_temp_k));
+        self.ledger = EnergyLedger::default();
+    }
+
     /// Advances by `dt_s` with the ports at `port_voltages_v`.
     pub fn step(&mut self, port_voltages_v: &[f64], dt_s: f32) -> Evaluation {
         let e = self

@@ -16,6 +16,8 @@ pub struct MicroVertex {
     pub normal: [f32; 3],
     /// Base colour of the material, sRGB.
     pub color_srgb: [u8; 3],
+    /// Material of the face (the renderer finds the faces of a glowing thermal node by it).
+    pub material: MaterialId,
 }
 
 /// The baked surface of a component.
@@ -89,6 +91,7 @@ pub fn bake_micro_mesh(grid: &MicroGrid, registry: &MaterialRegistry) -> MicroMe
                             position_m: corner(du, dv),
                             normal,
                             color_srgb: [color.0, color.1, color.2],
+                            material: m,
                         });
                     }
                     // u x v = +axis, so (0, 1, 2) is counter-clockwise seen from +axis.

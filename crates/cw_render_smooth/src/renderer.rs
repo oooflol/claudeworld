@@ -764,6 +764,8 @@ pub struct SmoothRenderer {
     dynamic: DynamicGpu,
     /// Rigid bodies drawn as trees or from their voxels (ADR 0009).
     bodies: BodiesGpu,
+    /// Placed micro-components and their point lights (R8 Stage 1).
+    micro: crate::micro_devices::gpu::MicroDevicesGpu,
     /// The table voxel bodies are meshed with: every solid, trees included.
     body_table: MaterialTable,
     /// Physical props and their intact states (proxy while intact, ADR 0009).
@@ -1519,6 +1521,15 @@ impl SmoothRenderer {
             &cascade_bgl,
             trees.leaf_layout(),
         );
+        let micro = crate::micro_devices::gpu::MicroDevicesGpu::new(
+            device,
+            hdr_format,
+            DEPTH_FORMAT,
+            SAMPLES,
+            TERRAIN_WGSL,
+            &frame_bgl,
+            &cascade_bgl,
+        );
         let fauna = FaunaGpu::new(
             device,
             hdr_format,
@@ -1625,6 +1636,7 @@ impl SmoothRenderer {
             water,
             dynamic,
             bodies,
+            micro,
             body_table: MaterialTable::from_registry(registry),
             props: PropTracker::default(),
             props_revision: 0,
@@ -2368,6 +2380,13 @@ impl SmoothRenderer {
         self.scatter.mark_shrub_cleared(key)
     }
 
+    /// Replaces the placed micro-components drawn this frame (R8 Stage 1): each mesh is
+    /// uploaded once per key; every device that gives off light also becomes a point light (on
+    /// top of [`SmoothRenderer::set_point_lights`]). An empty list costs nothing.
+    pub fn set_micro_devices(&mut self, devices: &[crate::micro_devices::MicroDeviceInstance]) {
+        self.micro.set_devices(&self.device, devices);
+    }
+
     /// Sets the local point lights (lanterns, fires, hot machines, lamps). Each frame the nearest
     /// [`crate::lights::MAX_POINT_LIGHTS`] whose reach touches the view are shaded on every
     /// surface: terrain, trees, scatter, ground cover, water, animals, bodies and boxes.
@@ -2448,6 +2467,8 @@ impl SmoothRenderer {
             bodies: self.bodies.total(),
             bodies_drawn: self.bodies.drawn(),
             body_meshes: self.bodies.cached_meshes(),
+            micro_devices: self.micro.total(),
+            micro_drawn: self.micro.drawn(),
             physical_props: self.props.counts().0,
             physical_intact: self.props.counts().1,
             fauna_animals: fauna.total,
@@ -3573,6 +3594,7 @@ impl SmoothRenderer {
                 .sum::<u64>()
             + self.dynamic.bytes()
             + self.bodies.bytes()
+            + self.micro.bytes()
             + self.fauna.stats().bytes
             + self.ambient_gpu.bytes()
             + self.trees.stats().bytes
@@ -3867,6 +3889,13 @@ impl SmoothRenderer {
             &live_frustums[..crate::bodies::SHADOW_CASCADES],
             self.trees.botanical(),
         );
+        self.micro.prepare(
+            &self.device,
+            queue,
+            cam,
+            &main_frustum,
+            &live_frustums[..crate::micro_devices::SHADOW_CASCADES],
+        );
         self.fauna.prepare(
             &self.device,
             queue,
@@ -3924,12 +3953,17 @@ impl SmoothRenderer {
         // Moving boxes and animals share the overlay of cascade 1.
         let plan = cascade_cache::plan_overlay(
             render_cascade[1],
-            self.dynamic.shadow_count(1) + self.fauna.shadow_count(1) + self.bodies.shadow_count(1),
+            self.dynamic.shadow_count(1)
+                + self.fauna.shadow_count(1)
+                + self.bodies.shadow_count(1)
+                + self.micro.shadow_count(1),
             (self.dynamic.shadow_signature(1)
                 ^ self.fauna.shadow_signature(1).rotate_left(17)
-                ^ self.bodies.shadow_signature(1).rotate_left(41))
+                ^ self.bodies.shadow_signature(1).rotate_left(41)
+                ^ self.micro.shadow_signature(1).rotate_left(53))
             .wrapping_add(self.fauna.shadow_count(1) as u64)
-            .wrapping_add((self.bodies.shadow_count(1) as u64) << 20),
+            .wrapping_add((self.bodies.shadow_count(1) as u64) << 20)
+            .wrapping_add((self.micro.shadow_count(1) as u64) << 40),
             self.layer1_dynamic,
         );
         self.layer1_dynamic = plan.applied;
@@ -4055,7 +4089,17 @@ impl SmoothRenderer {
             ViewMode::AoOnly => 3,
             ViewMode::Steps => 4,
         };
-        let lights = crate::lights::pack(&self.point_lights, cam, Some(&main_frustum), anim_time_s);
+        let lights = if self.micro.lights().is_empty() {
+            crate::lights::pack(&self.point_lights, cam, Some(&main_frustum), anim_time_s)
+        } else {
+            let all: Vec<PointLight> = self
+                .point_lights
+                .iter()
+                .chain(self.micro.lights())
+                .copied()
+                .collect();
+            crate::lights::pack(&all, cam, Some(&main_frustum), anim_time_s)
+        };
         self.point_lights_drawn = lights.count as usize;
         self.water
             .set_night_fx(lights.count > 0 || night.stars > 0.0 || night.moon_disk > 0.0);
@@ -4355,6 +4399,7 @@ impl SmoothRenderer {
                     &self.cascade_binds[i],
                     self.trees.botanical(),
                 );
+                self.micro.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
                 if !self.skip("fauna") {
                     self.fauna.draw_shadow(&mut pass, i, &self.cascade_binds[i]);
                 }
@@ -4404,6 +4449,7 @@ impl SmoothRenderer {
             self.dynamic.draw_shadow(&mut pass, 1, &self.overlay_bind);
             self.bodies
                 .draw_shadow(&mut pass, 1, &self.overlay_bind, self.trees.botanical());
+            self.micro.draw_shadow(&mut pass, 1, &self.overlay_bind);
             if !self.skip("fauna") {
                 self.fauna.draw_shadow(&mut pass, 1, &self.overlay_bind);
             }
@@ -4502,6 +4548,7 @@ impl SmoothRenderer {
         self.dynamic.draw_main(&mut pass, &self.frame_bind);
         self.bodies
             .draw_main(&mut pass, &self.frame_bind, self.trees.botanical());
+        self.micro.draw_main(&mut pass, &self.frame_bind);
         if !self.skip("fauna") {
             self.fauna.draw_main(&mut pass, &self.frame_bind);
         }
