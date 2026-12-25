@@ -8,6 +8,10 @@
 //!   for, and publishes a snapshot through its [`PlantsHandle`].
 //! - [`soil`] holds the nutrient stocks, their rates and the [`NutrientLedger`].
 //!
+//! - `harvest` (R8 stage 3): [`PlantLayer::harvest_understory_at`] picks berries or clears
+//!   shrubs by hand, taking real biomass with its exact elements (booked as `harvested`); the
+//!   app asks through [`PlantsHandle::request_harvest`].
+//!
 //! - `materialize` (task C) draws the stands as voxels in stages, with exact mass accounting, and
 //!   reads chopping, picking and fire back from the world into the nutrient ledger.
 //!
@@ -31,11 +35,14 @@ pub mod soil;
 mod subsystem;
 
 pub use config::{DAY_LENGTH_FACTOR, GAME_DAY_S, PlantsConfig};
-pub use handle::{Controls, PlantsHandle, PlantsSnapshot, SpeciesStat};
+pub use handle::{
+    Controls, HarvestRequest, HarvestResult, PlantsHandle, PlantsSnapshot, SpeciesStat,
+};
 pub use plants::{
-    CELL_VOXELS, Cell, Column, Environment, Habitat, MAX_STANDS_PER_CELL, MaterializeStats,
-    Moisture, NL_PER_HU, Placed, PlantLayer, ROOT_COHESION_CEILING_PA, SliceStats, Stand,
-    WaterLedger, tolerance_response,
+    CELL_VOXELS, Cell, Column, Environment, Habitat, HarvestedPart, MAX_HARVEST_RADIUS_M,
+    MAX_STANDS_PER_CELL, MaterializeStats, Moisture, NL_PER_HU, Placed, PlantLayer,
+    ROOT_COHESION_CEILING_PA, SliceStats, Stand, UnderstoryHarvest, WaterLedger,
+    tolerance_response,
 };
 pub use roots::{COHESION_STEP_PA, DEPTH_STEP_M, RootSnapshot, RootStore};
 pub use soil::{NutrientLedger, SoilColumn, SoilRates, SoilStock, Totals};

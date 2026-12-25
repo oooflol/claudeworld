@@ -1,6 +1,7 @@
 //! The thread-safe handle of the plant layer: controls from the app and the statistics it
 //! publishes for the Lab panel.
 
+use crate::plants::UnderstoryHarvest;
 use crate::roots::{LiveRoots, RootSnapshot};
 use crate::soil::{ELEMENTS, NutrientLedger};
 use cw_data::PlantRegistry;
@@ -70,6 +71,34 @@ pub struct Controls {
     pub light: Option<f32>,
 }
 
+/// A request to harvest the understory by hand (see
+/// [`crate::PlantLayer::harvest_understory_at`]), served at the start of the next tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HarvestRequest {
+    /// Chosen by the caller to match the result.
+    pub id: u64,
+    /// World position (x, z) of the plant, m.
+    pub x_m: f64,
+    /// See `x_m`.
+    pub z_m: f64,
+    /// Radius around it, m.
+    pub radius_m: f64,
+    /// Most dry biomass to take, kg.
+    pub max_kg: f64,
+    /// Pick fruit (true) or clear the shrub (false).
+    pub prefer_fruit: bool,
+}
+
+/// What a [`HarvestRequest`] gave. The mass left the plants (booked as `harvested`) and belongs
+/// to the caller now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HarvestResult {
+    /// The id of the request.
+    pub id: u64,
+    /// The biomass taken, per species and material (empty when there was none).
+    pub harvest: UnderstoryHarvest,
+}
+
 #[derive(Default)]
 pub(crate) struct Shared {
     pub snapshot: Arc<PlantsSnapshot>,
@@ -78,6 +107,8 @@ pub(crate) struct Shared {
     pub fell_all: bool,
     pub new_registry: Option<Arc<PlantRegistry>>,
     pub reload_result: Option<Result<(), String>>,
+    pub harvest_requests: Vec<HarvestRequest>,
+    pub harvest_results: Vec<HarvestResult>,
 }
 
 pub(crate) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -131,6 +162,18 @@ impl PlantsHandle {
     /// dead roots and decay). The stands' elements are booked as `harvested`.
     pub fn fell_all(&self) {
         lock(&self.shared).fell_all = true;
+    }
+
+    /// Asks for a harvest of the understory at the next tick; its result comes back through
+    /// [`PlantsHandle::take_harvests`].
+    pub fn request_harvest(&self, request: HarvestRequest) {
+        lock(&self.shared).harvest_requests.push(request);
+    }
+
+    /// Takes the results of the harvests served since the last call, in request order. Their
+    /// mass has left the plants: the caller must keep it (an inventory), or it is gone.
+    pub fn take_harvests(&self) -> Vec<HarvestResult> {
+        std::mem::take(&mut lock(&self.shared).harvest_results)
     }
 
     /// The result of the last reload, once the subsystem has applied it (taken: `None` after).

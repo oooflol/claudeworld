@@ -1,7 +1,7 @@
 //! `cw_sim::Subsystem` for the plants.
 
 use crate::config::PlantsConfig;
-use crate::handle::{PlantsHandle, PlantsSnapshot, Shared, SpeciesStat, lock};
+use crate::handle::{HarvestResult, PlantsHandle, PlantsSnapshot, Shared, SpeciesStat, lock};
 use crate::plants::{CELL_VOXELS, Environment, Habitat, Moisture, PlantLayer, SliceStats};
 use crate::soil::{ELEMENTS, ug_to_g_m2};
 use cw_core::rng::Pcg32;
@@ -22,6 +22,8 @@ pub struct Plants {
     port: Option<ClimatePort>,
     forage: Option<ForagePort>,
     pollution: Option<PollutionPort>,
+    /// The materials harvests are returned as (attached with the voxel plans).
+    materials: Option<Arc<cw_data::MaterialRegistry>>,
     acc: SliceStats,
     periods: u64,
     last_violations: Option<Vec<String>>,
@@ -44,6 +46,7 @@ impl Plants {
                 port: None,
                 forage: None,
                 pollution: None,
+                materials: None,
                 acc: SliceStats::new(n),
                 periods: 0,
                 last_violations: None,
@@ -124,7 +127,36 @@ impl Plants {
         &mut self,
         materials: Arc<cw_data::MaterialRegistry>,
     ) -> Result<(), String> {
-        self.layer.set_materials(materials)
+        self.layer.set_materials(Arc::clone(&materials))?;
+        self.materials = Some(materials);
+        Ok(())
+    }
+
+    /// Serves the hand harvests asked through the handle, in request order. Without materials
+    /// nothing can be returned, so nothing is taken.
+    fn serve_harvests(&mut self) {
+        let requests = std::mem::take(&mut lock(&self.shared).harvest_requests);
+        if requests.is_empty() {
+            return;
+        }
+        let results: Vec<HarvestResult> = requests
+            .into_iter()
+            .map(|r| HarvestResult {
+                id: r.id,
+                harvest: match &self.materials {
+                    Some(m) => self.layer.harvest_understory_at(
+                        m,
+                        r.x_m,
+                        r.z_m,
+                        r.radius_m,
+                        r.max_kg,
+                        r.prefer_fruit,
+                    ),
+                    None => Default::default(),
+                },
+            })
+            .collect();
+        lock(&self.shared).harvest_results.extend(results);
     }
 
     /// Limits where seeds may establish.
@@ -213,6 +245,7 @@ impl Subsystem for Plants {
         }
         self.serve_pollution();
         self.serve_forage();
+        self.serve_harvests();
         let b = ctx.world.bounds();
         if self.layer.config().bound_to_world {
             self.layer.set_bounds(Some((

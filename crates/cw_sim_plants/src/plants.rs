@@ -34,6 +34,9 @@ use std::sync::Arc;
 #[path = "materialize.rs"]
 mod materialize;
 pub use materialize::MaterializeStats;
+#[path = "harvest.rs"]
+mod harvest;
+pub use harvest::{HarvestedPart, MAX_HARVEST_RADIUS_M, UnderstoryHarvest};
 
 /// A hydro column: absolute cell coordinates `(x, z)`, 0.4 m wide.
 pub type Cell = (i32, i32);
