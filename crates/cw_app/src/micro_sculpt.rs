@@ -2,9 +2,12 @@
 //! 0.32 m workspace on the surface under the crosshair, or onto a placed device; pointing at its
 //! 32^3 voxels adds, carves, paints and pins them. Every edit compiles and bakes the component at
 //! once and swaps it in the world, so mesh, glow and figures are live. The first-person camera
-//! stays where it was: only the drawn view moves.
+//! stays where it was: only the drawn view moves. The same shape is read as a hand tool: `T`
+//! takes it off the ground into the hand. In survival mode every voxel comes out of the
+//! inventory and goes back there.
 
 mod orbit;
+mod tool;
 mod workspace;
 
 use crate::camera::FlyCamera;
@@ -18,14 +21,15 @@ use cw_render::CameraView;
 use cw_render_smooth::wind::BendActor;
 use cw_render_smooth::{PORT_COLORS_SRGB, SculptHighlight, SculptOverlay};
 use cw_sim_industry::{
-    BenchSupply, Blueprint, DEFAULT_SOURCE_RESISTANCE_OHM, MicroGrid, MicroRayHit,
-    raycast_micro_grid,
+    BenchSupply, Blueprint, DEFAULT_SOURCE_RESISTANCE_OHM, MicroGrid, MicroRayHit, ToolArchetype,
+    best_handle, hardest_rock, raycast_micro_grid, toughest_rock,
 };
-use cw_ui::{SculptHudData, SculptLive, SculptMode, WorkbenchBrush};
+use cw_ui::{SculptHudData, SculptLive, SculptMode, SculptToolFigures, WorkbenchBrush};
 use cw_voxel::VoxelWorld;
 use orbit::{Glide, Lens, Orbit, START_PITCH_RAD};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+pub use tool::{Mass, SculptHands};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::KeyCode;
 pub use workspace::empty_grid;
@@ -34,7 +38,7 @@ use workspace::{Stroke, Workspace};
 /// Opens the workspace under the crosshair and closes it again.
 pub const SCULPT_KEY: KeyCode = KeyCode::KeyZ;
 /// `--set` key: 1 opens the workspace on a placed micro-lamp ahead of the camera with a voxel
-/// highlighted, for screenshots; 2 with the lamp lit.
+/// highlighted, for screenshots; 2 with the lamp lit; 3 on a knapped axe and 4 on a stone pick.
 pub const DEMO_KEY: &str = "sculpt_demo";
 /// All `--set` keys of this module (so the render settings parser skips them).
 pub const KEYS: [&str; 1] = [DEMO_KEY];
@@ -53,6 +57,37 @@ const TOAST_S: f32 = 2.5;
 const DEMO_PITCH_RAD: f32 = 0.3;
 /// Turn of the demo camera off the lamp's front, radians.
 const DEMO_YAW_RAD: f32 = 0.45;
+/// The same for a tool: from above on its working edge, so the taper shows.
+const TOOL_DEMO_PITCH_RAD: f32 = 0.5;
+const TOOL_DEMO_YAW_RAD: f32 = -0.6;
+
+/// What `--set sculpt_demo` opens.
+#[derive(Clone, Copy, Debug)]
+struct Demo {
+    blueprint: Blueprint,
+    lit: bool,
+    /// Where a ray straight down meets the highlighted voxel, cells.
+    over: (f32, f32),
+}
+
+impl Demo {
+    fn of(value: f32) -> Option<Self> {
+        // On the filament, or on a lead where a lit filament would outshine it; behind the edge
+        // of the axe and on the arm of the pick.
+        let (blueprint, over) = match value.round() as i32 {
+            1 => (Blueprint::MicroLamp, (16.5, 16.5)),
+            2 => (Blueprint::MicroLamp, (3.5, 16.5)),
+            3 => (Blueprint::KnappedAxe, (18.5, 15.5)),
+            4 => (Blueprint::StonePick, (15.5, 15.5)),
+            _ => return None,
+        };
+        Some(Self {
+            blueprint,
+            lit: value.round() as i32 == 2,
+            over,
+        })
+    }
+}
 
 /// Something to do in the next frame, when the devices are at hand.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,6 +96,7 @@ enum Command {
     Undo,
     Load(usize),
     TogglePower,
+    TakeTool,
     Leave,
 }
 
@@ -114,7 +150,9 @@ pub struct SculptTool {
     lens: Lens,
     commands: Vec<Command>,
     enter_requested: bool,
-    demo: Option<bool>,
+    demo: Option<Demo>,
+    /// Game time factor of dig rates, for the figures.
+    dig_time_factor: f32,
     note: String,
     toast_s: f32,
     /// The mouse should be grabbed (or freed) after this frame.
@@ -134,10 +172,25 @@ impl SculptTool {
                 conductor: m.electrical.is_some(),
             })
             .collect();
-        let slots = (0..conductors.min(CONDUCTOR_SLOTS))
+        // Conductors, then what tools are made of, then the rest.
+        let craft = [
+            toughest_rock(&registry),
+            hardest_rock(&registry),
+            best_handle(&registry),
+        ];
+        let craft = craft
+            .into_iter()
+            .flatten()
+            .filter_map(|id| material_ids.iter().position(|m| *m == id));
+        let mut slots: Vec<usize> = Vec::with_capacity(SLOTS);
+        for i in (0..conductors.min(CONDUCTOR_SLOTS))
+            .chain(craft)
             .chain(conductors..material_ids.len())
-            .take(SLOTS)
-            .collect();
+        {
+            if slots.len() < SLOTS && !slots.contains(&i) {
+                slots.push(i);
+            }
+        }
         let demo = crate::sim_hydro::override_value(overrides, DEMO_KEY).unwrap_or(0.0);
         Self {
             registry,
@@ -155,7 +208,8 @@ impl SculptTool {
             },
             commands: Vec::new(),
             enter_requested: false,
-            demo: (demo >= 0.5).then_some(demo >= 1.5),
+            demo: Demo::of(demo),
+            dig_time_factor: 1.0,
             note: String::new(),
             toast_s: 0.0,
             grab: None,
@@ -193,6 +247,7 @@ impl SculptTool {
             KeyCode::KeyZ if command => self.commands.push(Command::Undo),
             _ if command => {}
             KeyCode::Escape | SCULPT_KEY => self.commands.push(Command::Leave),
+            KeyCode::KeyT => self.commands.push(Command::TakeTool),
             KeyCode::KeyX => self.mode = toggled(SculptMode::Carve, self.mode),
             KeyCode::KeyA => self.mode = toggled(SculptMode::Port(0), self.mode),
             KeyCode::KeyP => self.mode = toggled(SculptMode::Port(1), self.mode),
@@ -263,8 +318,8 @@ impl SculptTool {
         micro: &mut MicroWorldTool,
         workbench: Option<&mut WorkbenchTool>,
     ) {
-        if let Some(lit) = self.demo {
-            self.open_demo(world, camera, micro, workbench, lit);
+        if let Some(demo) = self.demo {
+            self.open_demo(world, camera, micro, workbench, demo);
         } else if std::mem::take(&mut self.enter_requested) {
             self.enter(world, camera, micro, workbench);
         }
@@ -339,16 +394,17 @@ impl SculptTool {
         self.mode = SculptMode::Add;
         self.grab = Some(false);
         self.session = Some(s);
+        self.offer_materials();
     }
 
-    /// Opens the workspace on a lamp ahead of the camera once the ground there is loaded.
+    /// Opens the workspace on the demo piece ahead of the camera once the ground there is loaded.
     fn open_demo(
         &mut self,
         world: &VoxelWorld,
         camera: &FlyCamera,
         micro: &mut MicroWorldTool,
         workbench: Option<&mut WorkbenchTool>,
-        lit: bool,
+        demo: Demo,
     ) {
         let dir = camera.forward();
         let ahead = dir.with_y(0.0).normalize_or(Vec3::Z).as_dvec3();
@@ -357,7 +413,7 @@ impl SculptTool {
             return;
         };
         self.demo = None;
-        let grid = match Blueprint::MicroLamp.build(&self.registry) {
+        let grid = match demo.blueprint.build(&self.registry) {
             Ok(g) => g,
             Err(e) => {
                 tracing::error!("sculpting demo: {e}");
@@ -366,16 +422,20 @@ impl SculptTool {
         };
         let yaw = facing_yaw(dir);
         let mut s = Session::new(Workspace::new(at, yaw), yaw, grid);
-        s.orbit = Orbit::new(s.look_at(), yaw + DEMO_YAW_RAD, DEMO_PITCH_RAD);
+        let (turn, pitch) = if Blueprint::TOOLS.contains(&demo.blueprint) {
+            (TOOL_DEMO_YAW_RAD, TOOL_DEMO_PITCH_RAD)
+        } else {
+            (DEMO_YAW_RAD, DEMO_PITCH_RAD)
+        };
+        s.orbit = Orbit::new(s.look_at(), yaw + turn, pitch);
         s.glide = Glide::ARRIVED;
-        s.powered = lit;
+        s.powered = demo.lit;
         s.part = self.compile(&s.grid);
-        // Straight down on the filament, or on a lead where a lit filament would outshine it.
-        let x = if lit { 3.5 } else { 16.5 };
-        s.hover = raycast_micro_grid(&s.grid, [x, 40.0, 16.5], [0.0, -1.0, 0.0]);
+        let (x, z) = demo.over;
+        s.hover = raycast_micro_grid(&s.grid, [x, 40.0, z], [0.0, -1.0, 0.0]);
         s.pinned_hover = true;
         s.show_in_world(micro);
-        if lit {
+        if demo.lit {
             micro.warm_up();
         }
         self.open(s, workbench);
@@ -408,7 +468,9 @@ impl SculptTool {
         size_px: (u32, u32),
         micro: &mut MicroWorldTool,
         mut workbench: Option<&mut WorkbenchTool>,
+        hands: &dyn SculptHands,
     ) {
+        self.dig_time_factor = hands.dig_time_factor();
         self.toast_s = (self.toast_s - dt_s).max(0.0);
         self.lens = Lens {
             tan_y: (0.5 * fov_y_deg.to_radians()).tan(),
@@ -453,12 +515,12 @@ impl SculptTool {
             }
             if let Some(mut grid) = w.take_edit() {
                 workspace::ensure_ports(&mut grid);
-                self.commit(grid, true, micro, Some(w));
+                self.commit(grid, true, micro, Some(w), hands);
             }
         }
         self.update_hover();
         for c in std::mem::take(&mut self.commands) {
-            self.run(c, micro, workbench.as_deref_mut());
+            self.run(c, micro, workbench.as_deref_mut(), hands);
             self.update_hover();
         }
     }
@@ -487,9 +549,10 @@ impl SculptTool {
         command: Command,
         micro: &mut MicroWorldTool,
         workbench: Option<&mut WorkbenchTool>,
+        hands: &dyn SculptHands,
     ) {
         let stroke = self.stroke();
-        let Some(s) = self.session.as_mut() else {
+        let Some(s) = self.session.as_mut().filter(|s| !s.leaving) else {
             return;
         };
         match command {
@@ -498,14 +561,21 @@ impl SculptTool {
                     return;
                 };
                 match stroke.apply(&s.grid, &hit, &self.registry) {
-                    Ok(Some(grid)) => self.commit(grid, true, micro, workbench),
+                    Ok(Some(grid)) => {
+                        self.commit(grid, true, micro, workbench, hands);
+                    }
                     Ok(None) => {}
                     Err(e) => self.note = e,
                 }
             }
             Command::Undo => {
                 if let Some(grid) = s.undo.pop_back() {
-                    self.commit(grid, false, micro, workbench);
+                    let step = grid.clone();
+                    if !self.commit(grid, false, micro, workbench, hands)
+                        && let Some(s) = self.session.as_mut()
+                    {
+                        s.undo.push_back(step);
+                    }
                 }
             }
             Command::Load(i) => {
@@ -513,7 +583,11 @@ impl SculptTool {
                     return;
                 };
                 match bp.build(&self.registry) {
-                    Ok(grid) => self.commit(grid.seated(), true, micro, workbench),
+                    Ok(grid) => {
+                        if self.commit(grid.seated(), true, micro, workbench, hands) {
+                            self.offer_materials();
+                        }
+                    }
                     Err(e) => self.note = e.to_string(),
                 }
             }
@@ -523,37 +597,112 @@ impl SculptTool {
                     micro.set_power(id, s.powered);
                 }
             }
-            Command::Leave => {
-                s.leaving = true;
-                s.hover = None;
-                if let Some(w) = workbench {
-                    w.visible = s.workbench_was_visible;
-                }
-                micro.save_if_dirty();
-                self.note.clear();
-                self.commands.clear();
-                self.grab = Some(true);
-            }
+            Command::TakeTool => self.take_tool(micro, workbench, hands),
+            Command::Leave => self.leave(micro, workbench),
+        }
+    }
+
+    fn leave(&mut self, micro: &mut MicroWorldTool, workbench: Option<&mut WorkbenchTool>) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        s.leaving = true;
+        s.hover = None;
+        if let Some(w) = workbench {
+            w.visible = s.workbench_was_visible;
+        }
+        micro.save_if_dirty();
+        self.note.clear();
+        self.commands.clear();
+        self.grab = Some(true);
+    }
+
+    /// Takes the piece off the ground into the player's hand and goes back to first person.
+    fn take_tool(
+        &mut self,
+        micro: &mut MicroWorldTool,
+        mut workbench: Option<&mut WorkbenchTool>,
+        hands: &dyn SculptHands,
+    ) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let shape = s.part.as_ref().and_then(|p| p.tool.as_ref());
+        let Some(shape) = shape.filter(|t| t.archetype != ToolArchetype::Unshaped) else {
+            self.note = "not a tool yet: shape an edge, a point or a blade".into();
+            return;
+        };
+        let (item, chips) = tool::take(shape, &s.grid, &self.registry, hands.hand_reach_m());
+        let taken = format!("{} in hand (Q changes tools)", item.tool);
+        tracing::info!(tool = ?shape, "sculpted tool taken");
+        hands.wield(item, &chips);
+        s.grid = empty_grid();
+        s.part = None;
+        s.undo.clear();
+        s.show_in_world(micro);
+        if let Some(w) = workbench.as_deref_mut() {
+            w.show_sculpted(&s.grid, None);
+        }
+        self.leave(micro, workbench);
+        self.toast(&taken);
+    }
+
+    /// Puts the materials of the sculpted piece on the number keys, the last keys first, and
+    /// selects the head material of a tool.
+    fn offer_materials(&mut self) {
+        let Some(s) = self.session.as_ref() else {
+            return;
+        };
+        let used: Vec<usize> = (0..self.material_ids.len())
+            .filter(|i| s.grid.cells().contains(&Some(self.material_ids[*i])))
+            .collect();
+        let missing: Vec<usize> = used
+            .iter()
+            .copied()
+            .filter(|i| !self.slots.contains(i))
+            .collect();
+        let spare = self.slots.iter_mut().rev().filter(|i| !used.contains(i));
+        for (slot, material) in spare.zip(missing) {
+            *slot = material;
+        }
+        let shape = s.part.as_ref().and_then(|p| p.tool.as_ref());
+        if let Some(t) = shape.filter(|t| t.archetype != ToolArchetype::Unshaped) {
+            let is_head = |i: &usize| self.material_ids[*i] == t.head_material;
+            self.selected = self.slots.iter().position(is_head).unwrap_or(self.selected);
         }
     }
 
     /// Makes `grid` the sculpted component: compiled, baked, standing in the world and shown in
-    /// the workbench. `undoable` remembers the grid before it.
+    /// the workbench. `undoable` remembers the grid before it. Unless sculpting is free, the
+    /// voxels it gains come out of the player's inventory and those it loses go back there.
+    /// Returns whether it was done; the note says why not.
     fn commit(
         &mut self,
         grid: MicroGrid,
         undoable: bool,
         micro: &mut MicroWorldTool,
         workbench: Option<&mut WorkbenchTool>,
-    ) {
+        hands: &dyn SculptHands,
+    ) -> bool {
         self.note.clear();
         let part = self.compile(&grid);
         let Some(s) = self.session.as_mut() else {
-            return;
+            return false;
         };
         if part.is_none() && grid.occupied() > 0 {
             // It cannot be compiled at all (the note says why): the last component stays.
-            return;
+            return false;
+        }
+        if !hands.is_free() {
+            let (take, give) = tool::edit_masses(&s.grid, &grid, &self.registry);
+            if let Err((id, why)) = hands.exchange(&take, &give) {
+                self.note = tool::refusal(&self.registry, id, &why);
+                if let Some(w) = workbench {
+                    // An edit in the workbench window is taken back there too.
+                    w.show_sculpted(&s.grid, s.part.as_ref());
+                }
+                return false;
+            }
         }
         let before = std::mem::replace(&mut s.grid, grid);
         if undoable {
@@ -567,6 +716,7 @@ impl SculptTool {
         if let Some(w) = workbench {
             w.show_sculpted(&s.grid, s.part.as_ref());
         }
+        true
     }
 
     /// The view to draw: the first-person `camera`, the workspace's orbit or the glide between.
@@ -629,7 +779,25 @@ impl SculptTool {
         s.port_names(ctx, &self.lens);
         let device = s.device.and_then(|id| micro.world().device(id));
         let labels = Blueprint::ALL.map(Blueprint::label);
-        let not_ready = s.part.as_ref().and_then(|p| p.error.as_deref());
+        // Without a pin it is a shape, not a circuit.
+        let pinned = s.grid.ports().iter().any(|p| !p.cells.is_empty());
+        let not_ready = s
+            .part
+            .as_ref()
+            .filter(|_| pinned)
+            .and_then(|p| p.error.as_deref());
+        let tool = s.part.as_ref().and_then(|p| p.tool.as_ref()).map(|t| {
+            let ready = t.archetype != ToolArchetype::Unshaped;
+            SculptToolFigures {
+                name: t.archetype.label(),
+                ready,
+                sharpness: t.sharpness,
+                hardness_mohs: t.effective_hardness,
+                dig_rate_kg_s: t.dig_rate_kg_s * self.dig_time_factor,
+                mass_kg: t.mass_kg,
+                loose_voxels: t.disconnected_voxels,
+            }
+        });
         let out = cw_ui::sculpt_hud(
             ctx,
             &SculptHudData {
@@ -641,6 +809,8 @@ impl SculptTool {
                 blueprints: &labels,
                 powered: s.powered,
                 compiled: s.part.as_ref().map(|p| &p.figures),
+                circuit: pinned,
+                tool: tool.filter(|t| t.ready || !pinned),
                 note: if self.note.is_empty() {
                     not_ready.unwrap_or("")
                 } else {
@@ -665,6 +835,7 @@ impl SculptTool {
         for (on, command) in [
             (out.undo, Command::Undo),
             (out.toggle_power, Command::TogglePower),
+            (out.take_tool, Command::TakeTool),
             (out.exit, Command::Leave),
         ] {
             if on {
@@ -817,8 +988,41 @@ mod tests {
         )
     }
 
+    /// A player without the app around it.
+    struct TestHands(std::cell::RefCell<cw_game::Player>);
+
+    impl SculptHands for TestHands {
+        fn is_free(&self) -> bool {
+            self.0.borrow().mode() == cw_game::Mode::Fly
+        }
+        fn exchange(
+            &self,
+            take: &[Mass],
+            give: &[Mass],
+        ) -> Result<(), (MaterialId, cw_game::InventoryError)> {
+            self.0.borrow_mut().inventory_mut().exchange(take, give)
+        }
+        fn wield(&self, tool: cw_game::ToolItem, chips: &[Mass]) {
+            let mut p = self.0.borrow_mut();
+            p.inventory_mut().exchange(&[], chips).expect("chips");
+            p.wield(tool);
+        }
+        fn hand_reach_m(&self) -> f32 {
+            2.0
+        }
+        fn dig_time_factor(&self) -> f32 {
+            36.0
+        }
+    }
+
+    fn hands(mode: cw_game::Mode) -> TestHands {
+        let data = cw_data::PlayerData::load_bundled().expect("player");
+        TestHands(cw_game::Player::new(&data, DVec3::ZERO, mode).into())
+    }
+
     struct Rig {
         tool: SculptTool,
+        hands: TestHands,
         micro: MicroWorldTool,
         workbench: WorkbenchTool,
         world: VoxelWorld,
@@ -830,6 +1034,7 @@ mod tests {
             let (reg, world, camera) = scene();
             Self {
                 tool: SculptTool::new(Arc::clone(&reg), overrides),
+                hands: hands(cw_game::Mode::Fly),
                 micro: MicroWorldTool::new(Arc::clone(&reg), None, &[]),
                 workbench: WorkbenchTool::new(reg, &[]),
                 world,
@@ -852,8 +1057,24 @@ mod tests {
                     SIZE,
                     &mut self.micro,
                     Some(&mut self.workbench),
+                    &self.hands,
                 );
             }
+        }
+
+        /// Runs a command at once.
+        fn command(&mut self, c: Command) {
+            self.tool.commands.push(c);
+            self.frames(1);
+        }
+
+        /// Mass of `id` in the player's inventory (tools included) and in the workspace, mg.
+        fn total_mg(&self, id: MaterialId) -> u64 {
+            let cells = self.tool.session.as_ref().map_or(0, |s| {
+                s.grid.cells().iter().filter(|c| **c == Some(id)).count()
+            });
+            let cell_mg = self.tool.registry.voxel_mass_mg(id) / 1000;
+            self.hands.0.borrow().inventory().total_material_mg(id) + cells as u64 * cell_mg
         }
 
         fn click_middle(&mut self) {
@@ -1004,5 +1225,132 @@ mod tests {
         r.micro.remove(id);
         r.frames(30);
         assert!(r.tool.session.is_none());
+    }
+
+    #[test]
+    fn a_sculpted_axe_is_taken_in_hand_and_leaves_the_ground() {
+        let mut r = Rig::new(&[(DEMO_KEY.to_owned(), 3.0)]);
+        r.camera = FlyCamera::new(DVec3::new(0.05, 1.0, 0.05), 20.0, -6.0);
+        r.frames(1);
+        let o = r.tool.overlay().expect("overlay");
+        assert!(matches!(o.highlight, Some(SculptHighlight::Add(..))));
+        assert_eq!(r.micro.world().devices().len(), 1);
+        // A loose chip does not go with the tool, but is not lost either.
+        let mut chipped = r.grid().clone();
+        let stone = toughest_rock(&r.tool.registry).expect("rock");
+        chipped.set((30, 0, 30), Some(stone)).expect("cell");
+        let free = hands(cw_game::Mode::Fly);
+        assert!(
+            r.tool
+                .commit(chipped, true, &mut r.micro, Some(&mut r.workbench), &free)
+        );
+        r.tool.key(KeyCode::KeyT, false);
+        // Pressing twice takes it once.
+        r.tool.key(KeyCode::KeyT, false);
+        r.frames(1);
+        {
+            let player = r.hands.0.borrow();
+            let inv = player.inventory();
+            assert_eq!((inv.tools().len(), player.active_tool()), (1, Some(0)));
+            assert_eq!(inv.tools()[0].tool, "Sculpted Axe");
+            assert_eq!(inv.tools()[0].head_material(), Some(stone));
+            assert_eq!(
+                inv.material_mg(stone),
+                r.tool.registry.voxel_mass_mg(stone) / 1000
+            );
+            let tools = cw_data::ToolsData::load_bundled(&r.tool.registry).expect("tools");
+            let tool = player.resolved_tool(&r.tool.registry, &tools);
+            assert!(tool.efficiency.wood > 1.0 && tool.chop_radius_m.is_some());
+        }
+        assert!(r.micro.world().devices().is_empty());
+        assert!(!r.tool.captures_input() && r.tool.note.contains("Sculpted Axe"));
+        assert_eq!(r.tool.take_grab(), Some(true));
+        r.frames(30);
+        assert!(r.tool.session.is_none());
+    }
+
+    #[test]
+    fn an_unshaped_lump_stays_on_the_ground() {
+        let mut r = Rig::new(&[]);
+        r.tool.request_enter(true);
+        r.frames(20);
+        r.command(Command::TakeTool);
+        assert!(r.tool.captures_input() && !r.tool.note.is_empty());
+        r.click_middle();
+        r.command(Command::TakeTool);
+        assert!(r.tool.captures_input() && !r.tool.note.is_empty());
+        assert!(r.hands.0.borrow().inventory().tools().is_empty());
+    }
+
+    #[test]
+    fn survival_sculpting_conserves_mass() {
+        let mut r = Rig::new(&[]);
+        r.hands = hands(cw_game::Mode::Survival);
+        r.tool.request_enter(true);
+        r.frames(20);
+        let reg = Arc::clone(&r.tool.registry);
+        let (stone, wood) = (
+            toughest_rock(&reg).expect("rock"),
+            best_handle(&reg).expect("wood"),
+        );
+        let slot = |r: &Rig, id| {
+            let is = |i: &usize| r.tool.material_ids[*i] == id;
+            r.tool.slots.iter().position(is).expect("on a key")
+        };
+        // Empty hands place nothing and say why.
+        r.tool.select(slot(&r, stone));
+        r.click_middle();
+        assert_eq!(r.grid().occupied(), 0);
+        assert!(r.tool.note.contains("not enough"), "{}", r.tool.note);
+        let cell_mg = reg.voxel_mass_mg(stone) / 1000;
+        let give = |r: &Rig, id, mg| {
+            let mut p = r.hands.0.borrow_mut();
+            p.inventory_mut().add(id, mg).expect("add");
+        };
+        // Two voxels and a bit: the third is refused.
+        give(&r, stone, 2 * cell_mg + 1);
+        for n in [1, 2, 2] {
+            r.click_middle();
+            assert_eq!(r.grid().occupied(), n);
+            assert_eq!(r.total_mg(stone), 2 * cell_mg + 1);
+        }
+        r.tool.key(KeyCode::KeyX, false);
+        r.click_middle();
+        let held = |r: &Rig, id| r.hands.0.borrow().inventory().material_mg(id);
+        assert_eq!(held(&r, stone), cell_mg + 1, "carved mass comes back");
+        // Undoing the carving costs it again; without the mass the step is kept.
+        let mut p = r.hands.0.borrow_mut();
+        p.inventory_mut().take(stone, cell_mg).expect("spend");
+        drop(p);
+        let steps = |r: &Rig| r.tool.session.as_ref().expect("open").undo.len();
+        let before = steps(&r);
+        r.command(Command::Undo);
+        assert_eq!((r.grid().occupied(), steps(&r)), (1, before));
+        give(&r, stone, cell_mg);
+        r.command(Command::Undo);
+        assert_eq!((r.grid().occupied(), steps(&r)), (2, before - 1));
+        // A whole blueprint is paid for, and the tool in hand weighs what it cost.
+        let axe = Blueprint::ALL
+            .iter()
+            .position(|b| *b == Blueprint::KnappedAxe);
+        let load = Command::Load(axe.expect("listed"));
+        r.command(load);
+        assert_eq!(r.grid().occupied(), 2, "too dear");
+        give(&r, stone, 2_000_000);
+        give(&r, wood, 1_000_000);
+        let totals = (r.total_mg(stone), r.total_mg(wood));
+        r.command(load);
+        assert!(r.grid().occupied() > 300);
+        assert_eq!((r.total_mg(stone), r.total_mg(wood)), totals);
+        r.command(Command::TakeTool);
+        assert_eq!(r.hands.0.borrow().inventory().tools().len(), 1);
+        assert_eq!((r.total_mg(stone), r.total_mg(wood)), totals);
+        // Flying, voxels are free.
+        r.frames(30);
+        r.hands = hands(cw_game::Mode::Fly);
+        r.tool.request_enter(true);
+        r.frames(20);
+        r.click_middle();
+        assert_eq!(r.grid().occupied(), 1);
     }
 }

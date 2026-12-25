@@ -7,8 +7,8 @@ use crate::micro_sculpt::empty_grid;
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
 use cw_sim_industry::{
-    BenchSupply, BlackBoxNode, Blueprint, CompileError, CompiledBlackBox, MICRO_DIM, MicroGrid,
-    MicroMesh, REFERENCE_AMBIENT_K, bake_micro_mesh, compile_or_inert,
+    BenchSupply, BlackBoxNode, Blueprint, CompileError, CompiledBlackBox, CompiledTool, MICRO_DIM,
+    MicroGrid, MicroMesh, REFERENCE_AMBIENT_K, bake_micro_mesh, compile_or_inert, compile_tool,
 };
 use cw_ui::{
     WorkbenchBench, WorkbenchBrush, WorkbenchCompiled, WorkbenchPanelData, WorkbenchPanelOutput,
@@ -59,6 +59,8 @@ pub struct CompiledPart {
     pub mesh: Arc<MicroMesh>,
     /// The figures the panels show.
     pub figures: WorkbenchCompiled,
+    /// The shape read as a hand tool.
+    pub tool: Option<CompiledTool>,
     /// Why the ports do not work yet.
     pub error: Option<String>,
 }
@@ -110,6 +112,7 @@ pub fn compile_part(
         model: Arc::new(bb),
         mesh: Arc::new(mesh),
         figures,
+        tool: compile_tool(grid, registry),
         error: error.map(|e| e.to_string()),
     })
 }

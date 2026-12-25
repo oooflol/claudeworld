@@ -2581,6 +2581,7 @@ impl App {
             (gfx.gpu.config.width, gfx.gpu.config.height),
             &mut game.micro,
             game.workbench.as_mut(),
+            &game.player.sculpt_hands(game.lab.is_some()),
         );
         game.micro.step(game.industry.as_ref(), demo_dt_s);
         game.micro.append_lights(&mut point_lights);
