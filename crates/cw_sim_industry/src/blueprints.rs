@@ -1,10 +1,10 @@
-//! Starter components: four circuits on a 1 mm grid and four tools at their world size of 1 cm
+//! Starter components: five circuits on a 1 mm grid and four tools at their world size of 1 cm
 //! per cell. Materials are chosen by property, never
 //! by name: the conductor is the lowest-resistivity material, the heater element the most
 //! resistive conductor that does not glow, the filament the one with the highest luminous
-//! efficacy and the lamp base the solid insulator with the highest melting point. Tool heads are
-//! the hardest rock (picks), the toughest rock (axes) or the best conductor (metal), handles the
-//! wood with the highest tensile strength.
+//! efficacy and the lamp base and the relay's feet the solid insulator with the highest melting
+//! point. Tool heads are the hardest rock (picks), the toughest rock (axes) or the best conductor
+//! (metal), handles the wood with the highest tensile strength.
 
 use crate::error::BlueprintError;
 use crate::micro_grid::MicroGrid;
@@ -14,6 +14,9 @@ use cw_data::{Material, MaterialRegistry, Phase};
 
 /// Cell edge of the starter blueprints, m (1 mm circuits).
 pub const BLUEPRINT_CELL_M: f32 = crate::micro_grid::DEFAULT_CELL_M;
+/// Where the thermal relay opens, K: 147 °C, the range of a kettle's thermostat, far below the
+/// melt of its strip and high enough above any ambient that the whole reset band lies above it.
+pub const THERMAL_RELAY_TRIP_TEMP_K: f32 = 420.0;
 
 /// A starter component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,11 +39,15 @@ pub enum Blueprint {
     MetalBlade,
     /// Two conductor posts on a refractory base, bridged by a lever with an insulating knob.
     KnifeSwitch,
+    /// A bimetallic bridge: a strip of the most resistive non-glowing conductor zigzags between
+    /// two blocks of the best conductor on ceramic feet. The current warms the strip, and a
+    /// device of it opens at [`THERMAL_RELAY_TRIP_TEMP_K`] and closes again 30 K below.
+    ThermalRelay,
 }
 
 impl Blueprint {
     /// Every blueprint, in menu order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ResistorBar,
         Self::FuseHeater,
         Self::MicroLamp,
@@ -49,13 +56,15 @@ impl Blueprint {
         Self::StonePick,
         Self::MetalBlade,
         Self::KnifeSwitch,
+        Self::ThermalRelay,
     ];
     /// The circuits (with ports) among [`Blueprint::ALL`].
-    pub const CIRCUITS: [Self; 4] = [
+    pub const CIRCUITS: [Self; 5] = [
         Self::ResistorBar,
         Self::FuseHeater,
         Self::MicroLamp,
         Self::KnifeSwitch,
+        Self::ThermalRelay,
     ];
     /// The tools (without ports) among [`Blueprint::ALL`].
     pub const TOOLS: [Self; 4] = [
@@ -76,6 +85,15 @@ impl Blueprint {
             Self::StonePick => "Stone pick",
             Self::MetalBlade => "Metal blade",
             Self::KnifeSwitch => "Knife switch",
+            Self::ThermalRelay => "Thermal relay",
+        }
+    }
+
+    /// Where a device built from `self` opens of its own heat, K (`None`: it never trips).
+    pub fn trip_temp_k(self) -> Option<f32> {
+        match self {
+            Self::ThermalRelay => Some(THERMAL_RELAY_TRIP_TEMP_K),
+            _ => None,
         }
     }
 
@@ -87,6 +105,7 @@ impl Blueprint {
             Self::StonePick => stone_pick(registry),
             Self::MetalBlade => metal_blade(registry),
             Self::KnifeSwitch => knife_switch(registry, false),
+            Self::ThermalRelay => thermal_relay(registry),
             Self::ResistorBar | Self::FuseHeater | Self::MicroLamp => self.build_circuit(registry),
         }
     }
@@ -155,6 +174,46 @@ pub fn knife_switch(registry: &MaterialRegistry, open: bool) -> Result<MicroGrid
     g.add_port_box(a, (2, 3, 13), (3, 9, 19))?;
     let b = g.add_port("B")?;
     g.add_port_box(b, (29, 3, 13), (30, 9, 19))?;
+    Ok(g)
+}
+
+/// The thermal relay with its bridge closed: a strip one cell across of the most resistive
+/// conductor that does not glow (the active side of the bimetal) zigzags between two blocks of
+/// the best conductor, the posts of ports A and B, each standing on a foot of refractory
+/// insulator.
+///
+/// The strip hangs in the air and touches the blocks with its end cells alone, so nothing carries
+/// its heat off but its own surface. With the 14 A of a lamp in series at 12 V it passes
+/// [`THERMAL_RELAY_TRIP_TEMP_K`] in under a minute (left alone it would settle near 460 K, and it
+/// melts only above 65 A); a strip two cells across stays below 370 K. The feet keep the blocks
+/// from draining it into the ground.
+///
+/// The blocks are two cells across in every direction and reach the strip from in front of and
+/// behind it. So the first layer the shape compiler slices is two cells thick from every side,
+/// and the relay is no tool: `compile_tool` reads a thin strip for a knife edge, and a slab
+/// under this strip for its handle.
+fn thermal_relay(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    let mut g = MicroGrid::new(BLUEPRINT_CELL_M)?;
+    let conductor = Some(best_conductor(registry)?);
+    let strip = Some(heater_element(registry)?);
+    let foot = Some(refractory_insulator(registry)?);
+    g.fill_box((2, 0, 0), (4, 1, 2), foot);
+    g.fill_box((28, 0, 19), (30, 1, 21), foot);
+    g.fill_box((2, 1, 0), (6, 3, 2), conductor);
+    g.fill_box((26, 1, 19), (30, 3, 21), conductor);
+    // Nine runs from x = 5 to 27, each joined to the next at its far end.
+    for k in 0..9u8 {
+        let z = 2 + 2 * k;
+        g.fill_box((5, 1, z), (27, 2, z + 1), strip);
+        if k < 8 {
+            let x = if k % 2 == 0 { 26 } else { 5 };
+            g.set((x, 1, z + 1), strip)?;
+        }
+    }
+    let a = g.add_port("A")?;
+    g.add_port_box(a, (2, 1, 0), (3, 3, 2))?;
+    let b = g.add_port("B")?;
+    g.add_port_box(b, (29, 1, 19), (30, 3, 21))?;
     Ok(g)
 }
 
