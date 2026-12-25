@@ -33,6 +33,30 @@ const PIPE_HALF_M: f32 = 0.025;
 const WIRE_HALF_M: f32 = 0.012;
 /// Conductance of the testbench pipes in mol/(s Pa).
 const BENCH_PIPE_CONDUCTANCE: f64 = 5.0e-6;
+/// Machines hotter than this glow and light their surroundings (K): the onset of a visible dull
+/// red glow.
+pub const GLOW_FROM_K: f32 = 800.0;
+/// Temperature span (K) over which the glow grows from nothing to full (a bloomery at about
+/// 1330 K glows nearly fully).
+const GLOW_SPAN_K: f32 = 600.0;
+
+/// The glow of a machine at `temp_k` centred at `pos_m` (world metres); none below
+/// [`GLOW_FROM_K`].
+fn machine_glow(pos_m: [f64; 3], temp_k: f32) -> Option<cw_render::PointLight> {
+    if !temp_k.is_finite() || temp_k <= GLOW_FROM_K {
+        return None;
+    }
+    let glow = ((temp_k - GLOW_FROM_K) / GLOW_SPAN_K).clamp(0.0, 1.5);
+    let g = glow.min(1.0);
+    Some(cw_render::PointLight {
+        position_m: pos_m,
+        radius_m: 4.0 + 6.0 * g,
+        color: [1.0, 0.28 + 0.27 * g, 0.05 + 0.09 * g],
+        intensity: 0.4 + 3.6 * glow,
+        flicker: 0.35,
+    })
+}
+
 /// Share of the maximum pressure above which a vessel is drawn with an alarm light.
 const ALARM_PRESSURE_FRACTION: f64 = 0.8;
 /// Share of the temperature range above which a machine glows.
@@ -501,29 +525,24 @@ impl IndustryTool {
         append_machine_boxes(&snap, &self.skins, &self.palette, self.ambient_k, out);
     }
 
-    /// Appends local emissive point lights for hot operating machines (furnaces, kilns, boilers).
+    /// Appends local emissive point lights for hot operating machines (furnaces, kilns, boilers):
+    /// above [`GLOW_FROM_K`] a machine glows dull red, turning orange-yellow, brighter and wider as
+    /// it heats.
     pub fn append_lights(&self, out: &mut Vec<cw_render::PointLight>) {
         let snap = self.handle.snapshot();
         for m in &snap.machines {
-            if m.ruptured || m.temp_k <= 650.0 {
+            if m.ruptured {
                 continue;
             }
             let Some(skin) = self.skins.get(usize::from(m.def_id.0)) else {
                 continue;
             };
-            let glow = ((m.temp_k - 650.0) / 700.0).clamp(0.0, 1.5) as f32;
             let pos = [
                 m.pos_voxel.0.x as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.x),
                 m.pos_voxel.0.y as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.y) * 1.4,
                 m.pos_voxel.0.z as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.z),
             ];
-            out.push(cw_render::PointLight {
-                position_m: pos,
-                radius_m: 5.5 + 3.5 * glow.min(1.0),
-                color: [1.0, 0.42 + 0.18 * glow.min(1.0), 0.10],
-                intensity: 1.4 + 2.8 * glow,
-                flicker: 0.35,
-            });
+            out.extend(machine_glow(pos, m.temp_k as f32));
         }
     }
 
@@ -733,6 +752,20 @@ fn ray_aabb(o: DVec3, d: DVec3, min: DVec3, max: DVec3, max_m: f64) -> Option<f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machines_glow_above_800_k_scaled_by_temperature() {
+        let at = [1.0, 2.0, 3.0];
+        assert!(machine_glow(at, 650.0).is_none());
+        assert!(machine_glow(at, GLOW_FROM_K).is_none());
+        assert!(machine_glow(at, f32::NAN).is_none());
+        let warm = machine_glow(at, 900.0).expect("glows");
+        let bloomery = machine_glow(at, 1326.0).expect("glows");
+        assert!(bloomery.intensity > warm.intensity && bloomery.radius_m > warm.radius_m);
+        // Hotter is yellower: more green relative to red.
+        assert!(bloomery.color[1] > warm.color[1]);
+        assert_eq!(bloomery.position_m, at);
+    }
 
     fn tool() -> (Industry, IndustryTool) {
         let materials = Arc::new(MaterialRegistry::load_bundled().expect("materials"));

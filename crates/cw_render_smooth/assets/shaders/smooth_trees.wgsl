@@ -231,8 +231,18 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tr
         direct += sun_col * (pow(ndh, 36.0) * 0.10 * max(ndl, 0.0) * sun_i * vis * shade);
     }
 
-    // Local point lights (fires, furnaces); foliage wraps the light around its edges.
-    var ambient_lit = albedo * ambient * shade + point_light_sum(rel, n, albedo, select(0.0, 0.35, foliage)) * shade;
+    // Local point lights (lanterns, fires, furnaces): foliage wraps the light around its edges and
+    // glows warm where a lantern shines through the leaves from behind; bark, wood and stone take
+    // a highlight that tightens as rain wets them.
+    var pl: PointLit;
+    if (foliage) {
+        pl.diffuse = point_light_diffuse(rel, n, 0.35, 0.9 * trans);
+        pl.spec = vec3<f32>(0.0);
+    } else {
+        pl = point_lights(rel, n, -d, mix(0.75, 0.2, g_wet_gloss));
+        pl.spec *= 0.5;
+    }
+    var ambient_lit = albedo * ambient * shade + (albedo * pl.diffuse + pl.spec) * shade;
     if (g_wet_gloss > 0.0) {
         // A water film: a tight sun highlight and the sky mirrored at grazing angles.
         let r = reflect(d, n);

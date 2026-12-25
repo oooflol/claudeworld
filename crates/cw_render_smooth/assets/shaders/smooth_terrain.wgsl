@@ -17,7 +17,8 @@ struct Frame {
     // (m), z = depth range of the cascade (m).
     cascade: array<vec4<f32>, 3>,
     cam_pos: vec4<f32>,
-    // xyz = unit vector to the sun, w = sun intensity (already faded at the horizon).
+    // The key light: xyz = unit vector to the sun, or to the moon after sunset (celestial.rs),
+    // w = its intensity (crossing zero at the hand-over, so the shadows never jump).
     sun: vec4<f32>,
     // xyz = forward, w = tan(fov_y / 2)
     cam_fwd: vec4<f32>,
@@ -41,9 +42,15 @@ struct Frame {
     jitter: vec4<f32>,
     // x = frame index (0 with TAA off), y = animation time step since the previous frame (s)
     taa_info: vec4<f32>,
-    // Per light i: [2i] = camera-relative position (m) and radius (m), [2i + 1] = linear colour
-    // times intensity and flicker amplitude.
-    lights: array<vec4<f32>, 128>,
+    // xyz = unit vector to the moon, w = visibility of the moon disk (0..1)
+    moon: vec4<f32>,
+    // x = stars and Milky Way (0..1), y = 1 when the key light `sun` is the moon (celestial.rs),
+    // z = moonlit sky glow (0..1)
+    night: vec4<f32>,
+    // Per light i (the nearest that reach the view, lights.rs): [2i] = camera-relative position
+    // (m) and radius (m), [2i + 1] = linear colour times intensity times this frame's flicker,
+    // and 1 / radius^2 (1/m^2).
+    lights: array<vec4<f32>, 64>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -206,6 +213,10 @@ var<private> g_wet_gloss: f32 = 0.0;
 override WET_FX: bool = true;
 override SNOW_FX: bool = true;
 override SEASON_FX: bool = true;
+// Pipeline constant that compiles the night shading out of the water pass (renderer.rs picks the
+// variant per frame): the point lights and the stars and moon in `sky`. Every other pipeline
+// keeps it.
+override NIGHT_FX: bool = true;
 
 // What an opaque fragment writes.
 struct Opaque {
@@ -376,13 +387,18 @@ fn hydro_at(xz: vec2<f32>) -> vec2<f32> {
 // the cloudy `sky`.
 fn sky_crisp(dir: vec3<f32>) -> vec3<f32> {
     var col = textureSampleLevel(sky_clear, atmos_sampler, sky_uv(dir), 0.0).rgb;
-    var disk = 0.0;
-    if (frame.sun.w > 0.0) {
-        disk = smoothstep(0.99975, 0.99992, dot(dir, frame.sun.xyz)) * 400.0 * frame.sun.w;
-    }
-    col += sun_color() * disk;
-    col += stars(dir);
+    col += sun_color() * sun_disk(dir);
+    col += stars(dir) + moon_disk(dir);
     return col;
+}
+
+// The sun disk along `dir` (as bright as the sun, clipped far above white); none while the key
+// light is the moon.
+fn sun_disk(dir: vec3<f32>) -> f32 {
+    if (frame.sun.w <= 0.0 || frame.night.y > 0.5) {
+        return 0.0;
+    }
+    return smoothstep(0.99975, 0.99992, dot(dir, frame.sun.xyz)) * 400.0 * frame.sun.w;
 }
 
 // Aerial perspective towards the camera-relative point `rel`: rgb = light scattered into the
@@ -407,37 +423,103 @@ fn apply_aerial(col: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     return col * ap.a + ap.rgb;
 }
 
-// Faint stars on the night sky.
+// ---- night sky ----
+
+// Pole of the Milky Way's great circle (a fixed tilt, so the band arcs across the sky).
+const GALAXY_POLE: vec3<f32> = vec3<f32>(0.36, 0.52, -0.775);
+// Peak radiance of the Milky Way band (scene units).
+const GALAXY_GLOW: vec3<f32> = vec3<f32>(0.0055, 0.0060, 0.0078);
+// Stylised moon: angular radius (rad, about twice the real one so the maria read), radiance of
+// its bright highlands (scene units) and the cool colour of the disk and its halo.
+const MOON_RADIUS_RAD: f32 = 0.011;
+const MOON_RADIANCE: f32 = 0.24;
+const MOON_COLOUR: vec3<f32> = vec3<f32>(0.86, 0.91, 1.0);
+const MOON_HALO: vec3<f32> = vec3<f32>(0.010, 0.014, 0.024);
+
+// One layer of hashed pinpoint stars: `scale` cells per radian on the celestial sphere, a star in
+// a share `density` of them, about one pixel (`px` rad) wide. Many faint stars, a few bright
+// ones, blue-white to warm gold.
+fn star_layer(dir: vec3<f32>, scale: f32, density: f32, gain: f32, px: f32) -> vec3<f32> {
+    let cell = dir * scale;
+    let id = vec3<i32>(floor(cell));
+    let h = hash3(id);
+    if (h >= density) {
+        return vec3<f32>(0.0);
+    }
+    let u = h / density;
+    let h2 = hash3(id + vec3<i32>(17, 31, 47));
+    let h3 = hash3(id + vec3<i32>(-23, 5, 61));
+    let centre = vec3<f32>(0.25) + 0.5 * vec3<f32>(h2, h3, fract(h2 * 7.13 + h3 * 3.7));
+    // Angular offset of the star from the view direction, across the sky.
+    let off = (fract(cell) - centre) / scale;
+    let along = dot(off, dir);
+    let d2 = max(dot(off, off) - along * along, 0.0);
+    let spot = exp(-1.4 * d2 / (px * px));
+    let bright = gain * (0.06 + pow(1.0 - u, 8.0));
+    let tint = mix(vec3<f32>(0.72, 0.84, 1.18), vec3<f32>(1.22, 0.96, 0.68), fract(h2 * 31.7 + h3));
+    return tint * (bright * spot);
+}
+
+// The stars and the faint Milky Way after sunset, thinned by the haze towards the horizon.
 fn stars(dir: vec3<f32>) -> vec3<f32> {
-    let night = 1.0 - smoothstep(-0.12, -0.05, frame.sun.y);
+    let night = frame.night.x;
     if (night <= 0.0 || dir.y <= 0.0) {
         return vec3<f32>(0.0);
     }
-    let cell = dir * 160.0;
-    let h = hash3(vec3<i32>(floor(cell)));
-    if (h < 0.9965) {
+    // Angular size of a pixel of the internal target.
+    let px = 2.0 * frame.cam_fwd.w / frame.jitter.w;
+    let b = dot(dir, GALAXY_POLE);
+    let band = exp(-b * b * 30.0);
+    var col = star_layer(dir, 110.0, 0.035, 0.55, px);
+    col += star_layer(dir, 230.0, 0.03 + 0.07 * band, 0.12, px);
+    if (band > 0.02) {
+        let n = vnoise3(dir * 7.0) * 0.6 + vnoise3(dir * 17.0 + 5.0) * 0.4;
+        let lane = smoothstep(0.5, 0.75, vnoise3(dir * 11.0 + 13.0)) * exp(-b * b * 300.0);
+        col += GALAXY_GLOW * (band * (0.35 + 0.9 * n) * (1.0 - 0.7 * lane));
+    }
+    return col * (night * smoothstep(0.0, 0.15, dir.y));
+}
+
+// The moon along `dir`: a crisp disk with darker maria and soft limb darkening, and a cool halo
+// around it; sinks into the horizon haze.
+fn moon_disk(dir: vec3<f32>) -> vec3<f32> {
+    let vis = frame.moon.w;
+    if (vis <= 0.0 || dir.y <= -0.02) {
         return vec3<f32>(0.0);
     }
-    let local = fract(cell) - 0.5;
-    let spot = smoothstep(0.35, 0.0, length(local));
-    let tint = mix(vec3<f32>(0.8, 0.9, 1.2), vec3<f32>(1.2, 1.0, 0.8), fract(h * 977.0));
-    return tint * (spot * night * 0.12 * smoothstep(0.0, 0.1, dir.y) * (h - 0.9965) * 285.0);
+    let m = frame.moon.xyz;
+    let c = dot(dir, m);
+    let cc = max(c, 0.0);
+    let c8 = cc * cc * cc * cc * cc * cc * cc * cc;
+    let halo = MOON_HALO * (0.25 * c8 * c8 * c8 + 2.0 * pow(cc, 2000.0));
+    var disk = vec3<f32>(0.0);
+    let s = sqrt(max(1.0 - c * c, 0.0)) / MOON_RADIUS_RAD;
+    if (c > 0.0 && s < 1.1) {
+        let t = normalize(select(cross(m, vec3<f32>(0.0, 1.0, 0.0)), vec3<f32>(1.0, 0.0, 0.0), abs(m.y) > 0.999));
+        let bt = cross(t, m);
+        let p = vec2<f32>(dot(dir, t), dot(dir, bt)) / MOON_RADIUS_RAD;
+        let r = length(p);
+        let edge = 1.0 - smoothstep(0.93, 1.0, r);
+        let mu = sqrt(max(1.0 - r * r, 0.0));
+        let mare = smoothstep(0.42, 0.68, vnoise2(p * 1.6 + vec2<f32>(3.1, 7.4)) * 0.65 + vnoise2(p * 3.4 + vec2<f32>(11.0, 2.0)) * 0.35);
+        let grain = 0.88 + 0.24 * vnoise2(p * 11.0 + vec2<f32>(5.0, 9.0));
+        disk = MOON_COLOUR * (MOON_RADIANCE * mix(1.0, 0.42, mare) * grain * (0.7 + 0.3 * mu) * edge);
+    }
+    return (disk + halo) * (vis * smoothstep(-0.02, 0.05, dir.y));
 }
 
 // The whole sky along `dir`: sky view LUT (atmosphere and clouds), the crisp sun disk and, after
 // sunset, the stars; also what the water reflects.
 fn sky(dir: vec3<f32>) -> vec3<f32> {
     let lut = sky_lut(dir);
-    let sd = dot(dir, frame.sun.xyz);
     var col = lut.rgb;
-    // Sun disk with a soft limb, as bright as the sun (clipped far above white), dimmed by clouds.
-    var disk = 0.0;
-    if (frame.sun.w > 0.0) {
-        disk = smoothstep(0.99975, 0.99992, sd) * 400.0 * frame.sun.w;
+    // Sun disk with a soft limb, as bright as the sun (clipped far above white), the stars and
+    // the moon, all dimmed by the clouds.
+    var lights = sun_color() * sun_disk(dir);
+    if (NIGHT_FX) {
+        lights += stars(dir) + moon_disk(dir);
     }
-    col += sun_color() * disk * lut.a;
-    col += stars(dir) * lut.a;
-    return col;
+    return col + lights * lut.a;
 }
 
 // ---- underwater ----
@@ -921,29 +1003,87 @@ fn cascade_visibility(rel: vec3<f32>, n: vec3<f32>, view_depth: f32, ndl: f32) -
     return vis;
 }
 
-// Sum of the local point lights (fires, hot furnaces) on a surface point `rel` (camera-relative
-// metres) with unit normal `n`. Smooth falloff to zero at the light's radius times an inverse
-// square law, with a lively flicker; `wrap` softens the terminator (foliage).
-fn point_light_sum(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, wrap: f32) -> vec3<f32> {
+// ---- local point lights (lights.rs) ----
+
+// Most lights in the frame uniform and the distance (m^2) under the inverse square that keeps a
+// light finite at its source; keep in sync with lights.rs.
+const MAX_POINT_LIGHTS: u32 = 32u;
+const POINT_LIGHT_CORE_M2: f32 = 0.25;
+
+// Windowed inverse square of a light at squared distance `d2` with 1 / radius^2 `inv_r2`: exactly
+// zero at the radius with no visible edge (lights.rs `attenuation`, from the squared distance so
+// no square root is needed).
+fn point_attenuation(d2: f32, inv_r2: f32) -> f32 {
+    let x2 = d2 * inv_r2;
+    let w = max(1.0 - x2 * x2, 0.0);
+    return w * w / (d2 + POINT_LIGHT_CORE_M2);
+}
+
+// Irradiance / pi of the point lights on a surface point `rel` (camera-relative metres) with unit
+// normal `n` (what an albedo multiplies): wrapped diffuse (`wrap` softens the terminator of
+// foliage) plus the share through a thin leaf lit from behind (`trans`). The cheap path of every
+// matte and alpha-tested surface (grass, leaves, animals); the loop never runs while no light is
+// set. The flicker is baked into the colour on the CPU.
+fn point_light_diffuse(rel: vec3<f32>, n: vec3<f32>, wrap: f32, trans: f32) -> vec3<f32> {
     var acc = vec3<f32>(0.0);
-    let count = min(frame.lights_info.x, 64u);
-    let t = frame.extra.x;
+    let count = min(frame.lights_info.x, MAX_POINT_LIGHTS);
     for (var li = 0u; li < count; li++) {
         let pr = frame.lights[2u * li];
         let ci = frame.lights[2u * li + 1u];
         let to_l = pr.xyz - rel;
-        let dist = length(to_l);
-        if (dist < pr.w) {
-            let ldir = to_l / max(dist, 1.0e-3);
-            let falloff = clamp(1.0 - dist / pr.w, 0.0, 1.0);
-            let att = (falloff * falloff) / (1.0 + 0.35 * dist * dist);
-            let flk = 1.0 + ci.w * 0.14 * sin(t * 11.0 + f32(li) * 3.7) * sin(t * 19.3 + f32(li) * 1.9);
-            let diff = max((dot(n, ldir) + wrap) / (1.0 + wrap), 0.0);
-            acc += albedo * ci.rgb * (att * diff * flk);
+        let d2 = dot(to_l, to_l);
+        if (d2 * ci.w < 1.0) {
+            let ndl = dot(n, to_l) * inverseSqrt(max(d2, 1.0e-6));
+            let diff = max((ndl + wrap) / (1.0 + wrap), 0.0) + trans * max(-ndl, 0.0);
+            acc += ci.rgb * (point_attenuation(d2, ci.w) * diff);
         }
     }
     return acc;
 }
+
+// Light of the local point lights on a surface point.
+struct PointLit {
+    // Irradiance / pi (what an albedo multiplies).
+    diffuse: vec3<f32>,
+    // GGX highlight (scene radiance, no albedo).
+    spec: vec3<f32>,
+}
+
+// The point lights with a GGX highlight of roughness `rough` seen from the unit direction `v`
+// (towards the camera): wet stone and rock walls catch the lantern, dry soil barely. For the
+// terrain, water and wood or stone; leaves and grass take `point_light_diffuse`.
+fn point_lights(rel: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32) -> PointLit {
+    var out: PointLit;
+    out.diffuse = vec3<f32>(0.0);
+    out.spec = vec3<f32>(0.0);
+    let count = min(frame.lights_info.x, MAX_POINT_LIGHTS);
+    let a2 = max(rough * rough * rough * rough, 0.002);
+    for (var li = 0u; li < count; li++) {
+        let pr = frame.lights[2u * li];
+        let ci = frame.lights[2u * li + 1u];
+        let to_l = pr.xyz - rel;
+        let d2 = dot(to_l, to_l);
+        if (d2 * ci.w < 1.0) {
+            let l = to_l * inverseSqrt(max(d2, 1.0e-6));
+            let ndl = dot(n, l);
+            if (ndl > 0.0) {
+                let e = ci.rgb * (point_attenuation(d2, ci.w) * ndl);
+                out.diffuse += e;
+                let hv = l + v;
+                let h = hv * inverseSqrt(max(dot(hv, hv), 1.0e-6));
+                let ndh = max(dot(n, h), 0.0);
+                let dd = ndh * ndh * (a2 - 1.0) + 1.0;
+                let f1 = 1.0 - max(dot(h, v), 0.0);
+                let f2 = f1 * f1;
+                let fres = 0.04 + 0.96 * f2 * f2 * f1;
+                out.spec += e * min(a2 / (3.14159 * dd * dd) * fres * 0.25, 4.0);
+            }
+        }
+    }
+    return out;
+}
+
+
 
 // Light of an opaque surface point: the direct part (sun + cascaded shadows, GGX highlight) and
 // the ambient part (hemisphere sky, ground bounce, rim, point lights); the composite pass
@@ -981,10 +1121,11 @@ fn shade_surface(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>,
     // Fresnel rim: only smooth surfaces catch it, and it takes the surface colour, so dark matte
     // soil never gets a blue-grey grazing sheen.
     let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough) * (1.0 - rough);
+    let pl = point_lights(rel, n, vdir, rough_aa);
     var l: Lit;
     l.direct = direct_diffuse + sun_col * spec;
     l.ambient = albedo * ambient * ao + sky_irr_up() * albedo * rim * max(n.y * 0.5 + 0.5, 0.0) * ao
-        + point_light_sum(rel, n, albedo, 0.0);
+        + albedo * pl.diffuse + pl.spec * mix(0.4, 1.0, ao);
     return l;
 }
 

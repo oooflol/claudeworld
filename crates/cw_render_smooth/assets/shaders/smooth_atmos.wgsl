@@ -18,12 +18,16 @@
 struct Atmos {
     // xyz = unit vector to the sun, w = solar illuminance scale (pi * sun intensity)
     sun: vec4<f32>,
+    // rgb = tint of the key light (white for the sun, silver-blue for the moon), w = height of
+    // the key light (y of its unit vector): what the measured "sun" colour of the scene uses
+    key: vec4<f32>,
     // xyz = camera world position (m), w = camera altitude over the surface (km)
     cam: vec4<f32>,
     cam_fwd: vec4<f32>,
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
-    // x = animation time (s), y = aerial perspective distance scale, z = aerial far (m)
+    // x = animation time (s), y = aerial perspective distance scale, z = aerial far (m),
+    // w = moonlit sky glow (0..1)
     misc: vec4<f32>,
 }
 
@@ -62,6 +66,8 @@ const MIE_G: f32 = 0.8;
 const GROUND_ALBEDO: vec3<f32> = vec3<f32>(0.22, 0.20, 0.16);
 // Faint night sky glow in scene units (airglow and starlight), brighter towards the horizon.
 const NIGHT_GLOW: vec3<f32> = vec3<f32>(0.0030, 0.0045, 0.0095);
+// Moonlight scattered by the air at full moon (a deep indigo, scene units), added on top.
+const MOON_GLOW: vec3<f32> = vec3<f32>(0.0026, 0.0052, 0.0140);
 
 const T_SIZE: vec2<f32> = vec2<f32>(256.0, 64.0);
 const MS_SIZE: f32 = 32.0;
@@ -341,11 +347,17 @@ fn cs_sky_view(@builtin(global_invocation_id) id: vec3<u32>) {
         let sun_t = sun_transmittance(0.0, dot(up, sun));
         l += acc.t * sun_t * max(dot(up, sun), 0.0) * (GROUND_ALBEDO / PI);
     }
-    var col = l * atmos.sun.w;
-    // Night glow, brighter towards the horizon.
-    col += NIGHT_GLOW * (0.6 + 0.4 * (1.0 - abs(dir.y)));
+    var col = l * atmos.sun.w + night_glow(dir);
 
     textureStore(sv_clear_out, vec2<i32>(id.xy), vec4<f32>(min(col, vec3<f32>(60000.0)), 1.0));
+}
+
+// Night sky glow along `dir` (airglow and starlight, plus the moonlit air: the same Rayleigh blue
+// as the day sky), a little brighter towards the horizon. The sky view adds it whole; the aerial
+// perspective adds the share the air in front of a surface scatters.
+fn night_glow(dir: vec3<f32>) -> vec3<f32> {
+    let horizon = 1.0 - abs(dir.y);
+    return NIGHT_GLOW * (0.6 + 0.4 * horizon) + MOON_GLOW * (atmos.misc.w * (0.7 + 0.3 * horizon));
 }
 
 // ---- aerial perspective froxels ----
@@ -366,6 +378,7 @@ fn cs_aerial(@builtin(global_invocation_id) id: vec3<u32>) {
     // World metres to marched kilometres.
     let scale = atmos.misc.y * 0.001;
     let far_m = atmos.misc.z;
+    let glow = night_glow(dir);
 
     var acc: Acc;
     acc.l = vec3<f32>(0.0);
@@ -380,7 +393,10 @@ fn cs_aerial(@builtin(global_invocation_id) id: vec3<u32>) {
         acc = scatter_step(acc, origin + dir * ((0.5 * (mid + d_next)) * scale), (d_next - mid) * scale, sun, cos_vs);
         d_prev = d_next;
         let t_avg = dot(acc.t, vec3<f32>(1.0 / 3.0));
-        textureStore(ap_out, vec3<i32>(i32(id.x), i32(id.y), z), vec4<f32>(acc.l * atmos.sun.w, t_avg));
+        // The night glow fills in what the air dims, so distant hills and clouds fade into the night
+        // sky instead of into black.
+        let night = glow * (vec3<f32>(1.0) - acc.t);
+        textureStore(ap_out, vec3<i32>(i32(id.x), i32(id.y), z), vec4<f32>(acc.l * atmos.sun.w + night, t_avg));
     }
 }
 
@@ -450,6 +466,7 @@ fn cs_sky_sh(@builtin(local_invocation_index) tid: u32) {
         sh_out.c[tid] = vec4<f32>(sum * band, 0.0);
     }
     if (tid == 9u) {
-        sh_out.sun = vec4<f32>(sun_transmittance(h0, atmos.sun.y), 1.0);
+        // The colour of the key light at the camera: the sun's, or the moon's after sunset.
+        sh_out.sun = vec4<f32>(sun_transmittance(h0, atmos.key.w) * atmos.key.rgb, 1.0);
     }
 }

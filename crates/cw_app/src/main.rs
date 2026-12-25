@@ -15,6 +15,7 @@ mod lab_reload;
 mod m5_demo;
 mod m6_demo;
 mod needs_world;
+mod night_lights;
 mod png;
 mod power;
 mod render_backend;
@@ -82,6 +83,9 @@ claudeworld [options]
   --sun az,el                sun azimuth and elevation in degrees
   --set key=value            render setting override (lod, lod_fade, lod_mid, lod_mid_fade, shadow_lod, taa, taa_history,
                              shadow_half, checker, ao, ambient, exposure, sun_intensity, fog, water); repeatable.
+                             sun_elevation=D / sun_azimuth=D set the sun in degrees (also over a lab preset);
+                             night lights (smooth renderer): lantern=1 lights the player lantern (L toggles it),
+                             night_demo_lights=1 places warm camp lanterns by the lab stream and clearing
                              dyn_demo=1 spawns 400 scripted tumbling boxes (dyn_demo=N: N boxes) to test
                              the dynamic object pass; collapse_demo=N digs a scripted gallery under a
                              cliff (default world, seed 1) so it collapses; with --screenshot the shot

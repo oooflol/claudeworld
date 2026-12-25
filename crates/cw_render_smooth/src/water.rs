@@ -67,8 +67,12 @@ struct Bound {
 
 /// Pipelines, uniforms and the hydro binding of the water pass.
 pub(crate) struct WaterGpu {
-    mesh_pipeline: wgpu::RenderPipeline,
-    hydro_pipeline: wgpu::RenderPipeline,
+    /// Mesh and hydro pipelines, without (0) and with (1) the night shading (`NIGHT_FX`: point
+    /// lights, stars and moon in the reflections), which costs the day registers it never uses.
+    mesh_pipelines: [wgpu::RenderPipeline; 2],
+    hydro_pipelines: [wgpu::RenderPipeline; 2],
+    /// The night variant is drawn this frame.
+    night_fx: bool,
     depth_bgl: wgpu::BindGroupLayout,
     hydro_bgl: wgpu::BindGroupLayout,
     dummy_bind: wgpu::BindGroup,
@@ -190,7 +194,9 @@ impl WaterGpu {
         let make = |label: &str,
                     pipeline_layout: &wgpu::PipelineLayout,
                     entry: &str,
-                    buffers: &[wgpu::VertexBufferLayout]| {
+                    buffers: &[wgpu::VertexBufferLayout],
+                    night_fx: bool| {
+            let constants = [("NIGHT_FX", if night_fx { 1.0 } else { 0.0 })];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(pipeline_layout),
@@ -217,20 +223,34 @@ impl WaterGpu {
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
                     entry_point: Some("fs_water"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    },
                     targets: &color_target,
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let mesh_pipeline = make(
-            "smooth water mesh",
-            &mesh_layout,
-            "vs_water_mesh",
-            &[layout],
-        );
-        let hydro_pipeline = make("smooth water hydro", &hydro_layout, "vs_water_hydro", &[]);
+        let mesh_pipelines = [false, true].map(|night| {
+            make(
+                "smooth water mesh",
+                &mesh_layout,
+                "vs_water_mesh",
+                std::slice::from_ref(&layout),
+                night,
+            )
+        });
+        let hydro_pipelines = [false, true].map(|night| {
+            make(
+                "smooth water hydro",
+                &hydro_layout,
+                "vs_water_hydro",
+                &[],
+                night,
+            )
+        });
         let buffer = |label: &str, size: usize| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -273,8 +293,9 @@ impl WaterGpu {
             ],
         });
         Self {
-            mesh_pipeline,
-            hydro_pipeline,
+            mesh_pipelines,
+            hydro_pipelines,
+            night_fx: true,
             depth_bgl,
             hydro_bgl,
             dummy_bind,
@@ -434,9 +455,15 @@ impl WaterGpu {
         self.bound.as_ref().map(|b| &b.grid)
     }
 
+    /// Whether this frame draws the night shading (point lights, stars and moon); without it the
+    /// lean day variant is drawn.
+    pub(crate) fn set_night_fx(&mut self, on: bool) {
+        self.night_fx = on;
+    }
+
     /// Selects the mesh pipeline with the frame and depth bindings (call before drawing meshes).
     pub(crate) fn begin_meshes(&self, pass: &mut wgpu::RenderPass<'_>, frame: &wgpu::BindGroup) {
-        pass.set_pipeline(&self.mesh_pipeline);
+        pass.set_pipeline(&self.mesh_pipelines[usize::from(self.night_fx)]);
         pass.set_bind_group(0, frame, &[]);
         if let Some(b) = &self.depth_bind {
             pass.set_bind_group(1, b, &[]);
@@ -453,7 +480,7 @@ impl WaterGpu {
         if self.patches == 0 {
             return;
         }
-        pass.set_pipeline(&self.hydro_pipeline);
+        pass.set_pipeline(&self.hydro_pipelines[usize::from(self.night_fx)]);
         pass.set_bind_group(0, frame, &[]);
         if let Some(d) = &self.depth_bind {
             pass.set_bind_group(1, d, &[]);

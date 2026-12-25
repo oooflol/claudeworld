@@ -31,6 +31,9 @@ pub(crate) const SKY_SH_BYTES: u64 = 10 * 16;
 pub(crate) struct AtmosUniform {
     /// Unit vector to the sun, solar illuminance scale (pi times the sun intensity).
     pub sun: [f32; 4],
+    /// Tint of the key light (white for the sun, silver-blue for the moon), height of the key
+    /// light (y of its unit vector): the colour the scene's directional light arrives with.
+    pub key: [f32; 4],
     /// Camera world position (m), altitude over the surface (km).
     pub cam: [f32; 4],
     /// Camera forward, tan(fov_y / 2).
@@ -39,7 +42,8 @@ pub(crate) struct AtmosUniform {
     pub cam_right: [f32; 4],
     /// Camera up.
     pub cam_up: [f32; 4],
-    /// Animation time (s), aerial perspective distance scale, aerial far distance (m).
+    /// Animation time (s), aerial perspective distance scale, aerial far distance (m), moonlit
+    /// sky glow (0..1).
     pub misc: [f32; 4],
 }
 

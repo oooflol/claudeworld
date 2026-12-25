@@ -11,7 +11,7 @@
 // before the tone mapper.
 
 struct Params {
-    // x, y = size of the HDR target (px)
+    // x, y = size of the HDR target (px), z = key of a night scene
     size: vec4<f32>,
     // x = key (mid grey), y = min exposure, z = max exposure, w = share of the scene-referred
     // exposure (the rest stays at the base exposure)
@@ -34,6 +34,9 @@ const MIN_LOG_LUM: f32 = -6.0;
 const MAX_LOG_LUM: f32 = 6.0;
 const BINS: u32 = 64u;
 const TRIM: f32 = 0.05;
+// Mean scene luminance below which a scene is exposed with the night key, and above which with
+// the day key (log-space blend in between): a night stays darker than mid grey, as it looks.
+const NIGHT_KEY_LUM: vec2<f32> = vec2<f32>(0.008, 0.12);
 
 var<workgroup> local_bins: array<atomic<u32>, 64>;
 
@@ -94,8 +97,10 @@ fn cs_adapt() {
             kept += take;
             before += n;
         }
-        let mean_lum = exp2(sum / max(kept, 1.0));
-        let scene = p.key.x / mean_lum;
+        let log_mean = sum / max(kept, 1.0);
+        let mean_lum = exp2(log_mean);
+        let day = smoothstep(log2(NIGHT_KEY_LUM.x), log2(NIGHT_KEY_LUM.y), log_mean);
+        let scene = mix(p.size.z, p.key.x, day) / mean_lum;
         // Part scene referred, part the base exposure: dusk stays dark, night stays readable.
         let target_ev = mix(log2(p.adapt.w), log2(scene), p.key.w);
         let target_exposure = clamp(exp2(target_ev), p.key.y, p.key.z);

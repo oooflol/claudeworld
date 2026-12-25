@@ -6,6 +6,10 @@ pub(crate) const EXPOSURE_WGSL: &str = include_str!("../assets/shaders/smooth_ex
 
 /// Mid grey the scene is exposed towards (the "key").
 pub(crate) const KEY: f32 = 0.18;
+/// Key of a night scene (mean luminance under about 0.008, blending to [`KEY`] by 0.12; see
+/// `NIGHT_KEY_LUM` in the shader): eye adaptation never lifts a moonlit night to a grey day, so
+/// the dark stays dark and lamp light stands out warm against it.
+pub(crate) const NIGHT_KEY: f32 = 0.11;
 /// Exposure range: night stays readable, bright noon stays crisp.
 pub(crate) const MIN_EXPOSURE: f32 = 0.25;
 /// See [`MIN_EXPOSURE`].
@@ -26,7 +30,7 @@ pub(crate) const REFERENCE_USER_EXPOSURE: f32 = 1.6;
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ExposureUniform {
-    /// Size of the HDR target in pixels (xy).
+    /// Size of the HDR target in pixels (xy), night key (z).
     pub size: [f32; 4],
     /// Key, min exposure, max exposure, scene-referred share.
     pub key: [f32; 4],

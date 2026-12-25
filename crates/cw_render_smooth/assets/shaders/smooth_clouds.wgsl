@@ -50,6 +50,9 @@ struct Clouds {
     misc: vec4<f32>,
     // x = storm coverage floor (rain closes the deck), y = grey share of the sky light, zw unused
     storm: vec4<f32>,
+    // rgb = tint of the light (white for the sun; after sunset the moon lights the layer, from
+    // `sun.xyz`, silver-blue)
+    tint: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> cl: Clouds;
@@ -431,7 +434,7 @@ fn lighting() -> Lighting {
     let mid_km = 0.5 * (cl.layer.x + cl.layer.y) * 0.001;
     var lt: Lighting;
     let t_sun = sun_transmittance(mid_km, sun.y);
-    lt.sun = t_sun * cl.sun.w;
+    lt.sun = t_sun * cl.tint.rgb * cl.sun.w;
     // Mean radiance of the clear sky: the zenith and two rings at 30 and 10 degrees.
     var sky = clear_sky(vec3<f32>(0.0, 1.0, 0.0)) * 0.4;
     for (var k = 0; k < 4; k++) {
@@ -444,7 +447,7 @@ fn lighting() -> Lighting {
     lt.sky = sky * cl.layer.w;
     // Light the sunlit ground reflects up: albedo / pi times its irradiance.
     let t_ground = sun_transmittance(max(cl.cam_up.w, 0.002), sun.y);
-    lt.ground = GROUND_ALBEDO * (t_ground * (max(sun.y, 0.0) * cl.sun.w / PI) + sky) * cl.layer.w * 0.5;
+    lt.ground = GROUND_ALBEDO * (t_ground * cl.tint.rgb * (max(sun.y, 0.0) * cl.sun.w / PI) + sky) * cl.layer.w * 0.5;
     return lt;
 }
 

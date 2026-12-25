@@ -94,6 +94,7 @@ struct CloudUniform {
     sizes: [f32; 4],
     misc: [f32; 4],
     storm: [f32; 4],
+    tint: [f32; 4],
 }
 
 /// What the scene shaders need to sample the cloud shadow map (see `EnvUniform` in renderer.rs).
@@ -116,8 +117,11 @@ pub(crate) struct CloudFrame {
     pub aspect: f32,
     pub altitude_km: f32,
     pub sun: Vec3,
-    /// Solar illuminance (pi times the sun intensity).
+    /// Illuminance of the light of the layer (pi times the sun intensity for the sun; the moon
+    /// after sunset, see `celestial::cloud_light`).
     pub sun_illuminance: f32,
+    /// Linear tint of that light (white for the sun, silver-blue for the moon).
+    pub sun_tint: Vec3,
     /// Previous frame's unjittered view-projection (directions only are reprojected).
     pub prev_view_proj: Mat4,
     pub time_s: f32,
@@ -844,6 +848,7 @@ impl CloudsGpu {
                 MARCH_STEPS,
             ],
             storm: [floor, STORM_GREY * storm, 0.0, 0.0],
+            tint: [f.sun_tint.x, f.sun_tint.y, f.sun_tint.z, 0.0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     }
@@ -941,8 +946,8 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_shader_layout() {
-        // 13 vec4 and one mat4x4.
-        assert_eq!(size_of::<CloudUniform>(), 13 * 16 + 64);
+        // 14 vec4 and one mat4x4.
+        assert_eq!(size_of::<CloudUniform>(), 14 * 16 + 64);
     }
 
     #[test]
