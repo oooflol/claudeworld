@@ -1,10 +1,14 @@
-//! Three procedural starter components on a 1 mm grid. Materials are chosen by property, never
+//! Starter components: three circuits on a 1 mm grid and four tools at their world size of 1 cm
+//! per cell. Materials are chosen by property, never
 //! by name: the conductor is the lowest-resistivity material, the heater element the most
 //! resistive conductor that does not glow, the filament the one with the highest luminous
-//! efficacy and the lamp base the solid insulator with the highest melting point.
+//! efficacy and the lamp base the solid insulator with the highest melting point. Tool heads are
+//! the hardest rock (picks), the toughest rock (axes) or the best conductor (metal), handles the
+//! wood with the highest tensile strength.
 
 use crate::error::BlueprintError;
 use crate::micro_grid::MicroGrid;
+use crate::micro_tool::TOOL_CELL_M;
 use cw_core::ids::MaterialId;
 use cw_data::{Material, MaterialRegistry, Phase};
 
@@ -22,11 +26,36 @@ pub enum Blueprint {
     FuseHeater,
     /// Two 2 x 2 mm leads through a refractory base, bridged by a 1 x 1 x 24 mm filament.
     MicroLamp,
+    /// A rough cobble to knap.
+    RawStoneBlank,
+    /// A stone head tapering to a wide edge, on a wooden handle.
+    KnappedAxe,
+    /// A stone head tapering to a point at both ends, on a wooden handle.
+    StonePick,
+    /// A slim flared metal bit in a socket, on a wooden handle.
+    MetalBlade,
 }
 
 impl Blueprint {
     /// Every blueprint, in menu order.
-    pub const ALL: [Self; 3] = [Self::ResistorBar, Self::FuseHeater, Self::MicroLamp];
+    pub const ALL: [Self; 7] = [
+        Self::ResistorBar,
+        Self::FuseHeater,
+        Self::MicroLamp,
+        Self::RawStoneBlank,
+        Self::KnappedAxe,
+        Self::StonePick,
+        Self::MetalBlade,
+    ];
+    /// The circuits (with ports) among [`Blueprint::ALL`].
+    pub const CIRCUITS: [Self; 3] = [Self::ResistorBar, Self::FuseHeater, Self::MicroLamp];
+    /// The tools (without ports) among [`Blueprint::ALL`].
+    pub const TOOLS: [Self; 4] = [
+        Self::RawStoneBlank,
+        Self::KnappedAxe,
+        Self::StonePick,
+        Self::MetalBlade,
+    ];
 
     /// Menu label.
     pub fn label(self) -> &'static str {
@@ -34,11 +63,25 @@ impl Blueprint {
             Self::ResistorBar => "Conductor resistor bar",
             Self::FuseHeater => "Fuse + heater",
             Self::MicroLamp => "Incandescent micro-lamp",
+            Self::RawStoneBlank => "Raw stone blank",
+            Self::KnappedAxe => "Knapped axe",
+            Self::StonePick => "Stone pick",
+            Self::MetalBlade => "Metal blade",
         }
     }
 
     /// Builds the grid from the materials of `registry`.
     pub fn build(self, registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+        match self {
+            Self::RawStoneBlank => raw_stone_blank(registry),
+            Self::KnappedAxe => knapped_axe(registry),
+            Self::StonePick => stone_pick(registry),
+            Self::MetalBlade => metal_blade(registry),
+            Self::ResistorBar | Self::FuseHeater | Self::MicroLamp => self.build_circuit(registry),
+        }
+    }
+
+    fn build_circuit(self, registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
         let mut g = MicroGrid::new(BLUEPRINT_CELL_M)?;
         let conductor = Some(best_conductor(registry)?);
         match self {
@@ -61,7 +104,7 @@ impl Blueprint {
                 let b = g.add_port("B")?;
                 g.add_port_box(b, (31, 0, 0), (32, 32, 32))?;
             }
-            Self::MicroLamp => {
+            _ => {
                 let filament = Some(brightest_filament(registry)?);
                 let base = Some(refractory_insulator(registry)?);
                 g.fill_box((0, 0, 8), (32, 3, 24), base);
@@ -76,6 +119,77 @@ impl Blueprint {
         }
         Ok(g)
     }
+}
+
+/// Lays an upright wooden handle, 3 x 3 cells across, from the ground to `top`.
+fn handle(g: &mut MicroGrid, registry: &MaterialRegistry, top: u8) -> Result<(), BlueprintError> {
+    g.fill_box((9, 0, 14), (12, top, 17), Some(best_handle(registry)?));
+    Ok(())
+}
+
+/// A lump about 10 x 9 x 9 cells with two flat faces struck off.
+fn raw_stone_blank(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    let mut g = MicroGrid::new(TOOL_CELL_M)?;
+    let stone = Some(toughest_rock(registry)?);
+    for z in 0..32u8 {
+        for y in 0..9u8 {
+            for x in 0..32u8 {
+                let d = |v: u8, mid: f32, half: f32| ((f32::from(v) - mid) / half).powi(2);
+                let inside = d(x, 16.0, 6.5) + d(y, 4.0, 5.2) + d(z, 16.0, 5.5) <= 1.0;
+                if inside && x < 20 && z < 20 {
+                    g.set((x, y, z), stone)?;
+                }
+            }
+        }
+    }
+    Ok(g)
+}
+
+fn knapped_axe(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    let mut g = MicroGrid::new(TOOL_CELL_M)?;
+    let stone = Some(toughest_rock(registry)?);
+    // The poll and the body around the handle, then the cheeks, then the flaring bit.
+    g.fill_box((7, 21, 13), (14, 27, 18), stone);
+    g.fill_box((14, 20, 14), (18, 27, 17), stone);
+    g.fill_box((18, 19, 15), (20, 28, 16), stone);
+    g.fill_box((20, 20, 15), (21, 27, 16), stone);
+    handle(&mut g, registry, 29)?;
+    Ok(g)
+}
+
+fn stone_pick(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    let mut g = MicroGrid::new(TOOL_CELL_M)?;
+    let stone = Some(hardest_rock(registry)?);
+    let (mid, reach) = (10u8, 10u8);
+    for x in mid - reach..=mid + reach {
+        let out = x.abs_diff(mid);
+        // Half thickness: a one-cell point, then the shaft, then the eye. The arms droop.
+        let half = match reach - out {
+            0..=2 => 0,
+            3..=6 => 1,
+            _ => 2,
+        };
+        let y = 25 - out.min(8).pow(2) / 30;
+        g.fill_box(
+            (x, y - half, 15 - half),
+            (x + 1, y + half + 1, 16 + half),
+            stone,
+        );
+    }
+    handle(&mut g, registry, 29)?;
+    Ok(g)
+}
+
+fn metal_blade(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    let mut g = MicroGrid::new(TOOL_CELL_M)?;
+    let metal = Some(best_conductor(registry)?);
+    g.fill_box((8, 22, 13), (13, 26, 18), metal);
+    g.fill_box((13, 22, 14), (16, 26, 17), metal);
+    g.fill_box((16, 21, 15), (18, 27, 16), metal);
+    g.fill_box((18, 20, 15), (20, 28, 16), metal);
+    g.fill_box((20, 21, 15), (21, 27, 16), metal);
+    handle(&mut g, registry, 28)?;
+    Ok(g)
 }
 
 /// The first material (in id order) with the highest `score`.
@@ -127,5 +241,34 @@ pub fn refractory_insulator(registry: &MaterialRegistry) -> Result<MaterialId, B
         (m.phase == Phase::Solid && m.electrical.is_none())
             .then_some(m.thermal.melting_point_k)
             .flatten()
+    })
+}
+
+/// Whether `m` is a solid with a strength that carries `tag`; its hardness and tensile strength.
+fn workable(m: &Material, tag: &str) -> Option<(f32, f32)> {
+    let tagged = m.phase == Phase::Solid && m.tags.iter().any(|t| t == tag);
+    tagged.then_some((m.hardness_mohs?, m.strength?.tensile_pa))
+}
+
+/// The hardest rock, the stronger among equals (pick heads).
+pub fn hardest_rock(registry: &MaterialRegistry) -> Result<MaterialId, BlueprintError> {
+    // Tensile strengths of rock stay far below 1 GPa, so they only break ties.
+    pick(registry, "a rock", |m| {
+        workable(m, "rock").map(|(mohs, pa)| mohs + pa * 1.0e-9)
+    })
+}
+
+/// The rock with the highest product of hardness and tensile strength: it takes an edge and
+/// keeps it (axe heads).
+pub fn toughest_rock(registry: &MaterialRegistry) -> Result<MaterialId, BlueprintError> {
+    pick(registry, "a rock", |m| {
+        workable(m, "rock").map(|(mohs, pa)| mohs * pa)
+    })
+}
+
+/// The wood with the highest tensile strength (handles).
+pub fn best_handle(registry: &MaterialRegistry) -> Result<MaterialId, BlueprintError> {
+    pick(registry, "a wood", |m| {
+        workable(m, "wood").map(|(_, pa)| pa)
     })
 }

@@ -8,6 +8,7 @@
 //! mass, in the ledger of a material and in what a death drops, so crafting never makes or loses
 //! mass.
 
+use crate::interaction::Efficiency;
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, ToolDef};
 use serde::{Deserialize, Serialize};
@@ -62,14 +63,60 @@ pub struct ToolPart {
     pub mass_mg: u64,
 }
 
-/// A tool the player holds: a definition from `tools.ron` (by name) and the masses it was made
-/// of. The hardness of the tool is that of the head's material.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A tool the player holds: a definition from `tools.ron` (by name) or a shape the player
+/// sculpted, and the masses it was made of. The hardness of a defined tool is that of the head's
+/// material, a sculpted one brings its own figures.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ToolItem {
-    /// Name of the tool definition (`ToolDef::name`).
+    /// Name of the tool definition (`ToolDef::name`), or the display name of a sculpted tool.
     pub tool: String,
     /// The parts, head first.
     pub parts: Vec<ToolPart>,
+    /// The figures of a sculpted tool (`None`: the definition has them).
+    pub sculpted: Option<SculptedStats>,
+}
+
+/// What a sculpted tool does, read from its shape by the caller (this crate does not know how).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SculptedStats {
+    /// Hardness its edge brings to bear (Mohs).
+    pub hardness_mohs: f32,
+    /// Physical dig rate on soft material in kg/s (before the game time factor).
+    pub dig_rate_kg_s: f32,
+    /// Reach from the eye in metres.
+    pub reach_m: f32,
+    /// Footprint of a dig in voxels.
+    pub footprint_voxels: (u8, u8, u8),
+    /// Radius of the chop sphere in metres, if it chops.
+    pub chop_radius_m: Option<f32>,
+    /// How well it works on each kind of ground.
+    pub efficiency: Efficiency,
+    /// Work it can do before it breaks, in joules (shown; tools do not wear yet).
+    pub durability_j: f32,
+}
+
+impl SculptedStats {
+    /// Whether every figure can be dug with (a player file may hold anything).
+    fn is_valid(&self) -> bool {
+        let e = &self.efficiency;
+        let positive = [
+            self.hardness_mohs,
+            self.dig_rate_kg_s,
+            self.reach_m,
+            e.wood,
+            e.rock,
+            e.soil,
+        ];
+        let (a, b, d) = self.footprint_voxels;
+        positive.iter().all(|v| v.is_finite() && *v > 0.0)
+            && [a, b, d]
+                .iter()
+                .all(|s| (1..=cw_data::MAX_FOOTPRINT_VOXELS).contains(s))
+            && self.chop_radius_m.is_none_or(|r| {
+                (cw_data::MIN_CHOP_RADIUS_M..=cw_data::MAX_CHOP_RADIUS_M).contains(&r)
+            })
+    }
 }
 
 fn kg_to_mg(kg: f32) -> u64 {
@@ -83,6 +130,7 @@ impl ToolItem {
     pub fn new(def: &ToolDef, head: MaterialId, handle: MaterialId) -> Self {
         Self {
             tool: def.name.clone(),
+            sculpted: None,
             parts: vec![
                 ToolPart {
                     role: PartRole::Head,
@@ -227,7 +275,7 @@ pub enum Crafted {
 }
 
 /// The player's inventory.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inventory {
     materials: BTreeMap<MaterialId, u64>,
     tools: Vec<ToolItem>,
@@ -318,6 +366,35 @@ impl Inventory {
         Ok(())
     }
 
+    /// Takes and gives masses of loose materials in one move, all of it or nothing. On an error
+    /// nothing changes and the material that is short (or overflows) is named. A material may
+    /// stand in both lists.
+    pub fn exchange(
+        &mut self,
+        take: &[(MaterialId, u64)],
+        give: &[(MaterialId, u64)],
+    ) -> Result<(), (MaterialId, InventoryError)> {
+        let mut after = self.materials.clone();
+        for &(id, mg) in give {
+            let held = after.entry(id).or_insert(0);
+            *held = held.checked_add(mg).ok_or((id, InventoryError::Overflow))?;
+        }
+        for &(id, mg) in take {
+            let have_mg = after.get(&id).copied().unwrap_or(0);
+            let left = have_mg.checked_sub(mg).ok_or((
+                id,
+                InventoryError::NotEnough {
+                    have_mg,
+                    wanted_mg: mg,
+                },
+            ))?;
+            after.insert(id, left);
+        }
+        after.retain(|_, mg| *mg > 0);
+        self.materials = after;
+        Ok(())
+    }
+
     /// The crafting job in progress.
     pub fn job(&self) -> Option<&CraftJob> {
         self.job.as_ref()
@@ -387,6 +464,7 @@ impl Inventory {
                 self.tools.push(ToolItem {
                     tool: name.clone(),
                     parts,
+                    sculpted: None,
                 });
                 Some(Crafted::Tool(name))
             }
@@ -520,6 +598,7 @@ impl Inventory {
                 .iter()
                 .map(|t| ToolSave {
                     tool: t.tool.clone(),
+                    sculpted: t.sculpted,
                     parts: t
                         .parts
                         .iter()
@@ -564,7 +643,11 @@ impl Inventory {
             inv.add(id_of(name)?, *mg)?;
         }
         for t in &save.tools {
-            if !known_tool(&t.tool) {
+            let usable = match &t.sculpted {
+                Some(stats) => stats.is_valid(),
+                None => known_tool(&t.tool),
+            };
+            if !usable {
                 return Err(InventoryError::UnknownTool(t.tool.clone()));
             }
             let parts = t
@@ -581,6 +664,7 @@ impl Inventory {
             inv.tools.push(ToolItem {
                 tool: t.tool.clone(),
                 parts,
+                sculpted: t.sculpted,
             });
         }
         for m in &save.machines {
@@ -659,13 +743,16 @@ pub struct JobSave {
 }
 
 /// A tool item in the player file.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolSave {
     /// Name of the tool definition.
     pub tool: String,
     /// Role, material name and mass in milligrams of each part.
     pub parts: Vec<(PartRole, String, u64)>,
+    /// The figures of a sculpted tool (R9; absent for a defined one).
+    #[serde(default)]
+    pub sculpted: Option<SculptedStats>,
 }
 
 /// A crafted, unplaced machine item in the player file.
@@ -689,7 +776,7 @@ pub struct LogSave {
 }
 
 /// The inventory in the player file (version 2). Materials are named, not numbered.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventorySave {
     /// Loose materials: name and mass in milligrams, in id order.

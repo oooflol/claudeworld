@@ -4,7 +4,7 @@ use crate::crafting;
 use crate::interaction::{
     ActiveTool, Aim, BodyBox, DigStatus, Hands, InteractEnv, Interaction, PlaceBlock, PlaceRequest,
 };
-use crate::inventory::{Crafted, Inventory, InventoryError};
+use crate::inventory::{Crafted, Inventory, InventoryError, ToolItem};
 use crate::life::{EatError, Life, LifeInput, LiveEnv};
 use crate::needs::{Activity, Hazard, NeedsParams};
 use crate::save::PlayerSave;
@@ -312,6 +312,13 @@ impl Player {
             Some(i) if i + 1 < n => Some(i + 1),
             _ => None,
         };
+        self.interaction.reset_dig();
+    }
+
+    /// Adds `tool` to the inventory and takes it in hand.
+    pub fn wield(&mut self, tool: ToolItem) {
+        self.inventory.add_tool(tool);
+        self.active_tool = Some(self.inventory.tools().len() - 1);
         self.interaction.reset_dig();
     }
 

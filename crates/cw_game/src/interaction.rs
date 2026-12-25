@@ -10,6 +10,8 @@
 //!   harder the material is compared with the tool, the more strokes it takes);
 //! - a Granular voxel is scooped, not cut: its grains' hardness does not gate it, and the time
 //!   is `voxel mass / dig rate`;
+//! - a tool that suits the ground is faster: the rate is multiplied by its [`Efficiency`] on wood,
+//!   rock or loose ground (1 for the hand and the tools of `tools.ron`);
 //! - liquids and gases are not dug (drinking is the water port of task C).
 //!
 //! **Footprint.** The tool takes `(a, b, d)` voxels: `a x b` in the plane of the face that was
@@ -34,9 +36,10 @@ use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, IVec3, Vec3};
 use cw_core::ids::MaterialId;
-use cw_data::{MaterialRegistry, Phase, ToolAction, ToolsData};
+use cw_data::{Material, MaterialRegistry, Phase, ToolAction, ToolsData};
 use cw_sim::{SimEvent, VoxelBox};
 use cw_voxel::{RayHit, UnloadedPolicy, Voxel, VoxelWorld, raycast_with};
+use serde::{Deserialize, Serialize};
 
 /// Seconds between two voxels placed while the place button is held.
 pub const PLACE_INTERVAL_S: f32 = 0.25;
@@ -89,6 +92,44 @@ impl BodyBox {
     }
 }
 
+/// Factors on the dig rate by the kind of ground.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Efficiency {
+    /// On solids tagged `wood`.
+    pub wood: f32,
+    /// On solids tagged `rock`, `stone` or `ore`.
+    pub rock: f32,
+    /// On granular materials.
+    pub soil: f32,
+}
+
+impl Default for Efficiency {
+    fn default() -> Self {
+        Self {
+            wood: 1.0,
+            rock: 1.0,
+            soil: 1.0,
+        }
+    }
+}
+
+impl Efficiency {
+    /// The factor on `material` (1 for solids that are neither wood nor rock).
+    pub fn on(&self, material: &Material) -> f32 {
+        let tagged = |tags: &[&str]| material.tags.iter().any(|t| tags.contains(&t.as_str()));
+        if material.phase == Phase::Granular {
+            self.soil
+        } else if tagged(&["wood"]) {
+            self.wood
+        } else if tagged(&["rock", "stone", "ore"]) {
+            self.rock
+        } else {
+            1.0
+        }
+    }
+}
+
 /// The tool in use, resolved from data: the hand, or a tool item.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActiveTool {
@@ -107,6 +148,8 @@ pub struct ActiveTool {
     /// on a solid takes the voxels of the hit material within this radius of the hit voxel
     /// instead of the footprint.
     pub chop_radius_m: Option<f32>,
+    /// Factors on the dig rate by the kind of ground.
+    pub efficiency: Efficiency,
 }
 
 impl ActiveTool {
@@ -119,16 +162,28 @@ impl ActiveTool {
             footprint_voxels: (1, 1, 1),
             action: ToolAction::Dig,
             chop_radius_m: None,
+            efficiency: Efficiency::default(),
         }
     }
 
-    /// A tool item: the hardness of its head's material, the rate, reach and footprint of its
-    /// definition. `None` if the tool is not in the data or its head has no hardness.
+    /// A tool item: the figures of its own shape if it was sculpted, otherwise the hardness of its
+    /// head's material and the rate, reach and footprint of its definition. `None` if the tool is not in the data or its head has no hardness.
     pub fn of_item(
         item: &ToolItem,
         tools: &ToolsData,
         registry: &MaterialRegistry,
     ) -> Option<Self> {
+        if let Some(s) = &item.sculpted {
+            return Some(Self {
+                hardness_mohs: s.hardness_mohs,
+                dig_rate_kg_s: s.dig_rate_kg_s * tools.game_time_factor,
+                reach_m: s.reach_m,
+                footprint_voxels: s.footprint_voxels,
+                action: ToolAction::Dig,
+                chop_radius_m: s.chop_radius_m,
+                efficiency: s.efficiency,
+            });
+        }
         let def = tools.tool(&item.tool)?;
         let head = registry.get(item.head_material()?)?;
         Some(Self {
@@ -138,6 +193,7 @@ impl ActiveTool {
             footprint_voxels: def.footprint_voxels,
             action: def.action,
             chop_radius_m: def.chop_radius_m,
+            efficiency: Efficiency::default(),
         })
     }
 }
@@ -282,7 +338,7 @@ pub fn voxel_dig_time_s(
         return Err(DigBlock::NotDiggable(material));
     };
     let mass_kg = registry.voxel_mass_mg(material) as f64 / crate::inventory::MG_PER_KG;
-    let base_s = mass_kg / f64::from(tool.dig_rate_kg_s);
+    let base_s = mass_kg / f64::from(tool.dig_rate_kg_s * tool.efficiency.on(m));
     match m.phase {
         Phase::Granular => Ok(base_s),
         Phase::Solid => {

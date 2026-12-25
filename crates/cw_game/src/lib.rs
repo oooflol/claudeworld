@@ -32,12 +32,13 @@ pub use death::{DropReport, Stash, StashSave, drop_inventory};
 pub use felling::{BodyTarget, Felling, LiftBlock, chop_cells};
 pub use interaction::{
     ActiveTool, Aim, BodyBox, DigBlock, DigPlan, DigStatus, DisplaceLiquid, EVENT_MARGIN_VOXELS,
-    Hands, IGNITE_INTERVAL_S, InteractEnv, Interaction, PLACE_INTERVAL_S, PlaceBlock, PlaceRequest,
-    footprint_cells, pick, plan_dig, voxel_dig_time_s,
+    Efficiency, Hands, IGNITE_INTERVAL_S, InteractEnv, Interaction, PLACE_INTERVAL_S, PlaceBlock,
+    PlaceRequest, footprint_cells, pick, plan_dig, voxel_dig_time_s,
 };
 pub use inventory::{
     CraftJob, Crafted, HeldInput, Inventory, InventoryError, InventorySave, JobOutput, JobSave,
-    LogItem, LogSave, MG_PER_KG, MachineItem, MachineSave, PartRole, ToolItem, ToolPart, ToolSave,
+    LogItem, LogSave, MG_PER_KG, MachineItem, MachineSave, PartRole, SculptedStats, ToolItem,
+    ToolPart, ToolSave,
 };
 pub use life::{
     CONTACT_BURN_INTERVAL_TICKS, CONTACT_BURN_MARGIN_M, EatError, Life, LifeInput, LifeOutput,

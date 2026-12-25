@@ -8,18 +8,20 @@
 
 use crate::app::Options;
 use crate::camera::FlyCamera;
+use crate::micro_sculpt::{Mass, SculptHands};
 use anyhow::{Context, Result};
 use cw_core::coords::VoxelPos;
 use cw_core::glam::DVec3;
+use cw_core::ids::MaterialId;
 use cw_core::time::TICK_DT_S;
 use cw_data::{
     GasRegistry, MaterialRegistry, MaterialRole, PlayerData, ReactionRegistry, RecipesData,
     ToolsData,
 };
 use cw_game::{
-    ActionEnv, DigBlock, DigStatus, DrinkStatus, EatError, InjuryCause, InteractEnv, LiveEnv, Mode,
-    NeedsParams, PlaceBlock, Player, PlayerAction, PlayerEvent, PlayerInput, PlayerSave,
-    PlayerScript, ScriptAction, Stash, SurfaceWater, ToolItem,
+    ActionEnv, DigBlock, DigStatus, DrinkStatus, EatError, InjuryCause, InteractEnv,
+    InventoryError, LiveEnv, Mode, NeedsParams, PlaceBlock, Player, PlayerAction, PlayerEvent,
+    PlayerInput, PlayerSave, PlayerScript, ScriptAction, Stash, SurfaceWater, ToolItem,
 };
 use cw_physics::{BodyObstacle, MaterialClasses};
 use cw_sim::{AirPort, CouplingPort, SimEvent, SoilMoisture};
@@ -1347,6 +1349,12 @@ impl SharedPlayer {
         self.tool().receive(material, mass_mg);
     }
 
+    /// The player's hands for the sculpting workspace; `free`: sculpting costs nothing even in
+    /// survival mode (the lab).
+    pub fn sculpt_hands(&self, free: bool) -> PlayerHands<'_> {
+        PlayerHands { player: self, free }
+    }
+
     /// See [`PlayerTool::sample_input`].
     pub fn sample_input(
         &self,
@@ -1431,6 +1439,38 @@ impl SharedPlayer {
     pub fn after_tick(&self) -> crate::sim_host::AfterTick {
         let player = self.clone();
         Box::new(move |world: &mut VoxelWorld, next_tick: u64| player.tool().tick(world, next_tick))
+    }
+}
+
+/// The player as the sculpting workspace sees them.
+pub struct PlayerHands<'a> {
+    player: &'a SharedPlayer,
+    free: bool,
+}
+
+impl SculptHands for PlayerHands<'_> {
+    fn is_free(&self) -> bool {
+        self.free || self.player.is_fly()
+    }
+
+    fn exchange(&self, take: &[Mass], give: &[Mass]) -> Result<(), (MaterialId, InventoryError)> {
+        let mut tool = self.player.tool();
+        tool.player.inventory_mut().exchange(take, give)
+    }
+
+    fn wield(&self, tool: ToolItem, chips: &[Mass]) {
+        for &(material, mass_mg) in chips {
+            self.player.receive(material, mass_mg);
+        }
+        self.player.tool().player.wield(tool);
+    }
+
+    fn hand_reach_m(&self) -> f32 {
+        self.player.hand_reach_m()
+    }
+
+    fn dig_time_factor(&self) -> f32 {
+        self.player.tool().tools.game_time_factor
     }
 }
 

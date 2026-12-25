@@ -46,6 +46,25 @@ pub struct SculptLive {
     pub blown: bool,
 }
 
+/// The piece read as a hand tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SculptToolFigures {
+    /// What it is good for.
+    pub name: &'static str,
+    /// It can be taken in hand.
+    pub ready: bool,
+    /// Keenness of the edge, 0 to 1.
+    pub sharpness: f32,
+    /// Hardness the edge brings to bear (Mohs).
+    pub hardness_mohs: f32,
+    /// Dig rate, kg/s of game time.
+    pub dig_rate_kg_s: f32,
+    /// Mass, kg.
+    pub mass_kg: f32,
+    /// Voxels that do not hang together with it.
+    pub loose_voxels: u32,
+}
+
 /// What the strip shows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SculptHudData<'a> {
@@ -65,6 +84,10 @@ pub struct SculptHudData<'a> {
     pub powered: bool,
     /// Figures of the last compilation (`None`: nothing built yet).
     pub compiled: Option<&'a WorkbenchCompiled>,
+    /// The piece has terminals: show its electrical figures.
+    pub circuit: bool,
+    /// The piece as a hand tool (`None`: do not show).
+    pub tool: Option<SculptToolFigures>,
     /// Why the component has no working ports yet, or what the last click could not do.
     pub note: &'a str,
     /// The device's last step.
@@ -86,6 +109,8 @@ pub struct SculptHudOutput {
     pub load_blueprint: Option<usize>,
     /// Switch the device on or off.
     pub toggle_power: bool,
+    /// Take the tool in hand.
+    pub take_tool: bool,
     /// Leave the workspace.
     pub exit: bool,
 }
@@ -154,7 +179,7 @@ pub fn sculpt_hud(ctx: &Context, data: &SculptHudData<'_>) -> SculptHudOutput {
                     out.toggle_power = ui.selectable_label(data.powered, power).clicked();
                     out.exit = ui.button("Done (Esc)").clicked();
                 });
-                ui.horizontal(|ui| figures(ui, data));
+                ui.horizontal(|ui| out.take_tool = figures(ui, data));
             });
         });
     out
@@ -194,7 +219,9 @@ fn swatch(ui: &mut egui::Ui, slot: usize, m: &WorkbenchBrush, active: bool) -> b
         .clicked()
 }
 
-fn figures(ui: &mut egui::Ui, data: &SculptHudData<'_>) {
+/// The second line; returns whether the tool is to be taken.
+fn figures(ui: &mut egui::Ui, data: &SculptHudData<'_>) -> bool {
+    let mut take = false;
     if let Some(m) = data
         .slots
         .get(data.selected)
@@ -204,7 +231,22 @@ fn figures(ui: &mut egui::Ui, data: &SculptHudData<'_>) {
         ui.separator();
     }
     let mono = |v: String| RichText::new(v).monospace();
-    if let Some(c) = data.compiled {
+    if let Some(t) = &data.tool {
+        ui.label(RichText::new(t.name).strong());
+        ui.label(mono(tool_line(t)));
+        if t.loose_voxels > 0 {
+            ui.label(RichText::new(format!("{} loose", t.loose_voxels)).color(Color32::YELLOW));
+        }
+        if t.ready {
+            take = ui.button("Take Tool (T)").clicked();
+        } else {
+            ui.label(RichText::new("carve an edge, a point or a blade").weak());
+        }
+        if data.circuit {
+            ui.separator();
+        }
+    }
+    if let Some(c) = data.compiled.filter(|_| data.circuit) {
         let resistance = if c.nodes > 0 && c.resistance_ohm.is_finite() && c.resistance_ohm > 0.0 {
             format_si(c.resistance_ohm, "Ohm")
         } else {
@@ -235,13 +277,25 @@ fn figures(ui: &mut egui::Ui, data: &SculptHudData<'_>) {
         } else {
             hot
         });
-    } else {
+    } else if data.compiled.is_none() {
         ui.label(RichText::new("click the work surface to place a voxel").weak());
     }
     if !data.note.is_empty() {
         ui.separator();
         ui.colored_label(Color32::YELLOW, data.note);
     }
+    take
+}
+
+/// `sharp 88% | hard 6.5 | 2.8 kg/s | 0.82 kg`.
+fn tool_line(t: &SculptToolFigures) -> String {
+    format!(
+        "sharp {:.0}% | hard {:.1} | {:.1} kg/s | {:.2} kg",
+        t.sharpness * 100.0,
+        t.hardness_mohs,
+        t.dig_rate_kg_s,
+        t.mass_kg
+    )
 }
 
 #[cfg(test)]
@@ -257,13 +311,25 @@ mod tests {
             conductor: true,
         }];
         let compiled = WorkbenchCompiled::default();
-        for compiled in [None, Some(&compiled)] {
+        let axe = SculptToolFigures {
+            name: "Axe",
+            ready: true,
+            sharpness: 0.88,
+            hardness_mohs: 6.5,
+            dig_rate_kg_s: 2.8,
+            mass_kg: 0.82,
+            loose_voxels: 1,
+        };
+        assert_eq!(tool_line(&axe), "sharp 88% | hard 6.5 | 2.8 kg/s | 0.82 kg");
+        for (compiled, tool) in [(None, None), (Some(&compiled), Some(axe))] {
             let data = SculptHudData {
                 materials: &materials,
                 // A slot without a material is skipped.
                 slots: &[0, 7],
                 blueprints: &["bar"],
                 compiled,
+                circuit: true,
+                tool,
                 note: "port B has no terminal",
                 live: SculptLive {
                     hot_spot_k: 2000.0,

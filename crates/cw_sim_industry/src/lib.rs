@@ -3,7 +3,7 @@
 //! heat, light and a fuse, exact mass) plus a baked surface mesh, so the industry runs a
 //! component in microseconds per tick and never touches its cells again. Compiled components
 //! are placed in the world ([`MicroDeviceWorld`]), powered by generator buses or a bench
-//! battery, and saved with the world.
+//! battery, and saved with the world. [`compile_tool`] reads the same grid as a hand tool.
 
 mod bench;
 mod blueprints;
@@ -16,14 +16,15 @@ mod micro_mesh;
 mod micro_ray;
 mod micro_solve;
 mod micro_thermal;
+mod micro_tool;
 mod world_devices;
 
 pub use bench::{
     BenchReading, BenchSupply, BlackBoxNode, DEFAULT_SOURCE_RESISTANCE_OHM, EnergyLedger,
 };
 pub use blueprints::{
-    BLUEPRINT_CELL_M, Blueprint, best_conductor, brightest_filament, heater_element,
-    refractory_insulator,
+    BLUEPRINT_CELL_M, Blueprint, best_conductor, best_handle, brightest_filament, hardest_rock,
+    heater_element, refractory_insulator, toughest_rock,
 };
 pub use device_save::{
     GridSave, MICRO_SAVE_VERSION, MicroDeviceSave, MicroWorldSave, PersistError, grid_from_save,
@@ -44,6 +45,7 @@ pub use micro_thermal::{
     BlackBoxState, DRAPER_POINT_K, Evaluation, FULL_GLOW_K, NATURAL_CONVECTION_W_M2K,
     REFERENCE_AMBIENT_K, STEFAN_BOLTZMANN_W_M2K4, glow_factor,
 };
+pub use micro_tool::{CompiledTool, TOOL_CELL_M, ToolArchetype, ToolMaterial, compile_tool};
 pub use world_devices::{
     BUS_BUFFER_S, DEFAULT_DEVICE_SCALE_M, DevicePose, DeviceReading, Feed, Generator,
     MAX_DEVICE_STEP_S, MicroDeviceWorld, PlacedMicroDevice, TapDemand, WIRING_RANGE_M, WorldLedger,
