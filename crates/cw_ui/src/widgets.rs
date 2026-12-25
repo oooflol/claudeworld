@@ -41,6 +41,22 @@ pub fn ledger_status(checked: bool, ok: bool) -> LedgerStatus {
     }
 }
 
+/// Switches `ui` to light text and returns the dark translucent frame the player's panels share:
+/// they sit on the landscape, whatever the system theme.
+pub fn dark_glass(ui: &mut Ui) -> egui::Frame {
+    ui.set_style(egui::Style {
+        visuals: egui::Visuals {
+            override_text_color: Some(Color32::from_gray(225)),
+            ..egui::Visuals::dark()
+        },
+        ..(**ui.style()).clone()
+    });
+    egui::Frame::popup(ui.style())
+        .fill(Color32::from_black_alpha(215))
+        .stroke(egui::Stroke::NONE)
+        .shadow(egui::Shadow::NONE)
+}
+
 /// A bold section title.
 pub fn section_header(ui: &mut Ui, title: &str) {
     ui.label(RichText::new(title).strong());

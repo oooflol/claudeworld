@@ -32,8 +32,27 @@ pub struct BodyData {
 pub struct MovementData {
     /// Walking speed in m/s.
     pub walk_speed_m_s: f32,
-    /// Sprinting speed in m/s.
-    pub sprint_speed_m_s: f32,
+    /// Sprinting speed as a multiple of the walking speed.
+    #[serde(default = "sprint_speed_mult")]
+    pub sprint_speed_mult: f32,
+    /// Metabolic rate of sprinting as a multiple of walking's.
+    #[serde(default = "sprint_energy_mult")]
+    pub sprint_energy_mult: f32,
+    /// Fraction of the energy store at or below which the body is too exhausted to sprint.
+    #[serde(default = "sprint_min_energy_fraction")]
+    pub sprint_min_energy_fraction: f32,
+    /// Widening of the vertical field of view at a full sprint, in degrees.
+    #[serde(default = "sprint_fov_kick_deg")]
+    pub sprint_fov_kick_deg: f32,
+    /// Acceleration of the walk on the ground in m/s2.
+    #[serde(default = "ground_accel_m_s2")]
+    pub ground_accel_m_s2: f32,
+    /// Deceleration of the walk on the ground in m/s2.
+    #[serde(default = "ground_decel_m_s2")]
+    pub ground_decel_m_s2: f32,
+    /// Overlap of a corner with the body's width up to which the walk slides past it, in metres.
+    #[serde(default = "corner_slide_m")]
+    pub corner_slide_m: f32,
     /// Height of the centre of mass gained by a standing jump in metres (the take-off speed is
     /// `sqrt(2 g h)`).
     pub jump_height_m: f32,
@@ -43,6 +62,35 @@ pub struct MovementData {
     pub swim_speed_m_s: f32,
     /// Speed of swimming up or down in m/s.
     pub swim_vertical_speed_m_s: f32,
+}
+
+impl MovementData {
+    /// Sprinting speed in m/s.
+    pub fn sprint_speed_m_s(&self) -> f32 {
+        self.walk_speed_m_s * self.sprint_speed_mult
+    }
+}
+
+const fn sprint_speed_mult() -> f32 {
+    1.65
+}
+const fn sprint_energy_mult() -> f32 {
+    2.4
+}
+const fn sprint_min_energy_fraction() -> f32 {
+    0.05
+}
+const fn sprint_fov_kick_deg() -> f32 {
+    6.0
+}
+const fn ground_accel_m_s2() -> f32 {
+    10.0
+}
+const fn ground_decel_m_s2() -> f32 {
+    14.0
+}
+const fn corner_slide_m() -> f32 {
+    0.15
 }
 
 /// When the body is hurt.
@@ -156,7 +204,10 @@ impl PlayerData {
         positive("body.mass_kg", b.mass_kg)?;
         positive("body.density_kg_m3", b.density_kg_m3)?;
         positive("movement.walk_speed_m_s", m.walk_speed_m_s)?;
-        positive("movement.sprint_speed_m_s", m.sprint_speed_m_s)?;
+        positive("movement.sprint_speed_mult", m.sprint_speed_mult)?;
+        positive("movement.sprint_energy_mult", m.sprint_energy_mult)?;
+        positive("movement.ground_accel_m_s2", m.ground_accel_m_s2)?;
+        positive("movement.ground_decel_m_s2", m.ground_decel_m_s2)?;
         positive("movement.jump_height_m", m.jump_height_m)?;
         positive("movement.step_up_height_m", m.step_up_height_m)?;
         positive("movement.swim_speed_m_s", m.swim_speed_m_s)?;
@@ -174,7 +225,7 @@ impl PlayerData {
         if i.impact_lethal_energy_j <= i.impact_injury_energy_j {
             return Err("injury.impact_lethal_energy_j must exceed the injury energy".into());
         }
-        if d.capsule_max_speed_m_s < m.sprint_speed_m_s {
+        if d.capsule_max_speed_m_s < m.sprint_speed_m_s() {
             return Err("debris.capsule_max_speed_m_s must not be below the sprint speed".into());
         }
         if b.width_m > 2.0 || b.height_m > 3.0 {
@@ -187,13 +238,22 @@ impl PlayerData {
         if b.mass_kg > 300.0 {
             return Err("body.mass_kg above 300 kg".into());
         }
-        if m.sprint_speed_m_s < m.walk_speed_m_s {
-            return Err("movement.sprint_speed_m_s must not be below the walking speed".into());
+        if m.sprint_speed_mult < 1.0 || m.sprint_energy_mult < 1.0 {
+            return Err("movement: sprinting must not be slower or easier than walking".into());
+        }
+        if !(0.0..1.0).contains(&m.sprint_min_energy_fraction) {
+            return Err("movement.sprint_min_energy_fraction must be within 0..1".into());
+        }
+        if !(0.0..=30.0).contains(&m.sprint_fov_kick_deg) {
+            return Err("movement.sprint_fov_kick_deg must be within 0..=30".into());
+        }
+        if !(0.0..=b.width_m * 0.5).contains(&m.corner_slide_m) {
+            return Err("movement.corner_slide_m must be within half the body width".into());
         }
         if m.step_up_height_m >= b.height_m * 0.5 {
             return Err("movement.step_up_height_m must be below half the body height".into());
         }
-        if m.jump_height_m > 3.0 || m.sprint_speed_m_s > 20.0 {
+        if m.jump_height_m > 3.0 || m.sprint_speed_m_s() > 20.0 {
             return Err("jump height above 3 m or sprint above 20 m/s".into());
         }
         Ok(())

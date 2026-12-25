@@ -17,13 +17,13 @@
 //! Request ids are this player's own (1, 2, ...; 0 means "no report"); reports of requests that
 //! are not outstanding are ignored, so nothing is credited twice.
 
-use crate::interaction::{ActiveTool, DigBlock, voxel_dig_time_s};
+use crate::interaction::{ActiveTool, DigBlock, dig_work_j, voxel_dig_time_s};
 use crate::inventory::{Inventory, InventoryError, LogItem};
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::{IVec3, Vec3};
 use cw_core::ids::MaterialId;
-use cw_data::{CarryData, MaterialRegistry};
+use cw_data::{CarryData, MaterialRegistry, ToolsData};
 use cw_sim::SimEvent;
 use cw_voxel::VoxelWorld;
 use std::collections::BTreeSet;
@@ -111,6 +111,17 @@ impl Felling {
         };
         stroke_time_s(registry, tool, material)
             .map_or(0.0, |t| (self.progress_s / t).min(1.0) as f32)
+    }
+
+    /// Durability one stroke of `tool` on `material` takes, in joules: like its time, that of the
+    /// volume of the chop sphere.
+    pub fn stroke_work_j(
+        registry: &MaterialRegistry,
+        tools: &ToolsData,
+        tool: &ActiveTool,
+        material: MaterialId,
+    ) -> f64 {
+        dig_work_j(registry, tools, material) * stroke_voxels(tool)
     }
 
     /// Forgets the stroke in progress.
@@ -244,7 +255,11 @@ fn stroke_time_s(
     tool: &ActiveTool,
     material: MaterialId,
 ) -> Result<f64, DigBlock> {
+    Ok(voxel_dig_time_s(registry, material, tool)? * stroke_voxels(tool))
+}
+
+/// Voxels the chop sphere of `tool` holds, at least one.
+fn stroke_voxels(tool: &ActiveTool) -> f64 {
     let r = f64::from(chop_radius_m(tool) / VOXEL_SIZE_M);
-    let voxels = (4.0 / 3.0 * std::f64::consts::PI * r * r * r).max(1.0);
-    Ok(voxel_dig_time_s(registry, material, tool)? * voxels)
+    (4.0 / 3.0 * std::f64::consts::PI * r * r * r).max(1.0)
 }

@@ -8,6 +8,7 @@
 
 use crate::app::Options;
 use crate::camera::FlyCamera;
+use crate::camera_smoother::{CameraSmoother, EyeTick, Stride, eye_at};
 use crate::micro_sculpt::{Mass, SculptHands};
 use anyhow::{Context, Result};
 use cw_core::coords::VoxelPos;
@@ -36,6 +37,12 @@ use winit::keyboard::KeyCode;
 pub const TOGGLE_KEY: KeyCode = KeyCode::KeyV;
 /// Key that picks up the body under the crosshair whole (a log, a loose rock; ADR 0009).
 pub const LIFT_KEY: KeyCode = KeyCode::KeyG;
+/// Materials on the number keys.
+const PLACE_SLOTS: usize = 9;
+/// How long a notice stays, ticks.
+const NOTICE_TICKS: u64 = 80;
+/// Ticks between looks for water along the aim.
+const LOOK_EVERY_TICKS: u64 = 4;
 /// Height above the ground of a new player at the spawn point, in metres (the body settles).
 const SPAWN_CLEARANCE_M: f64 = 1.0;
 /// Frames between saves of the player file while playing (a save is a small file).
@@ -73,7 +80,19 @@ pub struct PlayerTool {
     script_hold: bool,
     /// The eye after the last few survival ticks, by the tick number of the state (oldest
     /// first); emptied by a mode switch.
-    eye_history: VecDeque<(u64, DVec3)>,
+    eye_history: VecDeque<EyeTick>,
+    /// Steps, stride and sprint of the drawn view, and how far its eye is from the body's.
+    smoother: CameraSmoother,
+    view_offset_m: DVec3,
+    footsteps: u64,
+    sprint_fov_kick_deg: f32,
+    /// Number of the last tick.
+    now_tick: u64,
+    /// A message and the tick it goes away.
+    notice: Option<(String, u64)>,
+    /// What the hands can do to the thing under the crosshair.
+    hand_prompt: Option<String>,
+    water_ahead: bool,
     /// The physics world of the structural subsystem, through its view: the bodies near the
     /// player in, the player's capsule out and the hits on it back (see [`PlayerTool::tick`]).
     structural: Option<StructuralView>,
@@ -84,10 +103,6 @@ pub struct PlayerTool {
     /// The lift key went down since the last tick, and whether it was down at the last sample.
     lift_pressed: bool,
     lift_down: bool,
-    /// The mouse is free to use the panels.
-    mouse_free: bool,
-    /// The outcome of the last lift, for the HUD.
-    last_lift: Option<String>,
     /// Scratch for the bodies near the player.
     bodies: Vec<BodyObstacle>,
     /// The atmosphere's port: the air at the head in, breath and body heat out.
@@ -190,6 +205,11 @@ impl PlayerTool {
         {
             tracing::warn!("starting with an empty inventory: {e}");
         }
+        if crate::sim_hydro::override_value(&opts.overrides, crate::hud_demo::DEMO_KEY)
+            .is_some_and(|v| v > 0.5)
+        {
+            crate::hud_demo::grant(&mut player, registry, &tools);
+        }
         // Needs and health: the data, the gas registry and the day length factor of the tools.
         let gases = GasRegistry::load_bundled().context("cannot load gases.ron")?;
         let reactions = ReactionRegistry::load_bundled(registry, &gases)
@@ -231,13 +251,19 @@ impl PlayerTool {
                 notes: Vec::new(),
                 script_hold: false,
                 eye_history: VecDeque::with_capacity(EYE_HISTORY),
+                smoother: CameraSmoother::default(),
+                view_offset_m: DVec3::ZERO,
+                footsteps: 0,
+                sprint_fov_kick_deg: data.movement.sprint_fov_kick_deg,
+                now_tick: 0,
+                notice: None,
+                hand_prompt: None,
+                water_ahead: false,
                 structural: None,
                 reports: None,
                 felling: cw_game::Felling::new(),
                 lift_pressed: false,
                 lift_down: false,
-                mouse_free: false,
-                last_lift: None,
                 bodies: Vec::new(),
                 air: AirPort::new(),
                 hydro: None,
@@ -345,6 +371,8 @@ impl PlayerTool {
         input: &mut PlayerInput,
     ) -> Vec<SimEvent> {
         let lift = std::mem::take(&mut self.lift_pressed);
+        self.hand_prompt = self.water_ahead.then(|| "[E] Drink".to_owned());
+        let mut notice = None;
         let Some(view) = self.structural.as_ref() else {
             return Vec::new();
         };
@@ -379,7 +407,7 @@ impl PlayerTool {
                                 mass_kg = log.mass_mg() as f64 / 1.0e6,
                                 "picked up a log"
                             );
-                            self.last_lift = Some(format!(
+                            notice = Some(format!(
                                 "Carrying a log of {:.1} kg",
                                 log.mass_mg() as f64 / 1.0e6
                             ));
@@ -416,19 +444,34 @@ impl PlayerTool {
             .felling
             .chop_tick(registry, &tool, target.as_ref(), self.input.dig, TICK_DT_S)
         {
-            Ok(Some(e)) => events.push(e),
+            Ok(Some(e)) => {
+                events.push(e);
+                if let Some(t) = &target {
+                    let work_j =
+                        cw_game::Felling::stroke_work_j(registry, &self.tools, &tool, t.material);
+                    self.player.wear_active_tool(work_j, &self.tools);
+                }
+            }
             Ok(None) => {}
             Err(block) => tracing::debug!(?block, "the tool does not cut this body"),
+        }
+        if let Some(t) = &target
+            && t.mass_kg <= self.player.carry().max_carry_kg
+        {
+            self.hand_prompt = Some(format!("[G] Pick up  ({:.0} kg)", t.mass_kg));
         }
         if lift && let Some(t) = &target {
             match self.felling.lift(self.player.carry(), t) {
                 Ok(e) => events.push(e),
                 Err(cw_game::LiftBlock::TooHeavy { mass_kg, max_kg }) => {
-                    self.last_lift = Some(format!(
+                    notice = Some(format!(
                         "Too heavy to lift: {mass_kg:.0} kg (at most {max_kg:.0} kg); cut it smaller"
                     ));
                 }
             }
+        }
+        if let Some(text) = notice {
+            self.notify(text);
         }
         events
     }
@@ -470,7 +513,7 @@ impl PlayerTool {
         }
         let p = self.player.params();
         Some((
-            eye_m - DVec3::new(0.0, p.eye_height_m, 0.0),
+            eye_m - self.view_offset_m - DVec3::new(0.0, p.eye_height_m, 0.0),
             p.half_width_m as f32,
         ))
     }
@@ -480,8 +523,8 @@ impl PlayerTool {
         self.tools.hand.reach_m
     }
 
-    /// Samples the keys for the next tick: W/S/A/D walk, Ctrl sprints, Space jumps or swims up,
-    /// Shift swims down. Nothing is pressed while the mouse is not grabbed.
+    /// Samples the keys for the next tick: W/S/A/D walk, Shift sprints, or swims down in water,
+    /// Space jumps or swims up. Nothing is pressed while the mouse is not grabbed.
     pub fn sample_input(
         &mut self,
         keys: &HashSet<KeyCode>,
@@ -501,7 +544,7 @@ impl PlayerTool {
             let held = |ks: &[KeyCode]| ks.iter().any(|k| keys.contains(k));
             f32::from(u8::from(held(pos))) - f32::from(u8::from(held(neg)))
         };
-        self.mouse_free = !grabbed;
+        let shift = keys.contains(&KeyCode::ShiftLeft) || keys.contains(&KeyCode::ShiftRight);
         self.input = if grabbed {
             PlayerInput {
                 forward: axis(&[KeyCode::KeyW], &[KeyCode::KeyS]),
@@ -510,12 +553,10 @@ impl PlayerTool {
                 pitch_rad,
                 dig,
                 place,
-                sprint: keys.contains(&KeyCode::ControlLeft)
-                    || keys.contains(&KeyCode::ControlRight),
+                sprint: shift,
                 drink: keys.contains(&KeyCode::KeyE),
                 jump: keys.contains(&KeyCode::Space),
-                swim_down: keys.contains(&KeyCode::ShiftLeft)
-                    || keys.contains(&KeyCode::ShiftRight),
+                swim_down: shift,
             }
         } else {
             PlayerInput {
@@ -542,6 +583,7 @@ impl PlayerTool {
             UnloadedPolicy::Air
         };
         let mut build_events: Vec<SimEvent> = Vec::new();
+        self.now_tick = next_tick;
         if self.script_hold {
             self.input = PlayerInput::default();
         } else if let Some((script, tick)) = self.script.as_mut() {
@@ -606,6 +648,7 @@ impl PlayerTool {
             },
             TICK_DT_S as f32,
         );
+        self.look_for_water(world, unloaded);
         let mut input = self.input;
         let mut body_events = self.bodies_tick(world, unloaded, &mut input);
         let displace = |w: &VoxelWorld, cells: &[VoxelPos]| -> Option<Vec<(VoxelPos, Voxel)>> {
@@ -635,7 +678,14 @@ impl PlayerTool {
             if self.eye_history.len() == EYE_HISTORY {
                 self.eye_history.pop_front();
             }
-            self.eye_history.push_back((next_tick, self.player.eye_m()));
+            let body = self.player.body();
+            self.eye_history.push_back(EyeTick {
+                tick: next_tick,
+                eye_m: self.player.eye_m(),
+                grounded: body.grounded,
+                speed_m_s: f64::from(body.velocity_m_s.x.hypot(body.velocity_m_s.z)),
+                sprinting: self.player.is_sprinting(),
+            });
         } else {
             self.eye_history.clear();
         }
@@ -679,6 +729,13 @@ impl PlayerTool {
                         ignite(voxel);
                     }
                 }
+                PlayerEvent::ToolBroke { tool } => {
+                    tracing::info!(tool, "a tool broke");
+                    let next = self.player.active_tool();
+                    let next = next.and_then(|i| self.player.inventory().tools().get(i));
+                    let next = next.map_or("your hands", |t| self.tool_name(&t.tool));
+                    self.notify(format!("{} broke, now using {next}", self.tool_name(&tool)));
+                }
                 PlayerEvent::Injured {
                     energy_j,
                     damage_fraction,
@@ -708,9 +765,17 @@ impl PlayerTool {
     pub fn frame(&mut self, camera: &mut FlyCamera, display_tick: f64, follow_only: bool) {
         if self.is_fly() || follow_only {
             self.player.follow_camera(camera.position_m);
+            self.smoother = CameraSmoother::default();
+            self.view_offset_m = DVec3::ZERO;
         } else {
-            camera.position_m =
-                eye_at(&self.eye_history, display_tick).unwrap_or_else(|| self.player.eye_m());
+            let eye = eye_at(&self.eye_history, display_tick).unwrap_or_else(|| EyeTick {
+                eye_m: self.player.eye_m(),
+                ..EyeTick::default()
+            });
+            let time_s = display_tick * TICK_DT_S;
+            camera.position_m = self.smoother.frame(&eye, camera.yaw, time_s);
+            self.view_offset_m = camera.position_m - eye.eye_m;
+            self.footsteps += u64::from(self.smoother.stride().footstep_triggered);
             if self.script.is_some() {
                 camera.yaw = self.input.yaw_rad;
                 camera.pitch = self.input.pitch_rad;
@@ -720,6 +785,16 @@ impl PlayerTool {
         if self.frames_since_save >= SAVE_EVERY_FRAMES {
             self.save(camera);
         }
+    }
+
+    /// How much the sprint widens the vertical field of view now, in degrees.
+    pub fn fov_kick_deg(&self) -> f32 {
+        self.sprint_fov_kick_deg * self.smoother.sprint_share()
+    }
+
+    /// The stride of the walk at the last frame: its phase, and whether a foot came down.
+    pub fn stride(&self) -> Stride {
+        self.smoother.stride()
     }
 
     /// Switches between survival and fly mode.
@@ -805,93 +880,37 @@ impl PlayerTool {
         self.player.queue_action(PlayerAction::CancelCraft);
     }
 
+    fn display_name(&self, id: MaterialId) -> &str {
+        (self.registry.get(id)).map_or("?", |m| m.display_name.as_str())
+    }
+
+    /// The name shown for a tool item called `name`.
+    fn tool_name<'a>(&'a self, name: &'a str) -> &'a str {
+        (self.tools.tool(name)).map_or(name, |d| d.display_name.as_str())
+    }
+
     fn material_name(&self, id: cw_core::ids::MaterialId) -> &str {
         self.registry.get(id).map_or("?", |m| m.name.as_str())
     }
 
-    /// The inventory and the dig, drawn over the world in survival mode: the inventory list at
-    /// the bottom left, the progress of the dig under the crosshair.
+    /// The HUD of the walking player: vitals, the tool in hand, the materials to place and what the
+    /// hands do; with the `pack` open also the inventory, the crafting and the machine panels.
     pub fn hud(
         &mut self,
         ctx: &egui::Context,
         industry: Option<&mut crate::sim_industry::IndustryTool>,
+        pack: bool,
     ) {
         if self.is_fly() {
             return;
         }
-        let mut actions: Vec<PlayerAction> = Vec::new();
-        let p = &self.player;
-        if let Some(life) = p.life() {
-            self.needs_hud(ctx, life);
+        self.player_hud(ctx);
+        if !pack {
+            return;
         }
-        let foods = p.life().map(cw_game::Life::params_arc);
-        let inv = p.inventory();
-        egui::Area::new(egui::Id::new("inventory_hud"))
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    let factor = p.carry_speed_factor();
-                    ui.label(format!(
-                        "Inventory  {:.2} kg  (walking speed x{:.2})",
-                        inv.mass_kg(),
-                        factor
-                    ));
-                    for (slot, (id, mg)) in inv.materials().enumerate() {
-                        let mark = if p.selected_material() == Some(id) {
-                            ">"
-                        } else {
-                            " "
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{mark} {}  {}  {:.2} kg",
-                                slot + 1,
-                                self.material_name(id),
-                                mg as f64 / 1.0e6
-                            ));
-                            if foods.as_ref().is_some_and(|f| f.foods.contains_key(&id))
-                                && ui.small_button("Eat").clicked()
-                            {
-                                actions.push(PlayerAction::Eat(id));
-                            }
-                        });
-                    }
-                    if let Some(job) = inv.job() {
-                        ui.label(format!(
-                            "Crafting: {} kg held",
-                            job.mass_mg() as f64 / 1.0e6
-                        ));
-                    }
-                    for (i, t) in inv.tools().iter().enumerate() {
-                        let mark = if p.active_tool() == Some(i) { ">" } else { " " };
-                        let head = t.head_material().map_or("?", |m| self.material_name(m));
-                        let name = self
-                            .tools
-                            .tool(&t.tool)
-                            .map_or(t.tool.as_str(), |d| d.display_name.as_str());
-                        ui.label(format!("{mark} {name} (head: {head})"));
-                    }
-                    let tool = p.resolved_tool(&self.registry, &self.tools);
-                    ui.label(format!(
-                        "In hand: {}  hardness {:.1}, {:.2} kg/s, {}x{}x{}  (Q changes)",
-                        match p.active_tool().and_then(|i| inv.tools().get(i)) {
-                            Some(t) => t.tool.as_str(),
-                            None => "hand",
-                        },
-                        tool.hardness_mohs,
-                        tool.dig_rate_kg_s,
-                        tool.footprint_voxels.0,
-                        tool.footprint_voxels.1,
-                        tool.footprint_voxels.2
-                    ));
-                    ui.label(format!(
-                        "Place: {}  (1-9 selects, right button places)",
-                        p.selected_material()
-                            .map_or("nothing selected", |m| self.material_name(m))
-                    ));
-                });
-            });
+        let mut actions: Vec<PlayerAction> = Vec::new();
         let mut place_machine = None;
+        self.inventory_hud(ctx, &mut actions);
         self.crafting_hud(ctx, &mut actions, &mut place_machine);
         for a in actions {
             self.player.queue_action(a);
@@ -899,45 +918,229 @@ impl PlayerTool {
         if let Some(idx) = place_machine {
             self.place_carried_machine(idx, industry.as_deref());
         }
-        if let Some(ind) = industry
-            && self.player.mode() == Mode::Survival
-            && self.mouse_free
-        {
+        if let Some(ind) = industry {
             self.machine_hud(ctx, ind);
         }
+    }
+
+    fn player_hud(&self, ctx: &egui::Context) {
         let p = &self.player;
-        let (text, fraction) = match p.dig_status() {
-            DigStatus::Idle => match p.last_place() {
-                Some(Err(why)) if self.recent_place_failure(why) => (place_text(why), None),
-                _ => return,
+        let warnings = self.warnings();
+        let vitals = p.life().map(|life| {
+            let (n, params) = (life.needs(), life.params());
+            let h = &params.data.heat;
+            // Attention starts half way from the set point to where the body is harmed.
+            let half_way = |harm_k: f32| 0.5 * (h.set_point_k + harm_k) - 273.15;
+            cw_ui::PlayerVitals {
+                health: (life.health_hp() / life.max_hp()) as f32,
+                air: n.o2_fraction(params) as f32,
+                water: n.water_fraction(params) as f32,
+                energy: n.energy_fraction(params) as f32,
+                sprinting: p.is_sprinting(),
+                core_c: (n.core_k - 273.15) as f32,
+                comfort_c: (half_way(h.hypothermia_k), half_way(h.hyperthermia_k)),
+                warnings: &warnings,
+            }
+        });
+        let slots: Vec<_> = (p.inventory().materials().take(PLACE_SLOTS))
+            .filter_map(|(id, mg)| {
+                let m = self.registry.get(id)?;
+                let (r, g, b) = m.color_srgb;
+                Some(cw_ui::PlaceSlot {
+                    name: &m.display_name,
+                    color_srgb: [r, g, b],
+                    mass_kg: mg as f64 / cw_game::MG_PER_KG,
+                    selected: p.selected_material() == Some(id),
+                })
+            })
+            .collect();
+        let tool = p.resolved_tool(&self.registry, &self.tools);
+        let in_hand = p.active_tool().and_then(|i| p.inventory().tools().get(i));
+        let work = self.work_line();
+        cw_ui::player_hud(
+            ctx,
+            &cw_ui::PlayerHudData {
+                vitals,
+                tool: cw_ui::HandTool {
+                    name: in_hand.map_or("Hand", |t| self.tool_name(&t.tool)),
+                    hardness_mohs: tool.hardness_mohs,
+                    dig_rate_kg_s: tool.dig_rate_kg_s,
+                    wear: tool.wear_fraction,
+                },
+                slots: &slots,
+                work: work.as_ref().map(|(text, share)| (text.as_str(), *share)),
+                notice: (self.notice.as_ref())
+                    .filter(|(_, until)| self.now_tick < *until)
+                    .map(|(text, _)| text.as_str()),
             },
-            DigStatus::Blocked(block) => (self.block_text(block), None),
+        );
+    }
+
+    /// What hurts, and a load that slows the walk.
+    fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(life) = self.player.life() {
+            for hazard in cw_game::Hazard::ALL {
+                if life.recent_damage_hp()[hazard.index()] > 0.05 {
+                    out.push(format!("Hurting: {}", hazard.label()));
+                }
+            }
+        }
+        let factor = self.player.carry_speed_factor();
+        if factor < 1.0 {
+            out.push(format!("Overloaded: {:.0}% speed", factor * 100.0));
+        }
+        out
+    }
+
+    /// The dig with its progress, why there is none, or how drinking goes.
+    fn work_line(&self) -> Option<(String, Option<f32>)> {
+        let p = &self.player;
+        match p.dig_status() {
             DigStatus::Digging {
                 progress,
-                time_s,
                 material,
                 voxels,
                 ..
-            } => (
-                format!(
-                    "Digging {}  {:.0} %  ({voxels} voxel{}, {time_s:.1} s)",
-                    self.material_name(material),
-                    progress * 100.0,
-                    if voxels == 1 { "" } else { "s" }
-                ),
-                Some(progress),
-            ),
+            } => {
+                let more = if voxels == 1 {
+                    String::new()
+                } else {
+                    format!("  ({voxels} voxels)")
+                };
+                let text = format!("Digging {}{more}", self.display_name(material));
+                return Some((text, Some(progress)));
+            }
+            DigStatus::Blocked(block) => return Some((self.block_text(block), None)),
+            DigStatus::Idle => {}
+        }
+        if let Some(Err(why)) = p.last_place()
+            && self.input.place
+            && self.recent_place_failure(why)
+        {
+            return Some((place_text(why), None));
+        }
+        let drink = match p.life()?.drink_status() {
+            DrinkStatus::Drinking => "Drinking",
+            DrinkStatus::Full => "You cannot drink more",
+            DrinkStatus::Idle | DrinkStatus::NoWater => return None,
         };
-        egui::Area::new(egui::Id::new("dig_hud"))
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 40.0))
+        Some((drink.to_owned(), None))
+    }
+
+    /// Shows `text` for a moment.
+    fn notify(&mut self, text: String) {
+        self.notice = Some((text, self.now_tick + NOTICE_TICKS));
+    }
+
+    /// What the hands can do to what the player looks at, for the prompt under the crosshair.
+    pub fn hand_prompt(&self) -> Option<String> {
+        self.hand_prompt.clone().filter(|_| !self.is_fly())
+    }
+
+    /// Now and then: whether there is water to drink along the aim.
+    fn look_for_water(&mut self, world: &VoxelWorld, unloaded: UnloadedPolicy) {
+        if !self.now_tick.is_multiple_of(LOOK_EVERY_TICKS) {
+            return;
+        }
+        let p = &self.player;
+        self.water_ahead = p.mode() == Mode::Survival
+            && !p.report().eye_submerged
+            && p.life().is_some_and(|life| {
+                let params = life.params();
+                cw_game::find_drink_target(
+                    world,
+                    &self.registry,
+                    &self.classes,
+                    params.water_material,
+                    self.moisture.as_deref(),
+                    &cw_game::Aim::from_view(p.eye_m(), self.input.yaw_rad, self.input.pitch_rad),
+                    params.data.water.drink_reach_m,
+                    unloaded,
+                )
+                .is_some()
+            });
+    }
+
+    /// The inventory (left, top): the materials with their masses, the tools and the body's books.
+    fn inventory_hud(&self, ctx: &egui::Context, actions: &mut Vec<PlayerAction>) {
+        let p = &self.player;
+        let inv = p.inventory();
+        let foods = p.life().map(cw_game::Life::params_arc);
+        egui::Area::new(egui::Id::new("inventory_hud"))
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(14.0, 14.0))
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(text);
-                    if let Some(f) = fraction {
-                        ui.add(egui::ProgressBar::new(f).desired_width(180.0));
+                cw_ui::dark_glass(ui).show(ui, |ui| {
+                    cw_ui::section_header(ui, &format!("Inventory  {:.2} kg", inv.mass_kg()));
+                    for (slot, (id, mg)) in inv.materials().enumerate() {
+                        ui.horizontal(|ui| {
+                            let text = format!(
+                                "{}  {}  {:.2} kg",
+                                slot + 1,
+                                self.display_name(id),
+                                mg as f64 / cw_game::MG_PER_KG
+                            );
+                            let mut text = egui::RichText::new(text);
+                            if p.selected_material() == Some(id) {
+                                text = text.strong();
+                            }
+                            ui.label(text);
+                            if foods.as_ref().is_some_and(|f| f.foods.contains_key(&id))
+                                && ui.small_button("Eat").clicked()
+                            {
+                                actions.push(PlayerAction::Eat(id));
+                            }
+                        });
+                    }
+                    for (i, t) in inv.tools().iter().enumerate() {
+                        let head = t.head_material().map_or("?", |m| self.display_name(m));
+                        let mut text = format!("{} (head: {head})", self.tool_name(&t.tool));
+                        if let Some(left) = t.wear_fraction(&self.tools) {
+                            text += &format!("  {:.0}%", (left * 100.0).ceil());
+                        }
+                        let mut text = egui::RichText::new(text);
+                        if p.active_tool() == Some(i) {
+                            text = text.strong();
+                        }
+                        ui.label(text);
+                    }
+                    if let Some(life) = p.life() {
+                        ui.separator();
+                        self.body_books(ui, life);
                     }
                 });
             });
+    }
+
+    /// The gut, the air at the head and the stashes, in the inventory panel.
+    fn body_books(&self, ui: &mut egui::Ui, life: &cw_game::Life) {
+        let params = life.params();
+        let air = params.sense(self.air.view().as_ref().filter(|_| self.air.connected()));
+        ui.label(format!(
+            "Gut {:.1} g of {:.0} g  (X eats the first food)",
+            life.needs().gut_mg() as f64 / 1.0e3,
+            params.gut_capacity_mg as f64 / 1.0e3
+        ));
+        match self.player.last_eat() {
+            Some(Err(EatError::GutFull)) => {
+                ui.label("You cannot eat more");
+            }
+            Some(Err(EatError::NotFood)) => {
+                ui.label("That is not food");
+            }
+            _ => {}
+        }
+        ui.label(format!(
+            "Air here: O2 {:.1} kPa, {:.0} °C",
+            air.o2_pressure_pa / 1000.0,
+            air.temperature_k - 273.15,
+        ));
+        if !life.stashes().is_empty() {
+            ui.label(format!(
+                "{} stash(es) lie where you died",
+                life.stashes().len()
+            ));
+        }
     }
 
     /// The crafting panel (right, bottom): the recipes the inventory can make now with their
@@ -965,10 +1168,10 @@ impl PlayerTool {
                 .join(" + ")
         };
         egui::Area::new(egui::Id::new("crafting_hud"))
-            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label("Crafting  (Tab frees the mouse, B cancels)");
+                cw_ui::dark_glass(ui).show(ui, |ui| {
+                    ui.label("Crafting  (Tab closes, B cancels)");
                     if !inv.machines().is_empty() {
                         ui.separator();
                         ui.label("Carried machines");
@@ -1078,129 +1281,6 @@ impl PlayerTool {
         }
     }
 
-    /// The bars of health, oxygen, core temperature, water and energy (tasks C and D), the air
-    /// at the head, the gut and what is hurting.
-    fn needs_hud(&self, ctx: &egui::Context, life: &cw_game::Life) {
-        let n = life.needs();
-        let params = life.params();
-        let air = params.sense(self.air.view().as_ref().filter(|_| self.air.connected()));
-        egui::Area::new(egui::Id::new("needs_hud"))
-            .anchor(egui::Align2::LEFT_TOP, egui::vec2(12.0, 12.0))
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    let bar = |ui: &mut egui::Ui,
-                               label: &str,
-                               f: f64,
-                               color: egui::Color32,
-                               text: String| {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([62.0, 14.0], egui::Label::new(label));
-                            ui.add(
-                                egui::ProgressBar::new(f.clamp(0.0, 1.0) as f32)
-                                    .desired_width(150.0)
-                                    .fill(color)
-                                    .text(text),
-                            );
-                        });
-                    };
-                    let hp = life.health_hp();
-                    bar(
-                        ui,
-                        "Health",
-                        hp / life.max_hp(),
-                        egui::Color32::from_rgb(200, 50, 50),
-                        format!("{hp:.0}"),
-                    );
-                    let o2 = n.o2_fraction(params);
-                    bar(
-                        ui,
-                        "Air",
-                        o2,
-                        egui::Color32::from_rgb(70, 140, 220),
-                        format!("{:.0} %", o2 * 100.0),
-                    );
-                    let h = &params.data.heat;
-                    let span = f64::from(h.hyperthermia_k - h.hypothermia_k);
-                    bar(
-                        ui,
-                        "Body",
-                        (n.core_k - f64::from(h.hypothermia_k) + span) / (3.0 * span),
-                        egui::Color32::from_rgb(220, 150, 50),
-                        format!("{:.1} C", n.core_k - 273.15),
-                    );
-                    let water = n.water_fraction(params);
-                    bar(
-                        ui,
-                        "Water",
-                        water,
-                        egui::Color32::from_rgb(60, 180, 200),
-                        format!("{:.0} %", water * 100.0),
-                    );
-                    let energy = n.energy_fraction(params);
-                    bar(
-                        ui,
-                        "Energy",
-                        energy,
-                        egui::Color32::from_rgb(210, 190, 60),
-                        format!("{:.0} %", energy * 100.0),
-                    );
-                    ui.label(format!(
-                        "Gut {:.1} g of {:.0} g  (X eats the first food)",
-                        n.gut_mg() as f64 / 1.0e3,
-                        params.gut_capacity_mg as f64 / 1.0e3
-                    ));
-                    match self.player.last_eat() {
-                        Some(Err(EatError::GutFull)) => {
-                            ui.label("You cannot eat more");
-                        }
-                        Some(Err(EatError::NotFood)) => {
-                            ui.label("That is not food");
-                        }
-                        _ => {}
-                    }
-                    ui.label(format!(
-                        "Air here: O2 {:.1} kPa, {:.0} C{}",
-                        air.o2_pressure_pa / 1000.0,
-                        air.temperature_k - 273.15,
-                        if air.from_atmosphere {
-                            ""
-                        } else {
-                            " (standard air)"
-                        }
-                    ));
-                    for hz in cw_game::Hazard::ALL {
-                        let d = life.recent_damage_hp()[hz.index()];
-                        if d > 0.05 {
-                            ui.colored_label(
-                                egui::Color32::LIGHT_RED,
-                                format!("hurting: {}  {d:.1}", hz.label()),
-                            );
-                        }
-                    }
-                    match life.drink_status() {
-                        DrinkStatus::Idle => {
-                            ui.label("E drinks from the water you look at");
-                        }
-                        DrinkStatus::Drinking => {
-                            ui.label("Drinking");
-                        }
-                        DrinkStatus::NoWater => {
-                            ui.label("No water in reach");
-                        }
-                        DrinkStatus::Full => {
-                            ui.label("You cannot drink more");
-                        }
-                    }
-                    if !life.stashes().is_empty() {
-                        ui.label(format!(
-                            "{} stash(es) lie where you died",
-                            life.stashes().len()
-                        ));
-                    }
-                });
-            });
-    }
-
     /// Whether to show why the last place attempt failed (only the ones the player can act on).
     fn recent_place_failure(&self, why: PlaceBlock) -> bool {
         matches!(
@@ -1213,14 +1293,14 @@ impl PlayerTool {
         match block {
             DigBlock::NothingThere => "Nothing in reach".to_string(),
             DigBlock::NotLoaded => "Not loaded yet".to_string(),
-            DigBlock::NotDiggable(m) => format!("{} cannot be dug", self.material_name(m)),
+            DigBlock::NotDiggable(m) => format!("{} cannot be dug", self.display_name(m)),
             DigBlock::TooHard {
                 material,
                 voxel_hardness,
                 tool_hardness,
             } => format!(
                 "{} is too hard: hardness {voxel_hardness:.1}, the tool has {tool_hardness:.1}",
-                self.material_name(material)
+                self.display_name(material)
             ),
         }
     }
@@ -1281,8 +1361,12 @@ impl PlayerTool {
                     },
                     r.immersion * 100.0
                 ));
-                ui.label("  W A S D walk, Ctrl sprint, Space jump / swim up, Shift swim down");
-                ui.label("  left button digs (hold), right button places, Q tool, 1-9 material, E drinks, X eats, B cancels crafting");
+                ui.label(format!(
+                    "  {} footsteps, stride {:.2}{}",
+                    self.footsteps,
+                    self.stride().phase,
+                    if p.is_sprinting() { ", sprinting" } else { "" }
+                ));
             }
         }
     }
@@ -1416,8 +1500,19 @@ impl SharedPlayer {
         &self,
         ctx: &egui::Context,
         industry: Option<&mut crate::sim_industry::IndustryTool>,
+        pack: bool,
     ) {
-        self.tool().hud(ctx, industry);
+        self.tool().hud(ctx, industry, pack);
+    }
+
+    /// See [`PlayerTool::hand_prompt`].
+    pub fn hand_prompt(&self) -> Option<String> {
+        self.tool().hand_prompt()
+    }
+
+    /// See [`PlayerTool::fov_kick_deg`].
+    pub fn fov_kick_deg(&self) -> f32 {
+        self.tool().fov_kick_deg()
     }
 
     /// See [`PlayerTool::frame`].
@@ -1507,26 +1602,6 @@ fn place_text(why: PlaceBlock) -> String {
         PlaceBlock::NoSelection => "Nothing selected (1-9)".to_string(),
         other => format!("{other:?}"),
     }
-}
-
-/// The eye at a fractional tick number, interpolated between the two recorded ticks around it
-/// and held at the oldest or newest outside them; `None` without a record.
-fn eye_at(history: &VecDeque<(u64, DVec3)>, tick: f64) -> Option<DVec3> {
-    let (&(first_tick, first), &(last_tick, last)) = (history.front()?, history.back()?);
-    if tick <= first_tick as f64 {
-        return Some(first);
-    }
-    if tick >= last_tick as f64 {
-        return Some(last);
-    }
-    history
-        .iter()
-        .zip(history.iter().skip(1))
-        .find(|(_, (b, _))| tick <= *b as f64)
-        .map(|(&(ta, a), &(tb, b))| {
-            let span = (tb - ta) as f64;
-            a.lerp(b, (tick - ta as f64) / span)
-        })
 }
 
 /// The state of the player at one moment, for the time series of a demo (`m6_demo`).
@@ -1651,26 +1726,4 @@ pub enum DemoNote {
     Mark(String, u64),
     /// The run ends.
     End(u64),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_eye_is_interpolated_between_recorded_ticks_and_held_outside() {
-        let history: VecDeque<(u64, DVec3)> = [
-            (10, DVec3::new(0.0, 0.0, 0.0)),
-            (11, DVec3::new(1.0, 0.0, 0.0)),
-            (12, DVec3::new(3.0, 0.0, 0.0)),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(eye_at(&VecDeque::new(), 5.0), None);
-        assert_eq!(eye_at(&history, 9.0), Some(DVec3::ZERO));
-        assert_eq!(eye_at(&history, 10.5), Some(DVec3::new(0.5, 0.0, 0.0)));
-        assert_eq!(eye_at(&history, 11.5), Some(DVec3::new(2.0, 0.0, 0.0)));
-        assert_eq!(eye_at(&history, 12.0), Some(DVec3::new(3.0, 0.0, 0.0)));
-        assert_eq!(eye_at(&history, 14.0), Some(DVec3::new(3.0, 0.0, 0.0)));
-    }
 }

@@ -12,7 +12,7 @@ fn bundled_player_loads() {
     assert!((p.body.height_m - 1.8).abs() < 1e-6);
     assert!((p.body.eye_height_m - 1.65).abs() < 1e-6);
     assert!((p.movement.walk_speed_m_s - 1.4).abs() < 1e-6);
-    assert!((p.movement.sprint_speed_m_s - 3.0).abs() < 1e-6);
+    assert!((p.movement.sprint_speed_mult - 1.65).abs() < 1e-6);
     assert!((p.movement.jump_height_m - 0.5).abs() < 1e-6);
     assert!((p.movement.step_up_height_m - 0.3).abs() < 1e-6);
 }
@@ -32,6 +32,8 @@ fn rejects_out_of_range_values() {
         ("mass_kg: 75.0", "mass_kg: -1.0"),
         ("walk_speed_m_s: 1.4", "walk_speed_m_s: 5.0"),
         ("step_up_height_m: 0.3", "step_up_height_m: 1.0"),
+        ("sprint_speed_mult: 1.65", "sprint_speed_mult: 0.5"),
+        ("sprint_energy_mult: 2.4", "sprint_energy_mult: 0.0"),
         ("fall_injury_speed_m_s: 7.7", "fall_injury_speed_m_s: 0.0"),
     ] {
         assert!(
@@ -39,6 +41,20 @@ fn rejects_out_of_range_values() {
             "{from} -> {to} must be rejected"
         );
     }
+}
+
+#[test]
+fn a_file_without_the_sprint_and_feel_fields_gets_the_defaults() {
+    let bundled = PlayerData::load_bundled().expect("bundled player.ron");
+    let path = cw_data::assets_dir().join("data").join("player.ron");
+    let text = std::fs::read_to_string(path).expect("read");
+    let new = ["sprint_", "ground_", "corner_"];
+    let old: Vec<&str> = text
+        .lines()
+        .filter(|l| !new.iter().any(|p| l.trim_start().starts_with(p)))
+        .collect();
+    let old = PlayerData::parse(&old.join("\n"), Path::new("old.ron")).expect("parses");
+    assert_eq!(old.movement, bundled.movement);
 }
 
 #[test]

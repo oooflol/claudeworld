@@ -48,6 +48,7 @@ fn axe(head: MaterialId) -> ToolItem {
             },
             durability_j: 5.0e4,
         }),
+        worn_j: 0.0,
     }
 }
 

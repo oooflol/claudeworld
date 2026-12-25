@@ -4,12 +4,15 @@ mod app;
 mod bench;
 mod body_proxies;
 mod camera;
+mod camera_smoother;
 mod cloud_weather;
+mod crosshair;
 mod dyn_demo;
 mod editing;
 mod far_trees;
 mod fell_demo;
 mod gpu_bench;
+mod hud_demo;
 mod industry_demo;
 mod lab;
 mod lab_reload;
@@ -67,8 +70,8 @@ claudeworld [options]
   --seed N                   seed of a new world (ignored if the world exists)
   --survival                 start as a player with a body (gravity, collision, swimming) instead of
                              the free camera; V toggles survival and fly mode (the debug brush works
-                             in fly mode only). W A S D walk, Ctrl sprint, Space jump / swim up,
-                             Shift swim down. The player is saved in <world>/player.ron
+                             in fly mode only). W A S D walk, Shift sprint (swim down in water),
+                             Space jump / swim up, F1 lists all controls. The player is saved in <world>/player.ron
   --player-script FILE       drive the player from a script instead of the keys (survival; format of
                              cw_headless --player-script, ticks counted from the first tick the world is
                              loaded around the body; the view yaw follows the script)
@@ -116,6 +119,8 @@ claudeworld [options]
                              O works its vent, J at two machines links or parts them; saved in
                              <world>/machines.ron; industry_off=1; industry_world_demo=1 builds a bloomery, a
                              boiler and a turbine that lights a micro-lamp ahead of the camera
+                             shot_ui=1 keeps the HUD in a --screenshot; hud_demo=1 puts a worn sculpted axe and
+                             some materials into the player's hands
                              voxel water: fluid_off=1, cave_at=F digs a tunnel F frames after the world is
                              ready (cave_x,cave_y,cave_z mouth floor in metres, cave_dir 0..3 = +x -x +z -z,
                              cave_len_m, cave_wait frames a screenshot waits after the dig)

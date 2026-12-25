@@ -10,10 +10,8 @@ use serde::{Deserialize, Serialize};
 pub struct ActivityFactors {
     /// Standing or moving the view only.
     pub idle: f32,
-    /// Walking.
+    /// Walking (sprinting is `MovementData::sprint_energy_mult` times it).
     pub walking: f32,
-    /// Sprinting (a jog: stamina is not modelled).
-    pub sprinting: f32,
     /// Digging with a tool.
     pub digging: f32,
     /// Swimming.
@@ -269,7 +267,6 @@ impl NeedsData {
         for (n, v) in [
             ("idle", f.idle),
             ("walking", f.walking),
-            ("sprinting", f.sprinting),
             ("digging", f.digging),
             ("swimming", f.swimming),
         ] {

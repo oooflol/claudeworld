@@ -389,6 +389,7 @@ fn standing_on_a_turning_body_follows_the_rotation() {
     let (mut rig, id) = slab_rig();
     // Move the player off the pivot first, then turn the slab about the vertical.
     rig.run(&walk(Vec2::X), 8);
+    rig.run(&idle(), 5);
     let radius = |rig: &Rig| {
         let d = rig.state.position_m - pose_of(rig, id).translation_m;
         (d.x * d.x + d.z * d.z).sqrt()

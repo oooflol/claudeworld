@@ -47,7 +47,8 @@ pub struct PlayerInput {
     pub right: f32,
     /// Yaw of the view in radians: 0 looks along +z, positive turns towards +x.
     pub yaw_rad: f32,
-    /// Move at sprint speed.
+    /// Sprint: takes effect while walking forward with energy to spare
+    /// ([`Player::is_sprinting`]).
     pub sprint: bool,
     /// Jump, or swim up.
     pub jump: bool,
@@ -95,7 +96,7 @@ pub enum InjuryCause {
 
 /// Something that happened to the player during a tick, for the health model of task C and the
 /// sounds later.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PlayerEvent {
     /// Blunt injury from debris: the energy absorbed is above the injury threshold of the data
     /// (`injury.impact_injury_energy_j`). Falls are [`PlayerEvent::Landed`].
@@ -159,6 +160,11 @@ pub enum PlayerEvent {
         /// The voxel at the crosshair, in absolute voxel coordinates.
         voxel: [i32; 3],
     },
+    /// The tool in hand broke; its parts are loose materials of the inventory now.
+    ToolBroke {
+        /// Name of its definition, or the name of a sculpted tool ([`ToolItem::tool`]).
+        tool: String,
+    },
 }
 
 /// Something the player asked for that is not a held key: queued by the interface (a button,
@@ -196,6 +202,10 @@ pub struct Player {
     carry: CarryData,
     capsule_max_speed_m_s: f32,
     report: StepReport,
+    sprinting: bool,
+    /// Exhausted in this sprint: no new one until the sprint input is released.
+    winded: bool,
+    sprint_min_energy: f64,
     events: Vec<PlayerEvent>,
     inventory: Inventory,
     /// Index into the inventory's tools of the tool in hand; `None` is the bare hand.
@@ -228,6 +238,9 @@ impl Player {
             carry: data.carry,
             capsule_max_speed_m_s: data.debris.capsule_max_speed_m_s,
             report: StepReport::default(),
+            sprinting: false,
+            winded: false,
+            sprint_min_energy: f64::from(data.movement.sprint_min_energy_fraction),
             events: Vec::new(),
             inventory: Inventory::new(),
             active_tool: None,
@@ -320,6 +333,22 @@ impl Player {
         self.inventory.add_tool(tool);
         self.active_tool = Some(self.inventory.tools().len() - 1);
         self.interaction.reset_dig();
+    }
+
+    /// Wears the tool in hand by `work_j` of its durability (the bare hand never wears). A tool
+    /// that breaks leaves its parts in the inventory and the hand takes the next tool, as
+    /// [`Player::cycle_tool`] would; the event is [`PlayerEvent::ToolBroke`].
+    pub fn wear_active_tool(&mut self, work_j: f64, tools: &ToolsData) {
+        let Some(index) = self.active_tool().filter(|_| work_j > 0.0) else {
+            return;
+        };
+        if let Some(broken) = self.inventory.wear_tool(index, work_j, tools) {
+            // The next tool has moved up to this index; after the last one comes the hand.
+            self.active_tool = (index < self.inventory.tools().len()).then_some(index);
+            self.interaction.reset_dig();
+            self.events
+                .push(PlayerEvent::ToolBroke { tool: broken.tool });
+        }
     }
 
     /// Takes the first tool of the inventory made from definition `name` in hand (`None`: the
@@ -438,10 +467,12 @@ impl Player {
                 f64::from(dt_s),
             ));
         }
-        events.extend(
-            self.interaction
-                .place_tick(&mut hands, &request, input.place, dt_s),
-        );
+        let place = self
+            .interaction
+            .place_tick(&mut hands, &request, input.place, dt_s);
+        let work_j = self.interaction.take_work_j();
+        self.wear_active_tool(work_j, env.tools);
+        events.extend(place);
         // The first material dug becomes the one that placing uses.
         if self.selected_material.is_none() {
             self.selected_material = self.inventory.materials().next().map(|(id, _)| id);
@@ -622,6 +653,25 @@ impl Player {
                 self.previous_position_m = feet;
             }
         }
+        self.sprinting = false;
+    }
+
+    /// Whether the player sprints: the sprint input was held while walking forward, with energy
+    /// above the exhaustion limit of the data, since the feet last pushed off the ground.
+    pub fn is_sprinting(&self) -> bool {
+        self.sprinting
+    }
+
+    /// Starts, keeps up or ends the sprint for this tick. It starts on the ground, lasts through
+    /// a jump, and an exhausted player has to let go of the input before the next one.
+    fn update_sprint(&mut self, input: &PlayerInput) {
+        let energy = (self.life.as_ref()).map_or(1.0, |l| l.needs().energy_fraction(l.params()));
+        self.winded = input.sprint && (self.winded || energy <= self.sprint_min_energy);
+        self.sprinting = input.sprint
+            && input.forward > 0.0
+            && !self.winded
+            && !self.report.swimming
+            && (self.sprinting || self.body.grounded);
     }
 
     /// In fly mode: keeps the body under the camera, so a save and a switch to survival start
@@ -659,7 +709,7 @@ impl Player {
                         body_mass_kg: hit.mass_kg,
                     },
                 };
-                self.events.push(e);
+                self.events.push(e.clone());
                 self.life_events.push(e);
             }
         }
@@ -683,6 +733,8 @@ impl Player {
         }
         let mut character = input.to_character();
         character.wish *= self.carry_speed_factor();
+        self.update_sprint(input);
+        character.sprint = self.sprinting;
         self.report = step_character(
             &mut self.body,
             &character,
@@ -700,7 +752,7 @@ impl Player {
                 impact_speed_m_s: speed,
                 injurious: speed > self.injury.fall_injury_speed_m_s,
             };
-            self.events.push(e);
+            self.events.push(e.clone());
             self.life_events.push(e);
         }
         if let Some(crush) = self.report.crush
@@ -713,7 +765,7 @@ impl Player {
                     body_mass_kg: crush.mass_kg,
                 },
             };
-            self.events.push(e);
+            self.events.push(e.clone());
             self.life_events.push(e);
         }
     }
@@ -755,14 +807,12 @@ impl Player {
     pub fn activity(&self, input: &PlayerInput) -> Activity {
         if self.report.swimming {
             Activity::Swimming
+        } else if self.sprinting {
+            Activity::Sprinting
         } else if matches!(self.interaction.dig_status(), DigStatus::Digging { .. }) {
             Activity::Digging
         } else if input.forward != 0.0 || input.right != 0.0 {
-            if input.sprint {
-                Activity::Sprinting
-            } else {
-                Activity::Walking
-            }
+            Activity::Walking
         } else {
             Activity::Idle
         }
@@ -813,6 +863,7 @@ impl Player {
             // load, like a new player), an empty inventory (already emptied by the drop).
             self.body = CharacterState::new(spawn);
             self.previous_position_m = spawn;
+            self.sprinting = false;
             self.active_tool = None;
             self.selected_material = None;
             self.interaction.reset_dig();

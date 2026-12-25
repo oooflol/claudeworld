@@ -103,7 +103,8 @@ impl ScriptedPlayer {
                 | PlayerEvent::CraftStarted { .. }
                 | PlayerEvent::Crafted { .. }
                 | PlayerEvent::CraftCancelled { .. }
-                | PlayerEvent::Ignite { .. } => {}
+                | PlayerEvent::Ignite { .. }
+                | PlayerEvent::ToolBroke { .. } => {}
                 PlayerEvent::Injured {
                     energy_j,
                     damage_fraction,

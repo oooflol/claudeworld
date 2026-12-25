@@ -249,6 +249,8 @@ pub struct NeedsParams {
     pub data: NeedsData,
     /// Body mass in kg.
     pub body_mass_kg: f64,
+    /// Metabolic rate of sprinting as a multiple of walking's.
+    pub sprint_energy_mult: f32,
     /// Day length factor of the water mass flows (86400 s / day length; 1 in a test).
     pub game_time_factor: f64,
     /// Gas slot of oxygen.
@@ -409,6 +411,7 @@ impl NeedsParams {
         Ok(Self {
             data: n.clone(),
             body_mass_kg: f64::from(data.body.mass_kg),
+            sprint_energy_mult: data.movement.sprint_energy_mult,
             game_time_factor,
             slot_o2,
             slot_co2,
@@ -462,7 +465,7 @@ impl NeedsParams {
         let factor = match a {
             Activity::Idle => f.idle,
             Activity::Walking => f.walking,
-            Activity::Sprinting => f.sprinting,
+            Activity::Sprinting => f.walking * self.sprint_energy_mult,
             Activity::Digging => f.digging,
             Activity::Swimming => f.swimming,
         };

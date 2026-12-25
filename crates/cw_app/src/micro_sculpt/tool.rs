@@ -127,6 +127,7 @@ pub fn take(
             },
             durability_j: tool.durability_j,
         }),
+        worn_j: 0.0,
     };
     (item, chips)
 }

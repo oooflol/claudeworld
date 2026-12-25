@@ -95,6 +95,42 @@ pub struct ToolDef {
     /// trunk); on a rigid body it digs the same sphere out of the body. Metres.
     #[serde(default)]
     pub chop_radius_m: Option<f32>,
+    /// Work the tool can do before it breaks, in joules (see [`WearData`]); absent: it does not
+    /// wear.
+    #[serde(default)]
+    pub durability_j: Option<f32>,
+}
+
+/// How much of a tool's durability its work takes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WearData {
+    /// Joules per kg and Mohs of a solid that is cut.
+    pub solid_j_per_kg_mohs: f32,
+    /// Joules per kg of a granular material that is scooped.
+    pub granular_j_per_kg: f32,
+}
+
+impl Default for WearData {
+    fn default() -> Self {
+        Self {
+            solid_j_per_kg_mohs: 2.0,
+            granular_j_per_kg: 1.0,
+        }
+    }
+}
+
+impl WearData {
+    /// Durability taken by digging `mass_kg` of `material`, in joules (none by liquids and
+    /// gases, which are not dug).
+    pub fn work_j(&self, material: &Material, mass_kg: f64) -> f64 {
+        let per_kg = match material.phase {
+            Phase::Solid => self.solid_j_per_kg_mohs * material.hardness_mohs.unwrap_or(0.0),
+            Phase::Granular => self.granular_j_per_kg,
+            Phase::Liquid | Phase::Gas => 0.0,
+        };
+        mass_kg * f64::from(per_kg)
+    }
 }
 
 /// Contents of `tools.ron`.
@@ -104,6 +140,9 @@ pub struct ToolsData {
     /// Game time factor of digging: the physical dig rates are multiplied by it, as the needs'
     /// rates are by the day length factor (M6 decision 1: a 40-minute day, factor 36).
     pub game_time_factor: f32,
+    /// What work wears the tools.
+    #[serde(default)]
+    pub wear: WearData,
     /// The hand.
     pub hand: HandDef,
     /// The tools, in the order of the file.
@@ -149,6 +188,8 @@ impl ToolsData {
         positive("game_time_factor", self.game_time_factor)?;
         positive("hand.dig_rate_kg_s", h.dig_rate_kg_s)?;
         positive("hand.reach_m", h.reach_m)?;
+        positive("wear.solid_j_per_kg_mohs", self.wear.solid_j_per_kg_mohs)?;
+        positive("wear.granular_j_per_kg", self.wear.granular_j_per_kg)?;
         let mut seen: Vec<&str> = Vec::new();
         for t in &self.tools {
             let n = &t.name;
@@ -163,6 +204,9 @@ impl ToolsData {
             positive(&format!("{n}.handle_mass_kg"), t.handle_mass_kg)?;
             positive(&format!("{n}.dig_rate_kg_s"), t.dig_rate_kg_s)?;
             positive(&format!("{n}.reach_m"), t.reach_m)?;
+            if let Some(j) = t.durability_j {
+                positive(&format!("{n}.durability_j"), j)?;
+            }
             let (a, b, d) = t.footprint_voxels;
             if [a, b, d]
                 .iter()

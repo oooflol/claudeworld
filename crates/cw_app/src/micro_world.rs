@@ -201,6 +201,13 @@ impl MicroWorldTool {
         stock.map(|s| (s.material, mg)).into_iter().collect()
     }
 
+    /// Whether `device` is one of the knife switches, open or closed.
+    pub fn is_switch(&self, device: &cw_sim_industry::PlacedMicroDevice) -> bool {
+        let hash = device.grid.content_hash();
+        (self.switch_grids.as_ref())
+            .is_some_and(|(closed, open, _)| [*closed, *open].contains(&hash))
+    }
+
     /// Flips device `id` as a switch; returns whether it is closed now. Closing it in a circuit
     /// switches the circuit on as well: a closed switch in one that has no supply is not "on".
     pub fn flip(&mut self, id: u32) -> bool {

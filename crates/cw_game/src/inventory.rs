@@ -10,7 +10,7 @@
 
 use crate::interaction::Efficiency;
 use cw_core::ids::MaterialId;
-use cw_data::{MaterialRegistry, ToolDef};
+use cw_data::{MaterialRegistry, ToolDef, ToolsData};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -74,6 +74,8 @@ pub struct ToolItem {
     pub parts: Vec<ToolPart>,
     /// The figures of a sculpted tool (`None`: the definition has them).
     pub sculpted: Option<SculptedStats>,
+    /// Durability used up so far, in joules.
+    pub worn_j: f32,
 }
 
 /// What a sculpted tool does, read from its shape by the caller (this crate does not know how).
@@ -92,7 +94,7 @@ pub struct SculptedStats {
     pub chop_radius_m: Option<f32>,
     /// How well it works on each kind of ground.
     pub efficiency: Efficiency,
-    /// Work it can do before it breaks, in joules (shown; tools do not wear yet).
+    /// Work it can do before it breaks when fresh, in joules ([`ToolItem::worn_j`] is used up).
     pub durability_j: f32,
 }
 
@@ -113,6 +115,8 @@ impl SculptedStats {
             && [a, b, d]
                 .iter()
                 .all(|s| (1..=cw_data::MAX_FOOTPRINT_VOXELS).contains(s))
+            && self.durability_j.is_finite()
+            && self.durability_j >= 0.0
             && self.chop_radius_m.is_none_or(|r| {
                 (cw_data::MIN_CHOP_RADIUS_M..=cw_data::MAX_CHOP_RADIUS_M).contains(&r)
             })
@@ -131,6 +135,7 @@ impl ToolItem {
         Self {
             tool: def.name.clone(),
             sculpted: None,
+            worn_j: 0.0,
             parts: vec![
                 ToolPart {
                     role: PartRole::Head,
@@ -162,6 +167,25 @@ impl ToolItem {
             .0;
         let handle = registry.iter().find(|(_, m)| def.handle.matches(m))?.0;
         Some(Self::new(def, head, handle))
+    }
+
+    /// Work the fresh tool can do before it breaks, in joules: of its shape, or of its definition;
+    /// `None` if it does not wear.
+    pub fn durability_j(&self, tools: &ToolsData) -> Option<f32> {
+        match &self.sculpted {
+            Some(s) => Some(s.durability_j),
+            None => tools.tool(&self.tool)?.durability_j,
+        }
+    }
+
+    /// What is left of the durability, 1 fresh to 0 broken; `None` if the tool does not wear.
+    pub fn wear_fraction(&self, tools: &ToolsData) -> Option<f32> {
+        let full = self.durability_j(tools)?;
+        Some(if full > 0.0 {
+            (1.0 - self.worn_j / full).clamp(0.0, 1.0)
+        } else {
+            0.0
+        })
     }
 
     /// The material of the head, which gives the hardness.
@@ -465,6 +489,7 @@ impl Inventory {
                     tool: name.clone(),
                     parts,
                     sculpted: None,
+                    worn_j: 0.0,
                 });
                 Some(Crafted::Tool(name))
             }
@@ -517,6 +542,21 @@ impl Inventory {
     /// Adds a tool item.
     pub fn add_tool(&mut self, tool: ToolItem) {
         self.tools.push(tool);
+    }
+
+    /// Wears the tool at `index` by `work_j`. When its durability is used up it breaks: its parts
+    /// go among the loose materials, to the milligram, and the broken tool is returned.
+    pub fn wear_tool(&mut self, index: usize, work_j: f64, tools: &ToolsData) -> Option<ToolItem> {
+        let tool = self.tools.get_mut(index)?;
+        let full_j = tool.durability_j(tools)?;
+        tool.worn_j += work_j as f32;
+        if tool.worn_j < full_j {
+            return None;
+        }
+        let parts: Vec<_> = (tool.parts.iter().map(|p| (p.material, p.mass_mg))).collect();
+        // Only an overflow of the 64 bit mass refuses the parts; the tool then stays whole.
+        self.exchange(&[], &parts).ok()?;
+        Some(self.tools.remove(index))
     }
 
     /// Mass of all loose materials in milligrams.
@@ -599,6 +639,7 @@ impl Inventory {
                 .map(|t| ToolSave {
                     tool: t.tool.clone(),
                     sculpted: t.sculpted,
+                    worn_j: t.worn_j,
                     parts: t
                         .parts
                         .iter()
@@ -647,7 +688,7 @@ impl Inventory {
                 Some(stats) => stats.is_valid(),
                 None => known_tool(&t.tool),
             };
-            if !usable {
+            if !usable || !t.worn_j.is_finite() || t.worn_j < 0.0 {
                 return Err(InventoryError::UnknownTool(t.tool.clone()));
             }
             let parts = t
@@ -665,6 +706,7 @@ impl Inventory {
                 tool: t.tool.clone(),
                 parts,
                 sculpted: t.sculpted,
+                worn_j: t.worn_j,
             });
         }
         for m in &save.machines {
@@ -753,6 +795,9 @@ pub struct ToolSave {
     /// The figures of a sculpted tool (R9; absent for a defined one).
     #[serde(default)]
     pub sculpted: Option<SculptedStats>,
+    /// Durability used up, in joules (R10; absent for a fresh tool).
+    #[serde(default)]
+    pub worn_j: f32,
 }
 
 /// A crafted, unplaced machine item in the player file.
