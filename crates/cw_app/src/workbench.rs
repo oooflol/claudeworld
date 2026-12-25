@@ -3,11 +3,12 @@
 //! the compiled component on the bench supply every frame. Its "Placed in world" section places
 //! the compiled component in the world (`crate::micro_world`).
 
+use crate::micro_sculpt::empty_grid;
 use cw_core::ids::MaterialId;
 use cw_data::{MaterialRegistry, Phase};
 use cw_sim_industry::{
-    BenchSupply, BlackBoxNode, Blueprint, CompiledBlackBox, MICRO_DIM, MicroGrid, MicroMesh,
-    REFERENCE_AMBIENT_K, bake_micro_mesh, compile_blackbox,
+    BenchSupply, BlackBoxNode, Blueprint, CompileError, CompiledBlackBox, MICRO_DIM, MicroGrid,
+    MicroMesh, REFERENCE_AMBIENT_K, bake_micro_mesh, compile_or_inert,
 };
 use cw_ui::{
     WorkbenchBench, WorkbenchBrush, WorkbenchCompiled, WorkbenchPanelData, WorkbenchPanelOutput,
@@ -42,7 +43,75 @@ pub struct WorkbenchTool {
     node: Option<BlackBoxNode>,
     bench: Option<WorkbenchBench>,
     stale: bool,
+    /// The window changed the grid since [`WorkbenchTool::take_edit`].
+    edited: bool,
     error: Option<String>,
+}
+
+/// A compiled and baked grid with its figures.
+#[derive(Clone)]
+pub struct CompiledPart {
+    /// The source grid.
+    pub grid: Arc<MicroGrid>,
+    /// The model (an inert body if `error` is set).
+    pub model: Arc<CompiledBlackBox>,
+    /// The surface mesh.
+    pub mesh: Arc<MicroMesh>,
+    /// The figures the panels show.
+    pub figures: WorkbenchCompiled,
+    /// Why the ports do not work yet.
+    pub error: Option<String>,
+}
+
+/// Compiles and bakes `grid`; ports that do not work yet leave an inert body.
+pub fn compile_part(
+    grid: &MicroGrid,
+    registry: &MaterialRegistry,
+) -> Result<CompiledPart, CompileError> {
+    let started = Instant::now();
+    let (bb, error) = compile_or_inert(grid, registry)?;
+    let mesh = bake_micro_mesh(grid, registry);
+    let compile_ms = started.elapsed().as_secs_f64() * 1e3;
+    let fuse_part = bb
+        .fuse_node
+        .and_then(|k| bb.nodes.get(k))
+        .map_or_else(String::new, |node| {
+            let name = registry
+                .get(node.material)
+                .map_or("?", |m| m.display_name.as_str());
+            if node.hot_spot {
+                format!("{name} hot spot")
+            } else {
+                name.to_owned()
+            }
+        });
+    let figures = WorkbenchCompiled {
+        resistance_ohm: bb.port_to_port_resistance_ohm(0, 1),
+        mass_g: bb.total_mass_kg * 1e3,
+        triangles: mesh.triangle_count(),
+        fuse_current_a: bb.fuse_current_a,
+        fuse_part,
+        compile_ms,
+        nodes: bb.nodes.len(),
+        cg_iterations: bb.stats.cg_iterations,
+        luminous_fraction: bb.luminous_fraction,
+        hash: bb.compiled_hash,
+    };
+    tracing::info!(
+        resistance_ohm = figures.resistance_ohm,
+        mass_g = figures.mass_g,
+        triangles = figures.triangles,
+        fuse_a = ?figures.fuse_current_a,
+        compile_ms,
+        "micro-component compiled"
+    );
+    Ok(CompiledPart {
+        grid: Arc::new(grid.clone()),
+        model: Arc::new(bb),
+        mesh: Arc::new(mesh),
+        figures,
+        error: error.map(|e| e.to_string()),
+    })
 }
 
 impl WorkbenchTool {
@@ -92,6 +161,7 @@ impl WorkbenchTool {
             node: None,
             bench: None,
             stale: false,
+            edited: false,
             error: None,
         };
         let pick = value(BLUEPRINT_KEY).map_or(0, |v| v.round().max(0.0) as usize);
@@ -118,58 +188,40 @@ impl WorkbenchTool {
     }
 
     fn compile(&mut self) {
-        let started = Instant::now();
-        let result = compile_blackbox(&self.grid, &self.registry);
-        let mesh = bake_micro_mesh(&self.grid, &self.registry);
-        let compile_ms = started.elapsed().as_secs_f64() * 1e3;
-        match result {
-            Ok(bb) => {
-                let part = |n: Option<usize>| {
-                    n.and_then(|k| bb.nodes.get(k))
-                        .map_or_else(String::new, |node| {
-                            let name = self
-                                .registry
-                                .get(node.material)
-                                .map_or("?", |m| m.display_name.as_str());
-                            if node.hot_spot {
-                                format!("{name} hot spot")
-                            } else {
-                                name.to_owned()
-                            }
-                        })
-                };
-                let figures = WorkbenchCompiled {
-                    resistance_ohm: bb.port_to_port_resistance_ohm(0, 1),
-                    mass_g: bb.total_mass_kg * 1e3,
-                    triangles: mesh.triangle_count(),
-                    fuse_current_a: bb.fuse_current_a,
-                    fuse_part: part(bb.fuse_node),
-                    compile_ms,
-                    nodes: bb.nodes.len(),
-                    cg_iterations: bb.stats.cg_iterations,
-                    luminous_fraction: bb.luminous_fraction,
-                    hash: bb.compiled_hash,
-                };
-                tracing::info!(
-                    resistance_ohm = figures.resistance_ohm,
-                    mass_g = figures.mass_g,
-                    triangles = figures.triangles,
-                    fuse_a = ?figures.fuse_current_a,
-                    compile_ms,
-                    "workbench compiled"
-                );
-                let bb = Arc::new(bb);
-                self.compiled_part = Some((Arc::new(self.grid.clone()), Arc::new(mesh)));
-                self.node = Some(BlackBoxNode::new(
-                    Arc::clone(&bb),
-                    REFERENCE_AMBIENT_K as f32,
-                ));
-                self.compiled = Some((bb, figures));
-                self.stale = false;
-                self.error = None;
-            }
+        match compile_part(&self.grid, &self.registry) {
+            Ok(CompiledPart { error: Some(e), .. }) => self.error = Some(format!("compile: {e}")),
+            Ok(part) => self.adopt_part(&part),
             Err(e) => self.error = Some(format!("compile: {e}")),
         }
+    }
+
+    fn adopt_part(&mut self, part: &CompiledPart) {
+        self.compiled_part = Some((Arc::clone(&part.grid), Arc::clone(&part.mesh)));
+        self.node = Some(BlackBoxNode::new(
+            Arc::clone(&part.model),
+            REFERENCE_AMBIENT_K as f32,
+        ));
+        self.compiled = Some((Arc::clone(&part.model), part.figures.clone()));
+        self.stale = false;
+        self.error = None;
+    }
+
+    /// Shows `grid` as it is sculpted in the world, with its compilation if the ports work.
+    pub fn show_sculpted(&mut self, grid: &MicroGrid, part: Option<&CompiledPart>) {
+        self.grid = grid.clone();
+        self.edited = false;
+        match part {
+            Some(p) if p.error.is_none() => self.adopt_part(p),
+            _ => {
+                self.stale = true;
+                self.error = part.and_then(|p| p.error.clone());
+            }
+        }
+    }
+
+    /// The grid, if the window changed it since the last call.
+    pub fn take_edit(&mut self) -> Option<MicroGrid> {
+        std::mem::take(&mut self.edited).then(|| self.grid.clone())
     }
 
     /// The last compiled component (grid, model, mesh), if any.
@@ -238,10 +290,12 @@ impl WorkbenchTool {
         let out = cw_ui::workbench_window(ctx, &mut self.panel, &data);
         if let Some(i) = out.load_blueprint {
             self.load(i);
+            self.edited |= self.error.is_none();
         }
         if out.clear {
             self.grid = empty_grid();
             self.stale = true;
+            self.edited = true;
         }
         for e in &out.edits {
             let p = (e.x, e.y, z);
@@ -260,6 +314,7 @@ impl WorkbenchTool {
                 },
             };
             self.stale |= changed;
+            self.edited |= changed;
         }
         if out.compile {
             self.compile();
@@ -310,15 +365,6 @@ impl WorkbenchTool {
             ledger_ok: node.invariants().is_ok(),
         });
     }
-}
-
-/// An empty 1 mm grid with the two ports A and B (no terminals yet).
-fn empty_grid() -> MicroGrid {
-    let mut g = MicroGrid::default();
-    for name in ["A", "B"] {
-        let _ = g.add_port(name);
-    }
-    g
 }
 
 #[cfg(test)]

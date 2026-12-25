@@ -276,6 +276,8 @@ struct Game {
     night_lights: crate::night_lights::NightLights,
     /// Compiled micro-components placed in the world (R8 Stage 1).
     micro: crate::micro_world::MicroWorldTool,
+    /// The in-world sculpting workspace (`Z`).
+    sculpt: crate::micro_sculpt::SculptTool,
     /// Harvests of the understory and their save (R8 stage 3).
     understory: crate::understory::UnderstoryTool,
     /// "Place in World" was clicked: placed at the crosshair in the next frame with the world.
@@ -896,6 +898,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || crate::workbench::KEYS.contains(&key.as_str())
             || crate::night_lights::KEYS.contains(&key.as_str())
             || crate::micro_world::KEYS.contains(&key.as_str())
+            || crate::micro_sculpt::KEYS.contains(&key.as_str())
             || sim_atmos::KEYS.contains(&key.as_str())
             || crate::m5_demo::KEYS.contains(&key.as_str())
             || crate::m6_demo::KEYS.contains(&key.as_str())
@@ -1269,6 +1272,8 @@ impl Game {
             crate::workbench::WorkbenchTool::new(Arc::clone(&registry), &opts.overrides);
         world_workbench.visible = false;
         let understory = crate::understory::UnderstoryTool::new(Some(&dir), renderer.smooth_mut());
+        let world_sculpt =
+            crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
         let world_micro = crate::micro_world::MicroWorldTool::new(
             Arc::clone(&registry),
             Some(&dir),
@@ -1333,6 +1338,7 @@ impl Game {
             workbench: Some(world_workbench),
             night_lights: crate::night_lights::NightLights::new(&opts.overrides, None, None),
             micro: world_micro,
+            sculpt: world_sculpt,
             understory,
             micro_place_requested: false,
             sim_gpu,
@@ -1548,6 +1554,7 @@ impl Game {
             .map(|_| crate::workbench::WorkbenchTool::new(Arc::clone(&registry), &opts.overrides));
         let scene_micro =
             crate::micro_world::MicroWorldTool::new(Arc::clone(&registry), None, &opts.overrides);
+        let sculpt = crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
         Ok(Self {
             registry,
             renderer,
@@ -1598,6 +1605,7 @@ impl Game {
             workbench,
             night_lights,
             micro: scene_micro,
+            sculpt,
             understory: Default::default(),
             micro_place_requested: false,
             lab,
@@ -1805,10 +1813,12 @@ impl Game {
     }
 }
 
-/// A `--screenshot` run that keeps the egui windows (`--set shot_ui=1`).
+/// A `--screenshot` run that keeps the egui windows (`--set shot_ui=1`; the sculpting demo has
+/// its strip on unless `shot_ui=0`).
 fn shot_ui(opts: &Options) -> bool {
-    opts.screenshot.is_some()
-        && sim_hydro::override_value(&opts.overrides, SHOT_UI_KEY).is_some_and(|v| v > 0.5)
+    let value = |key| sim_hydro::override_value(&opts.overrides, key);
+    let on = value(SHOT_UI_KEY).or_else(|| value(crate::micro_sculpt::DEMO_KEY));
+    opts.screenshot.is_some() && on.is_some_and(|v| v > 0.5)
 }
 
 impl App {
@@ -1944,6 +1954,9 @@ impl App {
         }
         match self.draw_frame(dt_s) {
             Ok(true) => {
+                if let Some(on) = self.game.as_mut().and_then(|g| g.sculpt.take_grab()) {
+                    self.set_grab(on);
+                }
                 self.frames_presented += 1;
                 if let Some(game) = self.game.as_mut() {
                     let (sim_ms, _) = game.sim.last_frame();
@@ -2523,6 +2536,7 @@ impl App {
             }
         }
         if let Some(smooth) = game.renderer.smooth_mut() {
+            bend.extend(game.sculpt.bend_actor());
             smooth.set_bend_actors(&bend);
         }
         if let Some(industry) = game.industry.as_ref() {
@@ -2539,6 +2553,12 @@ impl App {
         // (their glowing ones become point lights there).
         if let Some(l) = lease.as_mut() {
             game.micro.place_demo(l.world(), &game.camera);
+            game.sculpt.update_world(
+                l.world(),
+                &game.camera,
+                &mut game.micro,
+                game.workbench.as_mut(),
+            );
             if std::mem::take(&mut game.micro_place_requested) {
                 match game
                     .workbench
@@ -2554,11 +2574,20 @@ impl App {
                 }
             }
         }
+        game.sculpt.frame(
+            demo_dt_s as f32,
+            &self.input.keys,
+            game.settings.fov_y_deg,
+            (gfx.gpu.config.width, gfx.gpu.config.height),
+            &mut game.micro,
+            game.workbench.as_mut(),
+        );
         game.micro.step(game.industry.as_ref(), demo_dt_s);
         game.micro.append_lights(&mut point_lights);
         let micro_instances = game.micro.instances();
         if let Some(smooth) = game.renderer.smooth_mut() {
             smooth.set_micro_devices(&micro_instances);
+            smooth.set_sculpt_overlay(game.sculpt.overlay());
         }
         let bench_lumens = game
             .workbench
@@ -2770,10 +2799,15 @@ impl App {
         let tier_before = tier;
         let output = gfx.egui_ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
-            draw_crosshair(&ctx);
+            // The workspace has the screen to itself: its strip, the workbench on request.
+            let sculpting = game.sculpt.captures_input();
+            if !sculpting {
+                draw_crosshair(&ctx);
+            }
+            game.sculpt.hud(&ctx, &game.micro);
             game.player.hud(&ctx, game.industry.as_mut());
             game.understory.hud(&ctx, dt_s);
-            if let Some(lab) = game.lab.as_mut() {
+            if let Some(lab) = game.lab.as_mut().filter(|_| !sculpting) {
                 lab.ui(
                     &ctx,
                     &mut game.camera,
@@ -2795,6 +2829,9 @@ impl App {
                 );
                 game.micro_place_requested |= out.place;
                 game.micro.apply(&out);
+            }
+            if sculpting {
+                return;
             }
             let max_panel_h = (ctx.content_rect().height() - 48.0).max(240.0);
             egui::Window::new("Debug")
@@ -3163,7 +3200,7 @@ impl App {
             queue,
             &mut encoder,
             &view,
-            &game.camera.view(),
+            &game.sculpt.view(&game.camera),
             &game.settings,
         );
         {
@@ -3695,7 +3732,38 @@ impl App {
         true
     }
 
+    /// Keys while the sculpting workspace is open. Returns whether it took the key.
+    fn sculpt_key(&mut self, key: KeyCode) -> bool {
+        let Some(g) = self.game.as_mut().filter(|g| g.sculpt.captures_input()) else {
+            return false;
+        };
+        let typing = self
+            .gfx
+            .as_ref()
+            .is_some_and(|gfx| gfx.egui_ctx.egui_wants_keyboard_input());
+        let keys = &self.input.keys;
+        let command = [
+            KeyCode::SuperLeft,
+            KeyCode::SuperRight,
+            KeyCode::ControlLeft,
+            KeyCode::ControlRight,
+        ]
+        .iter()
+        .any(|k| keys.contains(k));
+        if key == crate::micro_world::WORKBENCH_KEY {
+            if let Some(w) = g.workbench.as_mut().filter(|_| !typing) {
+                w.visible = !w.visible;
+            }
+        } else if !typing || key == KeyCode::Escape {
+            g.sculpt.key(key, command);
+        }
+        true
+    }
+
     fn key_pressed(&mut self, event_loop: &ActiveEventLoop, key: KeyCode) {
+        if self.sculpt_key(key) {
+            return;
+        }
         if self.lab_key(key) {
             return;
         }
@@ -3736,6 +3804,12 @@ impl App {
             crate::micro_world::WORKBENCH_KEY => {
                 if let Some(w) = self.game.as_mut().and_then(|g| g.workbench.as_mut()) {
                     w.visible = !w.visible;
+                }
+            }
+            crate::micro_sculpt::SCULPT_KEY => {
+                if let Some(g) = self.game.as_mut() {
+                    let drawable = g.renderer.smooth_mut().is_some();
+                    g.sculpt.request_enter(drawable);
                 }
             }
             KeyCode::KeyF => {
@@ -3846,6 +3920,13 @@ impl ApplicationHandler for App {
         if let Some(gfx) = self.gfx.as_mut() {
             let _ = gfx.egui_state.on_window_event(&gfx.window, &event);
             egui_wants_pointer = gfx.egui_ctx.egui_wants_pointer_input();
+            if let Some(game) = self.game.as_mut().filter(|g| g.sculpt.captures_input()) {
+                let size = (gfx.gpu.config.width, gfx.gpu.config.height);
+                game.sculpt.pointer_event(&event, egui_wants_pointer, size);
+                if matches!(event, WindowEvent::MouseInput { .. }) {
+                    return;
+                }
+            }
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
