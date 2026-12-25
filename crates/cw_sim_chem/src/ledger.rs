@@ -130,20 +130,23 @@ pub struct EnergyLedger {
     pub shaft_generated_j: f64,
     /// Power the networks handed to consumers.
     pub power_allocated_j: f64,
+    /// Power the networks handed to external taps (loads outside the factory).
+    pub power_exported_j: f64,
     /// Work the reactions consumed.
     pub work_done_j: f64,
 }
 
 impl EnergyLedger {
-    /// The rules that hold by construction: no network hands out more than it produced and no
-    /// machine consumes more than it was handed.
+    /// The rules that hold by construction: no network hands out (to consumers and external
+    /// taps) more than it produced and no machine consumes more than it was handed.
     pub fn check(&self) -> Vec<String> {
         let mut v = Vec::new();
         let slack = |x: f64| x * (1.0 + ENERGY_REL_TOL) + ENERGY_ABS_TOL_J;
-        if self.power_allocated_j > slack(self.shaft_generated_j) {
+        let handed_out = self.power_allocated_j + self.power_exported_j;
+        if handed_out > slack(self.shaft_generated_j) {
             v.push(format!(
-                "power handed out {:.6} J exceeds the {:.6} J generated",
-                self.power_allocated_j, self.shaft_generated_j
+                "power handed out {:.6} J ({:.6} J to taps) exceeds the {:.6} J generated",
+                handed_out, self.power_exported_j, self.shaft_generated_j
             ));
         }
         if self.work_done_j > slack(self.power_allocated_j) {

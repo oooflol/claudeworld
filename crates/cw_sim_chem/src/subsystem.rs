@@ -101,6 +101,8 @@ impl Industry {
                 vent_open: m.vent_open,
                 power_in_w: m.power_in_w,
                 power_out_w: m.power_out_w,
+                power_exported_w: m.power_exported_w,
+                exported_j: m.exported_j,
                 solids_mg: m.solids_mg.iter().map(|(k, v)| (*k, *v)).collect(),
                 gases_umol: m.gases_umol.clone(),
                 solid_total_mg: m.solid_total_mg(),
