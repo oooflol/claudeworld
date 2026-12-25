@@ -471,7 +471,8 @@ fn build_tile(
             normal: normal.to_array(),
             mat_ids,
             mat_weights,
-            ao,
+            ao: crate::mesher::unorm16(ao),
+            sky_vis: u16::MAX,
         }
     };
 

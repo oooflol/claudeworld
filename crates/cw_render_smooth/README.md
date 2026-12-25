@@ -376,3 +376,21 @@ Voxels stay the truth; meshes here are proxies of them.
   - Clear summer: ≈+0.1 ms over the previous build.
   - Rain: ≈+0.32 ms over clear; snow: ≈+0.29 ms over clear.
   - The precipitation pass alone: 0.06 ms in rain, 0.04 ms in snow.
+
+## Underground sky occlusion (Round 8 Stage 2)
+
+- `sky_vis.rs`: `SkyProbe` bakes a per-vertex sky visibility during background meshing. Probes
+  on a 4-voxel lattice (built lazily per chunk) each cast 23 weighted rays (zenith, 60, 30 and
+  5 degrees elevation, up to 2.7 m); a ray that runs out counts as open only if no solid voxel
+  lies in the column above its end. Bricks are classified once (air / solid / mixed). Vertices
+  interpolate the non-solid probes trilinearly (or cast their own normal-weighted rays when all
+  probes around them are solid). Integer cell coordinates keep chunk seams bit-identical.
+- `Vertex` keeps 36 B: `ao: u16, sky_vis: u16` (unorm16, attribute `Unorm16x2`; `mesher::unorm16`,
+  `Vertex::ao_f32`, `Vertex::sky_vis_f32`). Far terrain is always open (`u16::MAX`).
+- `smooth_terrain.wgsl`: the chunk pass carries sky visibility in the far pass's `keep_sky`
+  varying (location 8, no extra interpolant). Sky-SH ambient and rim × `mix(0.03, 1, sky)`,
+  wetness and snow × `smoothstep(0.35, 0.75, sky)`; the sun (shadowed as before) and point
+  lights are not scaled. `fs_chunk` stays discard-free.
+- Cost: bake about 0.2 µs per vertex (0.4 to 0.6 ms of a 3.4 ms chunk mesh). GPU, outdoor
+  daytime (`2150,240,2300,30,-12`, 4 interleaved pairs against a build with sky fixed to 1):
+  total +0.02 ms, primary +0.05 ms median, within noise.

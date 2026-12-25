@@ -37,6 +37,7 @@ mod resolve_fused;
 pub mod scan_tex;
 pub mod scatter;
 pub mod seam_field;
+mod sky_vis;
 mod smoke;
 pub mod terrain_tex;
 pub mod trees;

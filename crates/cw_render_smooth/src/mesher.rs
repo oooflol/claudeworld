@@ -15,6 +15,7 @@
 //! between chunks of different levels.
 
 use crate::MesherKind;
+use crate::sky_vis::{SkyProbe, ray_origin};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Mat3, UVec3, Vec3};
@@ -67,9 +68,13 @@ pub struct Vertex {
     pub mat_ids: [u8; 4],
     /// Share of each material in `[0, 255]` (sums to 255).
     pub mat_weights: [u8; 4],
-    /// Baked ambient occlusion in `[0, 1]`: 1 on open ground, lower in cavities and under
-    /// overhangs.
-    pub ao: f32,
+    /// Baked ambient occlusion as unorm16 (see [`Vertex::ao_f32`]): 1 on open ground, lower in
+    /// cavities and under overhangs.
+    pub ao: u16,
+    /// Baked sky visibility as unorm16 (see [`Vertex::sky_vis_f32`] and the `sky_vis` module):
+    /// 1 under the open sky, about 0 deep in a cave. Shares the 4 bytes of the old `f32` AO, so
+    /// the vertex stays 36 bytes.
+    pub sky_vis: u16,
 }
 
 impl Default for Vertex {
@@ -79,8 +84,26 @@ impl Default for Vertex {
             normal: [0.0; 3],
             mat_ids: [0; 4],
             mat_weights: [255, 0, 0, 0],
-            ao: 1.0,
+            ao: u16::MAX,
+            sky_vis: u16::MAX,
         }
+    }
+}
+
+/// Packs a value in `[0, 1]` (clamped) as unorm16.
+pub fn unorm16(v: f32) -> u16 {
+    (v.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+impl Vertex {
+    /// Baked ambient occlusion in `[0, 1]`.
+    pub fn ao_f32(&self) -> f32 {
+        f32::from(self.ao) / 65535.0
+    }
+
+    /// Baked sky visibility in `[0, 1]`.
+    pub fn sky_vis_f32(&self) -> f32 {
+        f32::from(self.sky_vis) / 65535.0
     }
 }
 
@@ -115,11 +138,7 @@ impl ChunkMesh {
                 .chunks_exact(3)
                 .all(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2])
             && self.vertices.iter().all(|v| {
-                v.pos
-                    .iter()
-                    .chain(&v.normal)
-                    .chain(Some(&v.ao))
-                    .all(|c| c.is_finite())
+                v.pos.iter().chain(&v.normal).all(|c| c.is_finite())
                     && v.mat_weights.iter().map(|&w| u32::from(w)).sum::<u32>() == 255
             })
     }
@@ -354,14 +373,14 @@ impl Window {
 }
 
 /// Voxel access around one chunk through its 3^3 neighbourhood of slots.
-struct Sampler<'a> {
+pub(crate) struct Sampler<'a> {
     slots: [Option<&'a ChunkSlot>; 27],
     bounds: VoxelBounds,
     pos: ChunkPos,
 }
 
 impl<'a> Sampler<'a> {
-    fn new<W: VoxelRead + ?Sized>(world: &'a W, pos: ChunkPos) -> Self {
+    pub(crate) fn new<W: VoxelRead + ?Sized>(world: &'a W, pos: ChunkPos) -> Self {
         let mut slots: [Option<&ChunkSlot>; 27] = [None; 27];
         for dz in -1..=1 {
             for dy in -1..=1 {
@@ -381,7 +400,7 @@ impl<'a> Sampler<'a> {
     /// The voxel at chunk-local voxel coordinates `l` (which may lie up to one chunk outside).
     /// Outside the world is air (`None`; the world's edge gets walls); a chunk that is merely not
     /// loaded yet repeats the nearest voxel of the chunk being meshed.
-    fn voxel(&self, l: IVec3) -> Option<Voxel> {
+    pub(crate) fn voxel(&self, l: IVec3) -> Option<Voxel> {
         let c = IVec3::new(l.x.div_euclid(N), l.y.div_euclid(N), l.z.div_euclid(N));
         let si = ((c.x + 1) + 3 * ((c.y + 1) + 3 * (c.z + 1))) as usize;
         let (slot, r) = match self.slots[si] {
@@ -396,6 +415,17 @@ impl<'a> Sampler<'a> {
             ChunkSlot::Uniform(v) => *v,
             ChunkSlot::Mixed(chunk) => chunk.get(UVec3::new(r.x as u32, r.y as u32, r.z as u32)),
         })
+    }
+
+    /// The 27 slots around the chunk, x fastest (index `(dx + 1) + 3 (dy + 1) + 9 (dz + 1)`).
+    pub(crate) fn slots(&self) -> &[Option<&'a ChunkSlot>; 27] {
+        &self.slots
+    }
+
+    /// Whether the chunk at offset `c` (each axis `-1..=1`) from the meshed chunk lies inside
+    /// the world.
+    pub(crate) fn in_world(&self, c: IVec3) -> bool {
+        self.bounds.contains(VoxelPos((self.pos.0 + c) * N))
     }
 
     /// Material index of the voxel at `l` (see [`Sampler::voxel`]).
@@ -1006,7 +1036,8 @@ pub(crate) fn mesh_chunk_lod_no_skirts<W: VoxelRead + ?Sized>(
     lod: u8,
 ) -> ChunkMesh {
     let window = sample_window(world, table, pos, lod, None);
-    mesh_window(&window, kind, lod)
+    let mut sky = SkyProbe::new(world, table, pos);
+    mesh_window(&window, kind, lod, &mut sky)
 }
 
 /// Like [`mesh_chunk_lod`], reading the voxels in `mask` as air.
@@ -1020,7 +1051,8 @@ pub fn mesh_chunk_lod_masked<W: VoxelRead + ?Sized>(
 ) -> ChunkMesh {
     let lod = lod.min(MAX_LOD);
     let window = sample_window(world, table, pos, lod, Some(mask));
-    let mut mesh = mesh_window(&window, kind, lod);
+    let mut sky = SkyProbe::new(world, table, pos);
+    let mut mesh = mesh_window(&window, kind, lod, &mut sky);
     append_boundary_skirts(&mut mesh, 1usize << lod);
     unify_triangle_materials(&mut mesh);
     mesh
@@ -1072,7 +1104,7 @@ pub fn append_boundary_skirts(mesh: &mut ChunkMesh, stride: usize) {
     }
 }
 
-fn mesh_window(w: &Window, kind: MesherKind, lod: u8) -> ChunkMesh {
+fn mesh_window(w: &Window, kind: MesherKind, lod: u8, sky: &mut SkyProbe<'_>) -> ChunkMesh {
     let mut mesh = ChunkMesh::default();
     if !(w.any_solid && w.any_air) {
         return mesh;
@@ -1185,17 +1217,19 @@ fn mesh_window(w: &Window, kind: MesherKind, lod: u8) -> ChunkMesh {
                 let local =
                     (Vec3::new(cx as f32, cy as f32, cz as f32) + p + Vec3::splat(0.5)) * cell_m;
                 cell_vertex[ci(cx, cy, cz)] = mesh.vertices.len() as u32;
+                let (ray_base, ray_frac) = ray_origin(IVec3::new(cx, cy, cz), p, normal, w.stride);
                 mesh.vertices.push(Vertex {
                     pos: local.to_array(),
                     normal: normal.to_array(),
                     mat_ids,
                     mat_weights,
-                    ao: vertex_ao(
+                    ao: unorm16(vertex_ao(
                         &w.density,
                         g,
                         Vec3::new(px as f32, py as f32, pz as f32) + pc,
                         normal,
-                    ),
+                    )),
+                    sky_vis: unorm16(sky.sky_vis(ray_base, ray_frac, normal)),
                 });
             }
         }
@@ -1397,18 +1431,18 @@ mod tests {
             fill(&mut w, [0, 0, 0], [96, 40, 96]);
             let plane = mesh_chunk(&w, &t, ChunkPos::new(1, 1, 1), kind);
             assert!(!plane.vertices.is_empty());
-            assert!(plane.vertices.iter().all(|v| v.ao > 0.85), "{kind:?}");
+            assert!(plane.vertices.iter().all(|v| v.ao_f32() > 0.85), "{kind:?}");
 
             // A narrow slot (2 voxels wide, 8 deep) cut into the plane.
             fill_air(&mut w, [47, 28, 40], [49, 40, 60]);
             let slot = mesh_chunk(&w, &t, ChunkPos::new(1, 1, 1), kind);
-            let min = slot.vertices.iter().map(|v| v.ao).fold(1.0, f32::min);
+            let min = slot.vertices.iter().map(|v| v.ao_f32()).fold(1.0, f32::min);
             assert!(min < 0.65, "{kind:?}: darkest slot vertex {min}");
         }
     }
 
     #[test]
-    fn ao_matches_across_chunk_seams() {
+    fn ao_and_sky_vis_match_across_chunk_seams() {
         let t = table();
         let mut w = wavy_world();
         fill_air(&mut w, [28, 30, 40], [36, 60, 44]);
@@ -1426,12 +1460,8 @@ mod tests {
                             && (vb.pos[2] - va.pos[2]).abs() < 1.0e-5
                     });
                     if let Some(vb) = vb {
-                        assert!(
-                            (va.ao - vb.ao).abs() < 1.0e-5,
-                            "{kind:?} lod {lod}: {} vs {}",
-                            va.ao,
-                            vb.ao
-                        );
+                        assert_eq!(va.ao, vb.ao, "{kind:?} lod {lod}: ao");
+                        assert_eq!(va.sky_vis, vb.sky_vis, "{kind:?} lod {lod}: sky_vis");
                         checked += 1;
                     }
                 }

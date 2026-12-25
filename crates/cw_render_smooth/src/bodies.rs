@@ -204,7 +204,7 @@ pub fn mesh_body_voxels(
                         pos: p.to_array(),
                         normal: v.normal,
                         color_rough: [col.x, col.y, col.z, rough],
-                        ao: v.ao,
+                        ao: v.ao_f32(),
                     });
                 }
                 out.indices.extend(mesh.indices.iter().map(|i| i + base));
