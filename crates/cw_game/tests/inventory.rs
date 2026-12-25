@@ -817,6 +817,7 @@ fn a_tool_part_keeps_its_role_in_the_save() {
             material: MaterialId(1),
             mass_mg: 5,
         }],
+        sculpted: None,
     };
     let mut inv = Inventory::new();
     inv.add_tool(item);
