@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 /// Query slots written per frame. The ray marcher uses the first ten: begin/end of the primary,
 /// shadow, lighting and TAA (resolve + present) passes, then of the smoke passes (only valid when
 /// they ran). The smooth renderer uses all thirty, see [`GpuTimer::record_smooth`].
-pub const QUERY_COUNT: u32 = 30;
+pub const QUERY_COUNT: u32 = 32;
+const _: () = assert!(
+    smooth_slots::PRECIP + 2 <= QUERY_COUNT,
+    "the precipitation slots must fit the query set"
+);
 
 /// Smooth renderer query layout: begin/end pairs of the three shadow cascades (slots 0 to 5), the
 /// opaque main pass, the water pass, the smoke pass, the TAAU resolve + tonemap passes, the
@@ -44,6 +48,8 @@ pub mod smooth_slots {
     pub const HYDRO_SURFACE: u32 = 26;
     /// Ambient particle pass (pollen, falling leaves, fireflies) begin.
     pub const AMBIENT: u32 = 28;
+    /// Precipitation pass (rain streaks, snowflakes) begin.
+    pub const PRECIP: u32 = 30;
 }
 const RING: usize = 8;
 const IDLE: u8 = 0;
@@ -81,6 +87,9 @@ pub struct GpuTimings {
     /// Smooth renderer: the ambient particles (pollen, falling leaves, fireflies); 0 when none
     /// are drawn and for the ray marcher.
     pub ambient_ms: f32,
+    /// Smooth renderer: the rain streaks and snowflakes; 0 when nothing falls and for the ray
+    /// marcher.
+    pub precip_ms: f32,
     /// Smooth renderer: idle time between timed passes (`total_ms` minus the passes). Foreign
     /// queue work submitted between the frame's passes (a GPU simulation tick) lands here
     /// instead of in the next pass; 0 for the ray marcher.
@@ -228,6 +237,7 @@ impl GpuTimer {
                     cloud_ms: 0.0,
                     water_ms: 0.0,
                     ambient_ms: 0.0,
+                    precip_ms: 0.0,
                     gap_ms: 0.0,
                 };
                 self.latest = Some(timings);
@@ -275,10 +285,11 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         (smooth_slots::WATER, 2),
         (smooth_slots::SMOKE, 3),
         (smooth_slots::AMBIENT, 8),
+        (smooth_slots::PRECIP, 9),
         (smooth_slots::EXPOSURE, 5),
         (smooth_slots::RESOLVE, 4),
     ];
-    let mut parts = [0u64; 9];
+    let mut parts = [0u64; 10];
     let mut gap = 0u64;
     let mut first: Option<u64> = None;
     let mut prev_end = 0u64;
@@ -310,6 +321,7 @@ fn smooth_timings(ts: &[u64], written: u32, period_ns: f32) -> GpuTimings {
         cloud_ms: ms(parts[7]),
         water_ms: ms(parts[2]),
         ambient_ms: ms(parts[8]),
+        precip_ms: ms(parts[9]),
         gap_ms: ms(gap),
     }
 }
@@ -378,6 +390,19 @@ mod tests {
         let t = smooth_timings(&ts, w, 1.0e6);
         assert_eq!(t.ambient_ms, 1.0);
         assert_eq!(t.lighting_ms, 1.0);
+        assert_eq!(t.total_ms, 12.0);
+    }
+
+    #[test]
+    fn the_precipitation_is_billed_on_its_own() {
+        let (ts, w) = stamps(&[
+            (smooth_slots::MAIN, 0, 8),
+            (smooth_slots::AMBIENT, 8, 9),
+            (smooth_slots::PRECIP, 9, 11),
+            (smooth_slots::RESOLVE, 11, 12),
+        ]);
+        let t = smooth_timings(&ts, w, 1.0e6);
+        assert_eq!((t.ambient_ms, t.precip_ms), (1.0, 2.0));
         assert_eq!(t.total_ms, 12.0);
     }
 
