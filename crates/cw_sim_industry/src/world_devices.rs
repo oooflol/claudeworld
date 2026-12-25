@@ -367,6 +367,26 @@ impl MicroDeviceWorld {
         &mut self.devices[at]
     }
 
+    /// Swaps the component of device `id` for a newly compiled one at `pose`; its supply and
+    /// switch stay, it starts cold with a closed fuse and fresh books. Returns whether the
+    /// device exists.
+    pub fn replace(
+        &mut self,
+        id: u32,
+        part: (Arc<MicroGrid>, Arc<CompiledBlackBox>, Arc<MicroMesh>),
+        pose: DevicePose,
+    ) -> bool {
+        let ambient_k = self.ambient_k;
+        let Some(d) = self.device_mut(id) else {
+            return false;
+        };
+        (d.grid, d.compiled, d.mesh) = part;
+        d.pose = pose;
+        d.node = BlackBoxNode::new(Arc::clone(&d.compiled), ambient_k);
+        d.reading = DeviceReading::default();
+        true
+    }
+
     /// Restores a device's thermal state and fuse (a save of the same compiled model).
     pub(crate) fn restore_state(device: &mut PlacedMicroDevice, state: BlackBoxState) {
         device.node.set_state(state);

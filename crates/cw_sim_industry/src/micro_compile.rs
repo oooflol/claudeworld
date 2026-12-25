@@ -406,6 +406,20 @@ pub fn compile_blackbox(
     Ok(model)
 }
 
+/// Compiles `grid`; a component whose ports cannot be used yet (no terminal, a terminal on an
+/// insulator, no solution) becomes an inert body instead: exact mass and heat, no terminals. The
+/// second value says why.
+pub fn compile_or_inert(
+    grid: &MicroGrid,
+    registry: &MaterialRegistry,
+) -> Result<(CompiledBlackBox, Option<CompileError>), CompileError> {
+    match compile_blackbox(grid, registry) {
+        Ok(model) => Ok((model, None)),
+        Err(e @ CompileError::UnknownMaterial(_)) => Err(e),
+        Err(e) => Ok((compile_blackbox(&grid.without_ports(), registry)?, Some(e))),
+    }
+}
+
 /// Material constants per cell (`None` for empty cells).
 fn cell_props(
     grid: &MicroGrid,

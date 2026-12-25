@@ -5,6 +5,7 @@ use cw_data::MaterialRegistry;
 use cw_sim_industry::{
     BenchSupply, Blueprint, DEFAULT_DEVICE_SCALE_M, DevicePose, Feed, Generator, MicroDeviceWorld,
     MicroWorldSave, REFERENCE_AMBIENT_K, WIRING_RANGE_M, bake_micro_mesh, compile_blackbox,
+    compile_or_inert,
 };
 use std::sync::Arc;
 
@@ -234,4 +235,37 @@ fn save_and_load_round_trip_exactly() {
     let mut bad = save;
     bad.devices[0].grid.materials[0] = "unobtainium".into();
     assert!(MicroDeviceWorld::from_save(&bad, &reg, AMBIENT_K).is_err());
+}
+
+#[test]
+fn a_half_finished_component_is_inert_and_survives_a_save_and_a_replacement() {
+    let reg = registry();
+    let mut world = MicroDeviceWorld::new(AMBIENT_K);
+    let id = place(&mut world, &reg, Blueprint::MicroLamp, 0.0, 12.0);
+    world.bench_on = true;
+    world.step(&[], DT_S);
+    assert!(world.devices()[0].reading().power_w > 1.0);
+    // Take the terminals of port B away: the ports are unusable, the mass is not.
+    let mut grid = Blueprint::MicroLamp.build(&reg).expect("lamp");
+    let b = grid.ports()[1].clone();
+    for c in &b.cells {
+        grid.set_port_cell(b.id, *c, false).expect("terminal off");
+    }
+    assert!(compile_blackbox(&grid, &reg).is_err());
+    let (model, why) = compile_or_inert(&grid, &reg).expect("inert");
+    assert!(why.is_some() && model.port_names.is_empty());
+    assert_eq!(model.total_mass_kg, grid.total_mass_kg(&reg));
+    let mesh = Arc::new(bake_micro_mesh(&grid, &reg));
+    let pose = world.devices()[0].pose;
+    let part = (Arc::new(grid.clone()), Arc::new(model), mesh);
+    assert!(!world.replace(id + 1, part.clone(), pose));
+    assert!(world.replace(id, part, pose));
+    world.step(&[], DT_S);
+    let d = &world.devices()[0];
+    assert!((d.id, d.supply_v, d.powered) == (id, 12.0, true) && d.reading().power_w == 0.0);
+    world.invariants().expect("books");
+    let text = world.to_save(&reg).to_ron().expect("ron");
+    let save = MicroWorldSave::from_ron(&text).expect("parse");
+    let loaded = MicroDeviceWorld::from_save(&save, &reg, AMBIENT_K).expect("load");
+    assert_eq!(*loaded.devices()[0].grid, grid);
 }

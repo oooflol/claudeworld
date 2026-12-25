@@ -5,7 +5,7 @@
 
 use crate::bench::BenchSupply;
 use crate::error::{CompileError, GridError};
-use crate::micro_compile::compile_blackbox;
+use crate::micro_compile::compile_or_inert;
 use crate::micro_grid::{MICRO_CELLS, MicroGrid, cell_pos};
 use crate::micro_mesh::bake_micro_mesh;
 use crate::micro_thermal::BlackBoxState;
@@ -259,7 +259,7 @@ impl MicroDeviceWorld {
             let (grid, compiled, mesh) = match built.get(&key) {
                 Some(b) => b.clone(),
                 None => {
-                    let compiled = Arc::new(compile_blackbox(&grid, registry)?);
+                    let compiled = Arc::new(compile_or_inert(&grid, registry)?.0);
                     let mesh = Arc::new(bake_micro_mesh(&grid, registry));
                     let b = (Arc::new(grid), compiled, mesh);
                     built.insert(key, b.clone());

@@ -48,9 +48,10 @@ pub fn bake_micro_mesh(grid: &MicroGrid, registry: &MaterialRegistry) -> MicroMe
             None
         }
     };
-    let Some((lo, hi)) = occupied_bounds(grid) else {
+    let Some((lo, hi)) = grid.occupied_bounds() else {
         return MicroMesh::default();
     };
+    let (lo, hi) = (lo.map(i32::from), hi.map(i32::from));
     let cell_m = grid.cell_m();
     let mut mesh = MicroMesh {
         bounds_m: std::array::from_fn(|i| (hi[i] - lo[i]) as f32 * cell_m),
@@ -106,22 +107,6 @@ pub fn bake_micro_mesh(grid: &MicroGrid, registry: &MaterialRegistry) -> MicroMe
         }
     }
     mesh
-}
-
-/// Inclusive-exclusive bounds of the occupied cells, `None` if the grid is empty.
-fn occupied_bounds(grid: &MicroGrid) -> Option<([i32; 3], [i32; 3])> {
-    let mut lo = [i32::MAX; 3];
-    let mut hi = [i32::MIN; 3];
-    for (i, c) in grid.cells().iter().enumerate() {
-        if c.is_some() {
-            let p = crate::micro_grid::cell_pos(i);
-            for (k, v) in [p.0, p.1, p.2].into_iter().enumerate() {
-                lo[k] = lo[k].min(i32::from(v));
-                hi[k] = hi[k].max(i32::from(v) + 1);
-            }
-        }
-    }
-    (lo[0] != i32::MAX).then_some((lo, hi))
 }
 
 /// Greedy rectangle merge of a 32 x 32 mask (rows `v`, columns `u`); clears it as it goes.
