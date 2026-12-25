@@ -925,6 +925,8 @@ version = "0.1.0"
 dependencies = [
  "cw_core",
  "cw_data",
+ "ron",
+ "serde",
  "thiserror 2.0.21",
 ]
 
