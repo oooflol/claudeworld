@@ -15,8 +15,8 @@ use cw_render::PointLight;
 use cw_render_smooth::{MaterialGlow, MicroDeviceInstance, MicroDeviceMesh, WireMeshes, WireSpan};
 use cw_sim_industry::{
     BenchSupply, Blueprint, CompiledBlackBox, DEFAULT_DEVICE_SCALE_M, DevicePose, Feed,
-    MicroDeviceWorld, MicroGrid, MicroMesh, MicroWorldSave, PinRef, REFERENCE_AMBIENT_K, WireStock,
-    bake_micro_mesh, compile_blackbox, knife_switch,
+    MicroDeviceWorld, MicroGrid, MicroMesh, MicroWorldSave, Pin, PinRef, REFERENCE_AMBIENT_K,
+    WireStock, bake_micro_mesh, compile_blackbox, knife_switch,
 };
 use cw_ui::WorkbenchPlaced;
 use cw_voxel::{UnloadedPolicy, VoxelWorld};
@@ -45,6 +45,17 @@ pub const DEMO_AHEAD_M: f64 = 1.3;
 const DEMO_SIDE_M: f64 = 0.36;
 /// How long the spark of a blown fuse lasts, s.
 const SPARK_S: f32 = 0.35;
+
+/// A terminal fed by a turbine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeedPoint {
+    /// The generator.
+    pub generator: u64,
+    /// The terminal, world metres.
+    pub pin_m: DVec3,
+    /// Height of the ground there, m.
+    pub ground_m: f64,
+}
 
 /// The placed devices of the app.
 pub struct MicroWorldTool {
@@ -395,6 +406,52 @@ impl MicroWorldTool {
         out
     }
 
+    /// Where the turbines' supply comes in: one terminal per circuit that runs on one now.
+    pub fn feed_points(&self) -> Vec<FeedPoint> {
+        // Every device stands for the circuit under the lowest id wired to it.
+        let mut circuit: BTreeMap<u32, u32> =
+            self.world.devices().iter().map(|d| (d.id, d.id)).collect();
+        for _ in 0..circuit.len() {
+            let mut changed = false;
+            for w in self.world.wires() {
+                let ends = [w.from.device, w.to.device];
+                let Some(low) = ends.iter().filter_map(|d| circuit.get(d)).min().copied() else {
+                    continue;
+                };
+                for d in ends {
+                    changed |= circuit.insert(d, low) != Some(low);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let first = |d: &&cw_sim_industry::PlacedMicroDevice| circuit.get(&d.id) == Some(&d.id);
+        (self.world.devices().iter().filter(first))
+            .filter_map(|d| {
+                let Feed::Generator(generator) = d.reading().feed else {
+                    return None;
+                };
+                let taken = |p: &Pin| {
+                    let at = PinRef {
+                        device: d.id,
+                        pin: *p,
+                    };
+                    self.world
+                        .wires()
+                        .iter()
+                        .any(|w| w.from == at || w.to == at)
+                };
+                let pin = Pin::BOTH.into_iter().find(|p| !taken(p)).unwrap_or(Pin::A);
+                Some(FeedPoint {
+                    generator,
+                    pin_m: d.pin_position_m(pin)?,
+                    ground_m: d.pose.pos_m.y,
+                })
+            })
+            .collect()
+    }
+
     fn wire_spans(&self) -> impl Iterator<Item = WireSpan> {
         let end = |p: PinRef| {
             let d = self.world.device(p.device)?;
@@ -573,7 +630,7 @@ pub fn facing_yaw(fwd: Vec3) -> f32 {
 
 /// Whether a voxel of this material can carry a device: a solid or granular voxel that is not
 /// a plant's render shape (grass, leaves, flowers).
-fn supports(registry: &MaterialRegistry, v: cw_voxel::Voxel) -> bool {
+pub fn supports(registry: &MaterialRegistry, v: cw_voxel::Voxel) -> bool {
     registry.get(v.material()).is_some_and(|m| {
         matches!(m.phase, Phase::Solid | Phase::Granular)
             && m.detail.micro_shape == MicroShape::None

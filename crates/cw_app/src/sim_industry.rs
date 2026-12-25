@@ -1,6 +1,7 @@
 //! App side of the industry (`cw_sim_chem`): registration, the industrial testbench of the lab,
 //! the drawing of machines and pipes as `DynamicBox`es, hot reload of `machines.ron` and
-//! `reactions.ron`, and the "Industry" panel.
+//! `reactions.ron`, the "Industry" panel and `machines.ron` in the world directory. What a player
+//! does at the machines is in `machine_ops` and `machine_build`, their looks in `machine_visuals`.
 
 use anyhow::{Context, Result};
 use cw_core::consts::VOXEL_SIZE_M;
@@ -8,20 +9,32 @@ use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, Quat, Vec3};
 use cw_core::ids::MaterialId;
 use cw_data::{
-    GasRegistry, MachineRegistry, MachineRole, MaterialRegistry, Phase, ReactionRegistry,
+    GasRegistry, MachineDef, MachineRegistry, MachineRole, MaterialRegistry, Phase,
+    ReactionRegistry,
 };
 use cw_render::DynamicBox;
+use cw_render_smooth::machines;
 use cw_sim_chem::{
-    Industry, IndustryConfig, IndustryHandle, IndustrySnapshot, MachineId, MachineSnapshot,
+    Charge, Industry, IndustryConfig, IndustryHandle, IndustrySave, IndustrySnapshot, MachineId,
+    MachineSnapshot,
 };
 use cw_ui::{IndustryMachineRow, IndustryPanelData, IndustryPanelOutput};
 use cw_voxel::{Voxel, VoxelWorld};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// `--set` key: 1 turns the industry off (default 0, on).
 pub const OFF_KEY: &str = "industry_off";
 /// All `--set` keys of this module (so the render settings parser skips them).
 pub const KEYS: [&str; 1] = [OFF_KEY];
+
+/// The save next to the world's other files.
+pub const SAVE_FILE: &str = "machines.ron";
+/// The machines go on working, so they are saved this often, s.
+const SAVE_EVERY_S: f64 = 10.0;
+/// Embers of a banked fire, K, and what a fire at full draught adds to it.
+const EMBERS_K: f32 = 1050.0;
+const DRAUGHT_K: f32 = 300.0;
 
 /// First id of the machine boxes (so they never collide with other dynamic boxes' seeds).
 const BOX_ID_BASE: u32 = 0x5000_0000;
@@ -31,8 +44,8 @@ const BEAM_ID_BASE: u32 = 0x5800_0000;
 const PIPE_HALF_M: f32 = 0.025;
 /// Half thickness of a power wire in metres.
 const WIRE_HALF_M: f32 = 0.012;
-/// Conductance of the testbench pipes in mol/(s Pa).
-const BENCH_PIPE_CONDUCTANCE: f64 = 5.0e-6;
+/// Conductance of a placed pipe in mol/(s Pa).
+pub const PIPE_CONDUCTANCE: f64 = 5.0e-6;
 /// Machines hotter than this glow and light their surroundings (K): the onset of a visible dull
 /// red glow.
 pub const GLOW_FROM_K: f32 = 800.0;
@@ -67,6 +80,7 @@ const WHITE_HOT_FRACTION: f64 = 0.7;
 const GLOW_SRGB: (u8, u8, u8) = (255, 120, 20);
 const WHITE_HOT_SRGB: (u8, u8, u8) = (255, 225, 140);
 const ALARM_SRGB: (u8, u8, u8) = (230, 30, 30);
+const READY_SRGB: (u8, u8, u8) = (70, 200, 80);
 const BURST_SRGB: (u8, u8, u8) = (38, 34, 32);
 const WIRE_SRGB: (u8, u8, u8) = (196, 120, 60);
 
@@ -215,12 +229,27 @@ pub struct IndustryTool {
     link_source: Option<(MachineId, bool)>,
     reload_error: Option<String>,
     ambient_k: f64,
+    /// `None`: nothing is saved (no world directory, or a save that could not be read and is
+    /// left as it is).
+    save_path: Option<PathBuf>,
+    save_age_s: f64,
 }
 
-/// Creates the industry subsystem, or `None` when `--set industry_off=1`.
+/// Where the industry is created.
+#[derive(Clone, Copy, Debug)]
+pub struct Site<'a> {
+    /// World directory with the save (`None`: nothing is loaded or saved).
+    pub dir: Option<&'a Path>,
+    /// Game seconds per second of hand work (`tools.ron`), which tended fires keep up with.
+    pub game_time_factor: f64,
+}
+
+/// Creates the industry subsystem with the saved machines of the site, or `None` when
+/// `--set industry_off=1`.
 pub fn create(
     overrides: &[(String, f32)],
     materials: &Arc<MaterialRegistry>,
+    site: Site<'_>,
 ) -> Result<Option<(Industry, IndustryTool)>> {
     if crate::sim_hydro::override_value(overrides, OFF_KEY).is_some_and(|v| v > 0.5) {
         return Ok(None);
@@ -229,7 +258,10 @@ pub fn create(
     let machines = Arc::new(MachineRegistry::load_bundled().context("cannot load the machines")?);
     let reactions =
         ReactionRegistry::load_bundled(materials, &gases).context("cannot load the reactions")?;
-    let config = IndustryConfig::default();
+    let config = IndustryConfig {
+        fire_time_factor: site.game_time_factor.max(1.0),
+        ..IndustryConfig::default()
+    };
     let ambient_k = config.ambient_k;
     let (industry, handle) = Industry::new(
         Arc::clone(materials),
@@ -239,6 +271,14 @@ pub fn create(
         config,
     )
     .map_err(|e| anyhow::anyhow!("cannot create the industry: {e}"))?;
+    let save_path = site.dir.map(|d| d.join(SAVE_FILE));
+    let save_path = save_path.filter(|p| match load(p, &handle) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!("cannot load {}, it is left as it is: {e:#}", p.display());
+            false
+        }
+    });
     let tool = IndustryTool {
         handle,
         materials: Arc::clone(materials),
@@ -257,8 +297,42 @@ pub fn create(
         link_source: None,
         reload_error: None,
         ambient_k,
+        save_path,
+        save_age_s: 0.0,
     };
     Ok(Some((industry, tool)))
+}
+
+/// Restores the machines saved at `path`, if there are any.
+fn load(path: &Path, handle: &IndustryHandle) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let save = IndustrySave::from_ron(&std::fs::read_to_string(path)?)?;
+    handle.restore(&save)?;
+    tracing::info!(machines = save.machines.len(), path = %path.display(), "machines loaded");
+    Ok(())
+}
+
+/// Minimum corner of a machine in world metres.
+pub fn corner_m(pos: VoxelPos) -> DVec3 {
+    pos.0.as_dvec3() * f64::from(VOXEL_SIZE_M)
+}
+
+/// Size of a machine in metres.
+pub fn size_m(def: &MachineDef) -> Vec3 {
+    Vec3::from_array(def.size_voxels.map(f32::from)) * VOXEL_SIZE_M
+}
+
+/// Temperature of what glows in a machine, K: its fire, or the chamber when that is hotter.
+pub fn ember_temp_k(m: &MachineSnapshot, max_power_in_w: f32) -> f32 {
+    let draught = (m.burn_w as f32 / max_power_in_w.max(1.0)).clamp(0.0, 1.0);
+    let fire = if m.lit {
+        EMBERS_K + DRAUGHT_K * draught
+    } else {
+        0.0
+    };
+    fire.max(m.temp_k as f32)
 }
 
 impl IndustryTool {
@@ -276,10 +350,10 @@ impl IndustryTool {
         let electrolyzer = h.place_machine("electrolyzer", at(26, 6))?;
         let tank = h.place_machine("pressure_tank", at(34, 6))?;
         let exhaust = h.place_machine("gas_pipe", at(16, 14))?;
-        h.connect_pipe(boiler, turbine, BENCH_PIPE_CONDUCTANCE);
-        h.connect_pipe(turbine, exhaust, BENCH_PIPE_CONDUCTANCE);
-        h.connect_pipe(boiler, electrolyzer, BENCH_PIPE_CONDUCTANCE);
-        h.connect_pipe(electrolyzer, tank, BENCH_PIPE_CONDUCTANCE);
+        h.connect_pipe(boiler, turbine, PIPE_CONDUCTANCE);
+        h.connect_pipe(turbine, exhaust, PIPE_CONDUCTANCE);
+        h.connect_pipe(boiler, electrolyzer, PIPE_CONDUCTANCE);
+        h.connect_pipe(electrolyzer, tank, PIPE_CONDUCTANCE);
         h.connect_power(turbine, electrolyzer);
         h.set_vent(exhaust, true);
         h.set_vent(furnace, true);
@@ -346,18 +420,55 @@ impl IndustryTool {
         }
     }
 
-    /// Places a player-crafted machine at `pos` (opening the vent by default on kilns and
-    /// furnaces so smoke and CO2 exhaust naturally).
-    pub fn place_survival_machine(&self, name: &str, pos: VoxelPos) -> Result<MachineId> {
-        let id = self
-            .handle
-            .place_machine(name, pos)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if let Some(def) = self.machines.get(name)
-            && matches!(def.role, MachineRole::Kiln | MachineRole::Furnace)
-        {
+    /// Writes the machines to the world directory (persistent worlds only).
+    pub fn save(&mut self) {
+        self.save_age_s = 0.0;
+        let Some(path) = self.save_path.as_deref() else {
+            return;
+        };
+        let write = || -> Result<()> {
+            let text = self.handle.to_save().to_ron()?;
+            let tmp = path.with_extension("ron.tmp");
+            std::fs::write(&tmp, text)?;
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            tracing::error!("cannot save the machines to {}: {e:#}", path.display());
+        }
+    }
+
+    /// Saves the working machines now and then.
+    pub fn frame(&mut self, dt_s: f64) {
+        self.save_age_s += dt_s;
+        if self.save_age_s >= SAVE_EVERY_S {
+            if self.handle.snapshot().machines.is_empty() {
+                self.save_age_s = 0.0;
+            } else {
+                self.save();
+            }
+        }
+    }
+
+    /// The machine definitions.
+    pub fn definitions(&self) -> &Arc<MachineRegistry> {
+        &self.machines
+    }
+
+    /// Places a machine built of `built_of` (mg) at `pos` and links it to its neighbours. Fires
+    /// draw and turbines exhaust through their vent, so it is open; a boiler's is shut.
+    pub fn place_built(
+        &self,
+        name: &str,
+        pos: VoxelPos,
+        built_of: Vec<(MaterialId, u64)>,
+    ) -> Result<MachineId> {
+        let id = self.handle.place_built(name, pos, built_of)?;
+        let role = self.machines.get(name).map(|d| d.role);
+        if let Some(MachineRole::Kiln | MachineRole::Furnace | MachineRole::Turbine) = role {
             self.handle.set_vent(id, true);
         }
+        crate::machine_links::link_new(self, id);
         Ok(id)
     }
 
@@ -368,12 +479,13 @@ impl IndustryTool {
             .iter()
             .filter_map(|m| {
                 let skin = self.skins.get(usize::from(m.def_id.0))?;
-                let min = DVec3::new(
-                    m.pos_voxel.0.x as f64,
-                    m.pos_voxel.0.y as f64,
-                    m.pos_voxel.0.z as f64,
-                ) * f64::from(VOXEL_SIZE_M);
-                let max = min + skin.half_m.as_dvec3() * 2.0;
+                let min = corner_m(m.pos_voxel);
+                let size = skin.half_m * 2.0;
+                let top = machines::top_m(
+                    self.machines.iter().nth(usize::from(m.def_id.0))?.role,
+                    size,
+                );
+                let max = min + size.with_y(top).as_dvec3();
                 ray_aabb(eye_m, forward, min, max, max_m).map(|t| (t, m.id))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.0.cmp(&b.1.0)))
@@ -417,16 +529,15 @@ impl IndustryTool {
                                 MachineRole::Kiln | MachineRole::Furnace | MachineRole::Boiler
                             )
                         {
-                            let lit = m.power_in_w > 1.0;
-                            let label = if lit { "Firebox OFF" } else { "Firebox ON" };
+                            let label = if m.lit {
+                                "Put the fire out"
+                            } else {
+                                "Light the fire"
+                            };
                             if ui.button(label).clicked() {
-                                let w = if lit {
-                                    0.0
-                                } else {
-                                    f64::from(d.max_power_in_w)
-                                };
-                                self.handle.set_firebox_w(m.id, w);
+                                self.handle.set_lit(m.id, !m.lit);
                             }
+                            ui.label(format!("fuel {:.2} kg", m.fuel_mg as f64 * 1.0e-6));
                         }
                         let vent_label = if m.vent_open {
                             "Close vent"
@@ -447,7 +558,7 @@ impl IndustryTool {
                                     .clicked()
                                 {
                                     if is_pipe {
-                                        self.handle.connect_pipe(src, m.id, BENCH_PIPE_CONDUCTANCE);
+                                        self.handle.connect_pipe(src, m.id, PIPE_CONDUCTANCE);
                                     } else {
                                         self.handle.connect_power(src, m.id);
                                     }
@@ -518,10 +629,47 @@ impl IndustryTool {
             });
     }
 
+    /// Moves what the machine panel asked for, exactly: a load the machine refuses goes back, and
+    /// what comes out is what was there.
+    pub fn apply_hud_action(&self, action: MachineHudAction, inventory: &mut cw_game::Inventory) {
+        match action {
+            MachineHudAction::Load { id, material, mg } => {
+                if inventory.take(material, mg).is_err() {
+                    return;
+                }
+                let burns = self.handle.snapshot().machine(id).is_some_and(|m| m.lit);
+                let charge = Charge {
+                    chamber: vec![(material, mg)],
+                    hearth: Vec::new(),
+                };
+                if self.handle.charge(id, &charge) {
+                    self.handle.set_lit(id, burns);
+                } else if let Err(e) = inventory.add(material, mg) {
+                    tracing::error!(mg, "cannot give a refused load back: {e}");
+                }
+            }
+            MachineHudAction::Extract { id, material, mg } => {
+                let taken = self.handle.withdraw(id, material, mg);
+                if let Err(e) = inventory.add(material, taken) {
+                    tracing::error!(taken, "cannot take from the machine: {e}");
+                }
+            }
+        }
+    }
+
     /// Appends the boxes of the machines (a body, an indicator light if hot or near the limit,
-    /// a collapsed charred body if ruptured), the pipes and the power wires.
-    pub fn append_boxes(&self, out: &mut Vec<DynamicBox>) {
+    /// a collapsed charred body if ruptured), the pipes and the power wires. With `only_burst`
+    /// (the smooth renderer draws the others as meshes) those that burst alone.
+    pub fn append_boxes(&self, only_burst: bool, out: &mut Vec<DynamicBox>) {
         let snap = self.handle.snapshot();
+        if only_burst {
+            let burst = IndustrySnapshot {
+                machines: (snap.machines.iter().filter(|m| m.ruptured).cloned()).collect(),
+                ..IndustrySnapshot::default()
+            };
+            append_machine_boxes(&burst, &self.skins, &self.palette, self.ambient_k, out);
+            return;
+        }
         append_machine_boxes(&snap, &self.skins, &self.palette, self.ambient_k, out);
     }
 
@@ -538,11 +686,7 @@ impl IndustryTool {
                     .skins
                     .get(usize::from(m.def_id.0))
                     .map_or(Vec3::ZERO, |s| s.half_m);
-                let corner = DVec3::new(
-                    f64::from(m.pos_voxel.0.x),
-                    f64::from(m.pos_voxel.0.y),
-                    f64::from(m.pos_voxel.0.z),
-                ) * f64::from(VOXEL_SIZE_M);
+                let corner = corner_m(m.pos_voxel);
                 cw_sim_industry::Generator {
                     id: m.id.0,
                     pos_m: corner + half.as_dvec3(),
@@ -561,25 +705,27 @@ impl IndustryTool {
         }
     }
 
-    /// Appends local emissive point lights for hot operating machines (furnaces, kilns, boilers):
-    /// above [`GLOW_FROM_K`] a machine glows dull red, turning orange-yellow, brighter and wider as
-    /// it heats.
+    /// Appends the glow of the fires (furnaces, kilns, boilers) in their mouths: above
+    /// [`GLOW_FROM_K`] dull red, turning orange-yellow, brighter and wider as it gets hotter.
     pub fn append_lights(&self, out: &mut Vec<cw_render::PointLight>) {
         let snap = self.handle.snapshot();
-        for m in &snap.machines {
-            if m.ruptured {
-                continue;
-            }
-            let Some(skin) = self.skins.get(usize::from(m.def_id.0)) else {
+        for m in snap.machines.iter().filter(|m| !m.ruptured) {
+            let Some(def) = self.machines.get(&m.def_name) else {
                 continue;
             };
-            let pos = [
-                m.pos_voxel.0.x as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.x),
-                m.pos_voxel.0.y as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.y) * 1.4,
-                m.pos_voxel.0.z as f64 * f64::from(VOXEL_SIZE_M) + f64::from(skin.half_m.z),
-            ];
-            out.extend(machine_glow(pos, m.temp_k as f32));
+            let size = size_m(def);
+            let foot = corner_m(m.pos_voxel) + (0.5 * size).with_y(0.0).as_dvec3();
+            let at = foot + machines::mouth_m(size).as_dvec3();
+            out.extend(machine_glow(
+                at.to_array(),
+                ember_temp_k(m, def.max_power_in_w),
+            ));
         }
+    }
+
+    /// The material a placement preview is drawn in: green where the machine can stand, else red.
+    pub fn signal(&self, ok: bool) -> MaterialId {
+        nearest_material(&self.materials, if ok { READY_SRGB } else { ALARM_SRGB })
     }
 
     /// The "Industry" section.
@@ -785,6 +931,70 @@ fn ray_aabb(o: DVec3, d: DVec3, min: DVec3, max: DVec3, max_m: f64) -> Option<f6
     Some(tmin)
 }
 
+/// A flat stone world whose industry ticks, for the tests of the machine modules.
+#[cfg(test)]
+pub mod rig {
+    use super::*;
+    use cw_voxel::VoxelBounds;
+
+    /// The world, its simulation and the tool.
+    pub struct Rig {
+        /// Ground at y = 0 for 3.2 m around the origin.
+        pub world: VoxelWorld,
+        /// The materials.
+        pub materials: Arc<MaterialRegistry>,
+        /// The tool under test.
+        pub tool: IndustryTool,
+        sim: cw_sim::Sim,
+    }
+
+    impl Rig {
+        /// A rig with the machines saved in `dir`, its fires at the pace of the game.
+        pub fn new(dir: Option<&Path>) -> Self {
+            let materials = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
+            let site = Site {
+                dir,
+                game_time_factor: 36.0,
+            };
+            let made = create(&[], &materials, site).expect("create");
+            let (industry, tool) = made.expect("on by default");
+            let mut sim = cw_sim::Sim::new(3);
+            sim.add_subsystem(Box::new(industry), 1);
+            let mut world = VoxelWorld::new(VoxelBounds::new(
+                VoxelPos::new(-64, -32, -64),
+                VoxelPos::new(64, 64, 64),
+            ));
+            for (x, y, z) in
+                (-2..2).flat_map(|x| (-1..2).flat_map(move |y| (-2..2).map(move |z| (x, y, z))))
+            {
+                world.mark_loaded_air(cw_core::coords::ChunkPos::new(x, y, z));
+            }
+            let stone = cw_sim_industry::refractory_insulator(&materials).expect("stone");
+            for x in -32..32 {
+                for z in -32..32 {
+                    world.set(VoxelPos::new(x, -1, z), Voxel::from_material(stone));
+                }
+            }
+            Self {
+                world,
+                materials,
+                tool,
+                sim,
+            }
+        }
+
+        /// Runs `n` ticks; the books must close after them.
+        pub fn run(&mut self, n: usize) -> Arc<IndustrySnapshot> {
+            for _ in 0..n {
+                self.sim.tick(&mut self.world, &self.materials);
+            }
+            let snap = self.tool.handle.snapshot();
+            assert!(snap.ledger_ok, "{:?}", snap.violations);
+            snap
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,9 +1013,14 @@ mod tests {
         assert_eq!(bloomery.position_m, at);
     }
 
+    const NOWHERE: Site<'_> = Site {
+        dir: None,
+        game_time_factor: 1.0,
+    };
+
     fn tool() -> (Industry, IndustryTool) {
         let materials = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
-        create(&[], &materials)
+        create(&[], &materials, NOWHERE)
             .expect("create")
             .expect("on by default")
     }
@@ -834,7 +1049,7 @@ mod tests {
     fn pick_hits_a_placed_machine_and_misses_off_axis_or_far() {
         let (industry, tool) = tool();
         let id = tool
-            .place_survival_machine("kiln", kiln_pos())
+            .place_built("kiln", kiln_pos(), Vec::new())
             .expect("place");
         settle(industry);
         let c = DVec3::new(100.0, 50.0, 100.0) * f64::from(VOXEL_SIZE_M) + DVec3::splat(0.1);
@@ -852,12 +1067,12 @@ mod tests {
     fn survival_placement_opens_the_vent_of_a_kiln_but_not_a_boiler() {
         let (industry, tool) = tool();
         let kiln = tool
-            .place_survival_machine("kiln", kiln_pos())
+            .place_built("kiln", kiln_pos(), Vec::new())
             .expect("kiln");
         let boiler = tool
-            .place_survival_machine("boiler", VoxelPos::new(200, 50, 200))
+            .place_built("boiler", VoxelPos::new(200, 50, 200), Vec::new())
             .expect("boiler");
-        assert!(tool.place_survival_machine("nope", kiln_pos()).is_err());
+        assert!(tool.place_built("nope", kiln_pos(), Vec::new()).is_err());
         settle(industry);
         let snap = tool.handle.snapshot();
         assert!(snap.machine(kiln).expect("kiln").vent_open);
@@ -865,10 +1080,63 @@ mod tests {
     }
 
     #[test]
+    fn a_world_keeps_its_machines_and_a_broken_save_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("cw_machines_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(SAVE_FILE);
+        let mut r = rig::Rig::new(Some(&dir));
+        let place = |r: &rig::Rig, name: &str, x: i32| {
+            let id = r
+                .tool
+                .place_built(name, VoxelPos::new(x, 0, 0), vec![(MaterialId(1), 7)]);
+            id.expect("place")
+        };
+        let bloomery = place(&r, "bloomery_furnace", 0);
+        let boiler = place(&r, "boiler", 10);
+        let turbine = place(&r, "steam_turbine", 20);
+        let tank = place(&r, "pressure_tank", 30);
+        let h = r.tool.handle.clone();
+        for id in [bloomery, boiler] {
+            let charge = h.plan_charge(id, &|_| 100_000_000, None);
+            assert!(!charge.is_empty() && h.charge(id, &charge));
+        }
+        h.set_vent(boiler, true);
+        h.load_gas(tank, h.gas_index("H2").expect("gas"), 5_000);
+        h.connect_power(turbine, tank);
+        let before = r.run(40);
+        r.tool.save();
+        let mut again = rig::Rig::new(Some(&dir));
+        assert_eq!(again.tool.handle.to_save(), h.to_save());
+        let after = again.run(1);
+        r.run(1);
+        assert_eq!(after.pipes, before.pipes);
+        assert_eq!(after.pipes, vec![(boiler, turbine)]);
+        assert_eq!(after.power_pairs, vec![(turbine, tank)]);
+        for m in &before.machines {
+            let n = after.machine(m.id).expect("saved");
+            assert_eq!(
+                (&n.def_name, n.pos_voxel, n.vent_open, n.lit),
+                (&m.def_name, m.pos_voxel, m.vent_open, m.lit)
+            );
+        }
+        assert!(after.machine(bloomery).expect("bloomery").temp_k > 300.0);
+        // Both go on alike.
+        assert_eq!(again.tool.handle.to_save(), h.to_save());
+        // A save that cannot be read is neither used nor overwritten.
+        std::fs::write(&path, "(version: 1, machines: [oops").expect("write");
+        let mut broken = rig::Rig::new(Some(&dir));
+        assert!(broken.run(1).machines.is_empty());
+        broken.tool.save();
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.ends_with("oops"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn industry_off_creates_nothing() {
         let materials = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
         let off = vec![(OFF_KEY.to_owned(), 1.0)];
-        assert!(create(&off, &materials).expect("create").is_none());
+        assert!(create(&off, &materials, NOWHERE).expect("create").is_none());
     }
 
     #[test]
@@ -898,7 +1166,7 @@ mod tests {
             sim.tick(&mut world, &materials);
         }
         let mut boxes = Vec::new();
-        tool.append_boxes(&mut boxes);
+        tool.append_boxes(false, &mut boxes);
         let snap = tool.handle.snapshot();
         assert_eq!(snap.machines.len(), 6);
         assert_eq!(snap.pipes.len(), 4);
@@ -930,7 +1198,7 @@ mod tests {
         let snap = tool.handle.snapshot();
         assert_eq!(snap.ruptures.len(), 1, "{:?}", snap.ruptures);
         let mut boxes = Vec::new();
-        tool.append_boxes(&mut boxes);
+        tool.append_boxes(false, &mut boxes);
         assert!(
             boxes
                 .iter()

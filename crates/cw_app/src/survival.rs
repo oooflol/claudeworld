@@ -84,6 +84,8 @@ pub struct PlayerTool {
     /// The lift key went down since the last tick, and whether it was down at the last sample.
     lift_pressed: bool,
     lift_down: bool,
+    /// The mouse is free to use the panels.
+    mouse_free: bool,
     /// The outcome of the last lift, for the HUD.
     last_lift: Option<String>,
     /// Scratch for the bodies near the player.
@@ -234,6 +236,7 @@ impl PlayerTool {
                 felling: cw_game::Felling::new(),
                 lift_pressed: false,
                 lift_down: false,
+                mouse_free: false,
                 last_lift: None,
                 bodies: Vec::new(),
                 air: AirPort::new(),
@@ -498,6 +501,7 @@ impl PlayerTool {
             let held = |ks: &[KeyCode]| ks.iter().any(|k| keys.contains(k));
             f32::from(u8::from(held(pos))) - f32::from(u8::from(held(neg)))
         };
+        self.mouse_free = !grabbed;
         self.input = if grabbed {
             PlayerInput {
                 forward: axis(&[KeyCode::KeyW], &[KeyCode::KeyS]),
@@ -749,6 +753,11 @@ impl PlayerTool {
         }
     }
 
+    /// Game seconds per second of hand work (`tools.ron`).
+    pub fn game_time_factor(&self) -> f64 {
+        f64::from(self.tools.game_time_factor)
+    }
+
     /// Takes the tool in hand: hand, then the tools of the inventory in turn.
     pub fn cycle_tool(&mut self) {
         self.player.cycle_tool();
@@ -892,6 +901,7 @@ impl PlayerTool {
         }
         if let Some(ind) = industry
             && self.player.mode() == Mode::Survival
+            && self.mouse_free
         {
             self.machine_hud(ctx, ind);
         }
@@ -1036,7 +1046,7 @@ impl PlayerTool {
             let at = feet + DVec3::new(s, 0.0, c) * 1.5;
             let v = |m: f64| (m / f64::from(cw_core::consts::VOXEL_SIZE_M)).floor() as i32;
             let pos = VoxelPos::new(v(at.x), v(at.y), v(at.z));
-            match ind.place_survival_machine(&item.machine, pos) {
+            match ind.place_built(&item.machine, pos, item.parts.clone()) {
                 Ok(_) => true,
                 Err(e) => {
                     tracing::warn!("cannot place {}: {e}", item.machine);
@@ -1051,7 +1061,7 @@ impl PlayerTool {
 
     /// The HUD of the machine under the crosshair, and the exact-mass moves it asks for.
     fn machine_hud(&mut self, ctx: &egui::Context, ind: &mut crate::sim_industry::IndustryTool) {
-        use crate::sim_industry::{MACHINE_REACH_M, MachineHudAction};
+        use crate::sim_industry::MACHINE_REACH_M;
         let aim = cw_game::Aim::from_view(
             self.player.eye_m(),
             self.input.yaw_rad,
@@ -1063,28 +1073,8 @@ impl PlayerTool {
         let loose: Vec<_> = self.player.inventory().materials().collect();
         let mut actions = Vec::new();
         ind.machine_hud(ctx, id, &loose, &mut actions);
-        let inv = self.player.inventory_mut();
         for a in actions {
-            match a {
-                MachineHudAction::Load { id, material, mg } => {
-                    if inv.take(material, mg).is_ok() {
-                        ind.handle.load_solid(id, material, mg);
-                    }
-                }
-                MachineHudAction::Extract { id, material, mg } => {
-                    let held = ind
-                        .handle
-                        .snapshot()
-                        .machine(id)
-                        .and_then(|m| m.solids_mg.iter().find(|s| s.0 == material).map(|s| s.1))
-                        .unwrap_or(0);
-                    let mg = mg.min(held);
-                    if mg > 0 {
-                        ind.handle.extract_solid(id, material, mg);
-                        let _ = inv.add(material, mg);
-                    }
-                }
-            }
+            ind.apply_hud_action(a, self.player.inventory_mut());
         }
     }
 
@@ -1353,6 +1343,36 @@ impl SharedPlayer {
     /// survival mode (the lab).
     pub fn sculpt_hands(&self, free: bool) -> PlayerHands<'_> {
         PlayerHands { player: self, free }
+    }
+
+    /// Game seconds per second of hand work (`tools.ron`).
+    pub fn game_time_factor(&self) -> f64 {
+        self.tool().game_time_factor()
+    }
+
+    /// Runs `f` with the player's hands at a machine: free in fly mode or when `free`, and
+    /// reaching for `brush` first then.
+    pub fn with_hands<R>(
+        &self,
+        free: bool,
+        brush: MaterialId,
+        f: impl FnOnce(&mut crate::machine_ops::Hands<'_>) -> R,
+    ) -> R {
+        let mut guard = self.tool();
+        let tool = &mut *guard;
+        let free = free || tool.is_fly();
+        let selected = if free {
+            Some(brush)
+        } else {
+            tool.player.selected_material()
+        };
+        f(&mut crate::machine_ops::Hands {
+            free,
+            selected,
+            registry: &tool.registry,
+            recipes: &tool.recipes,
+            inventory: tool.player.inventory_mut(),
+        })
     }
 
     /// See [`PlayerTool::sample_input`].
