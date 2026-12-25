@@ -144,15 +144,32 @@ pub fn open_or_create(
 /// The height-field maps the renderer draws unloaded and distant terrain from.
 pub fn far_terrain(setup: &WorldSetup) -> FarTerrainData {
     let plan = &setup.plan;
-    let (surface_material, canopy_height_m) = setup.source.far_surface_grids();
+    let grids = setup.source.far_grids();
     FarTerrainData {
         cells: plan.cells(),
         cell_m: plan.config().plan_cell_m,
         height_m: plan.height_grid().data.clone(),
         water_level_m: plan.water_grid().data.clone(),
-        surface_material,
+        surface_material: grids.surface_material,
+        ground_material: grids.ground_material,
         water_material: setup.source.water_material().0,
-        canopy_height_m,
+        canopy_height_m: grids.canopy_height_m,
+    }
+}
+
+/// The chunk generator's ground surface (plan height, cliff terraces and detail), which the
+/// smooth renderer's finest far ring follows so the distant silhouette matches the voxels.
+pub struct GeneratorSurface(pub Arc<PlanChunkSource>);
+
+impl std::fmt::Debug for GeneratorSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GeneratorSurface")
+    }
+}
+
+impl cw_render_smooth::SurfaceSampler for GeneratorSurface {
+    fn surface_height_m(&self, x_m: f32, z_m: f32) -> f32 {
+        self.0.surface_height_m(x_m, z_m)
     }
 }
 

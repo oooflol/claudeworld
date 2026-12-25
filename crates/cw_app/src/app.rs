@@ -63,8 +63,14 @@ const SCENE_SEED: u64 = 1;
 /// Seconds between repeated edits while a mouse button is held.
 const EDIT_REPEAT_S: f32 = 0.12;
 /// Default `--renderer smooth` voxel streaming radius, in metres (the voxel renderer keeps
-/// the streamer's own default).
-const SMOOTH_STREAM_RADIUS_M: f32 = 96.0;
+/// the streamer's own default). Level of detail 3 covers the outer 32 m (plus the unload
+/// hysteresis), and the far clipmap takes over beyond. On a wide elevated vista R7 Stage 1 at
+/// 144 m costs about 1.1 ms of GPU time over the 96 m before it; 160 m was over the 1.5 ms budget
+/// (see the cw_app README).
+const SMOOTH_STREAM_RADIUS_M: f32 = 144.0;
+/// Radius (m) the hydro and climate windows are sized for with the smooth renderer's default
+/// streaming radius (the smooth radius before R7, so the simulated area is unchanged).
+const SMOOTH_SIM_WINDOW_RADIUS_M: f32 = 96.0;
 
 /// Brush radius of `--debug-dig`, in metres.
 const DEBUG_DIG_RADIUS_M: f32 = 2.5;
@@ -919,9 +925,9 @@ impl Game {
         };
         // The smooth renderer hands the ground beyond the voxel zone to the far clipmap, so it
         // streams a much smaller disc unless the user asked for a radius.
-        if opts.renderer == RendererKind::Smooth
-            && !opts.stream_overrides.iter().any(|(k, _)| k == "radius")
-        {
+        let smooth_default_radius = opts.renderer == RendererKind::Smooth
+            && !opts.stream_overrides.iter().any(|(k, _)| k == "radius");
+        if smooth_default_radius {
             stream_cfg.horizontal_radius_m = SMOOTH_STREAM_RADIUS_M;
         }
         for (key, value) in &opts.stream_overrides {
@@ -962,12 +968,26 @@ impl Game {
                 opts.tree_tier,
             );
         }
+        if let Some(smooth) = renderer.smooth_mut() {
+            smooth.set_far_surface_sampler(Some(Arc::new(world::GeneratorSurface(
+                setup.source.clone(),
+            ))));
+        }
         renderer
             .set_far_terrain(&gpu.device, &gpu.queue, &world::far_terrain(&setup))
             .context("cannot upload the far terrain")?;
         let upload_s = upload_start.elapsed().as_secs_f64();
 
-        let stream_cfg_radius_m = stream_cfg.horizontal_radius_m;
+        // The simulated hydro window may be smaller than the loaded area, never larger. The smooth
+        // renderer loads its wider default disc for the view only: the window keeps the size it had
+        // before (a 2.4 times larger window adds 4-7 ms GPU spikes on the frames its ticks land in).
+        let stream_cfg_radius_m = if smooth_default_radius {
+            stream_cfg
+                .horizontal_radius_m
+                .min(SMOOTH_SIM_WINDOW_RADIUS_M)
+        } else {
+            stream_cfg.horizontal_radius_m
+        };
         let streamer = Streamer::new(
             stream_cfg,
             setup.source.clone(),
