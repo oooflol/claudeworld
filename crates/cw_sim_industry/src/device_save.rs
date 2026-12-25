@@ -1,10 +1,12 @@
 //! Saving the placed micro-devices of a world: each device keeps its source grid (materials by
-//! name, cells run-length encoded), its pose, supply and switch, and its thermal state and fuse.
+//! name, cells run-length encoded), its pose, supply and switches, and its thermal state and fuse;
+//! each wire its ends and its length (its resistance follows from the registry).
 //! Loading compiles and bakes the grids again (deterministic, so the compiled hash must match;
 //! otherwise the device starts cold).
 
 use crate::bench::BenchSupply;
-use crate::error::{CompileError, GridError};
+use crate::circuit_net::{CopperWire, PinRef, WireId, WireStock};
+use crate::error::{BlueprintError, CompileError, GridError};
 use crate::micro_compile::compile_or_inert;
 use crate::micro_grid::{MICRO_CELLS, MicroGrid, cell_pos};
 use crate::micro_mesh::bake_micro_mesh;
@@ -51,6 +53,9 @@ pub struct MicroDeviceSave {
     pub source_r_ohm: f32,
     /// Switched on.
     pub powered: bool,
+    /// Flipped open as a switch.
+    #[serde(default)]
+    pub switch_open: bool,
     /// Compiled hash when saved (the state is restored only if it matches).
     pub compiled_hash: u64,
     /// Node temperatures, K.
@@ -61,6 +66,19 @@ pub struct MicroDeviceSave {
     pub failed_node: Option<usize>,
     /// The source grid.
     pub grid: GridSave,
+}
+
+/// One wire in a save.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireSave {
+    /// Wire id.
+    pub id: WireId,
+    /// One end.
+    pub from: PinRef,
+    /// The other end.
+    pub to: PinRef,
+    /// Length, m.
+    pub length_m: f32,
 }
 
 /// The placed devices of a world.
@@ -74,6 +92,12 @@ pub struct MicroWorldSave {
     pub next_id: u32,
     /// The devices in id order.
     pub devices: Vec<MicroDeviceSave>,
+    /// Next wire id.
+    #[serde(default)]
+    pub next_wire_id: u32,
+    /// The wires in id order.
+    #[serde(default)]
+    pub wires: Vec<WireSave>,
 }
 
 /// A save could not be read.
@@ -94,6 +118,12 @@ pub enum PersistError {
     /// The runs do not cover the grid, or a palette index is out of range.
     #[error("corrupt grid: {0}")]
     CorruptGrid(String),
+    /// A wire has an impossible length, or an end on no device or on the same one.
+    #[error("corrupt wire {}", .0.0)]
+    CorruptWire(WireId),
+    /// The registry has nothing to make wires of.
+    #[error(transparent)]
+    Wire(#[from] BlueprintError),
     /// Rebuilding the grid failed.
     #[error(transparent)]
     Grid(#[from] GridError),
@@ -224,12 +254,24 @@ impl MicroDeviceWorld {
                         supply_v: d.supply_v,
                         source_r_ohm: d.source_r_ohm,
                         powered: d.powered,
+                        switch_open: d.switch_open,
                         compiled_hash: d.compiled.compiled_hash,
                         node_temp_k: s.node_temp_k.clone(),
                         blown: s.blown,
                         failed_node: s.failed_node,
                         grid: grid_to_save(&d.grid, registry),
                     }
+                })
+                .collect(),
+            next_wire_id: self.net.next_id(),
+            wires: self
+                .wires()
+                .iter()
+                .map(|w| WireSave {
+                    id: w.id,
+                    from: w.from,
+                    to: w.to,
+                    length_m: w.length_m,
                 })
                 .collect(),
         }
@@ -279,6 +321,7 @@ impl MicroDeviceWorld {
             let device = world.insert(d.id, grid, compiled, mesh, pose, supply, d.powered);
             device.supply_v = d.supply_v;
             device.source_r_ohm = d.source_r_ohm;
+            device.switch_open = d.switch_open;
             if same_model {
                 Self::restore_state(
                     device,
@@ -291,6 +334,28 @@ impl MicroDeviceWorld {
             }
         }
         world.set_next_id(save.next_id);
+        if !save.wires.is_empty() {
+            let stock = WireStock::from_registry(registry)?;
+            for w in &save.wires {
+                let known = [w.from, w.to]
+                    .iter()
+                    .all(|p| world.device(p.device).is_some());
+                let long = w.length_m.is_finite() && w.length_m > 0.0;
+                let taken = world.wires().iter().any(|o| o.id == w.id);
+                if !known || !long || taken || w.from.device == w.to.device {
+                    return Err(PersistError::CorruptWire(w.id));
+                }
+                let wire = CopperWire {
+                    id: w.id,
+                    from: w.from,
+                    to: w.to,
+                    length_m: w.length_m,
+                    resistance_ohm: stock.resistance_ohm(w.length_m),
+                };
+                world.net.insert(wire, &stock, ambient_k);
+            }
+        }
+        world.net.set_next_id(save.next_wire_id);
         Ok(world)
     }
 }

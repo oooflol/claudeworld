@@ -29,10 +29,10 @@ use cw_voxel::VoxelWorld;
 use orbit::{Glide, Lens, Orbit, START_PITCH_RAD};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-pub use tool::{Mass, SculptHands};
+pub use tool::{Mass, SculptHands, refusal};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::KeyCode;
-pub use workspace::empty_grid;
+pub use workspace::{REACH_M, aimed_device, aimed_surface, empty_grid};
 use workspace::{Stroke, Workspace};
 
 /// Opens the workspace under the crosshair and closes it again.

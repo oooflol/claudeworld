@@ -2,7 +2,8 @@
 //! [`MicroDeviceWorld`], places what the workbench compiled on the surface under the crosshair,
 //! wires the devices to the industry's running turbines (power taps, booked by the industry),
 //! hands them to the smooth renderer (meshes, glow, point lights), flashes a spark when a fuse
-//! blows and keeps `micro_devices.ron` in the world directory.
+//! blows and keeps `micro_devices.ron` in the world directory. The wires between them
+//! (`crate::micro_wiring` strings them) are drawn, saved and given back here too.
 
 use crate::camera::FlyCamera;
 use crate::sim_industry::IndustryTool;
@@ -11,11 +12,11 @@ use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, Vec3};
 use cw_data::{MaterialRegistry, MicroShape, Phase};
 use cw_render::PointLight;
-use cw_render_smooth::{MaterialGlow, MicroDeviceInstance, MicroDeviceMesh};
+use cw_render_smooth::{MaterialGlow, MicroDeviceInstance, MicroDeviceMesh, WireMeshes, WireSpan};
 use cw_sim_industry::{
     BenchSupply, Blueprint, CompiledBlackBox, DEFAULT_DEVICE_SCALE_M, DevicePose, Feed,
-    MicroDeviceWorld, MicroGrid, MicroMesh, MicroWorldSave, REFERENCE_AMBIENT_K, bake_micro_mesh,
-    compile_blackbox,
+    MicroDeviceWorld, MicroGrid, MicroMesh, MicroWorldSave, PinRef, REFERENCE_AMBIENT_K, WireStock,
+    bake_micro_mesh, compile_blackbox, knife_switch,
 };
 use cw_ui::WorkbenchPlaced;
 use cw_voxel::{UnloadedPolicy, VoxelWorld};
@@ -58,6 +59,16 @@ pub struct MicroWorldTool {
     demo_cold: bool,
     /// Sparks of fuses that just blew: where, and their age (s).
     sparks: Vec<(DVec3, f32)>,
+    /// What wires are made of (`None`: the registry has no conductor).
+    stock: Option<WireStock>,
+    wire_meshes: WireMeshes,
+    /// The wire being strung.
+    pub preview: Option<WireSpan>,
+    /// Metal of wires taken off, mg, until it is fetched.
+    salvage_mg: u64,
+    /// The closed and the open knife switch: a device of the first grid is drawn as the second
+    /// while it is open.
+    switch_grids: Option<(u64, u64, Arc<MicroDeviceMesh>)>,
     /// Last placement or fuse message, for the panel.
     pub status: String,
 }
@@ -90,6 +101,8 @@ impl MicroWorldTool {
             .unwrap_or_else(|| MicroDeviceWorld::new(ambient));
         let demo_value = crate::sim_hydro::override_value(overrides, PLACE_DEMO_KEY).unwrap_or(0.0);
         let demo = demo_value >= 0.5;
+        let stock = WireStock::from_registry(&registry).ok();
+        let switch_grids = switch_grids(&registry);
         Self {
             world,
             registry,
@@ -99,6 +112,11 @@ impl MicroWorldTool {
             demo_pending: demo,
             demo_cold: demo_value >= 1.5,
             sparks: Vec::new(),
+            stock,
+            wire_meshes: WireMeshes::default(),
+            preview: None,
+            salvage_mg: 0,
+            switch_grids,
             status,
         }
     }
@@ -133,9 +151,59 @@ impl MicroWorldTool {
         self.world.replace(id, part, pose)
     }
 
-    /// Takes device `id` out of the world.
+    /// Takes device `id` and its wires out of the world.
     pub fn remove(&mut self, id: u32) {
+        self.disconnect(id);
         self.dirty |= self.world.remove(id);
+    }
+
+    /// What wires are made of.
+    pub fn wire_stock(&self) -> Option<&WireStock> {
+        self.stock.as_ref()
+    }
+
+    /// Joins two terminals with a wire.
+    pub fn connect(&mut self, from: PinRef, to: PinRef) -> Result<(), String> {
+        let stock = self.stock.as_ref().ok_or("there is no metal for wires")?;
+        let wire = self.world.connect(from, to, stock);
+        let wire = wire.map_err(|e| e.to_string())?;
+        self.dirty = true;
+        tracing::info!(?wire, "wire strung");
+        Ok(())
+    }
+
+    /// Takes the wires off device `id`; returns how many. Their metal waits in
+    /// [`MicroWorldTool::take_salvage`].
+    pub fn disconnect(&mut self, id: u32) -> usize {
+        let off = self.world.disconnect(id);
+        if let Some(stock) = &self.stock {
+            self.salvage_mg += off.iter().map(|w| stock.mass_mg(w.length_m)).sum::<u64>();
+        }
+        self.dirty |= !off.is_empty();
+        off.len()
+    }
+
+    /// The metal of the wires taken off since the last call.
+    pub fn take_salvage(&mut self) -> Vec<crate::micro_sculpt::Mass> {
+        let mg = std::mem::take(&mut self.salvage_mg);
+        let stock = self.stock.as_ref().filter(|_| mg > 0);
+        stock.map(|s| (s.material, mg)).into_iter().collect()
+    }
+
+    /// Flips device `id` as a switch; returns whether it is closed now. Closing it in a circuit
+    /// switches the circuit on as well: a closed switch in one that has no supply is not "on".
+    pub fn flip(&mut self, id: u32) -> bool {
+        let wired = self.world.wires_on(id).next().is_some();
+        let Some(d) = self.world.device_mut(id) else {
+            return false;
+        };
+        let off = d.switch_open || (wired && d.reading().feed == Feed::None);
+        d.switch_open = !off;
+        self.dirty = true;
+        if off && wired {
+            self.set_power(id, true);
+        }
+        off
     }
 
     /// Switches device `id`; switching on turns the bench battery on as well, for devices no
@@ -287,9 +355,14 @@ impl MicroWorldTool {
         let mut out = Vec::with_capacity(self.world.devices().len());
         for d in self.world.devices() {
             let key = d.grid.content_hash();
-            let mesh = Arc::clone(self.meshes.entry(key).or_insert_with(|| {
-                Arc::new(drawable_mesh(key, &d.mesh, d.grid.cell_m(), &self.registry))
-            }));
+            let lever_up = (self.switch_grids.as_ref())
+                .filter(|(closed, open, _)| d.switch_open && [*closed, *open].contains(&key));
+            let mesh = lever_up.map(|(_, _, mesh)| Arc::clone(mesh));
+            let mesh = mesh.unwrap_or_else(|| {
+                Arc::clone(self.meshes.entry(key).or_insert_with(|| {
+                    Arc::new(drawable_mesh(key, &d.mesh, d.grid.cell_m(), &self.registry))
+                }))
+            });
             let r = d.reading();
             out.push(MicroDeviceInstance {
                 id: d.id,
@@ -317,7 +390,29 @@ impl MicroWorldTool {
             .map(|d| d.grid.content_hash())
             .collect();
         self.meshes.retain(|k, _| live.contains(k));
+        let spans: Vec<WireSpan> = self.wire_spans().chain(self.preview).collect();
+        self.wire_meshes.append(&spans, &self.registry, &mut out);
         out
+    }
+
+    fn wire_spans(&self) -> impl Iterator<Item = WireSpan> {
+        let end = |p: PinRef| {
+            let d = self.world.device(p.device)?;
+            // A terminal that was carved away leaves its wire on the foot of the device.
+            let at = d.pin_position_m(p.pin).unwrap_or(d.pose.pos_m);
+            Some((at, d.pose.pos_m.y))
+        };
+        (self.world.wires().iter().zip(self.world.wire_readings())).filter_map(move |(w, r)| {
+            let (a, b) = (end(w.from)?, end(w.to)?);
+            Some(WireSpan {
+                id: w.id.0,
+                ends_m: [a.0, b.0],
+                ground_m: [a.1, b.1],
+                length_m: w.length_m,
+                material: self.stock.as_ref()?.material,
+                temp_k: r.temp_k as f32,
+            })
+        })
     }
 
     /// The flashes of fuses that just blew: a bright blue-white point light fading in
@@ -346,6 +441,7 @@ impl MicroWorldTool {
                     id: d.id,
                     feed: match r.feed {
                         Feed::None if d.state().blown => "blown".into(),
+                        _ if d.switch_open => "switch open".into(),
                         Feed::None if !d.powered => "off".into(),
                         Feed::None => "no supply".into(),
                         Feed::Bench => format!("bench {:.1} V", d.supply_v),
@@ -364,6 +460,10 @@ impl MicroWorldTool {
     /// Applies the window's requests: clear, switch all on/off, bench battery, reset.
     pub fn apply(&mut self, out: &cw_ui::WorkbenchPanelOutput) {
         if out.clear_placed {
+            let ids: Vec<u32> = self.world.devices().iter().map(|d| d.id).collect();
+            for id in ids {
+                self.disconnect(id);
+            }
             self.world.clear();
             self.status = "cleared".into();
             self.dirty = true;
@@ -428,7 +528,7 @@ fn load(
 }
 
 /// Compiles and bakes a starter blueprint.
-fn build_part(
+pub fn build_part(
     bp: Blueprint,
     registry: &MaterialRegistry,
 ) -> anyhow::Result<(Arc<MicroGrid>, Arc<CompiledBlackBox>, Arc<MicroMesh>)> {
@@ -436,6 +536,15 @@ fn build_part(
     let compiled = compile_blackbox(&grid, registry)?;
     let mesh = bake_micro_mesh(&grid, registry);
     Ok((Arc::new(grid), Arc::new(compiled), Arc::new(mesh)))
+}
+
+/// The closed and the open knife switch: their content hashes and the open one's mesh.
+fn switch_grids(registry: &MaterialRegistry) -> Option<(u64, u64, Arc<MicroDeviceMesh>)> {
+    let closed = knife_switch(registry, false).ok()?.content_hash();
+    let grid = knife_switch(registry, true).ok()?;
+    let (open, mesh) = (grid.content_hash(), bake_micro_mesh(&grid, registry));
+    let mesh = drawable_mesh(open, &mesh, grid.cell_m(), registry);
+    Some((closed, open, Arc::new(mesh)))
 }
 
 /// The drawable form of a baked mesh.

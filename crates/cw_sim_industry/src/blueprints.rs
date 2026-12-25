@@ -1,4 +1,4 @@
-//! Starter components: three circuits on a 1 mm grid and four tools at their world size of 1 cm
+//! Starter components: four circuits on a 1 mm grid and four tools at their world size of 1 cm
 //! per cell. Materials are chosen by property, never
 //! by name: the conductor is the lowest-resistivity material, the heater element the most
 //! resistive conductor that does not glow, the filament the one with the highest luminous
@@ -34,11 +34,13 @@ pub enum Blueprint {
     StonePick,
     /// A slim flared metal bit in a socket, on a wooden handle.
     MetalBlade,
+    /// Two conductor posts on a refractory base, bridged by a lever with an insulating knob.
+    KnifeSwitch,
 }
 
 impl Blueprint {
     /// Every blueprint, in menu order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ResistorBar,
         Self::FuseHeater,
         Self::MicroLamp,
@@ -46,9 +48,15 @@ impl Blueprint {
         Self::KnappedAxe,
         Self::StonePick,
         Self::MetalBlade,
+        Self::KnifeSwitch,
     ];
     /// The circuits (with ports) among [`Blueprint::ALL`].
-    pub const CIRCUITS: [Self; 3] = [Self::ResistorBar, Self::FuseHeater, Self::MicroLamp];
+    pub const CIRCUITS: [Self; 4] = [
+        Self::ResistorBar,
+        Self::FuseHeater,
+        Self::MicroLamp,
+        Self::KnifeSwitch,
+    ];
     /// The tools (without ports) among [`Blueprint::ALL`].
     pub const TOOLS: [Self; 4] = [
         Self::RawStoneBlank,
@@ -67,6 +75,7 @@ impl Blueprint {
             Self::KnappedAxe => "Knapped axe",
             Self::StonePick => "Stone pick",
             Self::MetalBlade => "Metal blade",
+            Self::KnifeSwitch => "Knife switch",
         }
     }
 
@@ -77,6 +86,7 @@ impl Blueprint {
             Self::KnappedAxe => knapped_axe(registry),
             Self::StonePick => stone_pick(registry),
             Self::MetalBlade => metal_blade(registry),
+            Self::KnifeSwitch => knife_switch(registry, false),
             Self::ResistorBar | Self::FuseHeater | Self::MicroLamp => self.build_circuit(registry),
         }
     }
@@ -112,13 +122,40 @@ impl Blueprint {
                 g.fill_box((28, 0, 15), (30, 25, 17), conductor);
                 g.fill_box((4, 23, 16), (28, 24, 17), filament);
                 let a = g.add_port("A")?;
-                g.add_port_box(a, (2, 0, 15), (4, 1, 17))?;
+                // On the outside of the leads, clear of the base, where a wire can reach.
+                g.add_port_box(a, (2, 9, 15), (3, 13, 17))?;
                 let b = g.add_port("B")?;
-                g.add_port_box(b, (28, 0, 15), (30, 1, 17))?;
+                g.add_port_box(b, (29, 9, 15), (30, 13, 17))?;
             }
         }
         Ok(g)
     }
+}
+
+/// The knife switch with its lever down (`open`: swung up about the post of port A). The base and
+/// the posts are the same, so both stand on the same foot; only the closed one conducts.
+pub fn knife_switch(registry: &MaterialRegistry, open: bool) -> Result<MicroGrid, BlueprintError> {
+    let mut g = MicroGrid::new(BLUEPRINT_CELL_M)?;
+    let conductor = Some(best_conductor(registry)?);
+    let insulator = Some(refractory_insulator(registry)?);
+    g.fill_box((0, 0, 9), (32, 3, 23), insulator);
+    g.fill_box((2, 3, 13), (6, 9, 19), conductor);
+    g.fill_box((26, 3, 13), (30, 9, 19), conductor);
+    if open {
+        // Two cells up for every cell along.
+        for k in 0..9u8 {
+            g.fill_box((4 + k, 8 + 2 * k, 15), (6 + k, 11 + 2 * k, 17), conductor);
+        }
+        g.fill_box((12, 26, 14), (15, 30, 18), insulator);
+    } else {
+        g.fill_box((6, 6, 15), (26, 8, 17), conductor);
+        g.fill_box((21, 8, 14), (25, 11, 18), insulator);
+    }
+    let a = g.add_port("A")?;
+    g.add_port_box(a, (2, 3, 13), (3, 9, 19))?;
+    let b = g.add_port("B")?;
+    g.add_port_box(b, (29, 3, 13), (30, 9, 19))?;
+    Ok(g)
 }
 
 /// Lays an upright wooden handle, 3 x 3 cells across, from the ground to `top`.
@@ -210,10 +247,12 @@ fn pick(
         .ok_or(BlueprintError::MissingMaterial(what))
 }
 
-/// The conductor with the lowest resistivity (wires, busbars, leads).
+/// The solid conductor with the lowest resistivity (wires, busbars, leads).
 pub fn best_conductor(registry: &MaterialRegistry) -> Result<MaterialId, BlueprintError> {
     pick(registry, "a conductor", |m| {
-        m.electrical.map(|e| -e.resistivity_ohm_m)
+        m.electrical
+            .filter(|_| m.phase == Phase::Solid)
+            .map(|e| -e.resistivity_ohm_m)
     })
 }
 

@@ -11,17 +11,21 @@
 //! never exceeds what the generator delivered. The buffer holds at most [`BUS_BUFFER_S`] of
 //! demand; the regulator burns any excess in its dump load (booked).
 //!
-//! **Books.** `generator_in + bench_in = device_in + source_loss + dumped + buffered` exactly,
+//! **Circuits.** Devices joined by wires run as one circuit on one supply (`circuit_net`).
+//!
+//! **Books.** `generator_in + bench_in = device_in + wire_loss + source_loss + dumped +
+//! buffered` exactly,
 //! and every device's own ledger closes (`electrical in = light + heat to ambient + stored`).
 
 use crate::bench::{BenchSupply, BlackBoxNode, EnergyLedger};
+use crate::circuit_net::{Pin, WireNet};
 use crate::micro_compile::CompiledBlackBox;
-use crate::micro_grid::MicroGrid;
+use crate::micro_grid::{MICRO_DIM, MicroGrid};
 use crate::micro_mesh::MicroMesh;
 use crate::micro_thermal::BlackBoxState;
-use cw_core::glam::DVec3;
+use cw_core::glam::{DVec3, Quat, Vec3};
 use cw_core::ids::MaterialId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Default world size of a placed device: the 32-cell grid edge drawn 0.32 m long (1 cm per
@@ -130,11 +134,42 @@ pub struct PlacedMicroDevice {
     pub source_r_ohm: f32,
     /// Its switch.
     pub powered: bool,
+    /// It is flipped open: no current passes it (any device can serve as a switch).
+    pub switch_open: bool,
+    /// Its terminals in grid edges from the foot of the device (`None`: no such port).
+    pins: [Option<Vec3>; 2],
     node: BlackBoxNode,
     reading: DeviceReading,
 }
 
+/// Centroids of the terminals of ports A and B, in grid edges from the middle of the bottom of
+/// the occupied box.
+fn pins_of(grid: &MicroGrid) -> [Option<Vec3>; 2] {
+    let Some((lo, hi)) = grid.occupied_bounds() else {
+        return [None; 2];
+    };
+    let (lo, hi) = (
+        Vec3::from_array(lo.map(f32::from)),
+        Vec3::from_array(hi.map(f32::from)),
+    );
+    let foot = (0.5 * (lo + hi)).with_y(lo.y);
+    Pin::BOTH.map(|pin| {
+        let cells = &grid.ports().get(pin.index())?.cells;
+        let sum = cells.iter().fold(Vec3::ZERO, |s, c| {
+            s + Vec3::new(f32::from(c.0), f32::from(c.1), f32::from(c.2)) + 0.5
+        });
+        (!cells.is_empty()).then(|| (sum / cells.len() as f32 - foot) / MICRO_DIM as f32)
+    })
+}
+
 impl PlacedMicroDevice {
+    /// World position of a terminal: the middle of its voxels (`None`: the port has none).
+    pub fn pin_position_m(&self, pin: Pin) -> Option<DVec3> {
+        let local = self.pins[pin.index()]? * self.pose.scale_m;
+        let turned = Quat::from_rotation_y(self.pose.yaw_rad) * local;
+        Some(self.pose.pos_m + turned.as_dvec3())
+    }
+
     /// Node temperatures and the fuse.
     pub fn state(&self) -> &BlackBoxState {
         self.node.state()
@@ -172,7 +207,7 @@ impl PlacedMicroDevice {
     /// Power the device would take from a supply at its set point now, W (the source loss
     /// included; 0 when off or blown).
     fn nominal_power_w(&self) -> f64 {
-        let y = self.y00();
+        let y = self.conductance_s();
         let r = f64::from(self.source_r_ohm).max(0.0);
         let v = f64::from(self.supply_v);
         if !self.powered || y <= 0.0 {
@@ -181,8 +216,9 @@ impl PlacedMicroDevice {
         v * v * y / (1.0 + r * y)
     }
 
-    fn y00(&self) -> f64 {
-        if self.node.state().blown {
+    /// Conductance from port A to port B now, S: 0 once blown or while its switch is open.
+    pub(crate) fn conductance_s(&self) -> f64 {
+        if self.node.state().blown || self.switch_open {
             0.0
         } else {
             self.compiled.conductance_s(0, 0).max(0.0)
@@ -193,16 +229,22 @@ impl PlacedMicroDevice {
     /// energy taken from the supply and the share lost in the source resistance, J.
     fn run(&mut self, feed: Feed, emf_v: f64, dt_s: f32) -> (f64, f64) {
         let r = f64::from(self.source_r_ohm).max(0.0);
-        let v = emf_v / (1.0 + r * self.y00());
-        let e = self.node.step(&[v, 0.0], dt_s);
-        let dt = f64::from(dt_s.max(0.0));
-        let current = e.port_currents_a.first().copied().unwrap_or(0.0);
-        let device_j = e.electrical_power_w * dt;
-        let loss_j = current * current * r * dt;
+        let v = emf_v / (1.0 + r * self.conductance_s());
+        let device_j = self.advance(feed, v, dt_s);
+        let current = self.reading.current_a;
+        let loss_j = current * current * r * f64::from(dt_s.max(0.0));
+        (device_j + loss_j, loss_j)
+    }
+
+    /// Steps the device with `v` across it (port A against port B; an open switch takes no
+    /// current from it); returns the electrical energy it took, J.
+    pub(crate) fn advance(&mut self, feed: Feed, v: f64, dt_s: f32) -> f64 {
+        let on_parts_v = if self.switch_open { 0.0 } else { v };
+        let e = self.node.step(&[on_parts_v, 0.0], dt_s);
         self.reading = DeviceReading {
             feed,
-            terminal_v: if e.blown { 0.0 } else { v },
-            current_a: current,
+            terminal_v: if e.blown { 0.0 } else { v.abs() },
+            current_a: e.port_currents_a.first().copied().unwrap_or(0.0),
             power_w: e.electrical_power_w,
             light_w: e.light_power_w,
             light_lm: if e.blown { 0.0 } else { e.luminous_flux_lm },
@@ -211,7 +253,7 @@ impl PlacedMicroDevice {
             blown: e.blown,
             just_blew: e.just_blew,
         };
-        (device_j + loss_j, loss_j)
+        e.electrical_power_w * f64::from(dt_s.max(0.0))
     }
 }
 
@@ -224,6 +266,8 @@ pub struct WorldLedger {
     pub bench_in_j: f64,
     /// Taken by the devices (their electrical input).
     pub device_in_j: f64,
+    /// Joule heat of the wires.
+    pub wire_loss_j: f64,
     /// Lost in the supplies' internal resistance.
     pub source_loss_j: f64,
     /// Burnt in the bus regulators' dump loads.
@@ -237,6 +281,7 @@ impl WorldLedger {
     pub fn residual_j(&self) -> f64 {
         self.generator_in_j + self.bench_in_j
             - self.device_in_j
+            - self.wire_loss_j
             - self.source_loss_j
             - self.dumped_j
             - self.buffered_j
@@ -269,6 +314,7 @@ pub struct MicroDeviceWorld {
     buses: BTreeMap<u64, Bus>,
     ledger: WorldLedger,
     ambient_k: f32,
+    pub(crate) net: WireNet,
 }
 
 impl MicroDeviceWorld {
@@ -281,6 +327,7 @@ impl MicroDeviceWorld {
             buses: BTreeMap::new(),
             ledger: WorldLedger::default(),
             ambient_k,
+            net: WireNet::default(),
         }
     }
 
@@ -292,6 +339,10 @@ impl MicroDeviceWorld {
     /// The devices in id order.
     pub fn devices(&self) -> &[PlacedMicroDevice] {
         &self.devices
+    }
+
+    pub(crate) fn devices_mut(&mut self) -> &mut [PlacedMicroDevice] {
+        &mut self.devices
     }
 
     /// A device by id.
@@ -353,6 +404,8 @@ impl MicroDeviceWorld {
         let device = PlacedMicroDevice {
             id,
             pose,
+            pins: pins_of(&grid),
+            switch_open: false,
             grid,
             compiled,
             mesh,
@@ -368,7 +421,7 @@ impl MicroDeviceWorld {
     }
 
     /// Swaps the component of device `id` for a newly compiled one at `pose`; its supply and
-    /// switch stay, it starts cold with a closed fuse and fresh books. Returns whether the
+    /// switch and its wires stay, it starts cold with a closed fuse and fresh books. Returns whether the
     /// device exists.
     pub fn replace(
         &mut self,
@@ -381,6 +434,7 @@ impl MicroDeviceWorld {
             return false;
         };
         (d.grid, d.compiled, d.mesh) = part;
+        d.pins = pins_of(&d.grid);
         d.pose = pose;
         d.node = BlackBoxNode::new(Arc::clone(&d.compiled), ambient_k);
         d.reading = DeviceReading::default();
@@ -397,16 +451,18 @@ impl MicroDeviceWorld {
         self.next_id = self.next_id.max(next_id);
     }
 
-    /// Removes a device; returns whether it existed.
+    /// Removes a device and its wires; returns whether it existed.
     pub fn remove(&mut self, id: u32) -> bool {
         let before = self.devices.len();
+        self.net.detach(id);
         self.devices.retain(|d| d.id != id);
         self.devices.len() != before
     }
 
-    /// Removes every device (the books and the bus buffers stay).
+    /// Removes every device and wire (the books and the bus buffers stay).
     pub fn clear(&mut self) {
         self.devices.clear();
+        self.net.clear();
     }
 
     /// Switches every device on or off.
@@ -421,17 +477,18 @@ impl MicroDeviceWorld {
         self.devices.iter().any(|d| d.powered)
     }
 
-    /// Cools every device to ambient and closes its fuse.
+    /// Cools every device and wire to ambient and closes its fuse.
     pub fn reset_all(&mut self) {
         for d in &mut self.devices {
             d.node.reset();
             d.reading = DeviceReading::default();
         }
+        self.net.cool(self.ambient_k);
     }
 
     /// The generator a device at `pos_m` is wired to: the nearest within [`WIRING_RANGE_M`]
     /// that runs or still has energy in its bus (ties by id).
-    fn wired_generator(&self, pos_m: DVec3, generators: &[Generator]) -> Option<u64> {
+    pub(crate) fn wired_generator(&self, pos_m: DVec3, generators: &[Generator]) -> Option<u64> {
         generators
             .iter()
             .filter(|g| {
@@ -461,12 +518,15 @@ impl MicroDeviceWorld {
             }
             bus.seen_j = Some(g.delivered_j);
         }
-        // Who feeds whom.
+        let circuits = self.circuits(generators);
+        let wired: BTreeSet<usize> = circuits.iter().flat_map(|c| &c.devices).copied().collect();
+        // Who feeds whom (a device in a circuit is not fed on its own).
         let feeds: Vec<Feed> = self
             .devices
             .iter()
-            .map(|d| {
-                if d.nominal_power_w() <= 0.0 {
+            .enumerate()
+            .map(|(i, d)| {
+                if wired.contains(&i) || d.nominal_power_w() <= 0.0 {
                     Feed::None
                 } else if let Some(g) = self.wired_generator(d.pose.pos_m, generators) {
                     Feed::Generator(g)
@@ -484,6 +544,11 @@ impl MicroDeviceWorld {
                 *wanted_w.entry(*g).or_default() += d.nominal_power_w();
             }
         }
+        for c in &circuits {
+            if let Feed::Generator(g) = c.feed {
+                *wanted_w.entry(g).or_default() += c.nominal_power_w();
+            }
+        }
         let scale: BTreeMap<u64, f64> = wanted_w
             .iter()
             .map(|(g, w)| {
@@ -498,7 +563,10 @@ impl MicroDeviceWorld {
             })
             .collect();
         // Run the devices.
-        for (d, f) in self.devices.iter_mut().zip(&feeds) {
+        for (i, (d, f)) in self.devices.iter_mut().zip(&feeds).enumerate() {
+            if wired.contains(&i) {
+                continue;
+            }
             let emf = match f {
                 Feed::None => 0.0,
                 Feed::Bench => f64::from(d.supply_v),
@@ -514,6 +582,26 @@ impl MicroDeviceWorld {
                 Feed::Bench => self.ledger.bench_in_j += drawn_j,
                 Feed::Generator(g) => {
                     if let Some(bus) = self.buses.get_mut(g) {
+                        bus.buffer_j -= drawn_j;
+                    }
+                }
+            }
+        }
+        for c in &circuits {
+            let throttle = match c.feed {
+                Feed::Generator(g) => scale.get(&g).copied().unwrap_or(0.0).sqrt(),
+                Feed::None | Feed::Bench => 1.0,
+            };
+            let e = self.run_circuit(c, throttle, dt_s);
+            self.ledger.device_in_j += e.devices_j;
+            self.ledger.wire_loss_j += e.wires_j;
+            self.ledger.source_loss_j += e.source_j;
+            let drawn_j = e.devices_j + e.wires_j + e.source_j;
+            match c.feed {
+                Feed::None => {}
+                Feed::Bench => self.ledger.bench_in_j += drawn_j,
+                Feed::Generator(g) => {
+                    if let Some(bus) = self.buses.get_mut(&g) {
                         bus.buffer_j -= drawn_j;
                     }
                 }
