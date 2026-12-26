@@ -108,6 +108,10 @@ pub struct Outdoors {
     pub snow_cover: f32,
     /// World height above which snow lies in any weather, m.
     pub snow_line_y_m: f32,
+    /// Height of the drawn sun over the horizon, degrees.
+    pub sun_elevation_deg: f32,
+    /// Air temperature, deg C.
+    pub temperature_c: f32,
 }
 
 /// The audio of the app.
@@ -147,7 +151,7 @@ impl GameAudio {
         }
     }
 
-    /// The part of a frame that needs the world: looks for shelter and water around the ears.
+    /// The part of a frame that needs the world: looks for shelter, foliage and water around the ears.
     pub fn look_around(
         &mut self,
         world: &VoxelWorld,
@@ -160,7 +164,8 @@ impl GameAudio {
     }
 
     /// Plays a frame seen from `ears_m` along `forward`: the beds follow `outdoors` and the
-    /// burning machines, the `step` and the `cues` sound.
+    /// burning machines, the `step` and the `cues` sound, and the wildlife calls now and then
+    /// (`dt_s`: the time since the last frame, s).
     pub fn frame(
         &mut self,
         (ears_m, forward): (DVec3, Vec3),
@@ -168,6 +173,7 @@ impl GameAudio {
         industry: Option<&IndustryTool>,
         step: Option<Step>,
         cues: &[Cue],
+        dt_s: f32,
     ) {
         if let Some(file) = &mut self.file {
             file.frame();
@@ -176,13 +182,17 @@ impl GameAudio {
             return;
         }
         self.engine.update_listener(ears_m, forward, Vec3::Y);
-        self.engine.update_ambience(AmbientAudio {
+        let env = AmbientAudio {
             wind_speed_m_s: outdoors.wind_speed_m_s,
             rain_intensity: outdoors.rain_intensity,
             underground: self.surroundings.underground,
             water_m: self.surroundings.water_m,
             fire_m: industry.and_then(|i| nearest_fire(i, ears_m)),
-        });
+            sun_elevation_deg: outdoors.sun_elevation_deg,
+            canopy_cover: self.surroundings.canopy_cover,
+            temperature_c: outdoors.temperature_c,
+        };
+        self.engine.update_ambience(env, dt_s);
         let sheltered = self.surroundings.underground > SHELTERED;
         let step = step.and_then(|s| step_cue(&self.registry, &s, outdoors, sheltered));
         for cue in step.iter().chain(&one_of_each(cues)) {
@@ -268,6 +278,8 @@ mod tests {
         rain_intensity: 0.0,
         snow_cover: 0.0,
         snow_line_y_m: 1.0e5,
+        sun_elevation_deg: 40.0,
+        temperature_c: 15.0,
     };
 
     #[test]
@@ -356,7 +368,7 @@ mod tests {
             sprinting: true,
         };
         let cues = [Cue::hand(SfxKind::ToolBreak)];
-        audio.frame((DVec3::ZERO, Vec3::Z), &DRY, None, Some(step), &cues);
+        audio.frame((DVec3::ZERO, Vec3::Z), &DRY, None, Some(step), &cues, 0.02);
         let mut settings = audio.settings();
         assert!(!settings.available);
         settings.muted = true;

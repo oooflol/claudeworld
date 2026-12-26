@@ -1,7 +1,8 @@
-//! The engine: a `kira` manager with a listener, the four looping beds and a pool of positioned
-//! voices for the one-shots. Without a device every call does nothing.
+//! The engine: a `kira` manager with a listener, the looping beds and a pool of positioned
+//! voices for the one-shots and the calls of the wildlife. Without a device every call does nothing.
 
 use crate::ambience::{AmbientLevels, compute_ambient_gains, outdoor_cutoffs_hz};
+use crate::scheduler::{AmbientCall, AmbientScheduler};
 use crate::synth::{BedKind, SAMPLE_RATE_HZ, SfxKind, SoundBank};
 use cw_core::glam::{DVec3, Mat3, Quat, Vec3};
 use cw_core::rng::Pcg32;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 /// Volume of a new engine, 0 to 1.
 const DEFAULT_VOLUME: f32 = 0.7;
 /// Level of each bed at full gain, in the order of [`BedKind`], and of the one-shots.
-const BED_LEVEL: [f32; 4] = [0.5, 0.4, 0.5, 0.6];
+const BED_LEVEL: [f32; 6] = [0.5, 0.4, 0.5, 0.6, 0.3, 0.14];
 const SFX_LEVEL: f32 = 0.55;
 /// Positioned one-shots that sound at the same time; one more takes the voice of the oldest.
 const VOICES: usize = 16;
@@ -34,9 +35,11 @@ const START_DELAY: Duration = Duration::from_millis(10);
 /// Level changes of a one-shot around its gain (a share).
 const GAIN_JITTER: f32 = 0.12;
 const JITTER_SEED: u64 = 0x0070_6974_6368;
+const WILDLIFE_SEED: u64 = 0x0062_6972_6473;
 
-/// What the ambient beds follow, every frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// What the ambient beds and the wildlife follow, every frame. The default is that of
+/// [`AmbientLevels`]: a calm, mild day in the open.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AmbientAudio {
     /// Wind near the ground, m/s.
     pub wind_speed_m_s: f32,
@@ -48,6 +51,45 @@ pub struct AmbientAudio {
     pub water_m: Option<DVec3>,
     /// The nearest burning machine, world metres.
     pub fire_m: Option<DVec3>,
+    /// Height of the sun over the horizon, degrees.
+    pub sun_elevation_deg: f32,
+    /// Foliage around and overhead, 0 (none) to 1 (closed forest).
+    pub canopy_cover: f32,
+    /// Air temperature, deg C.
+    pub temperature_c: f32,
+}
+
+impl Default for AmbientAudio {
+    fn default() -> Self {
+        let levels = AmbientLevels::default();
+        Self {
+            wind_speed_m_s: levels.wind_speed_m_s,
+            rain_intensity: levels.rain_intensity,
+            underground: levels.underground,
+            water_m: None,
+            fire_m: None,
+            sun_elevation_deg: levels.sun_elevation_deg,
+            canopy_cover: levels.canopy_cover,
+            temperature_c: levels.temperature_c,
+        }
+    }
+}
+
+impl AmbientAudio {
+    /// What the mixing needs of it for ears at `ears_m`.
+    fn levels(&self, ears_m: DVec3) -> AmbientLevels {
+        let distance = |at: Option<DVec3>| at.map(|p| p.distance(ears_m) as f32);
+        AmbientLevels {
+            wind_speed_m_s: self.wind_speed_m_s,
+            rain_intensity: self.rain_intensity,
+            underground: self.underground,
+            water_distance_m: distance(self.water_m),
+            fire_distance_m: distance(self.fire_m),
+            sun_elevation_deg: self.sun_elevation_deg,
+            canopy_cover: self.canopy_cover,
+            temperature_c: self.temperature_c,
+        }
+    }
 }
 
 /// Plays the sounds of the game, or nothing without a device.
@@ -82,10 +124,15 @@ impl AudioEngine {
         }
     }
 
-    /// Lets the beds follow the surroundings of the listener.
-    pub fn update_ambience(&mut self, env: AmbientAudio) {
+    /// Lets the beds follow the surroundings of the listener, and birds, owls and dripping
+    /// caves be heard now and then; `dt_s` is the time since the last call, s. A muted engine
+    /// holds the wildlife back.
+    pub fn update_ambience(&mut self, env: AmbientAudio, dt_s: f32) {
         if let Some(live) = &mut self.live {
             live.update_ambience(&env);
+            if !self.muted {
+                live.update_wildlife(&env, dt_s);
+            }
         }
     }
 
@@ -159,6 +206,9 @@ struct Live<B: Backend> {
     rain: OutdoorBed,
     water: PlacedBed,
     fire: PlacedBed,
+    canopy: OutdoorBed,
+    crickets: OutdoorBed,
+    wildlife: AmbientScheduler,
     /// One-shots without a place.
     hand: TrackHandle,
     voices: Vec<SpatialTrackHandle>,
@@ -206,6 +256,8 @@ impl<B: Backend> Live<B> {
         let rain = OutdoorBed::start(&mut manager, bank.bed(BedKind::Rain))?;
         let water = PlacedBed::start(&mut manager, &listener, bank.bed(BedKind::Water))?;
         let fire = PlacedBed::start(&mut manager, &listener, bank.bed(BedKind::Fire))?;
+        let canopy = OutdoorBed::start(&mut manager, bank.bed(BedKind::CanopyRustle))?;
+        let crickets = OutdoorBed::start(&mut manager, bank.bed(BedKind::Crickets))?;
         let hand = logged(manager.add_sub_track(TrackBuilder::new()))?;
         let mut voices = Vec::with_capacity(VOICES);
         for _ in 0..VOICES {
@@ -228,6 +280,9 @@ impl<B: Backend> Live<B> {
             rain,
             water,
             fire,
+            canopy,
+            crickets,
+            wildlife: AmbientScheduler::new(WILDLIFE_SEED),
             hand,
             voices,
             next_voice: 0,
@@ -247,22 +302,27 @@ impl<B: Backend> Live<B> {
     }
 
     fn update_ambience(&mut self, env: &AmbientAudio) {
-        let distance = |at: Option<DVec3>| at.map(|p| p.distance(self.listener_m) as f32);
-        let levels = AmbientLevels {
-            wind_speed_m_s: env.wind_speed_m_s,
-            rain_intensity: env.rain_intensity,
-            underground: env.underground,
-            water_distance_m: distance(env.water_m),
-            fire_distance_m: distance(env.fire_m),
-        };
+        let levels = env.levels(self.listener_m);
         let gains = compute_ambient_gains(&levels);
-        let (wind_hz, rain_hz) = outdoor_cutoffs_hz(&levels);
+        let (wind_hz, outdoor_hz) = outdoor_cutoffs_hz(&levels);
         let level = |kind: BedKind| BED_LEVEL[kind as usize];
         self.wind.set(gains.wind * level(BedKind::Wind), wind_hz);
-        self.rain.set(gains.rain * level(BedKind::Rain), rain_hz);
+        self.rain.set(gains.rain * level(BedKind::Rain), outdoor_hz);
         self.water
             .set(gains.water * level(BedKind::Water), env.water_m);
         self.fire.set(gains.fire * level(BedKind::Fire), env.fire_m);
+        let rustle = gains.canopy_rustle * level(BedKind::CanopyRustle);
+        self.canopy.set(rustle, outdoor_hz);
+        let crickets = gains.crickets * level(BedKind::Crickets);
+        self.crickets.set(crickets, outdoor_hz);
+    }
+
+    /// Plays the call that is due, if any, from its place around the listener.
+    fn update_wildlife(&mut self, env: &AmbientAudio, dt_s: f32) -> Option<AmbientCall> {
+        let call = self.wildlife.step(dt_s, &env.levels(self.listener_m))?;
+        let at = self.listener_m + call.offset_m.as_dvec3();
+        self.play(call.kind, Some(at), call.gain, call.pitch, 0.0);
+        Some(call)
     }
 
     fn play(&mut self, kind: SfxKind, pos_m: Option<DVec3>, gain: f32, pitch: f32, jitter: f32) {
@@ -463,13 +523,16 @@ mod tests {
         let mut e = AudioEngine::new(false);
         assert!(!e.is_live());
         e.update_listener(DVec3::new(1.0, f64::NAN, 3.0), Vec3::Y, Vec3::Y);
-        e.update_ambience(AmbientAudio {
+        let env = AmbientAudio {
             wind_speed_m_s: 12.0,
             rain_intensity: 2.0,
             underground: -1.0,
             water_m: Some(DVec3::ONE),
-            fire_m: None,
-        });
+            canopy_cover: f32::NAN,
+            ..AmbientAudio::default()
+        };
+        e.update_ambience(env, 0.02);
+        e.update_ambience(env, f32::NAN);
         for kind in SfxKind::ALL {
             e.play_one_shot(kind, None, 1.0, 0.1);
             e.play_one_shot(kind, Some(DVec3::splat(1.0e9)), f32::NAN, -3.0);
@@ -540,6 +603,38 @@ mod tests {
         rig.live.set_volume(0.0);
         rig.hear(0.2);
         assert_eq!(rig.hear(0.5), (0.0, 0.0));
+    }
+
+    #[test]
+    fn leaves_and_crickets_sound_and_a_bird_calls_from_the_trees() {
+        let mut rig = Rig::new();
+        let field = AmbientAudio {
+            wind_speed_m_s: 6.0,
+            ..AmbientAudio::default()
+        };
+        let forest = AmbientAudio {
+            canopy_cover: 1.0,
+            ..field
+        };
+        let (open, leaves) = (rig.ambience(field), rig.ambience(forest));
+        assert!(leaves.0 > 1.05 * open.0, "{leaves:?} {open:?}");
+        let day = AmbientAudio {
+            canopy_cover: 1.0,
+            ..AmbientAudio::default()
+        };
+        let night = AmbientAudio {
+            sun_elevation_deg: -20.0,
+            ..day
+        };
+        let (dark, quiet) = (rig.ambience(night), rig.ambience(day));
+        assert!(dark.0 > 1.2 * quiet.0, "{dark:?} {quiet:?}");
+        let mut waited_s = 0.0;
+        while rig.live.update_wildlife(&day, 0.1).is_none() {
+            waited_s += 0.1;
+            assert!(waited_s < 20.0, "no bird");
+        }
+        let bird = rig.hear(0.6);
+        assert!(bird.0.max(bird.1) > 1.2 * quiet.0, "{bird:?} {quiet:?}");
     }
 
     #[test]
