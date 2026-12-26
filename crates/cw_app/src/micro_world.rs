@@ -5,8 +5,10 @@
 //! blows and keeps `micro_devices.ron` in the world directory. The wires between them
 //! (`crate::micro_wiring` strings them) are drawn, saved and given back here too.
 
+use crate::audio::Cue;
 use crate::camera::FlyCamera;
 use crate::sim_industry::IndustryTool;
+use cw_audio::SfxKind;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, Vec3};
@@ -80,6 +82,8 @@ pub struct MicroWorldTool {
     /// The closed and the open knife switch: a device of the first grid is drawn as the second
     /// while it is open.
     switch_grids: Option<(u64, u64, Arc<MicroDeviceMesh>)>,
+    /// What there is to hear of the devices, their sculpting and wiring, until the app plays it.
+    pub cues: Vec<Cue>,
     /// Last placement or fuse message, for the panel.
     pub status: String,
 }
@@ -128,6 +132,7 @@ impl MicroWorldTool {
             preview: None,
             salvage_mg: 0,
             switch_grids,
+            cues: Vec::new(),
             status,
         }
     }
@@ -356,6 +361,7 @@ impl MicroWorldTool {
             if d.reading().just_blew {
                 let top = d.pose.pos_m + DVec3::Y * f64::from(d.pose.scale_m * 0.5);
                 self.sparks.push((top, 0.0));
+                self.cues.push(Cue::at(SfxKind::FusePop, top));
                 self.status = format!("device {}: FUSE BLOWN", d.id);
                 tracing::info!(id = d.id, "micro-device fuse blew");
                 self.dirty = true;

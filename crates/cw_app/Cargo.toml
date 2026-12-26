@@ -16,6 +16,7 @@ path = "src/main.rs"
 tracy = ["dep:tracing-tracy"]
 
 [dependencies]
+cw_audio.workspace = true
 cw_core.workspace = true
 cw_data.workspace = true
 cw_game.workspace = true

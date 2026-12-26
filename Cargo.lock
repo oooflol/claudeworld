@@ -681,6 +681,7 @@ name = "cw_app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cw_audio",
  "cw_core",
  "cw_data",
  "cw_game",

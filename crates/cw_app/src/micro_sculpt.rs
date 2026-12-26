@@ -10,9 +10,11 @@ mod orbit;
 mod tool;
 mod workspace;
 
+use crate::audio::Cue;
 use crate::camera::FlyCamera;
 use crate::micro_world::{self, MicroWorldTool, facing_yaw, support_top_m};
 use crate::workbench::{CompiledPart, WorkbenchTool, compile_part};
+use cw_audio::SfxKind;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::glam::{DVec3, Vec2, Vec3};
 use cw_core::ids::MaterialId;
@@ -704,6 +706,12 @@ impl SculptTool {
                 return false;
             }
         }
+        let carved = grid.occupied() < s.grid.occupied();
+        micro.cues.push(Cue::hand(if carved {
+            SfxKind::SculptCarve
+        } else {
+            SfxKind::SculptAdd
+        }));
         let before = std::mem::replace(&mut s.grid, grid);
         if undoable {
             if s.undo.len() == UNDO_STEPS {
@@ -1123,6 +1131,7 @@ mod tests {
             assert_eq!(r.micro.world().devices().len(), 1);
             assert_eq!(*r.micro.world().devices()[0].grid, *r.grid());
         }
+        assert_eq!(r.micro.cues, [Cue::hand(SfxKind::SculptAdd); 3]);
         assert!(r.tool.overlay().expect("overlay").highlight.is_some());
         assert_eq!(r.workbench.take_edit(), None, "shown there, not edited");
         r.tool.key(KeyCode::KeyA, false);

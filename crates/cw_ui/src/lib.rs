@@ -16,8 +16,8 @@ pub use industry_panel::{
 };
 pub use lab_panel::{LabPanelOutput, LabPanelState};
 pub use player_hud::{
-    CONTROLS, ControlsOutput, HandTool, PlaceSlot, PlayerHudData, PlayerVitals, controls_card,
-    controls_hint, crosshair_prompt, crosshair_toast, player_hud,
+    CONTROLS, ControlsOutput, HandTool, PlaceSlot, PlayerHudData, PlayerVitals, SoundSettings,
+    controls_card, controls_hint, crosshair_prompt, crosshair_toast, player_hud,
 };
 pub use sculpt_hud::{
     SculptHudData, SculptHudOutput, SculptLive, SculptMode, SculptToolFigures, sculpt_hud,
