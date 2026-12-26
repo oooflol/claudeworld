@@ -3,10 +3,12 @@
 //! `Shift+N` takes the aimed machine apart. At a machine a line under the crosshair tells how it
 //! does: `E` collects or charges it, `O` works its vent, `J` links it to another.
 
+use crate::audio::Cue;
 use crate::camera::FlyCamera;
 use crate::machine_ops::{self, Hands};
 use crate::micro_world::{support_top_m, supports};
 use crate::sim_industry::{IndustryTool, corner_m, size_m};
+use cw_audio::SfxKind;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, IVec3, Quat, Vec3};
@@ -79,6 +81,8 @@ pub struct BuildTool {
     hint: String,
     note: String,
     toast_s: f32,
+    /// What there is to hear, until the app plays it.
+    pub cues: Vec<Cue>,
 }
 
 impl BuildTool {
@@ -95,6 +99,7 @@ impl BuildTool {
             hint: String::new(),
             note: String::new(),
             toast_s: 0.0,
+            cues: Vec::new(),
         }
     }
 
@@ -253,6 +258,8 @@ impl BuildTool {
             Ok(id) => {
                 tracing::info!(id = id.0, kind = def.name, pos = ?spot.min.0, "machine built");
                 self.picking = false;
+                let middle_m = corner_m(spot.min) + (0.5 * spot.size).as_dvec3();
+                self.cues.push(Cue::at(SfxKind::MachinePlace, middle_m));
                 self.toast(format!("{} built", def.display_name));
                 true
             }
@@ -521,6 +528,7 @@ mod tests {
         assert_eq!(boxes.len(), 12);
         g.at(BuildAction::Place);
         assert_eq!(g.rig.run(1).machines[0].pos_voxel, spot.min);
+        assert_eq!(g.tool.cues.len(), 1);
         // Not twice in one place, nor where nothing is.
         g.tool.pick_next(count);
         g.at(BuildAction::Place);
@@ -530,6 +538,7 @@ mod tests {
         assert!(g.tool.note.contains("no ground"));
         assert!(g.tool.cancel());
         assert_eq!(g.rig.run(1).machines.len(), 1);
+        assert_eq!(g.tool.cues.len(), 1, "a refusal is silent");
     }
 
     #[test]

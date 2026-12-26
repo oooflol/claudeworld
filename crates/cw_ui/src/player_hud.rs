@@ -110,6 +110,17 @@ pub struct ControlsOutput {
     pub quit: bool,
 }
 
+/// The sound settings on the controls card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoundSettings {
+    /// Master volume, 0 to 1.
+    pub volume: f32,
+    /// Nothing sounds.
+    pub muted: bool,
+    /// There is a device to play on (without one the card says so instead).
+    pub available: bool,
+}
+
 /// The controls of the player: titled groups of key and action.
 pub const CONTROLS: [(&str, &[(&str, &str)]); 4] = [
     (
@@ -221,8 +232,8 @@ pub fn controls_hint(ctx: &Context) {
     );
 }
 
-/// The controls card in the middle of the screen.
-pub fn controls_card(ctx: &Context) -> ControlsOutput {
+/// The controls card in the middle of the screen; the `sound` settings can be changed on it.
+pub fn controls_card(ctx: &Context, sound: &mut SoundSettings) -> ControlsOutput {
     let mut out = ControlsOutput::default();
     egui::Area::new(egui::Id::new("controls_card"))
         .order(egui::Order::Foreground)
@@ -235,6 +246,8 @@ pub fn controls_card(ctx: &Context) -> ControlsOutput {
                     out.resume = ui.button("Resume (Esc)").clicked();
                     out.quit = ui.button("Save and quit").clicked();
                 });
+                ui.add_space(6.0);
+                sound_row(ui, sound);
                 ui.add_space(6.0);
                 ui.horizontal_top(|ui| {
                     for groups in CONTROLS.chunks(2) {
@@ -249,6 +262,25 @@ pub fn controls_card(ctx: &Context) -> ControlsOutput {
             });
         });
     out
+}
+
+/// The volume slider and the mute toggle.
+fn sound_row(ui: &mut Ui, sound: &mut SoundSettings) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Sound").color(AMBER).strong());
+        if !sound.available {
+            ui.label(RichText::new("off in this run").color(SOFT));
+            return;
+        }
+        let slider = egui::Slider::new(&mut sound.volume, 0.0..=1.0)
+            .custom_formatter(|v, _| format!("{:.0}%", 100.0 * v))
+            .custom_parser(|text| {
+                let percent: f64 = text.trim().trim_end_matches('%').trim().parse().ok()?;
+                Some(percent / 100.0)
+            });
+        ui.add_enabled(!sound.muted, slider);
+        ui.checkbox(&mut sound.muted, "Mute");
+    });
 }
 
 fn controls_group(ui: &mut Ui, title: &str, rows: &[(&str, &str)]) {
@@ -433,6 +465,12 @@ mod tests {
         warnings: &[],
     };
 
+    const SOUND: SoundSettings = SoundSettings {
+        volume: 0.7,
+        muted: false,
+        available: true,
+    };
+
     /// Every text the closure draws.
     fn texts(draw: impl Fn(&Context)) -> String {
         let ctx = Context::default();
@@ -527,7 +565,9 @@ mod tests {
     #[test]
     fn the_card_lists_every_control_and_no_key_twice() {
         let shown = texts(|ctx| {
-            assert_eq!(controls_card(ctx), ControlsOutput::default());
+            let mut sound = SOUND;
+            assert_eq!(controls_card(ctx, &mut sound), ControlsOutput::default());
+            assert_eq!(sound, SOUND, "drawing changes nothing");
             controls_hint(ctx);
             crosshair_prompt(ctx, "[U] Flip switch");
         });
@@ -541,5 +581,14 @@ mod tests {
             assert!(keys.contains(&key), "{key}");
         }
         assert!(shown.contains("F1  Controls") && shown.contains("Flip switch"));
+        assert!(shown.contains("70%") && shown.contains("Mute"), "{shown}");
+        let silent = texts(|ctx| {
+            let mut sound = SoundSettings {
+                available: false,
+                ..SOUND
+            };
+            controls_card(ctx, &mut sound);
+        });
+        assert!(silent.contains("off in this run") && !silent.contains("Mute"));
     }
 }

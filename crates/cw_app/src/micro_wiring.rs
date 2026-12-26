@@ -3,9 +3,11 @@
 //! `Shift+K` takes a device's wires off and `U` flips a device open or closed as a switch. In
 //! survival mode a wire costs its own mass of metal and gives it back when it is taken off.
 
+use crate::audio::Cue;
 use crate::camera::FlyCamera;
 use crate::micro_sculpt::{REACH_M, SculptHands, aimed_device, aimed_surface, refusal};
 use crate::micro_world::{DEMO_AHEAD_M, MicroWorldTool, build_part, facing_yaw, support_top_m};
+use cw_audio::SfxKind;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::glam::{DVec3, Vec3};
 use cw_data::MaterialRegistry;
@@ -164,11 +166,15 @@ impl WiringTool {
         match (action, pin) {
             (WireAction::Remove, _) => {
                 let n = micro.disconnect(id);
+                if n > 0 {
+                    micro.cues.push(Cue::hand(SfxKind::WireClick));
+                }
                 self.toast(format!("{n} wires taken off device {id}"));
             }
             (_, None) => self.toast("it has no terminals: pin ports A and B first (Z)"),
             (WireAction::Flip, _) => {
                 let on = micro.flip(id);
+                micro.cues.push(Cue::hand(SfxKind::SwitchSnap));
                 self.toast(if on { "switch closed" } else { "switch open" });
             }
             (WireAction::String, Some(pin)) => match self.from {
@@ -180,7 +186,10 @@ impl WiringTool {
                     });
                 }
                 Some(from) => self.join(from, PinRef { device: id, pin }, micro, hands),
-                None => self.from = Some(PinRef { device: id, pin }),
+                None => {
+                    self.from = Some(PinRef { device: id, pin });
+                    micro.cues.push(Cue::hand(SfxKind::WireClick));
+                }
             },
         }
         micro.save_if_dirty();
@@ -211,6 +220,7 @@ impl WiringTool {
         match micro.connect(from, to) {
             Ok(()) => {
                 self.from = None;
+                micro.cues.push(Cue::hand(SfxKind::WireClick));
                 self.toast(format!("wired: {}", self.price(length_m, micro)));
             }
             Err(e) => self.toast(e),
@@ -466,6 +476,7 @@ mod tests {
         assert!(lit > 100.0, "{lit} lm");
         r.at(WireAction::Flip, 1, Pin::A);
         assert!(r.tool.note.contains("open"));
+        assert_eq!(r.micro.cues, [Cue::hand(SfxKind::SwitchSnap)]);
         assert_eq!(r.lumens(3), 0.0);
         let up = r.micro.instances()[0].mesh.key;
         r.at(WireAction::Flip, 1, Pin::A);
@@ -501,7 +512,9 @@ mod tests {
         let pin = |id: u32, pin| r.micro.world().device(id).expect("d").pin_position_m(pin);
         assert_eq!(Some(hanging.ends_m[0]), pin(1, Pin::B));
         assert_eq!(Some(hanging.ends_m[1]), pin(3, Pin::A));
+        r.micro.cues.clear();
         r.at(WireAction::String, 3, Pin::A);
+        assert_eq!(r.micro.cues, [Cue::hand(SfxKind::WireClick)]);
         let wire = r.micro.world().wires()[0];
         assert_eq!((wire.from.pin, wire.to.pin), (Pin::B, Pin::A));
         let cost = r.micro.wire_stock().expect("metal").mass_mg(wire.length_m);

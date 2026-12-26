@@ -1,6 +1,7 @@
 //! Claudeworld application entry point: window, main loop, fly camera, editing and debug overlay.
 
 mod app;
+mod audio;
 mod bench;
 mod body_proxies;
 mod camera;
@@ -81,6 +82,8 @@ claudeworld [options]
                              camera presets, R reloads RON materials and WGSL shaders, F12 saves a
                              screenshot to target/lab/; the Lab panel has time speed, sun and look_mode
   --lab-preset N             lab camera preset to start in (1 close-up, 2 stream, 3 overview, 4 low sun)
+  --mute                     no sound: the audio device stays closed (as with CW_MUTE set, and in scripted
+                             runs: screenshots, benchmarks, demos, player scripts)
   --smoke-test               render 120 frames and exit 0
   --bench-render             test scene: scripted lap, 600 frames. World: 2 km flight at 50 m/s,
                              40 m above the terrain, then 60 frames hovering; prints timings, exit 0
@@ -196,6 +199,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                 opts.lab_preset = Some(n as u8);
                 opts.lab = true;
             }
+            "--mute" => opts.mute = true,
             "--survival" => opts.survival = true,
             "--player-script" => opts.player_script = Some(value("--player-script")?.into()),
             "--world" => opts.world_dir = Some(value("--world")?.into()),
@@ -339,6 +343,12 @@ mod tests {
         assert_eq!(o.view, Some(ViewMode::Steps));
         assert!(o.debug_dig);
         assert_eq!(o.render_scale, Some(1.0));
+    }
+
+    #[test]
+    fn parses_mute() {
+        assert!(!parse(&[]).expect("valid").mute);
+        assert!(parse(&["--mute", "--survival"]).expect("valid").mute);
     }
 
     #[test]

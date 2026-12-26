@@ -11,6 +11,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 # Internal crates
+cw_audio = { path = "crates/cw_audio" }
 cw_core = { path = "crates/cw_core" }
 cw_data = { path = "crates/cw_data" }
 cw_flora = { path = "crates/cw_flora" }
@@ -63,6 +64,9 @@ texpresso = { version = "2.0.2", features = ["rayon"] }
 # Rigid bodies. `enhanced-determinism` for cross-platform reproducible results; the `parallel`
 # feature is deliberately off (single-threaded stepping keeps the simulation deterministic).
 rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std", "enhanced-determinism"] }
+
+# Audio. Only the device backend: every sound is synthesized, so no file decoders.
+kira = { version = "0.12.6", default-features = false, features = ["cpal"] }
 
 # Errors / logging
 thiserror = "2.0.21"

@@ -59,7 +59,7 @@ General-purpose engines are built around triangle meshes and scene graphs. A mic
 | Noise / worldgen | `fastnoise-lite` (or hand-rolled SIMD noise) | Speed. |
 | Data files | `serde` + `ron` | Human-editable material/reaction/species definitions. |
 | Persistence | Custom region files: `bincode` + `zstd` per chunk | Fast, compact, streamable. |
-| Audio (later) | `kira` | Spatial, simple. |
+| Audio | `kira` | Spatial, simple. Sounds are synthesized at startup (`cw_audio`), no audio files. |
 | Scripting/modding (later) | Lua via `mlua` or WASM via `wasmtime` | Defer decision to M9. Data files cover most needs first. |
 | Profiling | `tracy-client` + `puffin` | Frame and sim-tick profiling from day one. |
 | Testing | built-in tests, `proptest`, `insta` (snapshots), `criterion` (benches) | Invariant and regression safety. |
@@ -229,6 +229,7 @@ claudeworld/
 │   ├── cw_gpu/                 # wgpu device, buffer pools, compute dispatch helpers (shared by render + GPU sims)
 │   ├── cw_render/              # brick pool upload, ray marcher, lighting, TAA, debug views
 │   ├── cw_game/                # ECS: player, inventory, tools, machines, creatures
+│   ├── cw_audio/               # procedural spatial audio (kira): synth bank, ambience, engine
 │   ├── cw_ui/                  # egui HUD + debug inspectors
 │   └── cw_app/                 # binary: window, main loop, wiring
 └── tools/

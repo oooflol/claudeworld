@@ -7,10 +7,12 @@
 //! mode the body just follows the camera so that a save or a switch starts from where it is.
 
 use crate::app::Options;
+use crate::audio::{Cue, Step, Surface};
 use crate::camera::FlyCamera;
 use crate::camera_smoother::{CameraSmoother, EyeTick, Stride, eye_at};
 use crate::micro_sculpt::{Mass, SculptHands};
 use anyhow::{Context, Result};
+use cw_audio::SfxKind;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::DVec3;
 use cw_core::ids::MaterialId;
@@ -52,6 +54,15 @@ const SPAWN_VIEW_DEG: (f32, f32) = (30.0, -12.0);
 /// Eye positions kept from the last ticks for the camera (`SimHost::display_tick` lies up to
 /// two ticks behind the newest state).
 const EYE_HISTORY: usize = 4;
+/// Ticks between the audible strokes of a dig in progress, and at least between any two.
+const STROKE_TICKS: u64 = 9;
+const MIN_STROKE_TICKS: u64 = 4;
+/// Loudness of a stroke that has not taken anything away yet.
+const STROKE_GAIN: f32 = 0.6;
+/// A body that comes loose is a falling tree if it is at least this high, voxels, and this share
+/// of it is wood and leaves.
+const TREE_HEIGHT_VOXELS: i32 = 15;
+const TREE_SHARE: f32 = 0.7;
 /// Bodies within this distance of the player (metres, to the bounding sphere) are handed to the
 /// character controller as obstacles.
 const NEAR_BODIES_M: f64 = 5.0;
@@ -85,6 +96,11 @@ pub struct PlayerTool {
     smoother: CameraSmoother,
     view_offset_m: DVec3,
     footsteps: u64,
+    /// The step of the last frame, and what else there is to hear, until the app plays them.
+    step: Option<Step>,
+    cues: Vec<Cue>,
+    /// Tick of the last audible stroke.
+    stroke_tick: u64,
     sprint_fov_kick_deg: f32,
     /// Number of the last tick.
     now_tick: u64,
@@ -254,6 +270,9 @@ impl PlayerTool {
                 smoother: CameraSmoother::default(),
                 view_offset_m: DVec3::ZERO,
                 footsteps: 0,
+                step: None,
+                cues: Vec::new(),
+                stroke_tick: 0,
                 sprint_fov_kick_deg: data.movement.sprint_fov_kick_deg,
                 now_tick: 0,
                 notice: None,
@@ -373,6 +392,7 @@ impl PlayerTool {
         let lift = std::mem::take(&mut self.lift_pressed);
         self.hand_prompt = self.water_ahead.then(|| "[E] Drink".to_owned());
         let mut notice = None;
+        let mut struck = None;
         let Some(view) = self.structural.as_ref() else {
             return Vec::new();
         };
@@ -380,6 +400,19 @@ impl PlayerTool {
         if let Some(reports) = &self.reports {
             for r in reports.take() {
                 match r {
+                    StructuralReport::Detached {
+                        body, source_cells, ..
+                    } => {
+                        let (lo, hi) = (source_cells.min.0, source_cells.max.0);
+                        if hi.y - lo.y >= TREE_HEIGHT_VOXELS
+                            && is_tree(&view.body_materials(body), registry)
+                        {
+                            let foot = (lo + hi).as_dvec3() * 0.5;
+                            let at_m = foot.with_y(f64::from(lo.y))
+                                * f64::from(cw_core::consts::VOXEL_SIZE_M);
+                            self.cues.push(Cue::at(SfxKind::TreeFall, at_m));
+                        }
+                    }
                     StructuralReport::Dug {
                         request, removed, ..
                     } => {
@@ -447,6 +480,7 @@ impl PlayerTool {
             Ok(Some(e)) => {
                 events.push(e);
                 if let Some(t) = &target {
+                    struck = Some(t.material);
                     let work_j =
                         cw_game::Felling::stroke_work_j(registry, &self.tools, &tool, t.material);
                     self.player.wear_active_tool(work_j, &self.tools);
@@ -470,10 +504,48 @@ impl PlayerTool {
                 }
             }
         }
+        if let Some(material) = struck {
+            self.stroke_sound(material, None, true);
+        }
         if let Some(text) = notice {
             self.notify(text);
         }
         events
+    }
+
+    /// Lets a stroke on `material` sound (`done`: it took something away), not more often than an
+    /// arm can swing.
+    fn stroke_sound(&mut self, material: MaterialId, at_m: Option<DVec3>, done: bool) {
+        let (every, gain) = if done {
+            (MIN_STROKE_TICKS, 1.0)
+        } else {
+            (STROKE_TICKS, STROKE_GAIN)
+        };
+        if self.now_tick < self.stroke_tick + every {
+            return;
+        }
+        if let Some(cue) = Cue::stroke(&self.registry, material) {
+            self.stroke_tick = self.now_tick;
+            self.cues.push(Cue { at_m, gain, ..cue });
+        }
+    }
+
+    /// The voxel under the crosshair within reach of the tool in hand, and its material.
+    fn aimed_voxel(
+        &self,
+        world: &VoxelWorld,
+        unloaded: UnloadedPolicy,
+    ) -> Option<(VoxelPos, MaterialId)> {
+        let tool = self.player.resolved_tool(&self.registry, &self.tools);
+        let eye_m = self.player.eye_m();
+        let aim = cw_game::Aim::from_view(eye_m, self.input.yaw_rad, self.input.pitch_rad);
+        let hit = cw_game::pick(world, &self.registry, &aim, tool.reach_m, unloaded)?;
+        Some((hit.voxel, world.get(hit.voxel).material()))
+    }
+
+    /// The step of this frame and the cues since the last call.
+    pub fn take_sounds(&mut self) -> (Option<Step>, Vec<Cue>) {
+        (self.step.take(), std::mem::take(&mut self.cues))
     }
 
     /// Connects the player to the physics world of the structural subsystem: debris blocks,
@@ -661,7 +733,17 @@ impl PlayerTool {
             unloaded,
             displace: Some(&displace),
         };
+        let digging = input.dig && !self.is_fly();
+        let aimed = digging.then(|| self.aimed_voxel(world, unloaded)).flatten();
         let mut edits = self.player.interact(&input, world, env, TICK_DT_S as f32);
+        if let Some((voxel, material)) = aimed {
+            let took = |e: &SimEvent| matches!(e, SimEvent::VoxelsRemoved { .. });
+            let done = edits.iter().any(took);
+            if done || matches!(self.player.dig_status(), DigStatus::Digging { .. }) {
+                let at_m = voxel.center_world_m().as_dvec3();
+                self.stroke_sound(material, Some(at_m), done);
+            }
+        }
         edits.append(&mut body_events);
         edits.append(&mut life_events);
         edits.append(&mut build_events);
@@ -731,6 +813,7 @@ impl PlayerTool {
                 }
                 PlayerEvent::ToolBroke { tool } => {
                     tracing::info!(tool, "a tool broke");
+                    self.cues.push(Cue::hand(SfxKind::ToolBreak));
                     let next = self.player.active_tool();
                     let next = next.and_then(|i| self.player.inventory().tools().get(i));
                     let next = next.map_or("your hands", |t| self.tool_name(&t.tool));
@@ -775,7 +858,16 @@ impl PlayerTool {
             let time_s = display_tick * TICK_DT_S;
             camera.position_m = self.smoother.frame(&eye, camera.yaw, time_s);
             self.view_offset_m = camera.position_m - eye.eye_m;
-            self.footsteps += u64::from(self.smoother.stride().footstep_triggered);
+            if self.smoother.stride().footstep_triggered {
+                self.footsteps += 1;
+                let report = self.player.report();
+                self.step = report.ground_material.map(|material| Step {
+                    material,
+                    immersion: report.immersion,
+                    feet_y_m: self.player.body().position_m.y,
+                    sprinting: self.player.is_sprinting(),
+                });
+            }
             if self.script.is_some() {
                 camera.yaw = self.input.yaw_rad;
                 camera.pitch = self.input.pitch_rad;
@@ -1257,7 +1349,9 @@ impl PlayerTool {
                 }
             }
         });
-        if !placed {
+        if placed {
+            self.cues.push(Cue::hand(SfxKind::MachinePlace));
+        } else {
             self.player.inventory_mut().add_machine(item);
         }
     }
@@ -1525,6 +1619,11 @@ impl SharedPlayer {
         self.tool().toggle(camera);
     }
 
+    /// See [`PlayerTool::take_sounds`].
+    pub fn take_sounds(&self) -> (Option<Step>, Vec<Cue>) {
+        self.tool().take_sounds()
+    }
+
     /// See [`PlayerTool::hold_script`].
     pub fn hold_script(&self, hold: bool) {
         self.tool().hold_script(hold);
@@ -1587,6 +1686,18 @@ impl SculptHands for PlayerHands<'_> {
     fn dig_time_factor(&self) -> f32 {
         self.player.tool().tools.game_time_factor
     }
+}
+
+/// Whether a body of these voxels per material is a tree: mostly wood and leaves, and some wood.
+fn is_tree(voxels: &[(MaterialId, u32)], registry: &MaterialRegistry) -> bool {
+    let of = |surface: Surface| -> u32 {
+        let same = |id: &MaterialId| registry.get(*id).map(Surface::of) == Some(surface);
+        let counts = voxels.iter().filter(|(id, _)| same(id));
+        counts.map(|(_, n)| n).sum()
+    };
+    let all: u32 = voxels.iter().map(|(_, n)| n).sum();
+    let wood = of(Surface::Wood);
+    wood > 0 && (wood + of(Surface::Foliage)) as f32 >= TREE_SHARE * all as f32
 }
 
 /// What to tell the player when a place attempt failed.
@@ -1726,4 +1837,107 @@ pub enum DemoNote {
     Mark(String, u64),
     /// The run ends.
     End(u64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cw_voxel::VoxelBounds;
+
+    fn registry() -> Arc<MaterialRegistry> {
+        Arc::new(MaterialRegistry::load_bundled().expect("materials"))
+    }
+
+    fn material(registry: &MaterialRegistry, surface: Surface) -> MaterialId {
+        let found = registry.iter().find(|(_, m)| Surface::of(m) == surface);
+        found.expect("material").0
+    }
+
+    /// A player on flat ground of the loosest surface, and that ground.
+    fn on_soft_ground() -> (PlayerTool, FlyCamera, VoxelWorld) {
+        let registry = registry();
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(-64, -32, -64),
+            VoxelPos::new(64, 64, 64),
+        ));
+        let ground = registry.iter().find(|(_, m)| {
+            m.phase == cw_data::Phase::Granular && m.tags.iter().any(|t| t == "soil")
+        });
+        let ground = Voxel::from_material(ground.expect("soil").0);
+        world.fill_box(
+            VoxelPos::new(-64, -20, -64),
+            VoxelPos::new(64, 0, 64),
+            ground,
+        );
+        let opts = Options {
+            survival: true,
+            ..Options::default()
+        };
+        let fly = FlyCamera::new(DVec3::ZERO, 0.0, 0.0);
+        let (tool, camera) =
+            PlayerTool::start(&opts, &registry, DVec3::ZERO, fly, None).expect("player");
+        (tool, camera, world)
+    }
+
+    /// Runs `ticks` ticks with a frame each; the steps and cues of all of them.
+    fn run(
+        (tool, camera, world): &mut (PlayerTool, FlyCamera, VoxelWorld),
+        ticks: u64,
+    ) -> (Vec<Step>, Vec<Cue>) {
+        let (mut steps, mut cues) = (Vec::new(), Vec::new());
+        for _ in 0..ticks {
+            let tick = tool.now_tick + 1;
+            tool.tick(world, tick);
+            tool.frame(camera, tick as f64, false);
+            let (step, mut new) = tool.take_sounds();
+            steps.extend(step);
+            cues.append(&mut new);
+        }
+        (steps, cues)
+    }
+
+    #[test]
+    fn walking_sounds_and_standing_does_not() {
+        let mut rig = on_soft_ground();
+        let (steps, cues) = run(&mut rig, 60);
+        assert!(steps.is_empty() && cues.is_empty(), "{steps:?} {cues:?}");
+        rig.0.input.forward = 1.0;
+        let (steps, _) = run(&mut rig, 60);
+        assert!(!steps.is_empty());
+        let on = Surface::of(rig.0.registry.get(steps[0].material).expect("ground"));
+        assert_eq!(on, Surface::Soft);
+        assert!(!steps[0].sprinting);
+    }
+
+    #[test]
+    fn digging_sounds_like_the_ground_and_no_faster_than_an_arm() {
+        let mut rig = on_soft_ground();
+        run(&mut rig, 30);
+        rig.0.input.pitch_rad = -1.5;
+        rig.0.input.dig = true;
+        let ticks = 80;
+        let (_, cues) = run(&mut rig, ticks);
+        assert!(!cues.is_empty());
+        assert!(
+            cues.iter()
+                .all(|c| c.kind == SfxKind::DigSoft && c.at_m.is_some())
+        );
+        assert!(cues.len() as u64 <= ticks / MIN_STROKE_TICKS + 1);
+        assert!(cues.iter().any(|c| c.gain == 1.0), "something came off");
+    }
+
+    #[test]
+    fn a_tree_is_wood_and_leaves_and_a_boulder_or_a_bush_is_none() {
+        let registry = registry();
+        let of = |s| material(&registry, s);
+        let (wood, leaves) = (of(Surface::Wood), of(Surface::Foliage));
+        let rock = of(Surface::Hard);
+        assert!(is_tree(
+            &[(wood, 300), (leaves, 900), (rock, 40)],
+            &registry
+        ));
+        assert!(!is_tree(&[(rock, 900), (wood, 100)], &registry));
+        assert!(!is_tree(&[(leaves, 500)], &registry));
+        assert!(!is_tree(&[], &registry));
+    }
 }

@@ -1,6 +1,7 @@
 //! The winit application: window lifecycle, input, fixed-timestep simulation, editing and
 //! rendering.
 
+use crate::audio::{Cue, GameAudio, MUTE_ENV, Outdoors};
 use crate::bench::{
     self, BENCH_FRAMES, BenchStats, FramePhases, FrameSample, PerfSpan, PerfWindow, WARMUP_FRAMES,
 };
@@ -166,6 +167,8 @@ pub struct Options {
     /// Drive the player from a script (`cw_game::PlayerScript`, ticks counted from the first tick
     /// the body is not waiting for the world) instead of the keys.
     pub player_script: Option<PathBuf>,
+    /// Never open the audio device (`--mute`).
+    pub mute: bool,
     /// Renderer backend (`--renderer`).
     pub renderer: RendererKind,
     /// Mesher of the smooth renderer (`--mesher`).
@@ -289,6 +292,10 @@ struct Game {
     prompt: crate::crosshair::Prompt,
     /// Harvests of the understory and their save (R8 stage 3).
     understory: crate::understory::UnderstoryTool,
+    /// Everything that sounds.
+    audio: GameAudio,
+    /// What the debug brush did, until it is played.
+    brush_cues: Vec<Cue>,
     /// "Place in World" was clicked: placed at the crosshair in the next frame with the world.
     micro_place_requested: bool,
     /// The GPU simulation ticks (hydro, atmosphere) waiting to be submitted after a frame.
@@ -578,6 +585,22 @@ fn is_scripted(opts: &Options) -> bool {
             .overrides
             .iter()
             .any(|(k, _)| SCRIPTED_KEYS.contains(&k.as_str()))
+}
+
+/// Whether to open the audio device: only in play that somebody listens to, not in scripted or
+/// measured runs, and not with `--mute` or `mute_env` (the environment variable is set).
+fn audio_enabled(opts: &Options, mute_env: bool) -> bool {
+    !(mute_env
+        || opts.mute
+        || is_scripted(opts)
+        || opts.player_script.is_some()
+        || opts.overrides.iter().any(|(k, _)| k == PERF_TO_TICK_KEY))
+}
+
+/// The audio of a new game.
+fn start_audio(opts: &Options, registry: &Arc<MaterialRegistry>) -> GameAudio {
+    let enabled = audio_enabled(opts, std::env::var_os(MUTE_ENV).is_some());
+    GameAudio::new(Arc::clone(registry), enabled)
 }
 
 /// `--set` key: 0 submits the GPU simulation ticks as they are recorded instead of spreading them
@@ -1315,7 +1338,10 @@ impl Game {
             &opts.overrides,
         );
         let build_registry = Arc::clone(&registry);
+        let audio = start_audio(opts, &registry);
         Ok(Self {
+            audio,
+            brush_cues: Vec::new(),
             registry,
             renderer,
             camera,
@@ -1607,7 +1633,10 @@ impl Game {
         let sculpt = crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
         let wiring = crate::micro_wiring::WiringTool::new(Arc::clone(&registry), &opts.overrides);
         let build_registry = Arc::clone(&registry);
+        let audio = start_audio(opts, &registry);
         Ok(Self {
+            audio,
+            brush_cues: Vec::new(),
             registry,
             renderer,
             camera,
@@ -1774,6 +1803,44 @@ impl Game {
         }
     }
 
+    /// Looks for shelter and water around the camera, for the ambient sound.
+    fn listen_around(&mut self, world: &VoxelWorld) {
+        let water = self.hydro.as_ref().map(|h| h.handle.moisture_source());
+        self.audio
+            .look_around(world, water.as_deref(), self.camera.position_m);
+    }
+
+    /// The weather that is heard: what the renderer draws, and the wind of the climate.
+    fn outdoors(&mut self) -> Outdoors {
+        let snapshot = self.climate.as_ref().map(|c| c.handle.snapshot());
+        let rain = self.hydro.as_ref().map(HydroTool::rain_intensity);
+        let smooth = self.renderer.smooth_mut();
+        let weather = smooth.as_ref().map(|s| s.weather());
+        let cloud_wind = smooth.map_or([0.0; 2], |s| s.cloud_data().wind_m_s);
+        let at = (self.camera.position_m.x, self.camera.position_m.z);
+        let [x, z] = crate::vegetation::surface_wind_m_s(snapshot.as_deref(), at, cloud_wind);
+        let drawn = weather.unwrap_or_default();
+        Outdoors {
+            wind_speed_m_s: x.hypot(z),
+            rain_intensity: weather.map_or(rain.unwrap_or(0.0), |w| w.rain_intensity),
+            snow_cover: drawn.snow_cover,
+            snow_line_y_m: drawn.snow_line_y_m,
+        }
+    }
+
+    /// Plays what happened in this frame, and the ambient sound around the camera.
+    fn play_sounds(&mut self) {
+        let (step, mut cues) = self.player.take_sounds();
+        cues.append(&mut self.brush_cues);
+        cues.append(&mut self.micro.cues);
+        cues.append(&mut self.build.cues);
+        cues.append(&mut self.understory.cues);
+        let outdoors = self.outdoors();
+        let ears = (self.camera.position_m, self.camera.forward());
+        self.audio
+            .frame(ears, &outdoors, self.industry.as_ref(), step, &cues);
+    }
+
     /// Looks for something with keys of its own under the crosshair.
     fn look_ahead(&mut self, world: &VoxelWorld) {
         let reach_m = if self.player.is_fly() {
@@ -1884,6 +1951,12 @@ impl Game {
         if let Some(b) = body
             && terrain.as_ref().is_none_or(|h| b.distance_m < h.distance_m)
         {
+            if left {
+                let view = self.sim.structural();
+                let material = view.material_at(b.body, b.local_point_m, b.local_dir);
+                let cue = material.and_then(|m| Cue::stroke(&self.registry, m));
+                self.brush_cues.extend(cue);
+            }
             return left.then(|| editing::dig_body_event(&b, &self.brush));
         }
         let hit = terrain?;
@@ -1891,7 +1964,12 @@ impl Game {
             return None;
         }
         if left {
-            editing::dig(lease.world(), &hit, eye, forward, &self.brush);
+            let material = lease.world().get(hit.voxel).material();
+            if editing::dig(lease.world(), &hit, eye, forward, &self.brush) > 0 {
+                let at_m = Some(hit.voxel.center_world_m().as_dvec3());
+                let cue = Cue::stroke(&self.registry, material);
+                self.brush_cues.extend(cue.map(|c| Cue { at_m, ..c }));
+            }
         } else {
             editing::place(lease.world(), &self.registry, &hit, &self.brush);
         }
@@ -2681,6 +2759,7 @@ impl App {
                 demo_dt_s as f32,
             );
             game.look_ahead(l.world());
+            game.listen_around(l.world());
             if std::mem::take(&mut game.micro_place_requested) {
                 match game
                     .workbench
@@ -2711,6 +2790,7 @@ impl App {
             &game.player.sculpt_hands(game.lab.is_some()),
         );
         game.micro.step(game.industry.as_ref(), demo_dt_s);
+        game.play_sounds();
         game.micro.append_lights(&mut point_lights);
         let mut micro_instances = game.micro.instances();
         if let Some(smooth) = game.renderer.smooth_mut() {
@@ -2954,7 +3034,9 @@ impl App {
                     cw_ui::crosshair_prompt(&ctx, line);
                 }
                 if self.controls_open {
-                    controls = cw_ui::controls_card(&ctx);
+                    let mut sound = game.audio.settings();
+                    controls = cw_ui::controls_card(&ctx, &mut sound);
+                    game.audio.apply(&sound);
                 } else if !self.pack_open {
                     cw_ui::controls_hint(&ctx);
                 }
@@ -3960,13 +4042,16 @@ impl App {
         }
         match key {
             KeyCode::Escape if self.drop_wire() => {}
-            KeyCode::Escape if self.controls_open => self.set_grab(true),
-            KeyCode::Escape => {
+            // The card has buttons and a slider: it frees the mouse.
+            KeyCode::Escape | KeyCode::F1 if self.controls_open => {
+                self.controls_open = false;
+                self.set_grab(true);
+            }
+            KeyCode::Escape | KeyCode::F1 => {
                 self.set_grab(false);
                 self.pack_open = false;
                 self.controls_open = true;
             }
-            KeyCode::F1 => self.controls_open = !self.controls_open,
             KeyCode::F3 => {
                 let fly = self.game.as_ref().is_some_and(|g| g.player.is_fly());
                 self.debug_open = Some(!self.debug_open.unwrap_or(fly));
@@ -4249,6 +4334,51 @@ impl ApplicationHandler for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_interactive_play_opens_the_audio_device() {
+        let play = Options::default;
+        assert!(audio_enabled(&play(), false));
+        assert!(!audio_enabled(&play(), true), "{MUTE_ENV}");
+        let set = |key: &str| vec![(key.to_owned(), 1.0)];
+        let silent = [
+            Options {
+                mute: true,
+                ..play()
+            },
+            Options {
+                smoke_test: true,
+                ..play()
+            },
+            Options {
+                bench_render: true,
+                ..play()
+            },
+            Options {
+                bench_gpu_headless: true,
+                ..play()
+            },
+            Options {
+                screenshot: Some("a.png".into()),
+                ..play()
+            },
+            Options {
+                player_script: Some("a.txt".into()),
+                ..play()
+            },
+            Options {
+                overrides: set(crate::m6_demo::DEMO_KEY),
+                ..play()
+            },
+            Options {
+                overrides: set(PERF_TO_TICK_KEY),
+                ..play()
+            },
+        ];
+        for opts in silent {
+            assert!(!audio_enabled(&opts, false), "{opts:?}");
+        }
+    }
 
     #[test]
     fn interactive_play_is_capped_by_default_and_scripted_runs_are_not() {

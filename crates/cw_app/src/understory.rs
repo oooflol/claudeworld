@@ -10,7 +10,9 @@
 //! What was picked and cleared is kept in `understory_edits.ron` in the world directory; a picked
 //! bush fruits again after a season.
 
+use crate::audio::Cue;
 use crate::survival::SharedPlayer;
+use cw_audio::SfxKind;
 use cw_data::MaterialRegistry;
 use cw_render_smooth::SmoothRenderer;
 use cw_render_smooth::scatter::{ScatterEdits, ScatterHit, ScatterKey};
@@ -57,6 +59,8 @@ pub struct UnderstoryTool {
     frames: u32,
     status: String,
     status_left_s: f64,
+    /// What there is to hear, until the app plays it.
+    pub cues: Vec<Cue>,
 }
 
 impl UnderstoryTool {
@@ -113,6 +117,7 @@ impl UnderstoryTool {
                 self.say("No simulated plants: nothing to pick".into());
             } else if smooth.mark_shrub_cleared(hit.key) {
                 self.say("Shrub cleared".into());
+                self.cues.push(Cue::hand(SfxKind::HarvestRustle));
                 self.save(smooth);
             }
             return;
@@ -186,6 +191,9 @@ impl UnderstoryTool {
                 "understory harvested"
             );
             let drawn = self.settle(&result);
+            if drawn != Drawn::Unchanged {
+                self.cues.push(Cue::hand(SfxKind::HarvestRustle));
+            }
             self.say(outcome_text(&result, drawn, registry));
             let Some(smooth) = smooth.as_deref_mut() else {
                 continue;

@@ -184,3 +184,10 @@ Closing a switch in a circuit without a supply also switches its power and the b
 A new machine links itself to the nearest partner its role goes with (boiler to turbine or electrolyzer, electrolyzer to tank, turbine to electrolyzer or crusher). In survival mode building costs a carried machine, else the inputs of its recipe in `recipes.ron`, and every load and collection is exact to the milligram; in fly mode and the lab it is free and nothing reaches the inventory. The machines are saved as `machines.ron` in the world directory after every action, every 10 s and at exit; a file that cannot be read is left as it is and nothing is saved over it. A turbine feeds the placed circuits within 12 m; the wire drawn to them shows that supply and costs no metal. The smooth renderer draws a mesh per role, pipes, fire glow, smoke and steam; the voxel renderer keeps the boxes. The player does not collide with machines.
 
 `--set industry_world_demo=1` builds a bloomery, a boiler and a turbine that lights a micro-lamp ahead of the camera (only the warm-up is skipped).
+
+## Sound (`audio.rs`, R10 stage 3)
+
+- The tools and the player leave `Cue`s and `Step`s; `Game::play_sounds` hands them to the `cw_audio` engine once per frame, with the listener at the camera and the ambient beds from the weather, the shelter overhead, the nearest water and the nearest machine above 600 K (`audio/surroundings.rs`: rays through the loaded voxels every 12 frames).
+- What a material sounds like comes from its phase, hardness and tags (`audio/surface.rs`), never from its name.
+- The audio device opens only in interactive play: not with `--mute`, `CW_MUTE` in the environment, screenshots, benchmarks, demos, player scripts or `perf_to_tick`. Without a device the game runs on in silence.
+- **F1** or **Esc** opens the controls card and frees the mouse; it has the volume slider and *Mute*.
