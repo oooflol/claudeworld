@@ -12,12 +12,12 @@
 //!   `[0, 1]` from crown start to the top), `offset` the ring offset in trunk radii.
 //! * `part = 1` foliage: `pos` in crown space, `offset = 0`.
 
-use crate::botanical::BotanicalGpu;
+use crate::botanical::{BotanicalGpu, TreeSpecies};
+use crate::foliage_season::SEASON_WGSL;
 use crate::frustum::Frustum;
 use crate::impostors::{ImpostorGpu, SHADOW_CASCADE};
 use cw_core::glam::{DVec3, Vec3};
 use cw_core::rng::Pcg32;
-use cw_data::PlantMorphology;
 
 pub(crate) const DEFORM_WGSL: &str = include_str!("../assets/shaders/smooth_trees_deform.wgsl");
 const TREES_WGSL: &str = include_str!("../assets/shaders/smooth_trees.wgsl");
@@ -471,7 +471,9 @@ pub fn build_tree_mesh(archetype: TreeArchetype, lod: usize) -> TreeMesh {
 pub(crate) struct TreeInstGpu {
     /// Camera-relative anchor and yaw.
     a: [f32; 4],
-    /// Height, crown start, crown radius, trunk radius.
+    /// Height, crown start, crown radius, trunk radius. The species meshes and impostors have
+    /// their own shape: for them the last three are the autumn code, the blossom code and unused
+    /// ([`Self::with_season`]).
     b: [f32; 4],
     /// Trunk colour and the share of the height the trunk reaches.
     c: [f32; 4],
@@ -483,6 +485,12 @@ impl TreeInstGpu {
     /// The instance of an impostor: the unused `c.w` carries the species slot.
     pub(crate) fn with_slot(mut self, slot: usize) -> Self {
         self.c[3] = slot as f32;
+        self
+    }
+
+    /// The instance of a species mesh or impostor with the season codes of its species.
+    fn with_season(mut self, codes: [f32; 2]) -> Self {
+        self.b[1..3].copy_from_slice(&codes);
         self
     }
 
@@ -527,7 +535,8 @@ fn layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
 pub(crate) fn main_wgsl(terrain: &str) -> String {
     let leaves = crate::foliage_tex::translucency_wgsl();
     let seasons = crate::foliage_tex::season_wgsl();
-    format!("{terrain}\n{DEFORM_WGSL}\n{leaves}\n{seasons}\n{TREES_WGSL}")
+    let bark = crate::foliage_tex::bark_wgsl();
+    format!("{terrain}\n{DEFORM_WGSL}\n{leaves}\n{seasons}\n{bark}\n{SEASON_WGSL}\n{TREES_WGSL}")
 }
 
 /// WGSL of the shadow pass.
@@ -870,12 +879,12 @@ impl TreeGpu {
         self.stats.total = trees.len();
     }
 
-    /// Grows and meshes the botanical trees of `species` (index, morphology) for `tier`.
+    /// Grows and meshes the botanical trees of `species` for `tier`.
     pub(crate) fn init_species(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        species: Vec<(u16, PlantMorphology)>,
+        species: Vec<TreeSpecies>,
         tier: TreeDetailTier,
     ) {
         self.botanical.build(device, queue, species, tier);
@@ -984,7 +993,9 @@ impl TreeGpu {
                 && let Some(slot) = species_slot.filter(|&s| self.impostors.request(s))
             {
                 let (min, max) = self.impostors.bounds(slot, rel, t.height_m);
-                let inst = TreeInstGpu::new(t, rel).with_slot(slot);
+                let inst = TreeInstGpu::new(t, rel)
+                    .with_season(self.botanical.season_codes(slot))
+                    .with_slot(slot);
                 if main.intersects_aabb(min, max) {
                     imp_main.push(inst);
                 }
@@ -1003,6 +1014,7 @@ impl TreeGpu {
             let max = Vec3::new(rel.x + reach, rel.y + t.height_m * 1.03, rel.z + reach);
             let inst = TreeInstGpu::new(t, rel);
             if let Some(slot) = slot {
+                let inst = inst.with_season(self.botanical.season_codes(slot));
                 let b = BotanicalGpu::bucket(slot, t.seed, lod);
                 if main.intersects_aabb(min, max) {
                     bot_main[b].push(inst);

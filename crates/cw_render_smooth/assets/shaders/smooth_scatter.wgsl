@@ -14,7 +14,7 @@ struct ScIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
-    // x = part, y = ambient factor, z = leaf style layer
+    // x = part, y = ambient factor, z = leaf style layer (on bark: bark style layer)
     @location(3) data: vec4<f32>,
     // camera-relative base position, scale
     @location(4) ip: vec4<f32>,
@@ -24,8 +24,11 @@ struct ScIn {
     @location(6) ic: vec4<f32>,
     // linear accent colour, leaf-card layer override (< 0: the mesh's own)
     @location(7) ia: vec4<f32>,
-    // x = fade distance (m), y = flexibility 0..1, w = contact band height (m of the nominal mesh)
+    // x = fade distance (m), y = flexibility 0..1, z = 1 for items that hang (their local +z faces
+    // away from the wall), w = contact band height (m of the nominal mesh)
     @location(8) ifade: vec4<f32>,
+    // Autumn and blossom code (smooth_season.wgsl)
+    @location(9) iseason: vec2<f32>,
 }
 
 struct ScVs {
@@ -44,6 +47,8 @@ struct ScVs {
     @location(9) foot: vec2<f32>,
     // Leaf translucency of the card style.
     @location(10) @interpolate(flat) trans: f32,
+    // Spring blossom: colour and how far it is out.
+    @location(11) @interpolate(flat) blossom: vec4<f32>,
 }
 
 // Accent (fruit, flower) texels of the leaf atlas have b - r above this (`ACCENT_BR_MIN`).
@@ -71,7 +76,9 @@ fn sc_place(v: ScIn, w: Wind, push: vec2<f32>) -> vec3<f32> {
     var p = v.ip.xyz + sc_rotate(v.iq, v.pos * scale);
     let flex = v.ifade.y;
     if (flex > 0.0) {
-        let h = max(v.pos.y, 0.0) * scale;
+        // The free length: height above the foot, or how far below its anchor a vine hangs.
+        let hangs = v.ifade.z > 0.5;
+        let h = max(select(v.pos.y, -v.pos.y, hangs), 0.0) * scale;
         let root = w.origin_xz + v.ip.xz;
         let lean = wind_lean(w, root) * SC_SWAY_M * flex * pow(h, 1.5);
         var side = w.dir * lean;
@@ -82,8 +89,18 @@ fn sc_place(v: ScIn, w: Wind, push: vec2<f32>) -> vec3<f32> {
             side += vec2<f32>(-w.dir.y, w.dir.x) * flutter;
             p.y += flutter * 0.4;
         }
-        p += vec3<f32>(side.x, -0.15 * lean, side.y);
-        p += bend_offset(push, h, flex);
+        var bent = bend_offset(push, h, flex);
+        var sink = -0.15 * lean;
+        if (hangs) {
+            // A hanging tip swings up, and against the wall it can hardly move.
+            sink = -sink;
+            bent.y = -bent.y;
+            let off = sc_rotate(v.iq, vec3<f32>(0.0, 0.0, 1.0)).xz;
+            side -= off * (min(dot(side, off), 0.0) * 0.9);
+            let into = off * (min(dot(bent.xz, off), 0.0) * 0.9);
+            bent -= vec3<f32>(into.x, 0.0, into.y);
+        }
+        p += vec3<f32>(side.x, sink, side.y) + bent;
     }
     return p;
 }
@@ -112,9 +129,11 @@ fn vs_scatter(v: ScIn) -> ScVs {
         // Leaf cards follow the season of their style; the instance's own orientation (fixed,
         // unlike its camera-relative position) picks the colour.
         let h = tree_hash(bitcast<u32>(v.iq.y) ^ (bitcast<u32>(v.iq.w) * 0x27D4EB2Fu));
-        out.color = season_foliage(out.color, leaf_season(style), h);
+        out.color = plant_foliage(out.color, leaf_season(style), v.iseason.x, h);
     }
-    out.accent = v.ia.xyz;
+    // In spring the fruit cards carry the flowers the fruit will come from.
+    out.blossom = plant_blossom(v.iseason.y);
+    out.accent = mix(v.ia.xyz, out.blossom.rgb, out.blossom.a);
     out.aux = v.data.w;
     out.foot = vec2<f32>(v.pos.y, v.ifade.w);
     out.prev_clip = frame.prev_view_proj * vec4<f32>(sc_place(v, frame_wind(wind_step_s()), push), 1.0);
@@ -163,10 +182,10 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
         let buv = vec2<f32>(in.uv.x, in.uv.y / BARK_TILE_M);
         let g1 = vec2<f32>(duv1.x, duv1.y / BARK_TILE_M);
         let g2 = vec2<f32>(duv2.x, duv2.y / BARK_TILE_M);
-        let b = textureSampleGrad(bark_albedo, bark_samp, buv, g1, g2).rgb;
-        let nm = textureSampleGrad(bark_normal, bark_samp, buv, g1, g2).xyz * 2.0 - 1.0;
+        let b = bark_sample(i32(in.kind.y), buv, g1, g2, 1.0e3);
+        let nm = b.nm;
         // Living stems (aux = 1) take the twig bark colour, deadwood the rule's tint.
-        albedo = mix(in.color, SC_BARK_COLOR * SC_STEM_SHADE, in.aux) * (b * (1.0 / 0.85));
+        albedo = mix(in.color, SC_BARK_COLOR * SC_STEM_SHADE, in.aux) * b.rgb;
         let k = 1.0 - smoothstep(35.0, 80.0, dist);
         n = perturb_normal(n0, dp1, dp2, g1, g2, normalize(vec3<f32>(nm.xy * k, nm.z)));
         ambient = 1.0;
@@ -179,6 +198,9 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
         let woody = clamp((t.r - t.b - 0.05) * 8.0, 0.0, 1.0);
         let fruity = clamp((t.b - t.r - SC_ACCENT_BR_MIN) * 8.0, 0.0, 1.0);
         albedo = mix(in.color * t.rgb * 1.15, SC_BARK_COLOR * (t.r * 3.0), woody);
+        if (in.blossom.a > 0.0) {
+            albedo = mix(albedo, in.blossom.rgb * (0.7 + 0.3 * t.g), blossom_mask(in.uv, in.blossom.a));
+        }
         albedo = mix(albedo, in.accent * (t.b * 1.6), fruity);
         let nm = textureSampleGrad(foliage_normal, leaf_samp, in.uv, i32(in.kind.y), duv1, duv2).xyz * 2.0 - 1.0;
         let detail = perturb_normal(n0, dp1, dp2, duv1, duv2, normalize(nm));

@@ -6,7 +6,7 @@
 struct ImpIn {
     // camera-relative anchor, yaw
     @location(4) ia: vec4<f32>,
-    // height, unused, unused, unused
+    // height, autumn code, blossom code, unused
     @location(5) ib: vec4<f32>,
     // trunk colour, species slot
     @location(6) ic: vec4<f32>,
@@ -40,8 +40,11 @@ fn vs_impostor(v: ImpIn, @builtin(vertex_index) vid: u32) -> ImpVs {
     out.misc = vec2<f32>(v.ia.w, p.slot);
     // The season class of the species rides in its info entry (impostors.rs).
     let season = u32(imp_species[2u * u32(p.slot + 0.5) + 1u].y + 0.5);
-    out.leaf = season_foliage(v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue), season,
+    out.leaf = plant_foliage(v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue), season, v.ib.y,
         tree_hash(seed ^ 0x2C1B3C6Du));
+    // The flowers are far below a pixel: they lighten the crown by the share they cover.
+    let blossom = plant_blossom(v.ib.z);
+    out.leaf = mix(out.leaf, blossom.rgb, 0.14 * blossom.a);
     out.bark = v.ic.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u));
     out.prev_clip = frame.prev_view_proj * vec4<f32>(p.rel, 1.0);
     return out;

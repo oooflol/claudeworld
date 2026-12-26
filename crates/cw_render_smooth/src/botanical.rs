@@ -3,15 +3,20 @@
 //! For every species with a morphology, two seeded skeletons are grown at [`GROWTH_T`] and
 //! meshed at two levels of detail (LOD 0 under 50 m, LOD 1 to 140 m; farther trees are the
 //! octahedral impostors of [`crate::impostors`], baked from the LOD 0 mesh). Meshes are normalised by the skeleton height, so an
-//! instance scales them to its own `height_m`. Wood is tapered tubes; foliage is alpha-tested
-//! leaf-sprig cards (texture layer chosen by [`crate::foliage_tex::leaf_style`]) with canopy
-//! normals blended 60 % outward from the crown centre and inner-crown ambient darkening.
+//! instance scales them to its own `height_m`. Wood is tapered tubes in the bark of the species
+//! ([`cw_data::BarkStyle`]); foliage is alpha-tested leaf-sprig cards (texture layer chosen by
+//! [`crate::foliage_tex::leaf_style`]) with canopy normals blended 60 % outward from the crown
+//! centre and inner-crown ambient darkening. Trees also get buttress roots, flared limb collars
+//! and dead branch stubs (`detail`), paid for out of the same wood triangle budget.
 
+mod detail;
+
+use crate::foliage_season::SeasonLook;
 use crate::foliage_tex::{is_needle_style, leaf_style};
 use crate::trees::TreeDetailTier;
 use cw_core::glam::Vec3;
 use cw_core::rng::Pcg32;
-use cw_data::PlantMorphology;
+use cw_data::{BarkStyle, GrowthForm, PlantMorphology, PlantSpecies, SpeciesId};
 use cw_flora::{BranchSegment, EnvFactors, PlantSkeleton, generate_skeleton};
 use std::f32::consts::TAU;
 
@@ -46,12 +51,13 @@ const ARCH_CUP: f32 = 0.1;
 pub struct BotVertex {
     /// Position in tree space: metres divided by the skeleton height, y up, base at 0.
     pub pos: [f32; 3],
-    /// Unit normal, snorm8.
+    /// Unit normal, snorm8; the fourth byte is 127 on dead weathered wood, else 0.
     pub normal: [i8; 4],
     /// Texture coordinates (cards: sprig texture; wood: around, along in metres).
     pub uv: [f32; 2],
-    /// unorm8: part (0 wood, 255 leaf card), leaf style layer (the byte is the layer index, so
-    /// shaders decode `round(extra.y * 255)`), ambient tint, wind weight.
+    /// unorm8: part (0 wood, 255 leaf card), texture layer (the leaf style of a card, the bark
+    /// style of wood; the byte is the layer index, so shaders decode `round(extra.y * 255)`),
+    /// ambient tint, wind weight.
     pub extra: [u8; 4],
 }
 
@@ -90,6 +96,10 @@ pub(crate) struct Mesher {
     crown_c: Vec3,
     crown_r: f32,
     style: u8,
+    /// Bark texture layer of the wood.
+    bark: u8,
+    /// Whether the wood being added is dead and weathered.
+    dead: bool,
     /// End rings of the tubes so far by position (mm): a tube that starts there continues it.
     joints: std::collections::BTreeMap<[i32; 3], Joint>,
 }
@@ -120,6 +130,8 @@ impl Mesher {
             crown_c,
             crown_r,
             style,
+            bark: BarkStyle::Furrowed.layer(),
+            dead: false,
             joints: std::collections::BTreeMap::new(),
         }
     }
@@ -138,11 +150,11 @@ impl Mesher {
         let u = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         self.v.push(BotVertex {
             pos: (p * self.inv_h).to_array(),
-            normal: [q(n.x), q(n.y), q(n.z), 0],
+            normal: [q(n.x), q(n.y), q(n.z), if self.dead { 127 } else { 0 }],
             uv,
             extra: [
                 if leaf { 255 } else { 0 },
-                self.style,
+                if leaf { self.style } else { self.bark },
                 u(tint / 1.25),
                 u(wind),
             ],
@@ -366,10 +378,11 @@ fn covered_end(segs: &[BranchSegment], list: &[usize], p: usize, n: usize) -> us
     list[j]
 }
 
-/// Builds the mesh of `skeleton` for the tier and level of detail (`lod` 0 or 1).
+/// Builds the mesh of `skeleton` in `bark` for the tier and level of detail (`lod` 0 or 1).
 pub fn build_botanical_mesh(
     skeleton: &PlantSkeleton,
     morph: &PlantMorphology,
+    bark: BarkStyle,
     tier: TreeDetailTier,
     lod: usize,
     seed: u32,
@@ -395,6 +408,8 @@ pub fn build_botanical_mesh(
         crown_c: centre,
         crown_r,
         style: leaf_style(morph) as u8,
+        bark: bark.layer(),
+        dead: false,
         joints: std::collections::BTreeMap::new(),
     };
     let hero = tier == TreeDetailTier::Hero && lod == 0;
@@ -410,6 +425,22 @@ pub fn build_botanical_mesh(
         }
     };
 
+    // Roots and stubs of a tree first: the branches share what is left of the wood budget.
+    let quality = match (hero, lod) {
+        (true, _) => detail::Quality::Hero,
+        (_, 0) => detail::Quality::Game,
+        _ => detail::Quality::Far,
+    };
+    let collars = if morph.form == GrowthForm::Tree {
+        detail::add_roots(&mut m, skeleton, quality, seed);
+        detail::add_stubs(&mut m, skeleton, quality, seed);
+        detail::limb_collars(skeleton, quality)
+    } else {
+        detail::Collars::default()
+    };
+    // The buried flare of the trunk below counts too.
+    let detail_tris = m.i.len() / 3 + 2 * sides_of(0) + collars.extra_segments() * 2 * sides_of(1);
+
     // Wood: segments to draw, each with the last segment its tube covers (itself unless decimated).
     let mut wood: Vec<(usize, usize)> = Vec::new();
     // Decimated LODs keep every `n`-th segment of `list` and end its tube at the last *covered* segment
@@ -420,7 +451,7 @@ pub fn build_botanical_mesh(
     } else if lod == 0 {
         let mut idx: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].order <= 3).collect();
         idx.sort_by(|&a, &b| segs[b].r0_m.total_cmp(&segs[a].r0_m).then(a.cmp(&b)));
-        let mut tris = 0;
+        let mut tris = detail_tris;
         for i in idx {
             let t = sides_of(segs[i].order) * 2;
             if tris + t > GAME_WOOD_TRIS {
@@ -476,15 +507,30 @@ pub fn build_botanical_mesh(
                 m.tube(
                     a,
                     b,
-                    ra + (rb - ra) * t0,
-                    ra + (rb - ra) * t1,
+                    (ra + (rb - ra) * t0) * collars.flare(i, t0),
+                    (ra + (rb - ra) * t1) * collars.flare(i, t1),
                     sides,
                     s.order,
                     true,
                 );
             }
         } else {
-            m.tube(a, b, ra, rb, sides, s.order, false);
+            // The limb leaves the trunk in a flared collar (none on most segments).
+            let flare = |t: f32| collars.flare(i, t);
+            let cuts = collars.cuts(i);
+            let mut t0 = 0.0;
+            for t1 in cuts.iter().copied().chain([1.0]) {
+                m.tube(
+                    a.lerp(b, t0),
+                    a.lerp(b, t1),
+                    (ra + (rb - ra) * t0) * flare(t0),
+                    (ra + (rb - ra) * t1) * flare(t1),
+                    sides,
+                    s.order,
+                    false,
+                );
+                t0 = t1;
+            }
         }
     }
 
@@ -545,6 +591,31 @@ pub fn build_botanical_mesh(
     }
 }
 
+/// What the renderer needs to know of one species to grow and shade its trees.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TreeSpecies {
+    /// Index of the species in the plant registry.
+    pub index: u16,
+    /// Architecture of the skeletons.
+    pub morph: PlantMorphology,
+    /// Bark of the wood.
+    pub bark: BarkStyle,
+    /// Season colours of the foliage.
+    pub season: SeasonLook,
+}
+
+impl TreeSpecies {
+    /// The tree of a plant species, `None` for one without a morphology.
+    pub fn of(id: SpeciesId, s: &PlantSpecies) -> Option<Self> {
+        Some(Self {
+            index: id.0,
+            morph: s.morphology.clone()?,
+            bark: s.bark_style,
+            season: SeasonLook::of_species(s),
+        })
+    }
+}
+
 /// The meshes of one species: `[variation][lod]`.
 pub struct SpeciesMeshes {
     /// Index of the species in the plant registry.
@@ -591,16 +662,13 @@ pub fn trunk_at(profile: &[[f32; 4]], y: f32) -> Option<([f32; 2], f32)> {
 }
 
 /// Grows [`VARIATIONS`] skeletons of the species and meshes them.
-pub fn build_species(
-    species_index: u16,
-    morph: &PlantMorphology,
-    tier: TreeDetailTier,
-) -> SpeciesMeshes {
+pub fn build_species(species: &TreeSpecies, tier: TreeDetailTier) -> SpeciesMeshes {
+    let (species_index, morph, bark) = (species.index, &species.morph, species.bark);
     let built: [_; VARIATIONS] = std::array::from_fn(|var| {
         let seed = 0xB07A_0000u64 ^ (u64::from(species_index) << 8) ^ var as u64;
         let sk = generate_skeleton(morph, seed, GROWTH_T, EnvFactors::default());
         let meshes: [BotMesh; BOT_LODS] =
-            std::array::from_fn(|lod| build_botanical_mesh(&sk, morph, tier, lod, seed as u32));
+            std::array::from_fn(|l| build_botanical_mesh(&sk, morph, bark, tier, l, seed as u32));
         (meshes, trunk_profile(&sk))
     });
     let [(m0, t0), (m1, t1)] = built;
@@ -701,7 +769,7 @@ pub(crate) struct BotanicalGpu {
     sampler: wgpu::Sampler,
     bark_sampler: wgpu::Sampler,
     tier: TreeDetailTier,
-    sources: Vec<(u16, PlantMorphology)>,
+    sources: Vec<TreeSpecies>,
     /// Triangles of the last build, per tier-level mesh (for the benchmark log).
     pub(crate) build_ms: f32,
     stats: BotStats,
@@ -799,7 +867,7 @@ fn tree_textures(
             queue,
             "smooth bark",
             bark.size,
-            1,
+            BarkTextures::LAYERS,
             &bark.albedo_mips,
         ),
         bark_normal: upload_rgba(
@@ -807,7 +875,7 @@ fn tree_textures(
             queue,
             "smooth bark normal",
             bark.size,
-            1,
+            BarkTextures::LAYERS,
             &bark.normal_mips,
         ),
     }
@@ -866,8 +934,8 @@ impl BotanicalGpu {
                     count: None,
                 },
                 tex_entry(2, wgpu::TextureViewDimension::D2Array),
-                tex_entry(3, wgpu::TextureViewDimension::D2),
-                tex_entry(4, wgpu::TextureViewDimension::D2),
+                tex_entry(3, wgpu::TextureViewDimension::D2Array),
+                tex_entry(4, wgpu::TextureViewDimension::D2Array),
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1009,17 +1077,11 @@ impl BotanicalGpu {
                 ..Default::default()
             })
         };
-        let flat = |tex: &wgpu::Texture| {
-            tex.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                ..Default::default()
-            })
-        };
         let (leaf, leaf_n, bark, bark_n) = (
             array(&t.leaf),
             array(&t.leaf_normal),
-            flat(&t.bark),
-            flat(&t.bark_normal),
+            array(&t.bark),
+            array(&t.bark_normal),
         );
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth leaf bind"),
@@ -1053,19 +1115,17 @@ impl BotanicalGpu {
             .flatten()
     }
 
-    /// Builds the meshes of `species` (index, morphology) for `tier` and the matching texture.
+    /// Builds the meshes of `species` for `tier` and the matching texture.
     pub(crate) fn build(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        species: Vec<(u16, PlantMorphology)>,
+        species: Vec<TreeSpecies>,
         tier: TreeDetailTier,
     ) {
         let started = std::time::Instant::now();
-        let built: Vec<SpeciesMeshes> = species
-            .par_iter()
-            .map(|(i, m)| build_species(*i, m, tier))
-            .collect();
+        let built: Vec<SpeciesMeshes> =
+            species.par_iter().map(|s| build_species(s, tier)).collect();
         self.slots.clear();
         self.meshes.clear();
         self.bounds.clear();
@@ -1146,9 +1206,17 @@ impl BotanicalGpu {
     pub(crate) fn season(&self, slot: usize) -> u32 {
         self.sources
             .get(slot)
-            .map_or(crate::foliage_tex::SEASON_EVERGREEN, |(_, m)| {
-                crate::foliage_tex::style_season(leaf_style(m))
+            .map_or(crate::foliage_tex::SEASON_EVERGREEN, |s| {
+                crate::foliage_tex::style_season(leaf_style(&s.morph))
             })
+    }
+
+    /// The season codes ([`SeasonLook::codes`]) of the species of `slot`.
+    pub(crate) fn season_codes(&self, slot: usize) -> [f32; 2] {
+        self.sources
+            .get(slot)
+            .map_or(SeasonLook::default(), |s| s.season)
+            .codes()
     }
 
     /// Number of species with meshes (slots are `0..slot_count()`).
@@ -1278,6 +1346,11 @@ mod tests {
         PlantRegistry::load_bundled(&reg).expect("plants")
     }
 
+    fn species(plants: &PlantRegistry, name: &str) -> TreeSpecies {
+        let id = plants.id_of(name).expect("species");
+        TreeSpecies::of(id, plants.get(id).expect("species")).expect("morphology")
+    }
+
     #[test]
     fn leaf_vertices_store_the_style_layer_index_itself() {
         // Shaders decode `round(unorm * 255)`, exact for every layer of the atlas.
@@ -1287,12 +1360,8 @@ mod tests {
         }
         let plants = plants();
         for name in ["oak", "birch", "conifer", "willow"] {
-            let id = plants.id_of(name).expect("species");
-            let morph = plants
-                .get(id)
-                .and_then(|s| s.morphology.as_ref())
-                .expect("morph");
-            let s = build_species(id.0, morph, TreeDetailTier::Game);
+            let sp = species(&plants, name);
+            let s = build_species(&sp, TreeDetailTier::Game);
             let leaf = s.meshes[0][0].vertices.iter().filter(|v| v.extra[0] == 255);
             assert!(leaf.clone().count() > 0, "{name}: no leaf cards");
             assert!(
@@ -1300,6 +1369,9 @@ mod tests {
                 "{name}: style byte differs from layer {}",
                 s.style
             );
+            // Wood carries the bark layer of the species in the same byte.
+            let mut wood = s.meshes[0][0].vertices.iter().filter(|v| v.extra[0] == 0);
+            assert!(wood.all(|v| v.extra[1] == sp.bark.layer()), "{name}");
         }
     }
 
@@ -1307,13 +1379,9 @@ mod tests {
     fn meshes_are_valid_and_tiers_and_lods_order() {
         let plants = plants();
         for name in ["oak", "conifer", "willow", "birch"] {
-            let id = plants.id_of(name).expect("species");
-            let morph = plants
-                .get(id)
-                .and_then(|s| s.morphology.as_ref())
-                .expect("morph");
-            let game = build_species(id.0, morph, TreeDetailTier::Game);
-            let hero = build_species(id.0, morph, TreeDetailTier::Hero);
+            let sp = species(&plants, name);
+            let game = build_species(&sp, TreeDetailTier::Game);
+            let hero = build_species(&sp, TreeDetailTier::Hero);
             let g = |l: usize| game.meshes[0][l].triangle_count();
             println!(
                 "{name}: game LOD0/1 {}/{} tris, hero LOD0 {} tris",
@@ -1339,7 +1407,7 @@ mod tests {
                 assert!(mesh.indices.iter().all(|&i| i < n));
                 for v in &mesh.vertices {
                     assert!(v.pos.iter().all(|c| c.is_finite()));
-                    assert!((-0.1..=1.6).contains(&v.pos[1]), "{name} y {}", v.pos[1]);
+                    assert!((-0.2..=1.6).contains(&v.pos[1]), "{name} y {}", v.pos[1]);
                 }
             }
         }
@@ -1349,14 +1417,10 @@ mod tests {
     fn lod1_trunk_tubes_chain_without_telescoping() {
         let plants = plants();
         for name in ["oak", "conifer", "willow", "birch"] {
-            let id = plants.id_of(name).expect("species");
-            let morph = plants
-                .get(id)
-                .and_then(|s| s.morphology.as_ref())
-                .expect("morph");
+            let sp = species(&plants, name);
             for var in 0..4u64 {
-                let seed = 0xB07A_0000u64 ^ (u64::from(id.0) << 8) ^ var;
-                let sk = generate_skeleton(morph, seed, GROWTH_T, EnvFactors::default());
+                let seed = 0xB07A_0000u64 ^ (u64::from(sp.index) << 8) ^ var;
+                let sk = generate_skeleton(&sp.morph, seed, GROWTH_T, EnvFactors::default());
                 let segs = &sk.segments;
                 let trunk: Vec<usize> = (0..segs.len()).filter(|&i| segs[i].order == 0).collect();
                 let step = trunk.len().div_ceil(6).max(1);
@@ -1386,12 +1450,8 @@ mod tests {
     #[test]
     fn game_lod0_stays_in_the_triangle_budget() {
         let plants = plants();
-        let id = plants.id_of("oak").expect("oak");
-        let morph = plants
-            .get(id)
-            .and_then(|s| s.morphology.as_ref())
-            .expect("morph");
-        let s = build_species(id.0, morph, TreeDetailTier::Game);
+        let sp = species(&plants, "oak");
+        let s = build_species(&sp, TreeDetailTier::Game);
         let t0 = s.meshes[0][0].triangle_count();
         let t1 = s.meshes[0][1].triangle_count();
         assert!((3500..=6000).contains(&t0), "lod0 {t0}");
@@ -1401,13 +1461,9 @@ mod tests {
     #[test]
     fn meshing_is_deterministic() {
         let plants = plants();
-        let id = plants.id_of("birch").expect("birch");
-        let morph = plants
-            .get(id)
-            .and_then(|s| s.morphology.as_ref())
-            .expect("morph");
-        let a = build_species(id.0, morph, TreeDetailTier::Game);
-        let b = build_species(id.0, morph, TreeDetailTier::Game);
+        let sp = species(&plants, "birch");
+        let a = build_species(&sp, TreeDetailTier::Game);
+        let b = build_species(&sp, TreeDetailTier::Game);
         assert_eq!(a.meshes[1][0].vertices, b.meshes[1][0].vertices);
         assert_eq!(a.meshes[1][0].indices, b.meshes[1][0].indices);
     }
@@ -1415,12 +1471,8 @@ mod tests {
     #[test]
     fn lod0_cards_are_arched_9_vertex_fronds_and_lod1_stays_flat() {
         let plants = plants();
-        let id = plants.id_of("oak").expect("oak");
-        let morph = plants
-            .get(id)
-            .and_then(|s| s.morphology.as_ref())
-            .expect("morph");
-        let s = build_species(id.0, morph, TreeDetailTier::Game);
+        let sp = species(&plants, "oak");
+        let s = build_species(&sp, TreeDetailTier::Game);
         let leaves = |m: &BotMesh| -> Vec<Vec3> {
             m.vertices
                 .iter()

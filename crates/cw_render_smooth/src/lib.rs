@@ -18,6 +18,7 @@ pub mod far_relief;
 pub mod far_surface;
 pub mod far_worker;
 pub mod fauna;
+pub mod foliage_season;
 pub mod foliage_tex;
 pub mod frustum;
 pub mod ground_cover;

@@ -10,7 +10,7 @@
 //!
 //! Each style is a full sprig (forked woody shoot, alternating lateral twigs, individually varied
 //! leaves, needles, pinnae or berries) with a companion tangent-space normal map, and
-//! [`build_bark`] paints a tileable bark albedo + normal pair.
+//! [`build_bark`] paints a tileable bark albedo + normal pair per [`cw_data::BarkStyle`].
 //!
 //! Alpha is the leaf silhouette (`>= 0.5` is solid, the shader discards the rest). RGB is a
 //! neutral light shade for leaves (the per-instance foliage colour tints it), a brown wood shade
@@ -26,7 +26,10 @@ use cw_core::glam::Vec2;
 use cw_data::{GrowthForm, PlantMorphology};
 use std::f32::consts::{PI, TAU};
 
+mod bark;
 mod understory;
+
+pub use bark::{BARK_MEAN, BARK_TILE_M, BarkTextures, bark_wgsl, build_bark};
 
 /// Number of leaf styles (layers of the texture array).
 pub const STYLE_COUNT: usize = 11;
@@ -912,188 +915,13 @@ pub fn build_atlas(size: u32) -> LeafAtlas {
     }
 }
 
-// ---- Bark ----
-
-/// Number of repeats of the bark texture around a trunk and the metres per repeat along it.
-pub const BARK_TILE_M: f32 = 0.9;
-
-/// A seamlessly tiling bark albedo and tangent-space normal map with mip chains.
-#[derive(Clone, Debug)]
-pub struct BarkTextures {
-    /// Edge of level 0, texels.
-    pub size: u32,
-    /// Albedo RGBA8 per mip level (near-neutral, mean luminance about 0.85).
-    pub albedo_mips: Vec<Vec<u8>>,
-    /// Normal RGBA8 per mip level (`n * 0.5 + 0.5`, +u right, +v down).
-    pub normal_mips: Vec<Vec<u8>>,
-}
-
-impl BarkTextures {
-    /// Edge of mip `level`, texels.
-    pub fn level_size(&self, level: usize) -> u32 {
-        (self.size >> level).max(1)
-    }
-
-    /// Total bytes of both mip chains.
-    pub fn bytes(&self) -> u64 {
-        self.albedo_mips
-            .iter()
-            .chain(&self.normal_mips)
-            .map(|m| m.len() as u64)
-            .sum()
-    }
-}
-
-/// Value noise on a lattice of `fx` x `fy` cells that wraps in both axes.
-fn periodic_noise(u: f32, v: f32, fx: u32, fy: u32, seed: u32) -> f32 {
-    let (x, y) = (u.rem_euclid(1.0) * fx as f32, v.rem_euclid(1.0) * fy as f32);
-    let (ix, iy) = (x.floor() as u32, y.floor() as u32);
-    let (tx, ty) = (x - x.floor(), y - y.floor());
-    let q = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-    let (tx, ty) = (q(tx), q(ty));
-    let h = |dx: u32, dy: u32| hash01(((ix + dx) % fx) + seed * 977, ((iy + dy) % fy) + 31 * seed);
-    let (a, b) = (
-        h(0, 0) + (h(1, 0) - h(0, 0)) * tx,
-        h(0, 1) + (h(1, 1) - h(0, 1)) * tx,
-    );
-    a + (b - a) * ty
-}
-
 fn smooth01(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Bark height at a periodic `(u, v)`: vertical fibrous ridges, deep vertical fissures and
-/// irregular cross cracks, domain-warped. Returns `(height, darkening, lenticel)`.
-fn bark_height(u: f32, v: f32) -> (f32, f32, f32) {
-    let wu = u + 0.012 * (periodic_noise(u, v, 4, 4, 1) - 0.5);
-    let wv = v + 0.03 * (periodic_noise(u, v, 3, 3, 2) - 0.5);
-    let mut fibers = 0.0;
-    for (k, (fx, fy, w)) in [(12u32, 2u32, 0.5f32), (28, 3, 0.32), (64, 5, 0.18)]
-        .into_iter()
-        .enumerate()
-    {
-        let n = periodic_noise(wu, wv, fx, fy, 10 + k as u32);
-        fibers += w * (1.0 - (2.0 * n - 1.0).abs());
-    }
-    let vertical = 1.0 - smooth01(0.0, 0.05, (periodic_noise(wu, wv, 6, 1, 20) - 0.5).abs());
-    let cross = smooth01(0.86, 0.95, periodic_noise(wu, wv, 10, 32, 21));
-    let height = fibers - 0.3 * vertical - 0.22 * cross;
-    let dark = (0.4 * vertical + 0.35 * cross).clamp(0.0, 1.0);
-    let lent = smooth01(0.88, 0.96, periodic_noise(u, v, 10, 40, 30));
-    (height, dark, lent)
-}
-
-fn next_mip_plain(src: &[u8], size: usize, normal: bool) -> Vec<u8> {
-    let s = (size / 2).max(1);
-    let mut out = vec![0u8; s * s * 4];
-    for y in 0..s {
-        for x in 0..s {
-            let mut acc = [0.0f32; 4];
-            for sy in 0..2 {
-                for sx in 0..2 {
-                    let (xx, yy) = ((x * 2 + sx).min(size - 1), (y * 2 + sy).min(size - 1));
-                    let p = &src[(yy * size + xx) * 4..][..4];
-                    for k in 0..4 {
-                        acc[k] += if normal && k < 3 {
-                            f32::from(p[k]) / 255.0 * 2.0 - 1.0
-                        } else {
-                            f32::from(p[k])
-                        };
-                    }
-                }
-            }
-            let o = (y * s + x) * 4;
-            if normal {
-                out[o..o + 4].copy_from_slice(&encode_normal([acc[0], acc[1], acc[2]]));
-            } else {
-                for k in 0..4 {
-                    out[o + k] = (acc[k] / 4.0 + 0.5) as u8;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Paints the tileable bark pair at `size` x `size` with full mip chains.
-pub fn build_bark(size: u32) -> BarkTextures {
-    let n = size as usize;
-    let mut h = vec![0.0f32; n * n];
-    let mut dark = vec![0.0f32; n * n];
-    let mut lent = vec![0.0f32; n * n];
-    for y in 0..n {
-        for x in 0..n {
-            let (u, v) = ((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
-            let (hh, d, l) = bark_height(u, v);
-            h[y * n + x] = hh;
-            dark[y * n + x] = d;
-            lent[y * n + x] = l;
-        }
-    }
-    let (lo, hi) = h
-        .iter()
-        .fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
-    let span = (hi - lo).max(1.0e-6);
-    // Shade first, then rescale so the mean luminance is 0.85 (species colour tints from there).
-    let mut shade: Vec<f32> = (0..n * n)
-        .map(|i| {
-            let hn = (h[i] - lo) / span;
-            (0.8 + 0.7 * (hn - 0.5)) * (1.0 - 0.5 * dark[i]) * (1.0 - 0.22 * lent[i])
-        })
-        .collect();
-    let mean = shade.iter().sum::<f32>() / shade.len() as f32;
-    for s in &mut shade {
-        *s *= 0.85 / mean;
-    }
-    let at =
-        |x: i64, y: i64| h[(y.rem_euclid(n as i64) as usize) * n + x.rem_euclid(n as i64) as usize];
-    let strength = size as f32 * 0.012 / span;
-    let mut albedo = vec![0u8; n * n * 4];
-    let mut normal = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let i = y * n + x;
-            let s = shade[i];
-            // Subtle warm modulation in the ridges, cooler in the fissures.
-            let warm = 0.5 - dark[i];
-            let c = [s * (1.0 + 0.04 * warm), s, s * (1.0 - 0.05 * warm)];
-            for k in 0..3 {
-                albedo[i * 4 + k] = (c[k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-            albedo[i * 4 + 3] = 255;
-            let (xi, yi) = (x as i64, y as i64);
-            let dx = at(xi + 1, yi) - at(xi - 1, yi);
-            let dy = at(xi, yi + 1) - at(xi, yi - 1);
-            normal[i * 4..i * 4 + 4].copy_from_slice(&encode_normal([
-                -dx * strength,
-                -dy * strength,
-                1.0,
-            ]));
-        }
-    }
-    let levels = size.max(1).ilog2() as usize + 1;
-    let (mut a, mut nm) = (albedo, normal);
-    let (mut albedo_mips, mut normal_mips) = (Vec::new(), Vec::new());
-    for level in 0..levels {
-        albedo_mips.push(a.clone());
-        normal_mips.push(nm.clone());
-        if level + 1 < levels {
-            let s = (size >> level) as usize;
-            a = next_mip_plain(&a, s, false);
-            nm = next_mip_plain(&nm, s, true);
-        }
-    }
-    BarkTextures {
-        size,
-        albedo_mips,
-        normal_mips,
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1213,7 +1041,7 @@ mod tests {
 
     /// Spatial standard deviation of the xy part of the normals of solid (or all) texels, and
     /// the largest deviation of a normal's length from 1.
-    fn normal_stats(rgba_n: &[u8], alpha: Option<&[u8]>) -> (f32, f32) {
+    pub(super) fn normal_stats(rgba_n: &[u8], alpha: Option<&[u8]>) -> (f32, f32) {
         let (mut sum, mut sum2, mut cnt, mut worst) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         for (i, p) in rgba_n.chunks_exact(4).enumerate() {
             if alpha.is_some_and(|a| a[i * 4 + 3] < 200) {
@@ -1402,35 +1230,5 @@ mod tests {
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().expect("header");
         writer.write_image_data(&img).expect("png");
-    }
-
-    #[test]
-    fn bark_is_a_tileable_unit_normal_pair() {
-        for size in [GAME_TEX_SIZE, HERO_TEX_SIZE] {
-            let b = build_bark(size);
-            let n = size as usize;
-            let a = &b.albedo_mips[0];
-            let lum = |x: usize, y: usize| f32::from(a[(y * n + x) * 4 + 1]);
-            let mean = (0..n * n).map(|i| f32::from(a[i * 4 + 1])).sum::<f32>() / (n * n) as f32;
-            assert!((mean / 255.0 - 0.85).abs() < 0.04, "mean {mean}");
-            // Seam differences are no larger than ordinary neighbour differences.
-            let (mut seam_u, mut in_u, mut seam_v, mut in_v) = (0.0, 0.0, 0.0, 0.0);
-            for k in 0..n {
-                seam_u += (lum(0, k) - lum(n - 1, k)).abs();
-                seam_v += (lum(k, 0) - lum(k, n - 1)).abs();
-                for m in 1..n {
-                    in_u += (lum(m, k) - lum(m - 1, k)).abs() / (n - 1) as f32;
-                    in_v += (lum(k, m) - lum(k, m - 1)).abs() / (n - 1) as f32;
-                }
-            }
-            assert!(seam_u <= in_u * 2.0 + n as f32, "u seam {seam_u} vs {in_u}");
-            assert!(seam_v <= in_v * 2.0 + n as f32, "v seam {seam_v} vs {in_v}");
-            let (sd, worst) = normal_stats(&b.normal_mips[0], None);
-            assert!(sd > 0.05, "bark normal std {sd}");
-            assert!(worst < 0.03, "bark normal length {worst}");
-            assert_eq!(b.normal_mips.len(), b.albedo_mips.len());
-            let (sd1, worst1) = normal_stats(&b.normal_mips[2], None);
-            assert!(sd1 > 0.0 && worst1 < 0.03);
-        }
     }
 }

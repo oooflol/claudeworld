@@ -127,3 +127,9 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 
 - `ScatterRule::pickup: Option<ScatterPickup { material, mass_kg, label }>`: the player can take the rule's items with bare hands and gets `mass_kg` of `material` each, whatever their drawn size. `ResolvedPickup` holds the material id and the mass in whole mg. Not together with `physical`.
 - Placement rolls depend on the index of a rule: add new rules at the end of `scatter.ron`, or the items of worlds move.
+
+## R11 Stage 2: bark, seasons, hanging vines
+
+- `PlantSpecies::bark_style` (`BarkStyle`: `Furrowed` default, `Peeling`, `Scaly`, `Smooth`, `Grooved`; `ALL`, `layer()` is the texture layer the renderer paints it in).
+- Season colours of a species, all optional: `evergreen`, `autumn_tint_srgb`, `blossom_tint_srgb`. Without them the foliage follows the season class of its leaf style; an evergreen with an autumn tint is rejected. `ScatterRule` has the same two tints.
+- `ScatterKind::HangingVine`: hangs over a lip or from the edge of a ceiling. For it `slope_range_deg` is the steepness of the face it hangs in front of. Bundled: `cliff_hanging_vines`. Rules roll by their index in the file, so append new ones.

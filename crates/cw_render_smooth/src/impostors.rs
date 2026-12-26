@@ -221,6 +221,11 @@ pub fn tile_view_proj(dir: Vec3, centre: Vec3, radius: f32) -> Mat4 {
     proj * view
 }
 
+/// WGSL of the bake pass.
+fn bake_wgsl() -> String {
+    format!("{}\n{BAKE_WGSL}", crate::foliage_tex::bark_wgsl())
+}
+
 /// WGSL of the main pass: the tree shader plus the impostor entry points.
 pub(crate) fn main_wgsl(trees_main: &str) -> String {
     format!("{trees_main}\n{COMMON_WGSL}\n{MAIN_WGSL}")
@@ -397,7 +402,7 @@ impl ImpostorGpu {
         // Bake pipeline.
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("smooth impostor bake"),
-            source: wgpu::ShaderSource::Wgsl(BAKE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(bake_wgsl().into()),
         });
         let bake_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("smooth impostor bake"),
@@ -1235,7 +1240,7 @@ mod tests {
         for (name, src) in [
             ("impostors", main_wgsl(&crate::trees::main_wgsl(terrain))),
             ("impostors shadow", shadow_wgsl()),
-            ("impostor bake", BAKE_WGSL.to_string()),
+            ("impostor bake", bake_wgsl()),
         ] {
             let module =
                 naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{name}: {e}"));

@@ -50,6 +50,9 @@ pub enum ScatterKind {
     LeafLitter,
     /// A tussock of sedge or rush blades (damp ground and banks).
     SedgeClump,
+    /// Leafy tendrils hanging from a cliff lip or a cave mouth into open air. For this kind
+    /// [`ScatterRule::slope_range_deg`] is the steepness of the face it hangs over.
+    HangingVine,
 }
 
 /// Upper bound (exclusive) of [`ScatterRule::style_layer`]: the foliage texture array of a
@@ -149,6 +152,13 @@ pub struct ScatterRule {
     /// [`Self::tint_srgb`].
     #[serde(default)]
     pub accent_tint_srgb: Option<[u8; 3]>,
+    /// Colour the leaf cards turn to in autumn, sRGB bytes; `None` lets the renderer choose from
+    /// the leaf type.
+    #[serde(default)]
+    pub autumn_tint_srgb: Option<[u8; 3]>,
+    /// Colour of the spring blossom on the leaf cards, sRGB bytes; `None` for no blossom.
+    #[serde(default)]
+    pub blossom_tint_srgb: Option<[u8; 3]>,
     /// Perceptual roughness in `[0, 1]`.
     pub roughness: f32,
     /// Spawn a clump of `(min, max)` items around each placed one instead of a singleton
@@ -529,6 +539,7 @@ mod tests {
             ScatterKind::FloorFungi,
             ScatterKind::LeafLitter,
             ScatterKind::SedgeClump,
+            ScatterKind::HangingVine,
         ] {
             assert!(
                 reg.iter().any(|r| r.kind == kind),
@@ -602,6 +613,7 @@ mod tests {
         // Without an accent tint the accent parts take the base tint.
         assert_eq!(r.accent_tint_srgb, None);
         assert_eq!(r.accent_srgb(), [100, 100, 100]);
+        assert_eq!((r.autumn_tint_srgb, r.blossom_tint_srgb), (None, None));
         let accent = parse(&one(&format!(
             "{GOOD}, accent_tint_srgb: Some((40, 30, 90))"
         )))
@@ -629,6 +641,7 @@ mod tests {
             "FloorFungi",
             "LeafLitter",
             "SedgeClump",
+            "HangingVine",
         ] {
             let reg = parse(&understory_rule(kind, UNDERSTORY)).expect("parse");
             reg.validate(&mats).expect("valid");

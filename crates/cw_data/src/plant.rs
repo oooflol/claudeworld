@@ -93,10 +93,57 @@ pub struct PlantSpecies {
     pub trunk_material: Option<String>,
     /// Material of the fruit, for species that bear it.
     pub fruit_material: Option<String>,
+    /// Bark pattern of the trunk and limbs (renderers pick a bark texture by it).
+    #[serde(default)]
+    pub bark_style: BarkStyle,
+    /// Keeps its foliage colour all year (pines, spruces, junipers). Excludes
+    /// [`Self::autumn_tint_srgb`].
+    #[serde(default)]
+    pub evergreen: bool,
+    /// Colour the foliage turns to in autumn, sRGB bytes; `None` leaves the choice to the
+    /// renderer (a generic mix by leaf type).
+    #[serde(default)]
+    pub autumn_tint_srgb: Option<[u8; 3]>,
+    /// Colour of the spring blossom or catkins, sRGB bytes; `None` for a species without showy
+    /// flowers.
+    #[serde(default)]
+    pub blossom_tint_srgb: Option<[u8; 3]>,
     /// Shape of the plant for the voxel architecture engine (`cw_flora`); `None` for a species
     /// that is only simulated and never drawn as an individual.
     #[serde(default)]
     pub morphology: Option<PlantMorphology>,
+}
+
+/// Pattern of the bark on a trunk. Purely visual: it selects a layer of the bark texture array.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BarkStyle {
+    /// Deep vertical ridges and dark fissures (oak-like).
+    #[default]
+    Furrowed,
+    /// Papery pale bark with dark horizontal lenticels and curling bands (birch-like).
+    Peeling,
+    /// Flaky plates between dark seams (pine-like).
+    Scaly,
+    /// Thin, nearly smooth bark with faint bands and lichen (beech-like).
+    Smooth,
+    /// Stringy interwoven diagonal ridges (willow-like).
+    Grooved,
+}
+
+impl BarkStyle {
+    /// Every style, in the order of [`Self::layer`].
+    pub const ALL: [Self; 5] = [
+        Self::Furrowed,
+        Self::Peeling,
+        Self::Scaly,
+        Self::Smooth,
+        Self::Grooved,
+    ];
+
+    /// Index of the style in [`Self::ALL`]: its layer in a bark texture array.
+    pub const fn layer(self) -> u8 {
+        self as u8
+    }
 }
 
 /// Growth form of a plant.
@@ -526,6 +573,9 @@ impl PlantSpecies {
         if let Some(m) = &self.fruit_material {
             known("fruit_material", m)?;
         }
+        if self.evergreen && self.autumn_tint_srgb.is_some() {
+            return Err(format!("{n}: an evergreen species has no autumn_tint_srgb"));
+        }
         if let Some(m) = &self.morphology {
             m.validate(n)?;
         }
@@ -639,5 +689,84 @@ impl PlantRegistry {
             .iter()
             .enumerate()
             .map(|(i, s)| (SpeciesId(i as u16), s))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundled() -> (String, MaterialRegistry) {
+        let text = std::fs::read_to_string(PlantRegistry::bundled_path()).expect("plants.ron");
+        (text, MaterialRegistry::load_bundled().expect("materials"))
+    }
+
+    #[test]
+    fn bark_layers_follow_the_order_of_all() {
+        for (i, s) in BarkStyle::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(s.layer()), i);
+        }
+        assert_eq!(BarkStyle::default(), BarkStyle::Furrowed);
+    }
+
+    #[test]
+    fn the_bundled_trees_carry_bark_and_season_data() {
+        let (text, mats) = bundled();
+        let plants = PlantRegistry::parse(&text, Path::new("plants.ron"), &mats).expect("plants");
+        // Every woody form names its bark in the file, and either stays green or names its
+        // autumn colour.
+        let trees = plants.species().iter().filter(|s| {
+            s.morphology
+                .as_ref()
+                .is_some_and(|m| m.form == GrowthForm::Tree)
+        });
+        let mut styles = std::collections::BTreeSet::new();
+        for s in trees {
+            assert!(s.evergreen != s.autumn_tint_srgb.is_some(), "{}", s.name);
+            styles.insert(s.bark_style.layer());
+        }
+        assert_eq!(styles.len(), BarkStyle::ALL.len(), "every style is used");
+        assert!(
+            plants
+                .species()
+                .iter()
+                .any(|s| s.blossom_tint_srgb.is_some())
+        );
+    }
+
+    #[test]
+    fn season_fields_are_optional_and_checked() {
+        let (text, mats) = bundled();
+        let parse = |t: &str| PlantRegistry::parse(t, Path::new("plants.ron"), &mats);
+        // Files without the visual fields keep loading, with the defaults.
+        let old: String = text
+            .lines()
+            .filter(|l| {
+                ![
+                    "bark_style:",
+                    "evergreen:",
+                    "autumn_tint_srgb:",
+                    "blossom_tint_srgb:",
+                ]
+                .iter()
+                .any(|k| l.trim_start().starts_with(k))
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let plants = parse(&old).expect("old files load");
+        assert!(plants.species().iter().all(|s| {
+            s.bark_style == BarkStyle::Furrowed
+                && !s.evergreen
+                && s.autumn_tint_srgb.is_none()
+                && s.blossom_tint_srgb.is_none()
+        }));
+        // An evergreen does not turn, and unknown bark is an error.
+        let both = text.replacen(
+            "evergreen: true,",
+            "evergreen: true, autumn_tint_srgb: Some((1, 2, 3)),",
+            1,
+        );
+        assert!(parse(&both).is_err());
+        assert!(parse(&text.replacen("bark_style: Scaly", "bark_style: Velvet", 1)).is_err());
     }
 }

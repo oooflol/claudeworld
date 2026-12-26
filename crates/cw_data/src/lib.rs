@@ -39,7 +39,7 @@ pub use needs::{
     ReserveData, SmokeData, ToxinData, WaterData,
 };
 pub use plant::{
-    CELL_AREA_M2, GrowthForm, PlantMorphology, PlantRegistry, PlantSpecies, PlantsError,
+    BarkStyle, CELL_AREA_M2, GrowthForm, PlantMorphology, PlantRegistry, PlantSpecies, PlantsError,
     PlantsFile, PollutionData, SoilData, SpeciesId,
 };
 pub use player::{

@@ -46,12 +46,10 @@ fn vs_tree(v: TreeIn) -> TreeVs {
 @group(1) @binding(0) var leaf_tex: texture_2d_array<f32>;
 @group(1) @binding(1) var leaf_samp: sampler;
 @group(1) @binding(2) var foliage_normal: texture_2d_array<f32>;
-@group(1) @binding(3) var bark_albedo: texture_2d<f32>;
-@group(1) @binding(4) var bark_normal: texture_2d<f32>;
+// Bark: one layer per bark style (foliage_tex/bark.rs).
+@group(1) @binding(3) var bark_albedo: texture_2d_array<f32>;
+@group(1) @binding(4) var bark_normal: texture_2d_array<f32>;
 @group(1) @binding(5) var bark_samp: sampler;
-
-// Metres of branch per repeat of the bark texture along `v`.
-const BARK_TILE_M: f32 = 0.9;
 
 // Perturbs `n` by the tangent-space normal `nm` (+u, +v, out) with a screen-space cotangent
 // frame (no tangent vertex attribute): `dp1`/`dp2` are the screen derivatives of the position
@@ -63,6 +61,79 @@ fn perturb_normal(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>,
     let b = dp2perp * duv1.y + dp1perp * duv2.y;
     let invmax = inverseSqrt(max(max(dot(t, t), dot(b, b)), 1.0e-20));
     return normalize(t * invmax * nm.x + b * invmax * nm.y + n * nm.z);
+}
+
+// ---- Bark ----
+
+struct BarkTexel {
+    // Multiplies the species' trunk colour.
+    rgb: vec3<f32>,
+    // Tangent-space normal.
+    nm: vec3<f32>,
+}
+
+// The foot of a peeling trunk is old, rough and dark up to about this height, m.
+const PEEL_FOOT_M: f32 = 1.9;
+
+// Bark style `layer` at `buv` with the texture gradients `g1`, `g2`; `foot_h` is the height above
+// the foot of the tree (m), where papery bark breaks up into dark furrowed plates.
+fn bark_sample(layer: i32, buv: vec2<f32>, g1: vec2<f32>, g2: vec2<f32>, foot_h: f32) -> BarkTexel {
+    var b: BarkTexel;
+    b.rgb = textureSampleGrad(bark_albedo, bark_samp, buv, layer, g1, g2).rgb * BARK_GAIN;
+    b.nm = textureSampleGrad(bark_normal, bark_samp, buv, layer, g1, g2).xyz * 2.0 - 1.0;
+    if (layer == BARK_LAYER_PEELING && foot_h < PEEL_FOOT_M) {
+        let rough = textureSampleGrad(bark_albedo, bark_samp, buv, BARK_LAYER_FURROWED, g1, g2).rgb * BARK_GAIN;
+        let rough_nm = textureSampleGrad(bark_normal, bark_samp, buv, BARK_LAYER_FURROWED, g1, g2).xyz * 2.0 - 1.0;
+        // The fissures open first, higher up only the deepest ones.
+        let age = 1.0 - smoothstep(0.15, PEEL_FOOT_M, foot_h);
+        let k = clamp(age * 2.4 - 0.9 * rough.g, 0.0, 1.0);
+        b.rgb = mix(b.rgb, rough * 0.30, k);
+        b.nm = mix(b.nm, rough_nm, k);
+    }
+    return b;
+}
+
+// Trunk colour of dead wood (`w` = 1): the bark is gone, the wood darkens and greys.
+fn weathered_wood(bark: vec3<f32>, w: f32) -> vec3<f32> {
+    return mix(bark, vec3<f32>(0.42, 0.40, 0.37) * (0.35 * luma(bark) + 0.10), clamp(w, 0.0, 1.0));
+}
+
+// ---- Seasons of a plant (vertex stage) ----
+
+// Spring, autumn and winter weights of this frame.
+fn season_w() -> vec3<f32> {
+    return select(vec3<f32>(0.0), env.season.yzw, SEASON_FX);
+}
+
+// Foliage colour `c` of a plant with autumn code `code` (smooth_season.wgsl) in this season; one
+// without a tint of its own follows the season class `kind` of its leaf style.
+fn plant_foliage(c: vec3<f32>, kind: u32, code: f32, h: f32) -> vec3<f32> {
+    if (code == SEASON_CODE_DEFAULT) {
+        return season_foliage(c, kind, h);
+    }
+    return coded_foliage(c, code, season_w(), h);
+}
+
+// Blossom of a plant with blossom code `code`: linear colour and how far it is out (0 most of the
+// year).
+fn plant_blossom(code: f32) -> vec4<f32> {
+    if (code < 0.0) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(tint_of_code(code), smoothstep(0.35, 0.9, season_w().x));
+}
+
+// Small five-petalled flowers scattered over a leaf card, a share `amount` of them open: 1 on a
+// petal.
+fn blossom_mask(uv: vec2<f32>, amount: f32) -> f32 {
+    let g = uv * 11.0;
+    let cell = floor(g);
+    let id = u32(cell.x) + 31u * u32(cell.y);
+    let centre = cell + 0.35 + 0.3 * vec2<f32>(tree_hash(id + 7u), tree_hash(id + 1031u));
+    let d = g - centre;
+    let petal = 0.27 + 0.07 * cos(5.0 * atan2(d.y, d.x) + 6.0 * tree_hash(id));
+    let open = select(0.0, 1.0, tree_hash(id + 4099u) < 0.55 * amount);
+    return open * (1.0 - smoothstep(petal - 0.08, petal + 0.02, length(d)));
 }
 
 // ---- Wind and bend actors (vertex stage) ----
@@ -300,6 +371,10 @@ struct BotVs {
     @location(8) foot_h: f32,
     // Leaf translucency of the card style.
     @location(9) @interpolate(flat) trans: f32,
+    // Spring blossom: colour and how far it is out.
+    @location(10) @interpolate(flat) blossom: vec4<f32>,
+    // Height along the standing tree, m (the rough foot of papery bark).
+    @location(11) trunk_h: f32,
 }
 
 @vertex
@@ -313,12 +388,14 @@ fn vs_bot(v: BotIn) -> BotVs {
     out.rel = rel;
     out.normal = tree_rotate_y(normalize(v.normal.xyz), v.ia.w);
     out.uv = v.uv;
-    out.bark = v.ic.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u));
+    out.bark = weathered_wood(v.ic.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u)), v.normal.w);
     out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 255.0));
-    out.leaf = season_foliage(v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue),
-        leaf_season(out.kind.y), tree_hash(seed ^ 0x2C1B3C6Du));
+    out.leaf = plant_foliage(v.id.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue),
+        leaf_season(out.kind.y), v.ib.y, tree_hash(seed ^ 0x2C1B3C6Du));
+    out.blossom = plant_blossom(v.ib.z);
     out.tint = v.extra.z * 1.25;
     out.foot_h = v.pos.y * v.ib.x;
+    out.trunk_h = out.foot_h;
     out.trans = leaf_translucency(out.kind.y);
     // Exact wind motion: the same vertex one wind step ago, in this frame's camera space.
     let prev = bot_place(v, frame_wind(wind_step_s()));
@@ -353,6 +430,9 @@ fn bot_frag(in: BotVs, clipped: bool) -> Opaque {
         // Neutral texels take the foliage colour; brown twig texels take the bark colour.
         let woody = clamp((t.r - t.b - 0.05) * 8.0, 0.0, 1.0);
         albedo = mix(in.leaf * t.rgb, in.bark * (t.r * 3.0), woody);
+        if (in.blossom.a > 0.0) {
+            albedo = mix(albedo, in.blossom.rgb * (0.7 + 0.3 * t.g), blossom_mask(in.uv, in.blossom.a));
+        }
         // Per-leaf tilt, midrib fold and veins, blended softly into the cohesive crown normal.
         let nm = textureSampleGrad(foliage_normal, leaf_samp, in.uv, i32(in.kind.y), duv1, duv2).xyz * 2.0 - 1.0;
         let detail = perturb_normal(n0, dp1, dp2, duv1, duv2, normalize(nm));
@@ -363,9 +443,10 @@ fn bot_frag(in: BotVs, clipped: bool) -> Opaque {
         let buv = vec2<f32>(in.uv.x, in.uv.y / BARK_TILE_M);
         let g1 = vec2<f32>(duv1.x, duv1.y / BARK_TILE_M);
         let g2 = vec2<f32>(duv2.x, duv2.y / BARK_TILE_M);
-        let b = textureSampleGrad(bark_albedo, bark_samp, buv, g1, g2).rgb;
-        let nm = textureSampleGrad(bark_normal, bark_samp, buv, g1, g2).xyz * 2.0 - 1.0;
-        albedo = in.bark * (b * (1.0 / 0.85));
+        // On wood the style byte is the bark layer.
+        let b = bark_sample(i32(in.kind.y), buv, g1, g2, in.trunk_h);
+        let nm = b.nm;
+        albedo = in.bark * b.rgb;
         let k = 1.0 - smoothstep(35.0, 80.0, dist);
         let detail = perturb_normal(n0, dp1, dp2, g1, g2, normalize(vec3<f32>(nm.xy * k, nm.z)));
         n = detail;
@@ -391,6 +472,8 @@ struct BotBodyVs {
     @location(7) prev_clip: vec4<f32>,
     @location(8) model_y: f32,
     @location(9) @interpolate(flat) keep: vec2<f32>,
+    @location(10) @interpolate(flat) blossom: vec4<f32>,
+    @location(11) trunk_h: f32,
 }
 
 @vertex
@@ -405,10 +488,12 @@ fn vs_bot_body(v: BotBodyIn) -> BotBodyVs {
     out.rel = rel;
     out.normal = body_rotate(v.bb, tree_rotate_y(normalize(v.normal.xyz), v.be.w));
     out.uv = v.uv;
-    out.bark = v.bf.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u));
+    out.bark = weathered_wood(v.bf.xyz * (0.85 + 0.3 * tree_hash(seed ^ 0x1B56C4E9u)), v.normal.w);
     out.kind = vec2<f32>(v.extra.x, round(v.extra.y * 255.0));
-    out.leaf = season_foliage(v.bg.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue),
-        leaf_season(out.kind.y), tree_hash(seed ^ 0x2C1B3C6Du));
+    out.leaf = plant_foliage(v.bg.xyz * bright * vec3<f32>(1.0 + hue, 1.0, 1.0 - hue),
+        leaf_season(out.kind.y), v.bh.x, tree_hash(seed ^ 0x2C1B3C6Du));
+    out.blossom = plant_blossom(v.bh.y);
+    out.trunk_h = v.pos.y * v.ba.w;
     out.tint = v.extra.z * 1.25;
     // The body's own motion: the same vertex at the previous pose.
     out.prev_clip = frame.prev_view_proj * vec4<f32>(v.bc.xyz + body_rotate(v.bd, local), 1.0);
@@ -432,5 +517,7 @@ fn fs_bot_body(in: BotBodyVs) -> Opaque {
     // A felled tree lies on its side: no contact band.
     b.foot_h = 1.0e3;
     b.trans = leaf_translucency(in.kind.y);
+    b.blossom = in.blossom;
+    b.trunk_h = in.trunk_h;
     return bot_frag(b, in.model_y < in.keep.x || in.model_y > in.keep.y);
 }

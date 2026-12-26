@@ -1,5 +1,5 @@
 //! Mid-story and forest-floor meshes: hazel, juniper, berry bush (with a separate fruit mesh),
-//! bracken, sapling, sedge tussock, moss cushion, fungi and leaf litter.
+//! bracken, sapling, sedge tussock, moss cushion, fungi, leaf litter and hanging vine.
 //!
 //! Woody parts are botanical tubes and leaves are the arched cards of [`Mesher`], each mesh with
 //! the card layer of its kind (a rule may swap it through `style_layer`). Moss and fungi are
@@ -367,6 +367,68 @@ pub fn litter_mesh() -> ScatterMesh {
     finish(m)
 }
 
+/// Length of the longest tendril of [`vine_mesh`], m.
+pub(super) const VINE_LENGTH_M: f32 = 2.5;
+
+/// A curtain of four vine tendrils 1.5 to 2.5 m long. The origin is the lip they hang from: they
+/// creep over the ledge from behind (-z), bend over it and hang down in front (+z), winding
+/// a little, with paired leaf cards that shrink towards the tips.
+pub fn vine_mesh() -> ScatterMesh {
+    let mut m = Mesher::for_props(STYLE_HAZEL as u8, Vec3::new(0.0, -1.0, -0.9), 1.3, 2.5);
+    let mut rng = Pcg32::from_seed(0x71E5);
+    let strands = [
+        (-0.20f32, VINE_LENGTH_M * 0.80),
+        (-0.06, VINE_LENGTH_M),
+        (0.08, VINE_LENGTH_M * 0.60),
+        (0.20, VINE_LENGTH_M * 0.72),
+    ];
+    for (x0, length) in strands {
+        let phase = rng.next_f32() * TAU;
+        let out = 0.13 + 0.07 * rng.next_f32();
+        // `s` metres along the free part; the first two points lie on the ledge.
+        let at = |s: f32| -> Vec3 {
+            let sway = 0.05 * (s * 3.1 + phase).sin() * (s / 0.4).min(1.0);
+            let depth = 0.03 * (s * 2.3 + 1.7 * phase).sin();
+            Vec3::new(x0 + sway, 0.03 - s, out + depth * (s / 0.4).min(1.0))
+        };
+        let segs = 8;
+        let mut pts = vec![
+            Vec3::new(x0 * 0.8, 0.0, -0.22),
+            Vec3::new(x0 * 0.9, 0.05, 0.02),
+        ];
+        pts.extend(
+            (0..=segs).map(|i| at((length + 0.03) * (0.04 + 0.96 * i as f32 / segs as f32))),
+        );
+        let n = pts.len() - 1;
+        for i in 0..n {
+            let r = |i: usize| 0.013 - 0.009 * i as f32 / n as f32;
+            m.tube(pts[i], pts[i + 1], r(i), r(i + 1), 3, 1, false);
+        }
+        // Leaves on the ledge break up the top edge of the curtain.
+        for side in [-1.0f32, 1.0] {
+            let axis = Vec3::new(side * 0.6, 0.25 + 0.3 * rng.next_f32(), 0.35).normalize();
+            let across = axis.cross(Vec3::new(0.0, 0.6, 0.8)).normalize_or(Vec3::X);
+            let size = 0.22 + 0.08 * rng.next_f32();
+            m.card(pts[0].lerp(pts[1], 0.8), axis, across, size, true);
+        }
+        for (i, w) in pts.windows(2).enumerate().skip(1) {
+            let t = i as f32 / n as f32;
+            let size = (0.36 - 0.14 * t) * (0.9 + 0.2 * rng.next_f32());
+            for side in [-1.0f32, 1.0] {
+                let p = w[0].lerp(w[1], 0.35 + 0.3 * rng.next_f32());
+                let axis = Vec3::new(side * (0.45 + 0.35 * rng.next_f32()), -0.8, 0.25).normalize();
+                // The card's face looks out from the wall. It must not reach out of the space the
+                // placement checked, sideways or below.
+                let across = axis.cross(Vec3::Z).normalize_or(Vec3::X);
+                let room = (0.27 - side * p.x) / (side * axis.x);
+                let size = size.min(room).min((p.y + length) * 0.8).max(0.12);
+                m.card(p, axis, across, size, true);
+            }
+        }
+    }
+    finish(m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{PART_BARK, PART_LEAF, PART_SOFT};
@@ -416,6 +478,18 @@ mod tests {
             .iter()
             .find(|v| v.data[0] == PART_LEAF)
             .map_or(-1.0, |v| v.data[2])
+    }
+
+    #[test]
+    fn the_vine_hangs_inside_the_space_its_placement_checks() {
+        let m = vine_mesh();
+        assert!((20..=1500).contains(&(m.indices.len() / 3)));
+        let lowest = m.vertices.iter().map(|v| v.pos[1]).fold(0.0, f32::min);
+        assert!((-VINE_LENGTH_M - 0.05..-2.3).contains(&lowest), "{lowest}");
+        for v in m.vertices.iter().filter(|v| v.pos[1] < -0.15) {
+            let [x, _, z] = v.pos;
+            assert!(x.abs() < 0.42 && (0.05..0.34).contains(&z), "{:?}", v.pos);
+        }
     }
 
     #[test]

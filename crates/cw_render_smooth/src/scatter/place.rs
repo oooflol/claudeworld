@@ -6,23 +6,29 @@
 //! predicate of its rule places one item and, for a clumping rule, the rest of its clump around
 //! it: each member finds its own ground, slope and water, so none floats or drowns.
 //!
+//! Hanging vines are the exception: they look for an edge over open air instead of ground (see
+//! `hanging`).
+//!
 //! Predicates read the voxels (surface material, slope, water, steep faces, wood and rock) and
 //! the tree grid ([`ScatterCanopy`]: shade under a crown, trunks nearby). Wood and rock also
 //! count the logs, snags and boulders placed by earlier rules in the same chunk. Everything is a
 //! pure function of the voxels, the rules and the trees, so the result does not depend on thread
 //! count or meshing order.
 
+mod hanging;
+
 use super::{
     BOULDER_VARIANTS, MESH_BERRY, MESH_LOG, MESH_SNAG, ScatterCanopy, ScatterPoint, hash, look,
     unit,
 };
+use crate::foliage_season::SeasonLook;
 use crate::foliage_tex::STYLE_COUNT;
 use crate::mesher::MaterialTable;
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
-use cw_core::glam::{Quat, Vec2, Vec3};
+use cw_core::glam::{IVec3, Quat, Vec2, Vec3};
 use cw_data::{ResolvedScatterRule, ScatterKind, ScatterRule};
-use cw_voxel::{ChunkSlot, VoxelRead};
+use cw_voxel::{Chunk, ChunkSlot, VoxelRead};
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 
@@ -67,6 +73,13 @@ impl<W: VoxelRead + ?Sized> Ground<'_, W> {
 
     fn solid(&self, p: VoxelPos) -> bool {
         self.table.entry(self.index(p.0.x, p.0.y, p.0.z)).solid
+    }
+
+    /// Whether a voxel of `chunk`, given in world coordinates, is solid (without looking up the
+    /// chunk again: for scans along its columns).
+    fn solid_in(&self, chunk: &Chunk, x: i32, y: i32, z: i32) -> bool {
+        let local = (IVec3::new(x, y, z) & IVec3::splat(CHUNK_SIZE - 1)).as_uvec3();
+        self.table.entry(chunk.get(local).material().index()).solid
     }
 
     fn liquid(&self, x: i32, y: i32, z: i32) -> bool {
@@ -115,13 +128,13 @@ impl<W: VoxelRead + ?Sized> Ground<'_, W> {
 /// Chunk-local scan from the top: the surface voxel row of column (`x`, `z`) inside chunk `pos`.
 fn surface_in_chunk<W: VoxelRead + ?Sized>(
     g: &Ground<W>,
-    pos: ChunkPos,
+    (pos, chunk): (ChunkPos, &Chunk),
     x: i32,
     z: i32,
 ) -> Option<i32> {
     let y0 = pos.0.y * CHUNK_SIZE;
     for y in (y0..y0 + CHUNK_SIZE).rev() {
-        if g.solid(VoxelPos::new(x, y, z)) {
+        if g.solid_in(chunk, x, y, z) {
             return (!g.solid(VoxelPos::new(x, y + 1, z))).then_some(y);
         }
     }
@@ -205,9 +218,10 @@ pub fn collect_scatter<W: VoxelRead + ?Sized>(
     canopy: &ScatterCanopy,
     pos: ChunkPos,
 ) -> Vec<ScatterPoint> {
-    if rules.is_empty() || !matches!(world.slot(pos), Some(ChunkSlot::Mixed(_))) {
-        return Vec::new();
-    }
+    let chunk = match world.slot(pos) {
+        Some(ChunkSlot::Mixed(c)) if !rules.is_empty() => (pos, &**c),
+        _ => return Vec::new(),
+    };
     let mut out = Vec::new();
     let mut surface_cache: BTreeMap<(i32, i32), Option<i32>> = BTreeMap::new();
     for (ri, resolved) in rules.iter().enumerate() {
@@ -223,6 +237,7 @@ pub fn collect_scatter<W: VoxelRead + ?Sized>(
             ri,
             salt: 0x5CA7 + ri as u32 * 131,
         };
+        let hangs = ctx.rule().kind == ScatterKind::HangingVine;
         let chance = (ctx.rule().density_per_100m2 * CELL_AREA_M2 / 100.0).min(1.0);
         for cz in 0..CELLS {
             for cx in 0..CELLS {
@@ -238,10 +253,18 @@ pub fn collect_scatter<W: VoxelRead + ?Sized>(
                     )
                 };
                 let (wx, wz) = column(1);
-                let Some(wy) = *surface_cache
+                // Vines roll before the surface is known: they may hang from a ceiling instead.
+                if hangs && unit(hash(wx, wz, pos.0.y, ctx.salt)) >= chance {
+                    continue;
+                }
+                let surface = *surface_cache
                     .entry((wx, wz))
-                    .or_insert_with(|| surface_in_chunk(&ctx.g, pos, wx, wz))
-                else {
+                    .or_insert_with(|| surface_in_chunk(&ctx.g, chunk, wx, wz));
+                if hangs {
+                    out.extend(hanging::place(&ctx, chunk, (wx, wz), surface));
+                    continue;
+                }
+                let Some(wy) = surface else {
                     continue;
                 };
                 // The roll includes the surface height: dig the support away and it re-rolls.
@@ -258,7 +281,7 @@ pub fn collect_scatter<W: VoxelRead + ?Sized>(
     out
 }
 
-/// Checks every predicate of the rule at one candidate and builds the item.
+/// Checks every predicate of the rule at one candidate on the ground and builds the item.
 fn place<W: VoxelRead + ?Sized>(
     ctx: &Ctx<W>,
     placed: &[ScatterPoint],
@@ -271,26 +294,46 @@ fn place<W: VoxelRead + ?Sized>(
     if s.slope_deg < rule.slope_range_deg.0 || s.slope_deg > rule.slope_range_deg.1 {
         return None;
     }
+    if rule.kind != ScatterKind::Boulder && g.liquid(wx, wy + 1, wz) {
+        return None;
+    }
+    if !surroundings_ok(ctx, placed, wx, wy, wz) {
+        return None;
+    }
+    // Position within the 0.4 m cell.
+    let u = |k: u32| unit(hash(wx, wy, wz, ctx.salt ^ k));
+    let jitter = Vec2::new(u(2) - 0.5, u(3) - 0.5) * 0.3;
+    Some(item(ctx, &s, (wx, wy, wz), jitter, u))
+}
+
+/// Whether what lies around surface voxel (`wx`, `wy`, `wz`) suits the rule: elevation, trunks,
+/// canopy, water, steep faces, wood and rock.
+fn surroundings_ok<W: VoxelRead + ?Sized>(
+    ctx: &Ctx<W>,
+    placed: &[ScatterPoint],
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> bool {
+    let (g, rule) = (&ctx.g, ctx.rule());
     let (xm, ym, zm) = column_m(wx, wy, wz);
     if let Some((lo, hi)) = rule.elevation_range_m
         && !(lo..=hi).contains(&ym)
     {
-        return None;
+        return false;
     }
-    if !ctx.clear_of_trunks(wx, wy, wz)
-        || (rule.kind != ScatterKind::Boulder && g.liquid(wx, wy + 1, wz))
-    {
-        return None;
+    if !ctx.clear_of_trunks(wx, wy, wz) {
+        return false;
     }
     if let Some(want) = rule.under_canopy
         && ctx.canopy.covers(xm, ym, zm) != want
     {
-        return None;
+        return false;
     }
     if let Some(r) = rule.near_water_m
         && !ring_any(wx, wz, r, 8, |x, z| g.water_near_level(x, z, wy))
     {
-        return None;
+        return false;
     }
     if let Some(r) = rule.near_steep_m {
         let h0 = (wy + 1) as f32 * VOXEL_SIZE_M;
@@ -304,7 +347,7 @@ fn place<W: VoxelRead + ?Sized>(
             }
         });
         if !steep_near {
-            return None;
+            return false;
         }
     }
     if let Some(r) = rule.near_wood_m {
@@ -312,7 +355,7 @@ fn place<W: VoxelRead + ?Sized>(
             || placed.iter().any(|p| wood_item_within(p, xm, zm, r))
             || ring_any(wx, wz, r, 8, |x, z| g.wood_above(x, z, wy));
         if !near {
-            return None;
+            return false;
         }
     }
     if let Some(r) = rule.near_rock_m {
@@ -320,13 +363,10 @@ fn place<W: VoxelRead + ?Sized>(
             || g.rock_at(wx, wz, wy)
             || ring_any(wx, wz, r, 8, |x, z| g.rock_at(x, z, wy));
         if !near {
-            return None;
+            return false;
         }
     }
-    // Position within the 0.4 m cell.
-    let u = |k: u32| unit(hash(wx, wy, wz, ctx.salt ^ k));
-    let jitter = Vec2::new(u(2) - 0.5, u(3) - 0.5) * 0.3;
-    Some(item(ctx, &s, (wx, wy, wz), jitter, u))
+    true
 }
 
 /// The rest of the clump around a placed item: `count - 1` members within the clump radius,
@@ -418,6 +458,7 @@ fn item<W: VoxelRead + ?Sized>(
         style: rule
             .style_layer
             .map(|s| s.min(STYLE_COUNT as u32 - 1) as u8),
+        season: SeasonLook::of_rule(rule),
         fade_m,
         fruit: usize::from(mesh) == MESH_BERRY,
         animal_cover: rule.animal_cover,

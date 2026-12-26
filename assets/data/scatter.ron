@@ -27,9 +27,15 @@
 //                     8 berry cane, 9 berry fruit, 10 meadow plume
 // accent_tint_srgb    colour of the accent parts: berries and florets on the cards, fungus stems
 //                     and gills; defaults to tint_srgb
+// autumn_tint_srgb    colour the leaf cards turn to in autumn; without it the renderer picks one by leaf type
+// blossom_tint_srgb   colour of the spring blossom on the leaf cards (and of the fruit cards in spring)
 // pickup              Some((material, mass_kg, label)): the player can pick an item up by hand (E or H)
 //                     and gets that mass of the material, whatever the size of the item; it stays gone
 //                     (understory_edits.ron). Not for `physical` rules, whose voxels are dug.
+// HangingVine         hangs from the lip of a cliff or the edge of a cave ceiling into open air: slope_range_deg
+//                     is the steepness of the face below the lip, density_per_100m2 counts only the
+//                     cells beside such an edge (a thin line, so it is high), and a vine shrinks to the open
+//                     drop below it. Nominal tendrils are 1.5 to 2.5 m long.
 // The rolls of an item depend on the position of its rule in this file: add new rules at the end.
 // Fauna (default off; read by the animals through cw_app, never by name):
 // animal_cover        prey that seeks shrub cover hides in these items (dense shrubs, fern beds)
@@ -123,6 +129,7 @@
             align_to_normal: 0.25,
             sink_m: 0.04,
             tint_srgb: (74, 100, 50),
+            blossom_tint_srgb: Some((246, 240, 224)),
             roughness: 0.85,
             animal_cover: true,
             browse: true,
@@ -139,6 +146,8 @@
             align_to_normal: 0.15,
             sink_m: 0.05,
             tint_srgb: (78, 104, 48),
+            autumn_tint_srgb: Some((214, 176, 60)),
+            blossom_tint_srgb: Some((226, 208, 112)),
             roughness: 0.82,
             animal_cover: true,
             browse: true,
@@ -248,6 +257,8 @@
             sink_m: 0.04,
             tint_srgb: (70, 98, 46),
             accent_tint_srgb: Some((58, 50, 112)),
+            autumn_tint_srgb: Some((156, 54, 38)),
+            blossom_tint_srgb: Some((248, 224, 228)),
             roughness: 0.8,
             animal_cover: true,
             browse: true,
@@ -385,6 +396,21 @@
             tint_srgb: (104, 78, 54),
             roughness: 0.95,
             pickup: Some((material: "oak_wood", mass_kg: 0.5, label: "fallen stick")),
+        ),
+        // ---- Cliff lips and cave mouths ----
+        (
+            name: "cliff_hanging_vines",
+            kind: HangingVine,
+            surface_materials: ["topsoil", "loam", "clay", "gravel", "granite", "basalt", "limestone", "sandstone", "shale"],
+            slope_range_deg: (50.0, 90.0),
+            density_per_100m2: 280.0,
+            scale_range: (0.55, 1.0),
+            align_to_normal: 0.0,
+            sink_m: 0.0,
+            tint_srgb: (66, 98, 44),
+            autumn_tint_srgb: Some((172, 48, 34)),
+            roughness: 0.8,
+            style_layer: Some(6),
         ),
     ],
 )

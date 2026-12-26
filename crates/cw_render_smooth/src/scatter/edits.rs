@@ -266,6 +266,7 @@ pub(crate) fn fruiting(point: &ScatterPoint) -> bool {
 mod tests {
     use super::super::{MESH_BRACKEN, MESH_LOG};
     use super::*;
+    use crate::foliage_season::SeasonLook;
     use cw_core::glam::IVec3;
 
     fn item(x: f32, mesh: usize, fruit: bool) -> ScatterPoint {
@@ -278,6 +279,7 @@ mod tests {
             roughness: 0.8,
             mesh: mesh as u8,
             style: None,
+            season: SeasonLook::default(),
             fade_m: 100.0,
             fruit,
             animal_cover: false,
