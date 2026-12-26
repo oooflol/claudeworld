@@ -173,6 +173,8 @@ impl Rig {
             hydro: None,
             moisture: None,
             injury: self.data.injury,
+            weather: cw_game::Weather::default(),
+            heat_sources: &[],
         };
         let _ = self.player.live(input, &mut self.world, &env, DT_S);
         self.player.take_events()
@@ -368,6 +370,8 @@ fn cold_air_gives_hypothermia_at_the_predicted_time() {
             hydro: None,
             moisture: None,
             injury: r.data.injury,
+            weather: cw_game::Weather::default(),
+            heat_sources: &[],
         };
         let _ = r.player.live(&input, &mut r.world, &env, DT_S);
         r.player.life_mut().expect("life").set_health_hp(100.0);
@@ -520,6 +524,8 @@ fn a_request_in_flight_never_loses_what_it_carries() {
             hydro: None,
             moisture: None,
             injury: r.data.injury,
+            weather: cw_game::Weather::default(),
+            heat_sources: &[],
         };
         let _ = r.player.live(&input, &mut r.world, &env, DT_S);
     }
@@ -788,6 +794,8 @@ fn drinking_and_voiding_through_the_hydro_lane_are_exact_and_a_lake_floats_the_p
             hydro: Some(&port),
             moisture: Some(&lake),
             injury: r.data.injury,
+            weather: cw_game::Weather::default(),
+            heat_sources: &[],
         };
         let _ = r.player.live(i, &mut r.world, &env, DT_S);
     }
@@ -829,6 +837,8 @@ fn a_crush_is_one_episode_and_a_fall_scales_with_the_speed() {
         hydro: None,
         moisture: None,
         injury: r.data.injury,
+        weather: cw_game::Weather::default(),
+        heat_sources: &[],
     };
     let mut hp_after = |life: &mut Life, events: &[PlayerEvent]| {
         let input = LifeInput {
@@ -893,6 +903,8 @@ fn cost_of_a_life_tick() {
                 hydro: None,
                 moisture: None,
                 injury: r.data.injury,
+                weather: cw_game::Weather::default(),
+                heat_sources: &[],
             };
             let t = std::time::Instant::now();
             let _ = r.player.live(inp, &mut r.world, &env, DT_S);
@@ -911,7 +923,7 @@ fn cost_of_a_life_tick() {
         {
             let needs = r.player.life_mut().expect("life").needs_mut();
             if needs.gut_mg() < 100_000 {
-                needs.eat(b, 500_000);
+                needs.eat(&r.params, b, 500_000);
             }
             needs.energy_store_j = full / 2;
         }
@@ -927,6 +939,8 @@ fn cost_of_a_life_tick() {
             hydro: None,
             moisture: None,
             injury: r.data.injury,
+            weather: cw_game::Weather::default(),
+            heat_sources: &[],
         };
         let t = std::time::Instant::now();
         let _ = r.player.live(&idle, &mut r.world, &env, DT_S);
@@ -1493,7 +1507,7 @@ fn the_gut_the_store_and_the_residue_are_saved_and_an_old_file_has_a_full_store(
         let end = text[a + e..].find('\n').expect("line") + a + e + 1;
         format!("{}{}", &text[..a], &text[end..])
     };
-    let old = strip(&text).replace("version: 4", "version: 3");
+    let old = strip(&text).replace("version: 5", "version: 3");
     let old = PlayerSave::parse(&old, std::path::Path::new("v3.ron")).expect("a version 3 file");
     let mut p3 = Player::new(&r.data, DVec3::ZERO, Mode::Survival);
     p3.enable_life(Arc::clone(&r.params), DVec3::ZERO);

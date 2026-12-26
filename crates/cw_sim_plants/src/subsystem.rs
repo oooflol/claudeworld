@@ -2,7 +2,10 @@
 
 use crate::config::PlantsConfig;
 use crate::handle::{HarvestResult, PlantsHandle, PlantsSnapshot, Shared, SpeciesStat, lock};
-use crate::plants::{CELL_VOXELS, Environment, Habitat, Moisture, PlantLayer, SliceStats};
+use crate::plants::{
+    CELL_VOXELS, Environment, Habitat, Moisture, PlantLayer, PlantsSave, PlantsSaveError,
+    SliceStats,
+};
 use crate::soil::{ELEMENTS, ug_to_g_m2};
 use cw_core::rng::Pcg32;
 use cw_data::PlantRegistry;
@@ -64,6 +67,25 @@ impl Plants {
     /// The population layer.
     pub fn layer(&self) -> &PlantLayer {
         &self.layer
+    }
+
+    /// The plants as a save.
+    pub fn to_save(&self) -> PlantsSave {
+        self.layer.to_save(self.periods)
+    }
+
+    /// Replaces the plants with those of `save` (before the simulation starts, after
+    /// [`Plants::set_materials`]). On an error nothing has changed.
+    ///
+    /// The edible map and the roots are published at once: the animals and the slopes need not
+    /// wait for the first period.
+    pub fn restore(&mut self, save: &PlantsSave) -> Result<(), PlantsSaveError> {
+        self.periods = self.layer.restore(save)?;
+        lock(&self.shared).roots = Arc::new(self.layer.root_snapshot());
+        if let Some(f) = &self.forage {
+            f.publish_map(self.layer.edible_map());
+        }
+        Ok(())
     }
 
     /// Reads the soil saturation of the columns from `field` (the hydro window).
@@ -315,6 +337,10 @@ impl Subsystem for Plants {
             }
             let n = self.layer.registry().len();
             self.acc = SliceStats::new(n);
+        }
+        if std::mem::take(&mut lock(&self.shared).save_wanted) {
+            let save = self.to_save();
+            lock(&self.shared).save = Some(save);
         }
     }
 

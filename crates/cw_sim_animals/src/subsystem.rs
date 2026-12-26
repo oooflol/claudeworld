@@ -18,7 +18,7 @@ use glam::DVec3;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-type Requests = BTreeMap<ForageCell, Vec<(AnimalId, u64)>>;
+pub(crate) type Requests = BTreeMap<ForageCell, Vec<(AnimalId, u64)>>;
 
 /// The animals (name `animals`, rate 1). Register it **after** the plants: it then receives the
 /// graze results of a tick in the same tick, so `plants.grazed == animals.foraged_in` holds at
@@ -36,9 +36,9 @@ pub struct Animals {
     pub(crate) stats: AnimalStats,
     /// Graze requests posted during this tick and during the one before.
     pub(crate) pending_now: Requests,
-    pending_prev: Requests,
+    pub(crate) pending_prev: Requests,
     shared: Arc<Mutex<Shared>>,
-    game_days: f64,
+    pub(crate) game_days: f64,
     understory: UnderstoryIndex,
 }
 
@@ -264,7 +264,7 @@ impl Animals {
         }
     }
 
-    fn living_ug(&self) -> [u128; ELEMENTS] {
+    pub(crate) fn living_ug(&self) -> [u128; ELEMENTS] {
         let mut sum = [0u128; ELEMENTS];
         for a in &self.agents {
             for e in 0..ELEMENTS {
@@ -375,6 +375,10 @@ impl Subsystem for Animals {
         self.agents.retain(|a| a.died.is_none());
         self.pending_prev = std::mem::take(&mut self.pending_now);
         self.publish(ctx.tick.0);
+        if std::mem::take(&mut lock(&self.shared).save_wanted) {
+            let save = self.to_save();
+            lock(&self.shared).save = Some(save);
+        }
     }
 
     fn wake_policy(&self) -> WakePolicy {

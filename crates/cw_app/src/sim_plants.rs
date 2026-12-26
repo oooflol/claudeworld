@@ -224,7 +224,12 @@ fn seed_around(
     planted
 }
 
-/// Attaches the world-plan habitat and seeds live herbaceous forage (`plant_without_voxels`, so
+/// Lets seeds establish only on the vegetated ground of the world `plan`.
+pub fn set_world_habitat(plants: &mut Plants, plan: Arc<WorldPlan>) {
+    plants.set_habitat(Some(Arc::new(WorldHabitat(plan))));
+}
+
+/// Seeds live herbaceous forage (`plant_without_voxels`, so
 /// worldgen's micro-voxel ground cover is untouched) around `spawn_m` for real-world wildlife, and
 /// the fruit bushes behind the berry bushes the renderer draws there (what `H` picks).
 pub fn populate_world(plants: &mut Plants, plan: Arc<WorldPlan>, spawn_m: DVec3) -> usize {
@@ -246,7 +251,6 @@ pub fn populate_world(plants: &mut Plants, plan: Arc<WorldPlan>, spawn_m: DVec3)
     };
     let forage = seed(herb, WORLD_FORAGE_STRIDE, WORLD_FORAGE_BIOMASS_MG);
     let bushes = seed(bush, WORLD_BUSH_STRIDE, WORLD_BUSH_BIOMASS_MG);
-    plants.set_habitat(Some(Arc::new(habitat)));
     tracing::info!(
         forage,
         bushes,

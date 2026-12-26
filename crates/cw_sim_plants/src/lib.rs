@@ -15,6 +15,10 @@
 //! - `materialize` (task C) draws the stands as voxels in stages, with exact mass accounting, and
 //!   reads chopping, picking and fire back from the world into the nutrient ledger.
 //!
+//! - `save` (R11 stage 3): [`PlantsSave`] is the whole layer as a versioned RON file
+//!   (`plants_state.ron`); [`PlantsHandle::request_save`] asks for one between two ticks and
+//!   [`Plants::restore`] puts one back.
+//!
 //! Species are data (`assets/data/plants.ron`, `cw_data::PlantRegistry`); nothing here names a
 //! species or a material.
 //!
@@ -40,8 +44,8 @@ pub use handle::{
 };
 pub use plants::{
     CELL_VOXELS, Cell, Column, Environment, Habitat, HarvestedPart, MAX_HARVEST_RADIUS_M,
-    MAX_STANDS_PER_CELL, MaterializeStats, Moisture, NL_PER_HU, Placed, PlantLayer,
-    ROOT_COHESION_CEILING_PA, SliceStats, Stand, UnderstoryHarvest, WaterLedger,
+    MAX_STANDS_PER_CELL, MaterializeStats, Moisture, NL_PER_HU, Placed, PlantLayer, PlantsSave,
+    PlantsSaveError, ROOT_COHESION_CEILING_PA, SliceStats, Stand, UnderstoryHarvest, WaterLedger,
     tolerance_response,
 };
 pub use roots::{COHESION_STEP_PA, DEPTH_STEP_M, RootSnapshot, RootStore};

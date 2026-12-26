@@ -181,7 +181,7 @@ impl IndustryDemo {
 }
 
 /// The point `right_m` to the right of the view and `ahead_m` before the camera.
-fn place_m(camera: &FlyCamera, right_m: f64, ahead_m: f64) -> DVec3 {
+pub(crate) fn place_m(camera: &FlyCamera, right_m: f64, ahead_m: f64) -> DVec3 {
     let fwd = camera.forward();
     let ahead = fwd
         .with_y(0.0)
@@ -191,7 +191,7 @@ fn place_m(camera: &FlyCamera, right_m: f64, ahead_m: f64) -> DVec3 {
     camera.position_m + ahead * ahead_m + right * right_m
 }
 
-fn top_row(camera: &FlyCamera) -> i32 {
+pub(crate) fn top_row(camera: &FlyCamera) -> i32 {
     (camera.position_m.y / f64::from(VOXEL_SIZE_M)).floor() as i32 + 2
 }
 
@@ -220,7 +220,7 @@ fn find_spots(
 }
 
 /// Warms the walls and the charge of a machine to `to_k`.
-fn preheat(industry: &IndustryTool, id: MachineId, to_k: f64) {
+pub(crate) fn preheat(industry: &IndustryTool, id: MachineId, to_k: f64) {
     let save = industry.handle.to_save();
     let Some(m) = save.machines.iter().find(|m| m.id == id.0) else {
         return;

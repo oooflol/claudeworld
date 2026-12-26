@@ -100,6 +100,7 @@ impl ScriptedPlayer {
                 PlayerEvent::Died { .. }
                 | PlayerEvent::Respawned { .. }
                 | PlayerEvent::Ate { .. }
+                | PlayerEvent::Roasted(_)
                 | PlayerEvent::CraftStarted { .. }
                 | PlayerEvent::Crafted { .. }
                 | PlayerEvent::CraftCancelled { .. }

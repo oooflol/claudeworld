@@ -2,6 +2,7 @@
 //! steps, and the weather, water and fire around the camera go to the `cw_audio` engine. Scripted
 //! runs, `--mute` and `CW_MUTE` keep the audio device closed; everything here then runs silently.
 
+mod settings;
 mod surface;
 mod surroundings;
 
@@ -13,6 +14,8 @@ use cw_data::MaterialRegistry;
 use cw_sim::SoilMoisture;
 use cw_ui::SoundSettings;
 use cw_voxel::VoxelWorld;
+use settings::SettingsFile;
+use std::path::Path;
 use std::sync::Arc;
 pub use surface::Surface;
 use surroundings::Surroundings;
@@ -112,15 +115,35 @@ pub struct GameAudio {
     engine: AudioEngine,
     registry: Arc<MaterialRegistry>,
     surroundings: Surroundings,
+    /// Where the volume and the mute toggle are kept.
+    file: Option<SettingsFile>,
 }
 
 impl GameAudio {
-    /// Opens the audio device if `enabled`.
-    pub fn new(registry: Arc<MaterialRegistry>, enabled: bool) -> Self {
+    /// Opens the audio device if `enabled`, with the volume and the mute toggle saved in the
+    /// world directory `dir`. A run without sound (`--mute`) leaves the saved settings alone.
+    pub fn new(registry: Arc<MaterialRegistry>, enabled: bool, dir: Option<&Path>) -> Self {
+        let mut engine = AudioEngine::new(enabled);
+        let file = dir.filter(|_| enabled).map(|dir| {
+            let default = (engine.master_volume(), engine.is_muted());
+            let file = SettingsFile::open(dir, default);
+            let (volume, muted) = file.get();
+            engine.set_master_volume(volume);
+            engine.set_muted(muted);
+            file
+        });
         Self {
-            engine: AudioEngine::new(enabled),
+            engine,
             surroundings: Surroundings::new(&registry),
             registry,
+            file,
+        }
+    }
+
+    /// Writes changed settings now (at the end of the game).
+    pub fn save(&mut self) {
+        if let Some(file) = &mut self.file {
+            file.save();
         }
     }
 
@@ -146,6 +169,9 @@ impl GameAudio {
         step: Option<Step>,
         cues: &[Cue],
     ) {
+        if let Some(file) = &mut self.file {
+            file.frame();
+        }
         if !self.engine.is_live() {
             return;
         }
@@ -178,6 +204,9 @@ impl GameAudio {
     pub fn apply(&mut self, settings: &SoundSettings) {
         self.engine.set_master_volume(settings.volume);
         self.engine.set_muted(settings.muted);
+        if let Some(file) = &mut self.file {
+            file.set(self.engine.master_volume(), self.engine.is_muted());
+        }
     }
 }
 
@@ -318,7 +347,7 @@ mod tests {
     #[test]
     fn a_silent_game_takes_every_call() {
         let registry = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
-        let mut audio = GameAudio::new(Arc::clone(&registry), false);
+        let mut audio = GameAudio::new(Arc::clone(&registry), false, None);
         let ground = registry.iter().find(|(_, m)| m.phase == Phase::Granular);
         let step = Step {
             material: ground.expect("ground").0,

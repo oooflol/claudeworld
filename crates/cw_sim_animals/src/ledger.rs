@@ -4,6 +4,7 @@
 //! at every tick. Predation and births move elements between animals and need no entry.
 
 use cw_sim::FORAGE_ELEMENTS;
+use serde::{Deserialize, Serialize};
 
 /// Number of tracked elements (C, N, P, K).
 pub const ELEMENTS: usize = FORAGE_ELEMENTS;
@@ -13,7 +14,7 @@ pub const C: usize = 0;
 pub const N: usize = 1;
 
 /// Sources and sinks of the animals' elements, micrograms (C, N, P, K).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimalLedger {
     /// Animals that appeared from outside the books (initial scenes, the Lab).
     pub spawned_ug: [u128; ELEMENTS],
@@ -54,7 +55,7 @@ impl AnimalLedger {
 }
 
 /// Counters of what happened (informational, not part of the identity).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AnimalStats {
     /// Births.
     pub births: u64,

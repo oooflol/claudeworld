@@ -9,8 +9,9 @@
 //! what the climate says; the debug panel has the same switches, so every weather can be scrubbed
 //! interactively and captured in screenshots.
 
+use crate::sim_climate::ClimateTool;
 use crate::sim_hydro::override_value;
-use cw_render_smooth::weather::{WeatherInput, WeatherOverrides, WeatherState};
+use cw_render_smooth::weather::{RAIN_SCALE_MM_H, WeatherInput, WeatherOverrides, WeatherState};
 use cw_sim_climate::{ClimateConfig, ClimateSnapshot, snow_fraction};
 
 /// `--set` key: rain intensity, 0 to 1.
@@ -81,6 +82,40 @@ pub fn from_climate(
         input.snow_depth_mm = Some(r.snow_mm.max(0.0));
     }
     input
+}
+
+/// The weather a body stands in at a place: the wind near the ground and the rain of the climate
+/// (none without one), with the rain of `--set weather_rain` instead if given. It runs in the
+/// ticks of the simulation, so it depends on neither the frames nor the debug panel.
+pub fn on_the_body(
+    climate: Option<&ClimateTool>,
+    overrides: &[(String, f32)],
+) -> impl Fn(f64, f64) -> cw_game::Weather + Send + 'static {
+    let climate = climate.map(|c| {
+        let p = c.weather_params();
+        (c.handle.clone(), p.cfg.clone(), p.sea_level_y_m)
+    });
+    // The inverse of the renderer's intensity of a rain rate; a full 1 has none.
+    let forced = override_value(overrides, RAIN_KEY)
+        .map(|i| -RAIN_SCALE_MM_H * (1.0 - i.clamp(0.0, 0.99)).ln());
+    move |x_m, z_m| {
+        let mut weather = cw_game::Weather::default();
+        if let Some((handle, cfg, sea_level_y_m)) = &climate {
+            let (snapshot, params) = (
+                handle.snapshot(),
+                ClimateParams {
+                    cfg,
+                    sea_level_y_m: *sea_level_y_m,
+                },
+            );
+            let at = (x_m, z_m);
+            weather.rain_mm_h = from_climate(Some(&snapshot), Some(params), at, 0.0).rain_mm_h;
+            let [x, z] = crate::vegetation::surface_wind_m_s(Some(&snapshot), at, [0.0; 2]);
+            weather.wind_m_s = x.hypot(z);
+        }
+        weather.rain_mm_h = forced.unwrap_or(weather.rain_mm_h);
+        weather
+    }
 }
 
 /// The overrides of the command line and the debug panel, applied to every frame's input.
@@ -269,5 +304,16 @@ mod tests {
         assert_eq!(i.day_of_year, 200.0);
         let none = WeatherBridge::from_overrides(&[]).apply(WeatherInput::default());
         assert_eq!(none, WeatherInput::default());
+    }
+
+    #[test]
+    fn the_rain_of_the_command_line_falls_on_the_body_and_the_lab_is_calm() {
+        let calm = on_the_body(None, &[])(3.0, 4.0);
+        assert_eq!(calm, cw_game::Weather::default());
+        let rain = |i| on_the_body(None, &[(RAIN_KEY.to_owned(), i)])(0.0, 0.0).rain_mm_h;
+        assert_eq!(rain(0.0), 0.0);
+        let shown = cw_render_smooth::weather::rain_intensity(rain(0.5));
+        assert!((shown - 0.5).abs() < 1e-6, "{shown}");
+        assert!(rain(1.0).is_finite() && rain(1.0) > rain(0.9));
     }
 }

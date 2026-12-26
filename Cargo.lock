@@ -712,6 +712,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "pollster",
  "ron",
+ "serde",
  "tracing",
  "tracing-subscriber",
  "tracing-tracy",
@@ -904,6 +905,9 @@ dependencies = [
  "cw_sim_plants",
  "cw_voxel",
  "glam 0.34.1",
+ "ron",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1029,6 +1033,9 @@ dependencies = [
  "cw_flora",
  "cw_sim",
  "cw_voxel",
+ "ron",
+ "serde",
+ "thiserror 2.0.21",
  "tracing",
 ]
 

@@ -98,11 +98,29 @@ pub struct Scene {
     pub ids: Vec<AnimalId>,
 }
 
-/// Plants (registered first), then the animals set up by `populate`.
+/// A meadow, and the animals set up by `populate`.
 pub fn scene(
     o: &Opts,
     populate: impl FnOnce(&mut Animals, &AnimalRegistry) -> Vec<AnimalId>,
 ) -> Scene {
+    let mut ids = Vec::new();
+    let mut s = scene_from(o, |plants, animals| {
+        let grass = plants.layer().registry().id_of("meadow_grass");
+        let grass = grass.expect("grass");
+        for x in -o.meadow..o.meadow {
+            for z in -o.meadow..o.meadow {
+                plants.layer_mut().add_column((x, z), rich());
+                plants.layer_mut().plant((x, z), grass, 100_000);
+            }
+        }
+        ids = populate(animals, &animals_reg());
+    });
+    s.ids = ids;
+    s
+}
+
+/// Plants (registered first), then the animals, both set up by `fill`.
+pub fn scene_from(o: &Opts, fill: impl FnOnce(&mut Plants, &mut Animals)) -> Scene {
     let mats = materials();
     let preg = Arc::new(PlantRegistry::load_bundled(&mats).expect("plants"));
     let reg = animals_reg();
@@ -115,20 +133,13 @@ pub fn scene(
     };
     let (mut plants, plants_handle) = Plants::new(Arc::clone(&preg), pcfg);
     plants.set_forage(port.clone());
-    let grass = preg.id_of("meadow_grass").expect("grass");
-    for x in -o.meadow..o.meadow {
-        for z in -o.meadow..o.meadow {
-            plants.layer_mut().add_column((x, z), rich());
-            plants.layer_mut().plant((x, z), grass, 100_000);
-        }
-    }
     let acfg = AnimalsConfig {
         time_factor: o.factor,
         needs_water: o.needs_water,
         ..AnimalsConfig::default()
     };
     let (mut animals, animals_handle) = Animals::new(&reg, acfg, port);
-    let ids = populate(&mut animals, &reg);
+    fill(&mut plants, &mut animals);
     let mut sim = Sim::new(o.seed);
     sim.add_subsystem(Box::new(plants), 1);
     sim.add_subsystem(Box::new(animals), 1);
@@ -139,7 +150,7 @@ pub fn scene(
         plants: plants_handle,
         animals: animals_handle,
         reg,
-        ids,
+        ids: Vec::new(),
     }
 }
 

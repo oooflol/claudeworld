@@ -25,7 +25,7 @@ Animals (PLAN section 5; M7b task B): needs-driven agents in the simulated windo
 - Port timing: graze results are split among the requesters of a cell in id order with integer remainders. With the plants registered first, `plants.grazed == animals.foraged_in` at the end of every tick and `plants.organic_in + deposit_in_transit_ug == animals.deposited_out`.
 - Water drunk is only counted (`drunk_l`): the hydro offers no port to take it from yet.
 
-**Dependencies.** `cw_core`, `cw_data`, `cw_voxel`, `cw_sim`, `glam`. No dependency on `cw_sim_plants`, `cw_sim_hydro` or `cw_render`; the plants are a dev-dependency of the tests only.
+**Dependencies.** `cw_core`, `cw_data`, `cw_voxel`, `cw_sim`, `glam`, `ron`, `serde`, `thiserror`. No dependency on `cw_sim_plants`, `cw_sim_hydro` or `cw_render`; the plants are a dev-dependency of the tests only.
 
 **Tests.** `cargo test -p cw_sim_animals`; benchmark: `cargo test -p cw_sim_animals --release --test animals -- --ignored --nocapture bench_animals_tick`.
 
@@ -35,3 +35,5 @@ Animals (PLAN section 5; M7b task B): needs-driven agents in the simulated windo
 - `seeks_shrub_cover`: a fleeing animal runs for the nearest cover spot within `cover_search_m` that does not lie towards the threat (`cover_max_threat_cos`) and is farther from it than the shrunk alert radius. Once inside (`cover_margin_m`) it switches to `BehaviorState::Hide`: it creeps (`hide_speed_frac` of walking) towards the centre and only flees again when a threat comes within `hide_alert_frac` of `flee_radius_m`. It does not reproduce while hiding.
 - `browses_shrubs`: a hungry grazer first looks for the nearest browseable spot within `browse_search_m` with edible forage at its edge, walks to the perimeter (`SeekFood`) and browses there (`BehaviorState::Browse`, within `browse_reach_m` of the edge). Browsing takes forage through the same `ForagePort` graze requests as grazing, so the books are unchanged.
 - Tests: `tests/understory.rs` (hide, alert radius, browse, exact C/N/P/K books with hiding and browsing, determinism whatever the order of the spots); the shared scenes are in `tests/common/mod.rs`.
+
+**Saving (R11 stage 3, `save.rs`).** `Animals::to_save() -> AnimalsSave` and `restore(&AnimalsSave)`; while the simulation runs, `AnimalsHandle::request_save` and `take_save`. Versioned RON with the species by name, every living agent, the ledger, the counters, and the bites and deposits on their way through the forage port. `restore` checks the books and changes nothing on an error (`AnimalsSaveError`). Tests: `tests/save.rs`.

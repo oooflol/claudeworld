@@ -1,7 +1,7 @@
 //! The thread-safe handle of the plant layer: controls from the app and the statistics it
 //! publishes for the Lab panel.
 
-use crate::plants::UnderstoryHarvest;
+use crate::plants::{PlantsSave, UnderstoryHarvest};
 use crate::roots::{LiveRoots, RootSnapshot};
 use crate::soil::{ELEMENTS, NutrientLedger};
 use cw_data::PlantRegistry;
@@ -109,6 +109,8 @@ pub(crate) struct Shared {
     pub reload_result: Option<Result<(), String>>,
     pub harvest_requests: Vec<HarvestRequest>,
     pub harvest_results: Vec<HarvestResult>,
+    pub save_wanted: bool,
+    pub save: Option<PlantsSave>,
 }
 
 pub(crate) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -174,6 +176,17 @@ impl PlantsHandle {
     /// mass has left the plants: the caller must keep it (an inventory), or it is gone.
     pub fn take_harvests(&self) -> Vec<HarvestResult> {
         std::mem::take(&mut lock(&self.shared).harvest_results)
+    }
+
+    /// Asks for the state of the plants at the end of the next tick; it comes back through
+    /// [`PlantsHandle::take_save`].
+    pub fn request_save(&self) {
+        lock(&self.shared).save_wanted = true;
+    }
+
+    /// The state asked for with [`PlantsHandle::request_save`], once the tick has run.
+    pub fn take_save(&self) -> Option<PlantsSave> {
+        lock(&self.shared).save.take()
     }
 
     /// The result of the last reload, once the subsystem has applied it (taken: `None` after).

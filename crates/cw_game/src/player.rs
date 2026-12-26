@@ -5,7 +5,7 @@ use crate::interaction::{
     ActiveTool, Aim, BodyBox, DigStatus, Hands, InteractEnv, Interaction, PlaceBlock, PlaceRequest,
 };
 use crate::inventory::{Crafted, Inventory, InventoryError, ToolItem};
-use crate::life::{EatError, Life, LifeInput, LiveEnv};
+use crate::life::{EatError, Life, LifeInput, LiveEnv, Roasted};
 use crate::needs::{Activity, Hazard, NeedsParams};
 use crate::save::PlayerSave;
 use cw_core::glam::{DVec3, Vec2, Vec3};
@@ -140,6 +140,8 @@ pub enum PlayerEvent {
         /// Mass moved in milligrams.
         mass_mg: u64,
     },
+    /// The player roasted a portion of raw food.
+    Roasted(Roasted),
     /// A crafting job started (index into the recipe list of `recipes.ron`).
     CraftStarted {
         /// The recipe.
@@ -174,6 +176,9 @@ pub enum PlayerEvent {
 pub enum PlayerAction {
     /// Eat a bite of a food of the inventory.
     Eat(MaterialId),
+    /// Roast a portion of a raw food of the inventory (at a fire within reach: the caller sees to
+    /// that).
+    Roast(MaterialId),
     /// Start the recipe of that name.
     Craft(String),
     /// Cancel the crafting job; its inputs come back.
@@ -567,6 +572,11 @@ impl Player {
                         }
                         self.last_eat = Some(r);
                     }
+                }
+                PlayerAction::Roast(raw) => {
+                    let life = self.life.as_mut();
+                    let done = life.and_then(|l| l.roast(&mut self.inventory, env.registry, raw));
+                    self.events.extend(done.map(PlayerEvent::Roasted));
                 }
                 PlayerAction::Craft(name) => {
                     match crafting::start(

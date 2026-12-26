@@ -72,11 +72,13 @@ pub enum SfxKind {
     ToolBreak,
     /// A machine is set down.
     MachinePlace,
+    /// Food hisses on a fire.
+    Sizzle,
 }
 
 impl SfxKind {
     /// Every one-shot, in the order of the enum.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::StepSoft,
         Self::StepHard,
         Self::StepWood,
@@ -94,6 +96,7 @@ impl SfxKind {
         Self::FusePop,
         Self::ToolBreak,
         Self::MachinePlace,
+        Self::Sizzle,
     ];
 }
 
@@ -508,6 +511,12 @@ fn one_shot(kind: SfxKind) -> Vec<f32> {
             m.tone(hit(0.08, 1.4).rise(0.004), (85.0, 42.0));
             m.noise(hit(0.03, 1.2), (80.0, 900.0));
             m.ring(hit(0.05, 0.2), 410.0, &[1.0, 1.7, 2.9]);
+        }
+        SfxKind::Sizzle => {
+            m = new(0.6);
+            // Steam that swells and dies away, with fat spitting in it.
+            m.noise(hit(0.13, 0.7).rise(0.05), (2_600.0, 9_500.0));
+            m.grains(60, (0.03, 0.5), hit(0.003, 0.7), (3_200.0, 11_000.0));
         }
     }
     m.finish()

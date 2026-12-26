@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-26 · `main` at Round 10 complete, Round 11 Stage 1 on its branch · **1,273 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-26 · `main` at Round 10 complete, Round 11 Stages 1 and 2 merged, Stage 3 on its branch · **1,321 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -33,6 +33,7 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 | `Z` | Zoom into 3D in-world `32³` micro-sculpting workspace (`T` = Take Tool, `X` = Carve, `A`/`P` = Ports) |
 | `K` / `Shift+K` / `U` | String 3D copper wire / remove wires / flip knife switch |
 | `N` / `Shift+N` | Build / dismantle `cw_sim_chem` machines (`E` load/collect/ignite, `O` vent, `J` link) |
+| `C` / `X` | Roast raw food at the aimed fire or hot machine / eat the richest food |
 | `L` / `M` | Toggle handheld lantern / open Micro-Voxel Workbench window |
 | `Tab` / `F1` / `Esc` / `F3` | Inventory / Controls & Audio Volume / Pause & Save / Debug windows |
 
@@ -56,9 +57,9 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 
 - **Round 11, Stage 1:** loose stones and fallen sticks to pick up (`E`/`H`, `pickup` in `scatter.ron`), so bare hands can start the tool chain; `Wooden shovel` blueprint and `durability_j` on the crafted tools; placed `ThermalRelay`s trip at 420 K; machines at human scale that stop the player; local lights fade in daylight.
 - **Round 11, Stage 2:** five procedural bark styles per species (`bark_style`), buttress roots, limb collars and dead stubs within the old triangle budgets; autumn, evergreen and blossom colours per species and scatter rule; vines hanging over cliff lips and cave mouths.
+- **Round 11, Stage 3:** plants, animals and sound settings survive a restart (`plants_state.ron`, `animals_state.ron`, `audio_settings.ron`; unreadable files are set aside as `.bad`); wind, rain and wet clothes chill the player, roofs, walls and caves shelter, fires and hot machines warm and dry; food roasts at a fire (`C`); `Sheltered` and `Warm` pills.
 
 ---
 
 ## Known Open Loops & Future Candidates
-- Persist audio volume/mute settings & simulated `cw_sim_plants` state across reloads (currently reseeded on load).
 - Expand `assets/data/` scientific catalog (more plant/tree species inspired by MIT `ProcThreeTree`, minerals/alloys, chemistry chains, fauna).

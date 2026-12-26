@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 /// Name of the mandatory empty material.
 const AIR_NAME: &str = "air";
 
+/// Rounding allowed in the elements of a roasted food, share of the raw mass.
+const ELEMENT_TOLERANCE: f32 = 1.0e-4;
+
 /// All loaded materials, addressable by [`MaterialId`] or name.
 ///
 /// Id assignment: `air` is always [`MaterialId::AIR`] (0); every other material gets the next
@@ -113,6 +116,7 @@ impl MaterialRegistry {
             voxel_mass_mg,
         };
         registry.validate_melting_products()?;
+        registry.validate_roasting()?;
         Ok(registry)
     }
 
@@ -138,6 +142,31 @@ impl MaterialRegistry {
                     return Err(bad("melts_to leads in a circle".into()));
                 }
                 at = &self.materials[id.index()];
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that every `roasts_to` names a food that is worth roasting and that nothing in it
+    /// comes from nowhere: of no element more than the raw food held, and more energy.
+    fn validate_roasting(&self) -> Result<(), DataError> {
+        for (_, raw) in self.iter() {
+            let Some(r) = &raw.roasts_to else { continue };
+            let bad = |message: String| DataError::BadRoasting {
+                material: raw.name.clone(),
+                message,
+            };
+            let roasted = (self.id_of(&r.into).and_then(|id| self.get(id)))
+                .ok_or_else(|| bad(format!("roasts_to names unknown material `{}`", r.into)))?;
+            let energy = |m: &Material| m.food_energy_j_kg.unwrap_or(0.0);
+            if energy(roasted) * r.mass_yield <= energy(raw) {
+                return Err(bad(format!("`{}` gives no more energy", r.into)));
+            }
+            for (element, share) in &roasted.elements {
+                let had = raw.elements.iter().find(|(e, _)| e == element);
+                if share * r.mass_yield > had.map_or(0.0, |(_, f)| *f) + ELEMENT_TOLERANCE {
+                    return Err(bad(format!("`{}` holds more {element}", r.into)));
+                }
             }
         }
         Ok(())

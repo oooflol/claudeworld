@@ -17,7 +17,9 @@ pub const PLAYER_FILE: &str = "player.ron";
 /// and starts a new life at the spawn point of the world. Version 4 (M6 task D) adds the gut,
 /// the energy store and the residue to the needs, the crafting job to the inventory and the
 /// waste flag to a stash; a version 3 file reads with an empty gut, a full store and no job.
-pub const PLAYER_FILE_VERSION: u32 = 4;
+/// Version 5 (R11 stage 3) adds the water in the clothes and the books of fire, drying and
+/// roasting; an older file reads with dry clothes.
+pub const PLAYER_FILE_VERSION: u32 = 5;
 
 /// Errors reading or writing the player file.
 #[derive(Debug, Error)]

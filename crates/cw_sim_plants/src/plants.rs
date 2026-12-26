@@ -34,6 +34,9 @@ use std::sync::Arc;
 #[path = "materialize.rs"]
 mod materialize;
 pub use materialize::MaterializeStats;
+#[path = "save.rs"]
+mod save;
+pub use save::{PlantsSave, PlantsSaveError};
 #[path = "harvest.rs"]
 mod harvest;
 pub use harvest::{HarvestedPart, MAX_HARVEST_RADIUS_M, UnderstoryHarvest};
@@ -221,7 +224,7 @@ impl Column {
 }
 
 /// Water the plants drew, in integers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WaterLedger {
     /// Everything booked, in nanolitres (exact: litres per kg of growth times the growth).
     pub booked_nl: u128,
@@ -992,13 +995,7 @@ fn insert_stand(params: &Params, col: &mut Column, species: SpeciesId) -> usize 
         return i;
     }
     col.stands.push(Stand::new(species));
-    let cache = &params.species;
-    col.stands.sort_by(|a, b| {
-        cache[b.species.index()]
-            .height_m
-            .total_cmp(&cache[a.species.index()].height_m)
-            .then(a.species.cmp(&b.species))
-    });
+    save::sort_stands(params, &mut col.stands);
     col.stands
         .iter()
         .position(|s| s.species == species)

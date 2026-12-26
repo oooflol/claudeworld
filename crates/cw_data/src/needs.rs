@@ -145,6 +145,47 @@ pub struct HeatData {
     pub contact_burn_damage_hp_per_s: f32,
 }
 
+/// What the weather and a fire do to the body (the wet clothes, the wind, the glow).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureData {
+    /// Forced convection in wind of `v` m/s: this times `v ^ wind_exponent`, in W/(m2 K).
+    pub wind_convection_w_m2k: f32,
+    /// See `wind_convection_w_m2k`.
+    pub wind_exponent: f32,
+    /// Water the clothes and the skin hold when soaked, in kg.
+    pub soaked_kg: f32,
+    /// Area that catches rain, in m2 (1 mm of rain on it is 1 kg per m2).
+    pub rain_area_m2: f32,
+    /// Share of the clothing's insulation lost when soaked.
+    pub soaked_insulation_loss: f32,
+    /// Evaporative over convective coefficient (Lewis relation), in K/kPa.
+    pub lewis_k_kpa: f32,
+    /// How far the vapour pressure of the air lies below that of the wet clothes, in kPa.
+    pub vapour_deficit_kpa: f32,
+    /// Area of the body that faces a fire, in m2.
+    pub fire_facing_area_m2: f32,
+    /// Share of the glow on soaked clothes that dries them instead of warming the body.
+    pub fire_drying_share: f32,
+    /// The warmth of a fire is taken up in full this far below the set point of the core, in K,
+    /// and less and less above that (one turns away or steps back).
+    pub fire_comfort_k: f32,
+    /// A fire farther away than this is not felt, in m.
+    pub fire_reach_m: f32,
+    /// Nothing colder than this counts as a fire, in K.
+    pub fire_min_k: f32,
+    /// Temperature at which a burning voxel glows, in K.
+    pub burning_voxel_k: f32,
+    /// Glowing area of a burning voxel, in m2.
+    pub burning_voxel_area_m2: f32,
+    /// Glow from which the body feels a fire, in W/m2.
+    pub fire_felt_w_m2: f32,
+    /// Height above the head up to which a roof shelters, in m.
+    pub roof_reach_m: f32,
+    /// Distance within which a wall shelters, in m.
+    pub wall_reach_m: f32,
+}
+
 /// Body water.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -203,6 +244,8 @@ pub struct FoodData {
     /// The most food energy the gut hands to the store, in W of game time (J per second of
     /// game time); the gut first burns what the metabolism needs.
     pub absorption_w: f32,
+    /// The mass of raw food roasted at a time, in kg.
+    pub roast_kg: f32,
     /// Damage per second while the energy store is empty, in hp.
     pub starvation_damage_hp_per_s: f32,
     /// What the body burns when the gut is empty.
@@ -219,6 +262,8 @@ pub struct NeedsData {
     pub air: AirData,
     /// Body heat.
     pub heat: HeatData,
+    /// Wind, rain and fire.
+    pub exposure: ExposureData,
     /// Body water.
     pub water: WaterData,
     /// Health.
@@ -362,6 +407,38 @@ impl NeedsData {
         if h.burn_air_temperature_k < h.hyperthermia_k {
             return Err("needs.heat.burn_air_temperature_k is below the hyperthermia limit".into());
         }
+        let x = &self.exposure;
+        for (n, v) in [
+            ("exposure.wind_convection_w_m2k", x.wind_convection_w_m2k),
+            ("exposure.wind_exponent", x.wind_exponent),
+            ("exposure.soaked_kg", x.soaked_kg),
+            ("exposure.rain_area_m2", x.rain_area_m2),
+            ("exposure.lewis_k_kpa", x.lewis_k_kpa),
+            ("exposure.vapour_deficit_kpa", x.vapour_deficit_kpa),
+            ("exposure.fire_facing_area_m2", x.fire_facing_area_m2),
+            ("exposure.fire_comfort_k", x.fire_comfort_k),
+            ("exposure.fire_reach_m", x.fire_reach_m),
+            ("exposure.fire_min_k", x.fire_min_k),
+            ("exposure.burning_voxel_k", x.burning_voxel_k),
+            ("exposure.burning_voxel_area_m2", x.burning_voxel_area_m2),
+            ("exposure.fire_felt_w_m2", x.fire_felt_w_m2),
+            ("exposure.roof_reach_m", x.roof_reach_m),
+            ("exposure.wall_reach_m", x.wall_reach_m),
+        ] {
+            positive(n, v)?;
+        }
+        for (n, v) in [
+            ("soaked_insulation_loss", x.soaked_insulation_loss),
+            ("fire_drying_share", x.fire_drying_share),
+        ] {
+            if !(0.0..1.0).contains(&v) {
+                return Err(format!("needs.exposure.{n} must be 0 to below 1, got {v}"));
+            }
+        }
+        // The scan for burning voxels covers this radius.
+        if x.fire_reach_m > 8.0 {
+            return Err("needs.exposure.fire_reach_m is above 8 m".into());
+        }
         positive("water.reserve_kg", w.reserve_kg)?;
         positive("water.bladder_void_kg", w.bladder_void_kg)?;
         positive("water.drink_rate_kg_s", w.drink_rate_kg_s)?;
@@ -374,6 +451,7 @@ impl NeedsData {
         let f = &self.food;
         positive("food.gut_capacity_kg", f.gut_capacity_kg)?;
         positive("food.bite_kg", f.bite_kg)?;
+        positive("food.roast_kg", f.roast_kg)?;
         positive("food.energy_store_mj", f.energy_store_mj)?;
         positive("food.absorption_w", f.absorption_w)?;
         non_negative(

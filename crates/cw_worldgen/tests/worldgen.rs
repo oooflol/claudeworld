@@ -453,12 +453,15 @@ fn fold_hash(chunks: &[ChunkPos]) -> u64 {
 /// Re-recorded for Round-8 Stage 2 caves (`caves.rs`): the ridged tunnel network with chambers,
 /// flat floors and cliff grottoes replaces the old two-field caves, and the groundwater table
 /// now follows the lowest nearby water (both samples change).
+/// Re-recorded for Round-11 Stage 3: the new `roasted_berries` material shifts the ids of the
+/// materials after it; the terrain itself is unchanged (with it renamed to sort last the old values
+/// still match).
 #[test]
 fn chunk_content_hashes_match_the_recorded_values() {
     let sample = sample_chunks();
     let surface = surface_chunks();
     let got = [fold_hash(&sample), fold_hash(&surface)];
-    let expected: [u64; 2] = [0x54605e92fbcca73f, 0x5a56ad123e1aa985];
+    let expected: [u64; 2] = [0xbe1fab4fbb1eecd4, 0x1b1b838f8d376c96];
     assert_eq!(got, expected);
 }
 
