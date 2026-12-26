@@ -1,0 +1,16 @@
+[package]
+name = "cw_audio"
+description = "Procedural spatial audio: synthesized sound bank and the kira engine that plays it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cw_core.workspace = true
+kira.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
