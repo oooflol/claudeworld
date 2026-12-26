@@ -1,14 +1,14 @@
 //! What the player did to the render-only understory: berries picked off a bush (the cane bush
-//! stays) and shrubs cleared away. Items are keyed by their chunk and a hash of their placed
+//! stays), shrubs cleared away and loose stones and sticks picked up. Items are keyed by their chunk and a hash of their placed
 //! position and mesh, which `collect_scatter` reproduces exactly every time the chunk meshes, so
 //! the edits survive re-collection and apply to a chunk the moment its items arrive. An item whose
 //! support is dug away re-rolls elsewhere and is a new item.
 //!
 //! The edits persist (`understory_edits.ron` in the world directory, see [`UnderstoryEditsSave`]):
 //! picked bushes carry the game day of the picking and fruit again after a cooldown
-//! ([`ScatterEdits::regrow_fruit`]); cleared shrubs stay cleared.
+//! ([`ScatterEdits::regrow_fruit`]); cleared shrubs and picked up items stay gone.
 
-use super::{MESH_BERRY, ScatterPoint, clearable};
+use super::{MESH_BERRY, ScatterPoint};
 use cw_core::coords::ChunkPos;
 use cw_core::glam::IVec3;
 use serde::{Deserialize, Serialize};
@@ -92,7 +92,7 @@ pub struct UnderstoryEditsSave {
     pub version: u32,
     /// Berry bushes whose fruit was picked, with the day.
     pub picked: Vec<SavedPick>,
-    /// Shrubs cleared away.
+    /// Shrubs cleared away and loose items picked up.
     pub cleared: Vec<SavedKey>,
 }
 
@@ -132,7 +132,7 @@ impl ScatterEdits {
         self.harvested.len()
     }
 
-    /// Shrubs cleared away.
+    /// Shrubs cleared away and loose items picked up.
     pub fn cleared_count(&self) -> usize {
         self.cleared.len()
     }
@@ -229,12 +229,12 @@ impl ScatterEdits {
         Self::from_save(&save)
     }
 
-    /// Records that a shrub was cleared away. Returns whether that changed anything.
+    /// Records that a shrub was cleared away or a loose item picked up. Returns whether that changed anything.
     pub fn clear(&mut self, key: ScatterKey) -> bool {
         self.cleared.insert(key)
     }
 
-    /// Applies the edits to the items collected from `chunk`: cleared shrubs are removed and
+    /// Applies the edits to the items collected from `chunk`: what was taken away is removed and
     /// picked bushes lose their fruit. Returns whether any item changed.
     pub fn apply(&self, chunk: ChunkPos, points: &mut Vec<ScatterPoint>) -> bool {
         if self.is_empty() {
@@ -244,7 +244,7 @@ impl ScatterEdits {
         let mut changed = false;
         points.retain_mut(|p| {
             let key = ScatterKey::of(chunk, p);
-            if clearable(p.mesh) && self.cleared.contains(&key) {
+            if p.removable() && self.cleared.contains(&key) {
                 return false;
             }
             if p.fruit && self.harvested.contains_key(&key) {
@@ -282,6 +282,7 @@ mod tests {
             fruit,
             animal_cover: false,
             browse: false,
+            pickup: None,
         }
     }
 
@@ -360,6 +361,24 @@ mod tests {
         assert_eq!(points.len(), 1, "only the log stays");
         assert_eq!(usize::from(points[0].mesh), MESH_LOG);
         assert_eq!(fruit_count(&points), 0);
+    }
+
+    #[test]
+    fn a_loose_item_stays_gone_after_a_reload() {
+        let c = ChunkPos(IVec3::new(4, 1, -2));
+        let stick = ScatterPoint {
+            pickup: Some(3),
+            ..item(1.0, MESH_LOG, false)
+        };
+        let all = [stick, item(2.0, MESH_LOG, false)];
+        let mut edits = ScatterEdits::default();
+        assert!(edits.clear(ScatterKey::of(c, &all[0])));
+        assert!(!edits.clear(ScatterKey::of(c, &all[0])), "taken once");
+        let text = edits.to_ron().expect("writes");
+        let mut again = all.to_vec();
+        let loaded = ScatterEdits::from_ron(&text).expect("reads");
+        assert!(loaded.apply(c, &mut again));
+        assert_eq!(again, all[1..], "only the picked one is gone");
     }
 
     #[test]

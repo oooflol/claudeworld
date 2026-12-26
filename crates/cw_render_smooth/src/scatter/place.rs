@@ -38,6 +38,10 @@ const STEEP_DEG: f32 = 50.0;
 const TRUNK_CLEARANCE_M: f32 = 0.15;
 /// Length of a fallen log at scale 1, m (its mesh lies along +x from the base).
 const LOG_LENGTH_M: f32 = 4.0;
+/// Logs below this size multiplier are sticks: they fade out as close as the floor clutter.
+const STICK_MAX_SCALE: f32 = 0.4;
+/// Farthest fade distance of a stick, m.
+const STICK_CULL_M: f32 = 45.0;
 /// How far up a column is searched for wood or a rising rock face, voxels.
 const FACE_SCAN_VOXELS: i32 = 8;
 
@@ -381,8 +385,11 @@ fn item<W: VoxelRead + ?Sized>(
     u: impl Fn(u32) -> f32,
 ) -> ScatterPoint {
     let rule = ctx.rule();
-    let l = look(rule.kind);
+    let mut l = look(rule.kind);
     let scale = rule.scale_range.0 + (rule.scale_range.1 - rule.scale_range.0) * u(4);
+    if rule.kind == ScatterKind::FallenLog && scale < STICK_MAX_SCALE {
+        (l.cull_m, l.thin) = (STICK_CULL_M, true);
+    }
     let up = Vec3::Y.lerp(s.normal, rule.align_to_normal).normalize();
     let rot = Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(u(5) * TAU);
     let (cx, top, cz) = column_m(wx, wy, wz);
@@ -415,6 +422,7 @@ fn item<W: VoxelRead + ?Sized>(
         fruit: usize::from(mesh) == MESH_BERRY,
         animal_cover: rule.animal_cover,
         browse: rule.browse,
+        pickup: ctx.resolved.pickup.as_ref().map(|_| ctx.ri as u16),
     }
 }
 

@@ -1043,6 +1043,23 @@ fn point_light_diffuse(rel: vec3<f32>, n: vec3<f32>, wrap: f32, trans: f32) -> v
     return acc;
 }
 
+// Daylight (luminance of its irradiance / pi: the direct sun, and the open sky times
+// DAYLIGHT_SKY, so a slope in its own shade counts as day) from which the point lights fade, and at
+// which they are down to their daylight share.
+const DAYLIGHT_FROM: f32 = 0.15;
+const DAYLIGHT_FULL: f32 = 1.2;
+const DAYLIGHT_SHARE: f32 = 0.08;
+const DAYLIGHT_SKY: f32 = 3.0;
+
+// Share of the point lights that shows on a surface under the direct sunlight `sunlit` that sees
+// the share `sky` of the sky: the eye adapted to the day hardly sees a fire's light. All of it at
+// night and underground. Mirrors `lights::daylight_scale`.
+fn daylight_scale(sunlit: vec3<f32>, sky: f32) -> f32 {
+    let day = (sunlit + DAYLIGHT_SKY * sky_irr_up()) * sky;
+    let lum = dot(day, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return mix(1.0, DAYLIGHT_SHARE, smoothstep(DAYLIGHT_FROM, DAYLIGHT_FULL, lum));
+}
+
 // Light of the local point lights on a surface point.
 struct PointLit {
     // Irradiance / pi (what an albedo multiplies).
@@ -1104,7 +1121,7 @@ fn sky_ambient_scale(sky: f32) -> f32 {
 
 // `shade_surface` with the baked sky visibility of the terrain: it dims the sky and ground-bounce
 // ambient (and the rim) of caves and deep overhangs. The point lights (lanterns, lamps, furnaces)
-// are not touched, so they light a dark cave fully.
+// are not touched, so they light a dark cave fully; only daylight on the surface dims them.
 fn shade_surface_sky(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f32>, rough: f32, ao: f32, sky: f32) -> Lit {
     let dist = length(rel);
     let d = rel / max(dist, 1.0e-4);
@@ -1118,7 +1135,8 @@ fn shade_surface_sky(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f
     let sun_col = sun_color();
     let sky_k = sky_ambient_scale(sky);
     let ambient = ambient_light(n) * sky_k;
-    let direct_diffuse = albedo * (sun_col * (max(ndl, 0.0) * sun_i * vis));
+    let sunlit = sun_col * (max(ndl, 0.0) * sun_i * vis);
+    let direct_diffuse = albedo * sunlit;
 
     // GGX specular + Fresnel rim, roughness from the material data.
     // Toksvig-style specular AA: widen the lobe where the normal varies within a pixel.
@@ -1139,10 +1157,11 @@ fn shade_surface_sky(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f
     // soil never gets a blue-grey grazing sheen.
     let rim = pow(1.0 - ndv, 5.0) * 0.30 * (1.0 - rough) * (1.0 - rough);
     let pl = point_lights(rel, n, vdir, rough_aa);
+    let pl_k = daylight_scale(sunlit, sky);
     var l: Lit;
     l.direct = direct_diffuse + sun_col * spec;
     l.ambient = albedo * ambient * ao + sky_irr_up() * albedo * rim * max(n.y * 0.5 + 0.5, 0.0) * ao * sky_k
-        + albedo * pl.diffuse + pl.spec * mix(0.4, 1.0, ao);
+        + (albedo * pl.diffuse + pl.spec * mix(0.4, 1.0, ao)) * pl_k;
     return l;
 }
 

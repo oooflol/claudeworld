@@ -41,7 +41,8 @@ pub struct BodyObstacle {
     pub id: u32,
     /// World pose at the end of the last physics step.
     pub pose: BodyPose,
-    /// Mass in kg.
+    /// Mass in kg. Infinite: a thing fixed to the ground (a machine), which stops the player and
+    /// pushes it out like a heavy body, but has no weight to crush it with.
     pub mass_kg: f32,
     /// Radius of the bounding sphere around the pivot in metres.
     pub radius_m: f32,

@@ -216,7 +216,8 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tr
         ambient += ambient_behind(n) * LEAF_TRANSMIT_TINT * (0.5 * trans);
     }
     let shade = clamp(tint, 0.0, 1.2);
-    var direct = albedo * (sun_col * (diffuse * sun_i * vis * mix(1.0, shade, 0.4)));
+    let sunlit = sun_col * (diffuse * sun_i * vis);
+    var direct = albedo * (sunlit * mix(1.0, shade, 0.4));
 
     if (foliage && sun_i > 0.0) {
         // Sunlight transmitted through thin leaves to a viewer on the other side: a diffuse share
@@ -242,7 +243,8 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tr
         pl = point_lights(rel, n, -d, mix(0.75, 0.2, g_wet_gloss));
         pl.spec *= 0.5;
     }
-    var ambient_lit = albedo * ambient * shade + (albedo * pl.diffuse + pl.spec) * shade;
+    let pl_k = daylight_scale(sunlit, 1.0);
+    var ambient_lit = albedo * ambient * shade + (albedo * pl.diffuse + pl.spec) * (shade * pl_k);
     if (g_wet_gloss > 0.0) {
         // A water film: a tight sun highlight and the sky mirrored at grazing angles.
         let r = reflect(d, n);

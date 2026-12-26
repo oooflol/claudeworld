@@ -8,8 +8,8 @@
 //!   light breeze.
 //! * **Bend actors** ([`bend_actors`]): the walking player and the drawn animals, so grass, ferns
 //!   and shrubs part around them.
-//! * **Harvesting** ([`HARVEST_KEY`], [`shrub_at`]): the understory shrub at the crosshair;
-//!   [`crate::understory`] harvests it.
+//! * **Harvesting** ([`HARVEST_KEY`], [`item_at`]): the loose stone or stick, or the understory
+//!   shrub, at the crosshair; [`crate::understory`] takes it.
 
 use cw_core::glam::{DVec3, Vec3};
 use cw_data::QuadrupedAnatomy;
@@ -20,7 +20,7 @@ use cw_render_smooth::wind::BendActor;
 use cw_sim_climate::ClimateSnapshot;
 use winit::keyboard::KeyCode;
 
-/// Harvests the understory shrub at the crosshair: its berries, or the whole shrub.
+/// Takes what is at the crosshair: a loose stone or stick, the berries of a bush, or a shrub.
 pub const HARVEST_KEY: KeyCode = KeyCode::KeyH;
 /// Roughness length of vegetated ground (grass to low shrubs), m.
 const ROUGHNESS_M: f64 = 0.1;
@@ -79,18 +79,17 @@ pub fn bend_actors(
     }));
 }
 
-/// The understory berry bush or clearable shrub the ray from `eye` along `forward` meets within
-/// `reach_m`, unless the terrain at `blocked_at_m` is nearer.
-pub fn shrub_at(
+/// The loose item, or else the berry bush or clearable shrub, that the ray from `eye` along
+/// `forward` meets within `reach_m`, unless the terrain at `blocked_at_m` is nearer.
+pub fn item_at(
     smooth: &SmoothRenderer,
     eye: DVec3,
     forward: Vec3,
     reach_m: f32,
     blocked_at_m: Option<f32>,
 ) -> Option<ScatterHit> {
-    smooth
-        .scatter_pick(eye, forward.normalize_or(Vec3::NEG_Z), reach_m)
-        .filter(|hit| blocked_at_m.is_none_or(|d| d >= hit.distance_m))
+    let reach_m = blocked_at_m.map_or(reach_m, |d| d.min(reach_m));
+    smooth.scatter_pick(eye, forward.normalize_or(Vec3::NEG_Z), reach_m)
 }
 
 #[cfg(test)]

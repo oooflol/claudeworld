@@ -4,13 +4,13 @@
 use super::edits::fruiting;
 use super::{
     BOULDER_VARIANTS, CULL_DISTANCE_M, Cast, MESH_BERRY, MESH_BERRY_FRUIT, MESH_COUNT,
-    ScatterEdits, ScatterKey, ScatterPoint, ScatterVertex, cast, clearable, motion, scatter_meshes,
+    ScatterEdits, ScatterKey, ScatterPoint, ScatterVertex, cast, motion, scatter_meshes,
 };
 use crate::frustum::Frustum;
 use crate::trees::{Bucket, GpuMesh, draw_instanced, upload_mesh};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
-use cw_core::glam::{DVec3, Mat4, Vec3};
+use cw_core::glam::{DVec3, Mat4, Quat, Vec3};
 use std::collections::BTreeMap;
 
 const SCATTER_WGSL: &str = include_str!("../../assets/shaders/smooth_scatter.wgsl");
@@ -22,6 +22,11 @@ const SHADOW_DISTANCE_M: f32 = 90.0;
 const LEAFY_SHADOW_DISTANCE_M: f32 = 45.0;
 /// Boulders switch to their coarse mesh beyond this distance, m.
 const LOD1_START_M: f32 = 40.0;
+/// A ray passing this close to a loose item still points at it, m (a stick is thumb-thick).
+const LOOSE_MARGIN_M: f32 = 0.06;
+/// A loose item may lie this far behind where the voxels stop the ray, m: it rests on the
+/// smoothed surface, which cuts the corners of the voxels.
+const LOOSE_EMBED_M: f32 = 0.12;
 /// Most instances drawn at once.
 const MAX_INSTANCES: usize = 48_000;
 
@@ -64,10 +69,13 @@ pub struct ScatterHit {
     pub key: ScatterKey,
     /// Foot of the item, world metres.
     pub pos_m: [f32; 3],
-    /// Distance along the ray to the item's bounding sphere, m.
+    /// Distance along the ray to the bounds of the item, m.
     pub distance_m: f32,
     /// A berry bush that still carries fruit.
     pub fruiting: bool,
+    /// Rule of a loose item that can be picked up
+    /// ([`crate::SmoothRenderer::scatter_pickup`] tells what it gives).
+    pub pickup: Option<u16>,
 }
 
 /// An intact understory item animals can hide in or browse at, found by
@@ -257,42 +265,10 @@ impl ScatterGpu {
         }
     }
 
-    /// The nearest berry bush or clearable shrub whose bounding sphere the ray from `origin`
-    /// along the unit vector `dir` enters within `max_m`.
+    /// What the ray from `origin` along the unit vector `dir` points at within `max_m` (see
+    /// [`pick_item`]).
     pub(crate) fn pick(&self, origin: DVec3, dir: Vec3, max_m: f32) -> Option<ScatterHit> {
-        let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
-        let reach = f64::from(max_m) + 5.0;
-        let mut best: Option<ScatterHit> = None;
-        for (pos, points) in &self.chunks {
-            let lo = pos.0.as_dvec3() * chunk_m;
-            let nearest = origin.clamp(lo, lo + DVec3::splat(chunk_m));
-            if nearest.distance(origin) > reach {
-                continue;
-            }
-            for p in points.iter().filter(|p| clearable(p.mesh)) {
-                let (lo, hi) = self.bounds[usize::from(p.mesh)];
-                let centre_local = (lo + hi) * 0.5 * p.scale;
-                let radius = ((hi - lo) * 0.5 * p.scale).max_element() * 0.85;
-                let base = DVec3::new(
-                    f64::from(p.pos_m[0]),
-                    f64::from(p.pos_m[1]),
-                    f64::from(p.pos_m[2]),
-                );
-                let c = (base - origin).as_vec3() + centre_local;
-                let Some(t) = ray_sphere(c, radius, dir) else {
-                    continue;
-                };
-                if t <= max_m && best.is_none_or(|b| t < b.distance_m) {
-                    best = Some(ScatterHit {
-                        key: ScatterKey::of(*pos, p),
-                        pos_m: p.pos_m,
-                        distance_m: t,
-                        fruiting: fruiting(p),
-                    });
-                }
-            }
-        }
-        best
+        pick_item(&self.chunks, &self.bounds, origin, dir, max_m)
     }
 
     /// Changes whenever the placed items change.
@@ -391,8 +367,8 @@ impl ScatterGpu {
         regrown.len()
     }
 
-    /// Removes a clearable shrub (and its fruit). Returns whether something changed.
-    pub(crate) fn mark_shrub_cleared(&mut self, key: ScatterKey) -> bool {
+    /// Removes a clearable shrub (and its fruit) or a loose item. Returns whether something changed.
+    pub(crate) fn mark_removed(&mut self, key: ScatterKey) -> bool {
         self.edits.clear(key);
         self.reapply(key.chunk)
     }
@@ -665,6 +641,81 @@ fn build_shadow_pipeline(
     })
 }
 
+/// The nearest loose item the ray from `origin` along the unit vector `dir` meets within `max_m`,
+/// else the nearest berry bush or clearable shrub whose bounding sphere it enters. A loose item
+/// is met by its own box, a shrub by a generous sphere, so the stone under a bush can be aimed at.
+fn pick_item(
+    chunks: &BTreeMap<ChunkPos, Vec<ScatterPoint>>,
+    bounds: &[(Vec3, Vec3); MESH_COUNT],
+    origin: DVec3,
+    dir: Vec3,
+    max_m: f32,
+) -> Option<ScatterHit> {
+    let chunk_m = f64::from(CHUNK_SIZE as f32 * VOXEL_SIZE_M);
+    let reach = f64::from(max_m) + 5.0;
+    let mut best: Option<ScatterHit> = None;
+    for (pos, points) in chunks {
+        let lo = pos.0.as_dvec3() * chunk_m;
+        let nearest = origin.clamp(lo, lo + DVec3::splat(chunk_m));
+        if nearest.distance(origin) > reach {
+            continue;
+        }
+        for p in points.iter().filter(|p| p.removable()) {
+            let (lo, hi) = bounds[usize::from(p.mesh)];
+            let (lo, hi) = (lo * p.scale, hi * p.scale);
+            let base = (Vec3::from(p.pos_m).as_dvec3() - origin).as_vec3();
+            let loose = p.pickup.is_some();
+            let (t, limit_m) = if loose {
+                let to_item = Quat::from_array(p.rot).inverse();
+                let margin = Vec3::splat(LOOSE_MARGIN_M);
+                let from = to_item * -base;
+                (
+                    ray_box(from, to_item * dir, lo - margin, hi + margin),
+                    max_m + LOOSE_EMBED_M,
+                )
+            } else {
+                let radius = ((hi - lo) * 0.5).max_element() * 0.85;
+                (ray_sphere(base + (lo + hi) * 0.5, radius, dir), max_m)
+            };
+            let Some(t) = t.filter(|t| *t <= limit_m) else {
+                continue;
+            };
+            let better = best.is_none_or(|b| match (loose, b.pickup.is_some()) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => t < b.distance_m,
+            });
+            if better {
+                best = Some(ScatterHit {
+                    key: ScatterKey::of(*pos, p),
+                    pos_m: p.pos_m,
+                    distance_m: t,
+                    fruiting: fruiting(p),
+                    pickup: p.pickup,
+                });
+            }
+        }
+    }
+    best
+}
+
+/// Distance along `dir` from `from` to the box `lo..hi` (0 inside it); `None` when it misses.
+fn ray_box(from: Vec3, dir: Vec3, lo: Vec3, hi: Vec3) -> Option<f32> {
+    let (mut enter, mut exit) = (0.0f32, f32::INFINITY);
+    for a in 0..3 {
+        if dir[a].abs() < 1.0e-9 {
+            if from[a] < lo[a] || from[a] > hi[a] {
+                return None;
+            }
+            continue;
+        }
+        let (t0, t1) = ((lo[a] - from[a]) / dir[a], (hi[a] - from[a]) / dir[a]);
+        enter = enter.max(t0.min(t1));
+        exit = exit.min(t0.max(t1));
+    }
+    (enter <= exit).then_some(enter)
+}
+
 /// Distance along the unit vector `dir` from the origin to where the ray enters the sphere at
 /// `c` (or 0 when the origin is inside it); `None` when it misses or the sphere is behind.
 fn ray_sphere(c: Vec3, radius: f32, dir: Vec3) -> Option<f32> {
@@ -701,6 +752,52 @@ mod tests {
             ray_sphere(Vec3::new(0.0, 0.5, 0.0), 1.0, Vec3::NEG_Z),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn a_loose_item_is_picked_by_its_own_box_also_under_a_shrub() {
+        use super::super::{MESH_BRACKEN, MESH_LOG};
+        let built = scatter_meshes();
+        let bounds = std::array::from_fn(|i| built[i].bounds());
+        let at = |x: f32, mesh: usize, scale: f32, pickup| ScatterPoint {
+            pos_m: [x, 0.0, 1.0],
+            mesh: mesh as u8,
+            pickup,
+            ..ScatterPoint::rock([0.0; 3], scale, Quat::IDENTITY.to_array(), [0.1; 3], 0.9, 0)
+        };
+        // A stick from x = 1.0 to 1.8, turned to lie along -z from its foot, under a fern.
+        let stick = ScatterPoint {
+            rot: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2).to_array(),
+            ..at(1.0, MESH_LOG, 0.2, Some(7))
+        };
+        let chunk = ChunkPos::new(0, 0, 0);
+        let deadwood = at(2.5, MESH_LOG, 0.7, None);
+        let points = vec![at(1.0, MESH_BRACKEN, 1.0, None), stick, deadwood];
+        let mut chunks = BTreeMap::from([(chunk, points)]);
+        let look = |chunks: &BTreeMap<_, _>, to: Vec3, max_m: f32| {
+            let eye = Vec3::new(1.0, 1.65, 1.5);
+            let dir = (to - eye).normalize();
+            pick_item(chunks, &bounds, eye.as_dvec3(), dir, max_m)
+        };
+        let hit = look(&chunks, Vec3::new(1.0, 0.04, 0.5), 2.5).expect("the stick");
+        assert_eq!(hit.pickup, Some(7));
+        assert_eq!(hit.key, ScatterKey::of(chunk, &stick));
+        assert!((1.5..2.1).contains(&hit.distance_m), "{hit:?}");
+        // Out of reach, and beside it where the unturned stick would lie, is only the fern.
+        for (to, max_m) in [
+            (Vec3::new(1.0, 0.04, 0.5), 1.2),
+            (Vec3::new(1.5, 0.04, 1.0), 2.5),
+        ] {
+            assert!(look(&chunks, to, max_m).is_none_or(|h| h.pickup.is_none()));
+        }
+        // Deadwood that no rule makes loose is nothing to pick.
+        assert_eq!(look(&chunks, Vec3::new(3.6, 0.1, 1.0), 4.0), None);
+        // Picked up, it is gone for the next look.
+        let mut edits = ScatterEdits::default();
+        edits.clear(hit.key);
+        assert!(edits.apply(chunk, chunks.get_mut(&chunk).expect("chunk")));
+        let next = look(&chunks, Vec3::new(1.0, 0.04, 0.5), 2.5);
+        assert!(next.is_none_or(|h| h.pickup.is_none()));
     }
 
     #[test]

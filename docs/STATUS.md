@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-26 · `main` at Round 10 complete · **1,273 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-26 · `main` at Round 10 complete, Round 11 Stage 1 on its branch · **1,273 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -28,7 +28,8 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 | `WASD` / `Shift` / `Space` | Smooth walk / Sprint (FOV kick + energy) / Jump |
 | `V` | Toggle Survival walk vs. Fly mode |
 | `Q` / `1–9` | Cycle tools (hand, starter, sculpted) / select placement material |
-| `H` | Pick berries / clear understory shrub (conserved biomass, persisted) |
+| `H` | Pick berries / clear understory shrub (conserved biomass, persisted), pick up loose stones and sticks |
+| `E` | Use the aimed machine, else pick up the aimed loose stone or stick, else drink |
 | `Z` | Zoom into 3D in-world `32³` micro-sculpting workspace (`T` = Take Tool, `X` = Carve, `A`/`P` = Ports) |
 | `K` / `Shift+K` / `U` | String 3D copper wire / remove wires / flip knife switch |
 | `N` / `Shift+N` | Build / dismantle `cw_sim_chem` machines (`E` load/collect/ignite, `O` vent, `J` link) |
@@ -53,10 +54,10 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 - **Round 9:** 3D in-world zoom-in micro-sculpting (`Z`, exact 3D DDA raycaster, ghost/grid overlay); shape-evaluated physical tool crafting (`T`, mass-conserving survival sculpting); 3D catenary copper wires (`K`), multi-device Kirchhoff circuit solver & knife switch (`U`).
 - **Round 10:** In-world machine building, tended hearths, overhead pipes & `machines.ron` saves (`N`/`E`/`O`/`J`); `malachite` copper ore & bloomery copper smelting; `ThermalRelay` bimetallic thermostat (420 K trip, 30 K hysteresis); smooth non-snappy walking, `Shift` sprinting, sculpted tool wear & clean player HUD; procedural spatial audio crate (`cw_audio` on `kira`, zero external audio files).
 
+- **Round 11, Stage 1:** loose stones and fallen sticks to pick up (`E`/`H`, `pickup` in `scatter.ron`), so bare hands can start the tool chain; `Wooden shovel` blueprint and `durability_j` on the crafted tools; placed `ThermalRelay`s trip at 420 K; machines at human scale that stop the player; local lights fade in daylight.
+
 ---
 
 ## Known Open Loops & Future Candidates
-- Wire `device.trip_temp_k = bp.trip_temp_k()` in `crates/cw_app/src/micro_world.rs` so menu-placed Thermal Relays arm automatically.
 - Persist audio volume/mute settings & simulated `cw_sim_plants` state across reloads (currently reseeded on load).
-- Expand `assets/data/` scientific catalog (more plant/tree species inspired by MIT `ProcThreeTree`, minerals/alloys, chemistry chains, fauna) and add `durability_j` to `tools.ron` starter tools.
-- Add machine collision volumes so the player doesn't walk through placed furnaces/boilers, and daylight auto-scaling on local point lights.
+- Expand `assets/data/` scientific catalog (more plant/tree species inspired by MIT `ProcThreeTree`, minerals/alloys, chemistry chains, fauna).

@@ -122,3 +122,8 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 
 - `AnimalSpecies::seeks_shrub_cover` and `browses_shrubs` (`#[serde(default)]`, false): fleeing into shrub cover and browsing shrubs (see `cw_sim_animals`). Bundled: rabbit seeks cover, deer browses (Hofmann 1989, intermediate feeder).
 - `ScatterRule::animal_cover` and `browse` (`#[serde(default)]`, false): the rule's items count as cover or browse for animals. Bundled: woody shrubs, hazel and berry bushes are both; bracken and junipers are cover; saplings are browse.
+
+## R11 Stage 1: loose items (`scatter.rs`)
+
+- `ScatterRule::pickup: Option<ScatterPickup { material, mass_kg, label }>`: the player can take the rule's items with bare hands and gets `mass_kg` of `material` each, whatever their drawn size. `ResolvedPickup` holds the material id and the mass in whole mg. Not together with `physical`.
+- Placement rolls depend on the index of a rule: add new rules at the end of `scatter.ron`, or the items of worlds move.

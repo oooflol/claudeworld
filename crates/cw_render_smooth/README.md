@@ -398,3 +398,9 @@ Voxels stay the truth; meshes here are proxies of them.
 - Cost: bake about 0.2 µs per vertex (0.4 to 0.6 ms of a 3.4 ms chunk mesh). GPU, outdoor
   daytime (`2150,240,2300,30,-12`, 4 interleaved pairs against a build with sky fixed to 1):
   total +0.02 ms, primary +0.05 ms median, within noise.
+
+## R11 Stage 1: loose items, machine fittings, daylight on local lights
+
+- `SmoothRenderer::scatter_pick` also returns loose items (`ScatterHit::pickup`: the rule), hit by their oriented box and preferred to a shrub around them; `scatter_pickup(rule)` tells what one gives and `mark_picked_up(key)` removes it. Picked up items share the cleared list of `ScatterEdits`.
+- `machines::fittings(size_m)`: bands, stacks, gauges and grates grow with a machine above a mean edge of 0.4 m.
+- `lights::daylight_scale` (and its twin in `smooth_terrain.wgsl`): the point lights keep 8 % on a surface in full daylight (direct sun plus three times the skylight, times the sky visibility) and all of it at night and underground.

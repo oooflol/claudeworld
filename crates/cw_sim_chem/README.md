@@ -28,3 +28,5 @@ Industry (PLAN section 5.7; M8 task B): machines as condition containers, the ge
 **Dependencies.** `cw_core`, `cw_data`, `cw_voxel`, `cw_sim` only (dev: `cw_sim_plants` for the pollution test).
 
 **Tests and benchmark.** `cargo test -p cw_sim_chem` (pyrolysis, smelting, calcination, boiler-turbine-electrolyser, power taps, rupture, pollution against real plants, determinism and chunk sleep). `cargo test -p cw_sim_chem --release --test industry bench_industry_tick -- --ignored --nocapture`: 100 machines and 500 pipe links, about 0.04 ms/tick against a napkin floor of about 0.02 ms and a budget of 0.5 ms.
+
+`IndustryHandle::machines()` gives the definitions in use, the new ones after a `reload`.

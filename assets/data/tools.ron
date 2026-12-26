@@ -20,7 +20,8 @@
     game_time_factor: 36.0,
     // What work wears a tool, in joules of its durability: per kg and Mohs of the solid it cuts,
     // and per kg of the loose ground it scoops. A sculpted tool brings its durability with its
-    // shape; a tool below wears only if it has a `durability_j`. Game values: a knapped stone
+    // shape; a tool below wears only if it has a `durability_j` (the fire starter
+    // has none). Game values: a knapped stone
     // edge lasts for some hundred voxels of rock.
     wear: (
         solid_j_per_kg_mohs: 2.0,
@@ -53,6 +54,8 @@
             handle_mass_kg: 0.6,
             dig_rate_kg_s: 0.1,
             reach_m: 2.4,
+            // Some 280 voxels of granite (2.7 kg of Mohs 6.5: 35 J each). CHECK: a game value.
+            durability_j: Some(10000.0),
         ),
         (
             // A stone axe: a knapped head lashed to a wooden haft; it chops wood and cuts soft
@@ -68,6 +71,8 @@
             handle_mass_kg: 0.3,
             dig_rate_kg_s: 0.1,
             reach_m: 2.2,
+            // A knapped edge is thinner than a pick: a few thousand voxels of wood. CHECK: a game value.
+            durability_j: Some(8000.0),
             // Felling (ADR 0009): each stroke cuts the wood within 12 cm of the hit point (a stone
             // axe takes chips a few cm deep and up to a hand wide; the radius sets how many strokes
             // a kerf takes, the time per stroke still follows the dig rate). CHECK: a game value.
@@ -105,6 +110,8 @@
             handle_mass_kg: 0.7,
             dig_rate_kg_s: 0.4,
             reach_m: 2.4,
+            // Four tonnes of loose soil before the blade splits. CHECK: a game value.
+            durability_j: Some(4000.0),
             footprint_voxels: (2, 2, 1),
         ),
         (
@@ -117,6 +124,8 @@
             handle_mass_kg: 0.7,
             dig_rate_kg_s: 0.3,
             reach_m: 2.5,
+            // Six times the stone pick. CHECK: a game value.
+            durability_j: Some(60000.0),
         ),
         (
             // An iron-headed felling axe: faster woodcutting than a stone axe.
@@ -128,6 +137,8 @@
             handle_mass_kg: 0.5,
             dig_rate_kg_s: 0.3,
             reach_m: 2.4,
+            // Six times the stone axe. CHECK: a game value.
+            durability_j: Some(48000.0),
         ),
         (
             // An iron-bladed shovel: fast earthmoving over a 2x2 footprint.
@@ -139,6 +150,8 @@
             handle_mass_kg: 0.7,
             dig_rate_kg_s: 0.9,
             reach_m: 2.5,
+            // Eight times the wooden one. CHECK: a game value.
+            durability_j: Some(32000.0),
             footprint_voxels: (2, 2, 1),
         ),
     ],

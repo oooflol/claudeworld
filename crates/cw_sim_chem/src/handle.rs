@@ -305,6 +305,11 @@ impl IndustryHandle {
         Arc::clone(&lock(&self.shared).tables)
     }
 
+    /// The machine definitions in use (new ones after a [`Self::reload`]).
+    pub fn machines(&self) -> Arc<MachineRegistry> {
+        Arc::clone(&lock(&self.shared).tables.machine_registry)
+    }
+
     /// Hot reload: compiles new machine definitions and reactions against the same materials,
     /// gases and settings, and hands them to the factory for the next tick. Placed machines keep
     /// their state. The machine names must be the same, in the same order, as before (placed

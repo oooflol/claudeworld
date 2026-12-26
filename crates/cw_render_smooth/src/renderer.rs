@@ -2371,8 +2371,9 @@ impl SmoothRenderer {
         out
     }
 
-    /// The nearest berry bush or clearable shrub of the understory along the ray from `origin`
-    /// in the unit direction `dir`, within `max_m`.
+    /// The nearest loose item, else the nearest berry bush or clearable shrub of the understory,
+    /// along the ray from `origin` in the unit direction `dir`, within `max_m`. A loose item may
+    /// lie a hand's breadth farther, half sunk in the ground that stops the ray.
     pub fn scatter_pick(
         &self,
         origin: DVec3,
@@ -2380,6 +2381,12 @@ impl SmoothRenderer {
         max_m: f32,
     ) -> Option<crate::scatter::ScatterHit> {
         self.scatter.pick(origin, dir, max_m)
+    }
+
+    /// What picking up a loose item of scatter rule `rule` ([`crate::scatter::ScatterHit::pickup`])
+    /// gives.
+    pub fn scatter_pickup(&self, rule: u16) -> Option<&cw_data::ResolvedPickup> {
+        self.scatter_rules.get(usize::from(rule))?.pickup.as_ref()
     }
 
     /// Picks the fruit off a berry bush of the understory on `game_day`: its fruit is no longer
@@ -2408,7 +2415,12 @@ impl SmoothRenderer {
 
     /// Clears a shrub of the understory away (with its fruit). Returns whether anything changed.
     pub fn mark_shrub_cleared(&mut self, key: crate::scatter::ScatterKey) -> bool {
-        self.scatter.mark_shrub_cleared(key)
+        self.scatter.mark_removed(key)
+    }
+
+    /// Takes a loose item away that was picked up. Returns whether it was still there.
+    pub fn mark_picked_up(&mut self, key: crate::scatter::ScatterKey) -> bool {
+        self.scatter.mark_removed(key)
     }
 
     /// Replaces the placed micro-components drawn this frame (R8 Stage 1): each mesh is
@@ -6177,7 +6189,7 @@ mod tests {
             position_m: DVec3::new(8.0, 9.0, 2.0),
             forward: Vec3::new(0.0, -0.45, 1.0).normalize(),
         };
-        let frame = |renderer: &mut SmoothRenderer| {
+        let frame_at = |renderer: &mut SmoothRenderer, sun_elevation_deg: f32| {
             let mut encoder = gpu
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -6186,12 +6198,17 @@ mod tests {
                 &mut encoder,
                 &view,
                 &camera,
-                &RenderSettings::default(),
+                &RenderSettings {
+                    sun_elevation_deg,
+                    ..RenderSettings::default()
+                },
             );
             gpu.queue.submit(Some(encoder.finish()));
             renderer.end_frame(&gpu.device);
             renderer.read_lit_image_srgb8(&gpu.device, &gpu.queue).2
         };
+        let day_deg = RenderSettings::default().sun_elevation_deg;
+        let frame = |renderer: &mut SmoothRenderer| frame_at(renderer, day_deg);
         let px = |rgba: &[u8], x: u32, y: u32| {
             let i = ((y * size.0 + x) * 4) as usize;
             [
@@ -6233,27 +6250,34 @@ mod tests {
             .count();
         assert!(changed > 50, "the box is visible: {changed} pixels changed");
 
-        // A fire next to it lights the slab.
-        renderer.set_point_lights(&[PointLight {
-            position_m: [8.0, 8.5, 6.0],
-            radius_m: 6.0,
-            color: [1.0, 0.45, 0.10],
-            intensity: 4.0,
-            flicker: 0.0,
-        }]);
-        let lit = frame(&mut renderer);
-        assert_eq!(renderer.stats().point_lights, 1);
-        let brighter = (0..size.0)
-            .flat_map(|x| (0..size.1).map(move |y| (x, y)))
-            .filter(|&(x, y)| {
-                let (a, b) = (px(&boxed, x, y), px(&lit, x, y));
-                b[0] > a[0] + 10 && b[0] - a[0] > b[2] - a[2]
-            })
-            .count();
-        assert!(
-            brighter > 50,
-            "the fire lights the ground: {brighter} pixels"
-        );
+        // A fire next to it lights the slab once the sun is down, and hardly shows by day.
+        const NIGHT_DEG: f32 = -30.0;
+        // The exposure settles first.
+        const SETTLE_FRAMES: usize = 30;
+        let mut brightened = |sun_deg: f32| {
+            renderer.set_point_lights(&[]);
+            let without =
+                (0..SETTLE_FRAMES).fold(Vec::new(), |_, _| frame_at(&mut renderer, sun_deg));
+            renderer.set_point_lights(&[PointLight {
+                position_m: [8.0, 8.5, 6.0],
+                radius_m: 6.0,
+                color: [1.0, 0.45, 0.10],
+                intensity: 4.0,
+                flicker: 0.0,
+            }]);
+            let with = frame_at(&mut renderer, sun_deg);
+            assert_eq!(renderer.stats().point_lights, 1);
+            (0..size.0)
+                .flat_map(|x| (0..size.1).map(move |y| (x, y)))
+                .filter(|&(x, y)| {
+                    let (a, b) = (px(&without, x, y), px(&with, x, y));
+                    b[0] > a[0] + 10 && b[0] - a[0] > b[2] - a[2]
+                })
+                .count()
+        };
+        let (day, night) = (brightened(day_deg), brightened(NIGHT_DEG));
+        assert!(night > 50, "the fire lights the ground: {night} pixels");
+        assert!(day < night / 2, "{day} pixels by day, {night} by night");
     }
 
     /// The fused compute resolve (`cs_resolve`) and the two-pass fragment resolve (`fs_resolve` +

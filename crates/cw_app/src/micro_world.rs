@@ -82,6 +82,8 @@ pub struct MicroWorldTool {
     /// The closed and the open knife switch: a device of the first grid is drawn as the second
     /// while it is open.
     switch_grids: Option<(u64, u64, Arc<MicroDeviceMesh>)>,
+    /// The grids of the blueprints that open of their own heat, and where they do, K.
+    trip_grids: BTreeMap<u64, f32>,
     /// What there is to hear of the devices, their sculpting and wiring, until the app plays it.
     pub cues: Vec<Cue>,
     /// Last placement or fuse message, for the panel.
@@ -118,6 +120,7 @@ impl MicroWorldTool {
         let demo = demo_value >= 0.5;
         let stock = WireStock::from_registry(&registry).ok();
         let switch_grids = switch_grids(&registry);
+        let trip_grids = trip_grids(&registry);
         Self {
             world,
             registry,
@@ -132,6 +135,7 @@ impl MicroWorldTool {
             preview: None,
             salvage_mg: 0,
             switch_grids,
+            trip_grids,
             cues: Vec::new(),
             status,
         }
@@ -142,7 +146,8 @@ impl MicroWorldTool {
         &self.world
     }
 
-    /// Places a compiled component at `pose` on `supply`; returns its id.
+    /// Places a compiled component at `pose` on `supply`; returns its id. One built from a
+    /// blueprint with a trip point gets it.
     pub fn place(
         &mut self,
         part: (Arc<MicroGrid>, Arc<CompiledBlackBox>, Arc<MicroMesh>),
@@ -151,12 +156,14 @@ impl MicroWorldTool {
     ) -> u32 {
         let (grid, compiled, mesh) = part;
         let id = self.world.place(grid, compiled, mesh, pose, supply);
+        self.set_trip(id);
         self.dirty = true;
         tracing::info!(id, pos = ?pose.pos_m, "micro-device placed");
         id
     }
 
-    /// Swaps the component of device `id` (its supply and switch stay).
+    /// Swaps the component of device `id` (its supply and switch stay, its trip point follows the
+    /// new grid).
     pub fn replace(
         &mut self,
         id: u32,
@@ -164,7 +171,16 @@ impl MicroWorldTool {
         pose: DevicePose,
     ) -> bool {
         self.dirty = true;
-        self.world.replace(id, part, pose)
+        let replaced = self.world.replace(id, part, pose);
+        self.set_trip(id);
+        replaced
+    }
+
+    /// Gives device `id` the trip point of the blueprint its grid is.
+    fn set_trip(&mut self, id: u32) {
+        if let Some(d) = self.world.device_mut(id) {
+            d.trip_temp_k = self.trip_grids.get(&d.grid.content_hash()).copied();
+        }
     }
 
     /// Takes device `id` and its wires out of the world.
@@ -617,6 +633,16 @@ fn switch_grids(registry: &MaterialRegistry) -> Option<(u64, u64, Arc<MicroDevic
     Some((closed, open, Arc::new(mesh)))
 }
 
+/// Content hashes of the grids that trip, as built and as the sculpting seats them.
+fn trip_grids(registry: &MaterialRegistry) -> BTreeMap<u64, f32> {
+    let grids = Blueprint::ALL.into_iter().filter_map(|bp| {
+        let trip_k = bp.trip_temp_k()?;
+        let grid = bp.build(registry).ok()?;
+        Some([&grid, &grid.seated()].map(|g| (g.content_hash(), trip_k)))
+    });
+    grids.flatten().collect()
+}
+
 /// The drawable form of a baked mesh.
 fn drawable_mesh(
     key: u64,
@@ -689,6 +715,39 @@ mod tests {
         tool.place_demo(&world, &camera);
         assert!(tool.demo_pending && tool.world().devices().is_empty());
         assert!(tool.instances().is_empty());
+    }
+
+    #[test]
+    fn a_placed_thermal_relay_trips_and_other_devices_do_not() {
+        let reg = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
+        let mut tool = MicroWorldTool::new(Arc::clone(&reg), None, &[]);
+        let pose = DevicePose {
+            pos_m: DVec3::ZERO,
+            yaw_rad: 0.0,
+            scale_m: DEFAULT_DEVICE_SCALE_M,
+        };
+        let supply = BenchSupply {
+            emf_v: DEMO_LAMP_V,
+            source_resistance_ohm: 0.02,
+        };
+        let part = |bp| build_part(bp, &reg).expect("part");
+        let trip = |tool: &MicroWorldTool, id| tool.world().device(id).expect("placed").trip_temp_k;
+        for bp in Blueprint::CIRCUITS {
+            let id = tool.place(part(bp), pose, supply);
+            assert_eq!(trip(&tool, id), bp.trip_temp_k(), "{bp:?}");
+        }
+        // The sculpting stands a grid on the floor of its block before it places it.
+        let relay = Blueprint::ThermalRelay;
+        let (grid, compiled, mesh) = part(relay);
+        let seated = (Arc::new(grid.seated()), compiled, mesh);
+        let id = tool.place(seated, pose, supply);
+        assert!(relay.trip_temp_k().is_some());
+        assert_eq!(trip(&tool, id), relay.trip_temp_k());
+        // Another component in its place takes the trip point away, and the relay brings it back.
+        assert!(tool.replace(id, part(Blueprint::ResistorBar), pose));
+        assert_eq!(trip(&tool, id), None);
+        assert!(tool.replace(id, part(relay), pose));
+        assert_eq!(trip(&tool, id), relay.trip_temp_k());
     }
 
     #[test]

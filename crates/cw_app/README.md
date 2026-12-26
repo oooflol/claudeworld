@@ -191,3 +191,5 @@ A new machine links itself to the nearest partner its role goes with (boiler to 
 - What a material sounds like comes from its phase, hardness and tags (`audio/surface.rs`), never from its name.
 - The audio device opens only in interactive play: not with `--mute`, `CW_MUTE` in the environment, screenshots, benchmarks, demos, player scripts or `perf_to_tick`. Without a device the game runs on in silence.
 - **F1** or **Esc** opens the controls card and frees the mouse; it has the volume slider and *Mute*.
+
+**R11 Stage 1: early survival and solid machines.** `understory.rs` picks up the loose stone or stick at the crosshair (`H`, or `E` where neither a machine nor drinkable water has the key): the mass of its rule goes to the inventory once, and the item stays gone (`understory_edits.ron`). `machine_bodies.rs` hands the placed machines near the player to the character controller as fixed `BodyObstacle`s, footprint by body height; stacks and pipes are not solid. `MicroWorldTool::place` and `replace` give a device its blueprint's trip point, recognised by the grid's content hash: a relay whose cells were changed is no thermostat any more.

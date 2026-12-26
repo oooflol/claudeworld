@@ -19,6 +19,7 @@ mod lab;
 mod lab_reload;
 mod m5_demo;
 mod m6_demo;
+mod machine_bodies;
 mod machine_build;
 mod machine_links;
 mod machine_ops;

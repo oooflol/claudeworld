@@ -227,6 +227,7 @@ fn the_hand_never_wears_and_a_defined_tool_only_if_the_data_say_so() {
     r.player.wear_active_tool(1.0e12, &r.tools);
     assert_eq!((r.fraction(), r.player.active_tool()), (None, None));
     assert!(r.player.take_events().is_empty());
+    r.tools.tools[0].durability_j = None;
     let def = r.tools.tools[0].clone();
     let item = ToolItem::with_hardest_head(&def, &r.reg).expect("a tool");
     r.player.wield(item);

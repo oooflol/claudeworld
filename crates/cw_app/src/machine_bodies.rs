@@ -1,0 +1,174 @@
+//! The placed machines as obstacles of the walking player (R11 stage 1): a box of the footprint
+//! and the body height each, fixed to the ground. Chimneys, throats and pipes are not solid.
+
+use crate::sim_industry::{BURST_HEIGHT, Skin, corner_m, skins_for};
+use cw_core::glam::{DVec3, Quat, Vec3};
+use cw_data::{MachineRegistry, MaterialRegistry};
+use cw_physics::{BodyObstacle, BodyPose, LocalBox};
+use cw_sim_chem::IndustryHandle;
+use std::sync::Arc;
+
+/// Set in the obstacle ids of machines: the bodies of the physics world count up from zero.
+const MACHINE_ID_BIT: u32 = 1 << 31;
+
+/// Gives the machines near a point as obstacles.
+pub struct MachineBodies {
+    handle: IndustryHandle,
+    materials: Arc<MaterialRegistry>,
+    /// The definitions the skins were made from: a hot reload brings new ones.
+    machines: Arc<MachineRegistry>,
+    skins: Vec<Skin>,
+}
+
+impl MachineBodies {
+    /// The machines of `handle`, their boxes of the nearest of `materials`.
+    pub fn new(handle: IndustryHandle, materials: Arc<MaterialRegistry>) -> Self {
+        let machines = handle.machines();
+        Self {
+            skins: skins_for(&machines, &materials),
+            handle,
+            materials,
+            machines,
+        }
+    }
+
+    /// Appends the machines whose bounding sphere comes within `radius_m` of `centre_m`, in id
+    /// order, as they were published last.
+    pub fn append_near(&mut self, centre_m: DVec3, radius_m: f64, out: &mut Vec<BodyObstacle>) {
+        let machines = self.handle.machines();
+        if !Arc::ptr_eq(&machines, &self.machines) {
+            self.skins = skins_for(&machines, &self.materials);
+            self.machines = machines;
+        }
+        for m in &self.handle.snapshot().machines {
+            let Some(skin) = self.skins.get(usize::from(m.def_id.0)) else {
+                continue;
+            };
+            let mut half_m = skin.half_m;
+            if m.ruptured {
+                half_m.y *= BURST_HEIGHT;
+            }
+            let translation_m = corner_m(m.pos_voxel) + half_m.as_dvec3();
+            let sphere_m = half_m.length();
+            if (translation_m - centre_m).length() > radius_m + f64::from(sphere_m) {
+                continue;
+            }
+            out.push(BodyObstacle {
+                id: MACHINE_ID_BIT | m.id.0 as u32,
+                pose: BodyPose {
+                    translation_m,
+                    rotation: Quat::IDENTITY,
+                },
+                mass_kg: f32::INFINITY,
+                radius_m: sphere_m,
+                boxes: Arc::from([LocalBox {
+                    center_m: Vec3::ZERO,
+                    half_extents_m: half_m,
+                    material: skin.body,
+                }]),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim_industry::rig::Rig;
+    use crate::survival::{PlayerTool, test_player};
+    use cw_core::coords::VoxelPos;
+    use cw_sim_chem::MachineId;
+
+    /// A player on the rig's ground at the origin who knows its machines.
+    fn walker(rig: &mut Rig) -> (PlayerTool, u64) {
+        let mut player = test_player(&rig.materials);
+        let (handle, materials) = (rig.tool.handle.clone(), Arc::clone(&rig.materials));
+        player.attach_machines(MachineBodies::new(handle, materials));
+        for tick in 1..=30 {
+            player.tick(&mut rig.world, tick);
+        }
+        (player, 30)
+    }
+
+    /// Walks towards (`right`, `forward`) for `ticks`; how far the feet went.
+    fn walk(
+        rig: &mut Rig,
+        (player, tick): &mut (PlayerTool, u64),
+        (right, forward): (f32, f32),
+        ticks: u64,
+    ) -> DVec3 {
+        let from = player.feet_m();
+        player.steer(right, forward);
+        for _ in 0..ticks {
+            *tick += 1;
+            player.tick(&mut rig.world, *tick);
+        }
+        player.feet_m() - from
+    }
+
+    /// Stands `name` around (x, z) before the player, on the ground.
+    fn stand(rig: &mut Rig, name: &str, at: (f64, f64)) -> (MachineId, Vec3) {
+        let def = rig.tool.definitions().get(name).expect("definition");
+        let size = crate::sim_industry::size_m(def);
+        let least = |c: f64, s: f32| ((c - 0.5 * f64::from(s)) * 10.0).round() as i32;
+        let min = VoxelPos::new(least(at.0, size.x), 0, least(at.1, size.z));
+        let id = rig.tool.handle.place_machine(name, min).expect("placed");
+        rig.run(2);
+        (id, size)
+    }
+
+    #[test]
+    fn a_machine_stops_the_walker_until_it_is_taken_away() {
+        for name in ["boiler", "electrolyzer", "pressure_tank"] {
+            let mut rig = Rig::new(None);
+            let mut player = walker(&mut rig);
+            let dir = player.0.walk_dir();
+            let at = dir * 1.6;
+            let (id, size) = stand(&mut rig, name, (at.x, at.z));
+            let went = walk(&mut rig, &mut player, (0.0, 1.0), 60);
+            let ahead = went.dot(dir);
+            // Up to its near face, and not up onto it.
+            let half = 0.5 * f64::from(size.x.max(size.z));
+            assert!(ahead > 0.1 && ahead < 1.6 - half, "{name}: {went}");
+            assert!(went.y.abs() < 0.01, "{name}: {went}");
+            assert_eq!(
+                player.0.health_hp(),
+                test_player(&rig.materials).health_hp()
+            );
+            rig.tool.handle.remove(id);
+            rig.run(2);
+            let went = walk(&mut rig, &mut player, (0.0, 1.0), 20);
+            assert!(went.dot(dir) > 0.8, "{name}: free again: {went}");
+        }
+    }
+
+    #[test]
+    fn the_walker_slides_along_a_machine() {
+        let mut rig = Rig::new(None);
+        let mut player = walker(&mut rig);
+        let dir = player.0.walk_dir();
+        let at = dir * 1.6;
+        stand(&mut rig, "bloomery_furnace", (at.x, at.z));
+        walk(&mut rig, &mut player, (0.0, 1.0), 40);
+        let along = walk(&mut rig, &mut player, (1.0, 1.0), 12);
+        assert!(along.dot(dir).abs() < 0.01, "{along}");
+        assert!(along.cross(dir).length() > 0.3, "{along}");
+        // Past the corner the way ahead is free.
+        let past = walk(&mut rig, &mut player, (1.0, 1.0), 30);
+        assert!(past.dot(dir) > 0.5, "{past}");
+    }
+
+    #[test]
+    fn a_machine_put_on_the_player_pushes_and_does_not_crush() {
+        let mut rig = Rig::new(None);
+        let mut player = walker(&mut rig);
+        let feet = player.0.feet_m();
+        let (_, size) = stand(&mut rig, "kiln", (feet.x + 0.5, feet.z));
+        let went = walk(&mut rig, &mut player, (0.0, 0.0), 5);
+        assert!(went.length() > 0.05 && went.length() < f64::from(size.x));
+        assert_eq!(
+            player.0.health_hp(),
+            test_player(&rig.materials).health_hp()
+        );
+    }
+}

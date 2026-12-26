@@ -2,18 +2,21 @@
 
 use crate::micro_sculpt::{aimed_device, aimed_surface};
 use crate::micro_world::MicroWorldTool;
-use crate::vegetation::shrub_at;
+use crate::vegetation::item_at;
 use cw_core::glam::{DVec3, Vec3};
 use cw_data::MaterialRegistry;
 use cw_render_smooth::SmoothRenderer;
 use cw_voxel::VoxelWorld;
+use std::borrow::Cow;
 
 /// Frames between two looks (the shrubs around are searched).
 const LOOK_EVERY_FRAMES: u32 = 6;
 
 /// Something in the world with keys of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
+    /// A loose stone or stick, by its name; one under `water` leaves `E` to drinking.
+    Loose { label: String, water: bool },
     /// A berry bush with fruit.
     Bush,
     /// A shrub to clear.
@@ -23,13 +26,17 @@ enum Target {
 }
 
 impl Target {
-    fn line(self) -> &'static str {
-        match self {
+    fn line(&self) -> Cow<'_, str> {
+        Cow::Borrowed(match self {
+            Self::Loose { label, water: true } => {
+                return format!("[E] Drink   [H] Pick up {label}").into();
+            }
+            Self::Loose { label, .. } => return format!("[E / H] Pick up {label}").into(),
             Self::Bush => "[H] Pick berries",
             Self::Shrub => "[H] Clear shrub",
             Self::Device { switch: true } => "[U] Flip switch   [K] Wire   [Z] Sculpt",
             Self::Device { switch: false } => "[Z] Sculpt   [K] Wire   [U] Open / close",
-        }
+        })
     }
 }
 
@@ -41,16 +48,17 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    /// Looks along the view now and then: the devices within reach, then the shrubs within
-    /// `shrub_reach_m` (none without the smooth renderer), before the terrain.
+    /// Looks along the view now and then: the devices within reach, then the loose items
+    /// and shrubs within `item_reach_m` (none without the smooth renderer), before the terrain.
+    /// `under_water` tells whether a point lies under water that can be drunk.
     pub fn look(
         &mut self,
         world: &VoxelWorld,
         registry: &MaterialRegistry,
         (eye, dir): (DVec3, Vec3),
         micro: &MicroWorldTool,
-        smooth: Option<&SmoothRenderer>,
-        shrub_reach_m: f32,
+        (smooth, item_reach_m): (Option<&SmoothRenderer>, f32),
+        under_water: &dyn Fn([f32; 3]) -> bool,
     ) {
         self.frames = (self.frames + 1) % LOOK_EVERY_FRAMES;
         if self.frames != 1 {
@@ -63,8 +71,15 @@ impl Prompt {
                 switch: micro.is_switch(d),
             });
         self.target = device.or_else(|| {
-            let hit = shrub_at(smooth?, eye, dir, shrub_reach_m, surface_m)?;
-            Some(if hit.fruiting {
+            let smooth = smooth?;
+            let hit = item_at(smooth, eye, dir, item_reach_m, surface_m)?;
+            let loose = hit.pickup.and_then(|rule| smooth.scatter_pickup(rule));
+            Some(if let Some(loose) = loose {
+                Target::Loose {
+                    label: loose.label.clone(),
+                    water: under_water(hit.pos_m),
+                }
+            } else if hit.fruiting {
                 Target::Bush
             } else {
                 Target::Shrub
@@ -73,8 +88,14 @@ impl Prompt {
     }
 
     /// What to show: the line of a `machine`, else of what was seen, else what the `hands` can do.
-    pub fn line<'a>(&self, machine: Option<&'a str>, hands: Option<&'a str>) -> Option<&'a str> {
-        machine.or(self.target.map(Target::line)).or(hands)
+    pub fn line<'a>(
+        &'a self,
+        machine: Option<&'a str>,
+        hands: Option<&'a str>,
+    ) -> Option<Cow<'a, str>> {
+        (machine.map(Cow::Borrowed))
+            .or_else(|| self.target.as_ref().map(Target::line))
+            .or(hands.map(Cow::Borrowed))
     }
 }
 
@@ -109,7 +130,7 @@ mod tests {
         let look = |dir: Vec3| {
             let mut p = Prompt::default();
             let view = (DVec3::new(0.0, 0.05, 0.0), dir);
-            p.look(&world, &reg, view, &micro, None, 2.0);
+            p.look(&world, &reg, view, &micro, (None, 2.0), &|_| false);
             p
         };
         assert!(
@@ -124,10 +145,39 @@ mod tests {
         );
         let nothing = look(Vec3::Y);
         assert_eq!(nothing.line(None, None), None);
-        assert_eq!(nothing.line(None, Some("[E] Drink")), Some("[E] Drink"));
         assert_eq!(
-            look(Vec3::Z).line(Some("Kiln"), Some("[E] Drink")),
+            nothing.line(None, Some("[E] Drink")).as_deref(),
+            Some("[E] Drink")
+        );
+        assert_eq!(
+            look(Vec3::Z)
+                .line(Some("Kiln"), Some("[E] Drink"))
+                .as_deref(),
             Some("Kiln")
         );
+    }
+
+    #[test]
+    fn a_loose_stone_is_picked_up_with_either_key_but_not_through_water_with_e() {
+        let prompt = |water| Prompt {
+            frames: 0,
+            target: Some(Target::Loose {
+                label: "loose stone".into(),
+                water,
+            }),
+        };
+        let line = |water, machine| {
+            let p = prompt(water);
+            p.line(machine, Some("[E] Drink")).map(Cow::into_owned)
+        };
+        assert_eq!(
+            line(false, None).as_deref(),
+            Some("[E / H] Pick up loose stone")
+        );
+        assert_eq!(
+            line(true, None).as_deref(),
+            Some("[E] Drink   [H] Pick up loose stone")
+        );
+        assert_eq!(line(false, Some("Kiln")).as_deref(), Some("Kiln"));
     }
 }

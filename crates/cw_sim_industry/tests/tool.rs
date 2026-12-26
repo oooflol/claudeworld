@@ -111,6 +111,20 @@ fn a_broad_thin_scoop_is_a_shovel() {
 }
 
 #[test]
+fn the_wooden_shovel_digs_soil_and_is_wood_alone() {
+    let reg = registry();
+    let (grid, t) = built(Blueprint::WoodenShovel, &reg);
+    assert_eq!(t.archetype, ToolArchetype::Shovel, "{t:?}");
+    assert!(t.soil_mult > 1.5 && t.soil_mult > t.rock_mult, "{t:?}");
+    assert!(
+        (0.1..1.5).contains(&t.mass_kg) && t.durability_j > 0.0,
+        "{t:?}"
+    );
+    let wood = best_handle(&reg).expect("wood");
+    assert!(grid.cells().iter().flatten().all(|m| *m == wood));
+}
+
+#[test]
 fn blunt_things_are_blunt() {
     let reg = registry();
     let stone = toughest_rock(&reg).expect("rock");

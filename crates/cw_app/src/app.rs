@@ -1309,6 +1309,7 @@ impl Game {
             Some((mut subsystem, tool)) => {
                 subsystem.set_pollution(pollution);
                 sim.add_subsystem(Box::new(subsystem))?;
+                player.attach_machines(tool.bodies());
                 Some(tool)
             }
             None => None,
@@ -1608,6 +1609,7 @@ impl Game {
                     tool.build_lab_testbench(sim_industry::LAB_PAD, floor_y)?;
                 }
                 sim.add_subsystem(Box::new(subsystem))?;
+                player.attach_machines(tool.bodies());
                 if pad_floor_y.is_some() {
                     // Two ticks so the machines exist before the first frame.
                     sim.lease()?.run_ticks(2);
@@ -1775,10 +1777,12 @@ impl Game {
         }
     }
 
-    /// Harvest key: asks the simulated plants for the berries, or the whole, of the understory
-    /// shrub at the crosshair (smooth renderer only; within the hand's reach when walking). The
-    /// biomass arrives with the next tick (see `understory`).
-    fn harvest_understory(&mut self, lease: &mut Lease<'_>) {
+    /// Harvest key: picks up the loose stone or stick at the crosshair, or asks the simulated
+    /// plants for the berries, or the whole, of the understory shrub there (smooth renderer only;
+    /// within the hand's reach when walking). The biomass arrives with the next tick (see
+    /// `understory`). With the use key (`by_use`) only a loose item is taken, and none under
+    /// water, which is for drinking. Returns whether there was something to take.
+    fn harvest_understory(&mut self, lease: &mut Lease<'_>, by_use: bool) -> bool {
         let eye = self.camera.position_m;
         let forward = self.camera.forward();
         let reach_m = if self.player.is_fly() {
@@ -1794,13 +1798,25 @@ impl Game {
             self.pick_policy(),
         );
         let Some(smooth) = self.renderer.smooth_mut() else {
-            return;
+            return false;
         };
         let blocked = terrain.map(|h| h.distance_m);
-        if let Some(hit) = crate::vegetation::shrub_at(smooth, eye, forward, reach_m, blocked) {
+        let hit = crate::vegetation::item_at(smooth, eye, forward, reach_m, blocked);
+        let Some(hit) = hit else {
+            return false;
+        };
+        if hit.pickup.is_some() {
+            if by_use && self.player.is_under_water(hit.pos_m) {
+                return false;
+            }
+            (self.understory).pick_up(&hit, &self.player, &self.registry, smooth);
+        } else if by_use {
+            return false;
+        } else {
             let plants = self.plants.as_ref().map(|p| &p.handle);
             self.understory.harvest(&hit, plants, smooth);
         }
+        true
     }
 
     /// Looks for shelter and water around the camera, for the ambient sound.
@@ -1850,8 +1866,15 @@ impl Game {
         };
         let view = (self.camera.position_m, self.camera.forward());
         let smooth = self.renderer.smooth_mut().map(|s| &*s);
-        self.prompt
-            .look(world, &self.registry, view, &self.micro, smooth, reach_m);
+        let player = &self.player;
+        self.prompt.look(
+            world,
+            &self.registry,
+            view,
+            &self.micro,
+            (smooth, reach_m),
+            &|at| player.is_under_water(at),
+        );
     }
 
     /// Ignite tool: lights the fuel around the voxel under the crosshair (a match held to it).
@@ -3031,7 +3054,7 @@ impl App {
                 game.player.hud(&ctx, game.industry.as_mut(), self.pack_open);
                 let hands = game.player.hand_prompt();
                 if let Some(line) = game.prompt.line(game.build.line(), hands.as_deref()) {
-                    cw_ui::crosshair_prompt(&ctx, line);
+                    cw_ui::crosshair_prompt(&ctx, &line);
                 }
                 if self.controls_open {
                     let mut sound = game.audio.settings();
@@ -4131,7 +4154,18 @@ impl App {
                 if let Some(g) = self.game.as_mut() {
                     let sim = Arc::clone(&g.sim);
                     if let Ok(mut lease) = sim.lease() {
-                        g.harvest_understory(&mut lease);
+                        g.harvest_understory(&mut lease, false);
+                    }
+                }
+            }
+            // Away from machines (they took the key already): a loose item, else drinking.
+            crate::machine_build::USE_KEY => {
+                if let Some(g) = self.game.as_mut() {
+                    let sim = Arc::clone(&g.sim);
+                    if let Ok(mut lease) = sim.lease()
+                        && g.harvest_understory(&mut lease, true)
+                    {
+                        self.input.keys.remove(&key);
                     }
                 }
             }

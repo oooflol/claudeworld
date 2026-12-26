@@ -18,7 +18,7 @@
 //! * **Motion** (`smooth_scatter.wgsl`): each mesh has a flexibility ([`motion`]) that scales the
 //!   coherent wind gusts and the push of bend actors (player, animals); rock, deadwood and floor
 //!   clutter stand still. A dark contact band at the foot grounds every item.
-//! * **Edits** (`edits`): picked berries and cleared shrubs, keyed per item ([`ScatterKey`]).
+//! * **Edits** (`edits`): picked berries, cleared shrubs and loose items picked up, keyed per item ([`ScatterKey`]).
 
 mod canopy;
 mod edits;
@@ -363,9 +363,17 @@ pub struct ScatterPoint {
     pub animal_cover: bool,
     /// Browsers may feed at it (the rule's `browse`).
     pub browse: bool,
+    /// Index of the rule whose [`cw_data::ResolvedPickup`] picking it up by hand gives (`None`:
+    /// it cannot be picked up).
+    pub pickup: Option<u16>,
 }
 
 impl ScatterPoint {
+    /// Whether the player can take the whole item away: a shrub to clear or a loose item.
+    pub(crate) fn removable(&self) -> bool {
+        self.pickup.is_some() || clearable(self.mesh)
+    }
+
     /// A rock proxy (physical boulders, ADR 0009): no accent, no card style, the full distance.
     pub fn rock(
         pos_m: [f32; 3],
@@ -388,6 +396,7 @@ impl ScatterPoint {
             fruit: false,
             animal_cover: false,
             browse: false,
+            pickup: None,
         }
     }
 }

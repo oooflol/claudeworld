@@ -16,6 +16,18 @@ pub(crate) const LIGHT_SLOTS: usize = 2 * MAX_POINT_LIGHTS;
 /// `POINT_LIGHT_CORE_M2` in `smooth_terrain.wgsl`.
 pub const CORE_M2: f32 = 0.25;
 
+/// Luminance of the daylight on a surface (irradiance / pi, the units of
+/// `RenderSettings::sun_intensity`; the sky counts [`DAYLIGHT_SKY`] times) from which the point lights fade; mirrors `DAYLIGHT_FROM` in
+/// `smooth_terrain.wgsl`. Above the full moon's.
+pub const DAYLIGHT_FROM: f32 = 0.15;
+/// Luminance at which they are down to [`DAYLIGHT_SHARE`]; mirrors `DAYLIGHT_FULL`.
+pub const DAYLIGHT_FULL: f32 = 1.2;
+/// Share of a point light that still shows in full sunlight; mirrors `DAYLIGHT_SHARE`.
+pub const DAYLIGHT_SHARE: f32 = 0.08;
+/// Weight of the skylight beside the direct sun, so that open ground sloping away from the sun
+/// counts as day too; mirrors `DAYLIGHT_SKY`.
+pub const DAYLIGHT_SKY: f32 = 3.0;
+
 /// Lights nearer the camera than this (m) draw no flame: the lantern in the player's hand.
 const FLAME_NEAR_M: f64 = 1.5;
 /// Lights farther than this (m) draw no flame (it would be under a pixel).
@@ -54,6 +66,16 @@ pub fn attenuation(dist_m: f32, radius_m: f32) -> f32 {
     let x = dist_m / radius_m;
     let window = (1.0 - x * x * x * x).clamp(0.0, 1.0);
     window * window / (dist_m * dist_m + CORE_M2)
+}
+
+/// Share of the point lights that shows on a surface under direct sunlight of the luminance
+/// `sunlit` and an open sky of `skylight`, of which it sees the share `sky_vis`: all of it at
+/// night and underground, [`DAYLIGHT_SHARE`] at midday, when an eye adapted to the day hardly sees
+/// a fire's light (mirrors `daylight_scale` in `smooth_terrain.wgsl`).
+pub fn daylight_scale(sunlit: f32, skylight: f32, sky_vis: f32) -> f32 {
+    let day = (sunlit + DAYLIGHT_SKY * skylight) * sky_vis;
+    let t = ((day - DAYLIGHT_FROM) / (DAYLIGHT_FULL - DAYLIGHT_FROM)).clamp(0.0, 1.0);
+    1.0 + (DAYLIGHT_SHARE - 1.0) * (t * t * (3.0 - 2.0 * t))
 }
 
 /// Whether `light` can light anything: a finite position, a positive radius and some light.
@@ -256,6 +278,50 @@ mod tests {
         }
         // A flame really moves.
         assert_ne!(flicker(0.6, p, 0.3), flicker(0.6, p, 0.5));
+    }
+
+    #[test]
+    fn point_lights_fade_in_daylight_alone() {
+        use crate::celestial::key_light;
+        const SUN_INTENSITY: f32 = 3.2;
+        // Level ground without skylight under a sun or moon that is `open` to the sky.
+        let on_ground = |sun: Vec3, open: f32| {
+            let key = key_light(sun, SUN_INTENSITY);
+            daylight_scale(key.intensity * key.dir.y.max(0.0), 0.0, open)
+        };
+        let high = |y: f32| Vec3::new((1.0 - y * y).sqrt(), y, 0.0);
+        assert_eq!(
+            on_ground(high(-0.9), 1.0),
+            1.0,
+            "night, under the full moon"
+        );
+        assert_eq!(on_ground(high(0.0), 1.0), 1.0, "sunset");
+        assert_eq!(on_ground(high(0.9), 0.0), 1.0, "a cave at noon");
+        assert!((on_ground(high(0.9), 1.0) - DAYLIGHT_SHARE).abs() < 1.0e-6);
+        // The shaded side of a hill sees the blue sky, a cave does not.
+        assert!(daylight_scale(0.0, 0.4, 1.0) < 0.1);
+        assert_eq!(daylight_scale(0.0, 0.4, 0.0), 1.0);
+        // Smooth and falling in between.
+        let mut prev = daylight_scale(0.0, 0.0, 1.0);
+        for i in 1..=400 {
+            let k = daylight_scale(i as f32 * 0.01, 0.0, 1.0);
+            assert!(k <= prev && prev - k < 0.02 && k >= DAYLIGHT_SHARE - 1.0e-6);
+            prev = k;
+        }
+    }
+
+    #[test]
+    fn the_shader_has_the_same_daylight_curve() {
+        let wgsl = include_str!("../assets/shaders/smooth_terrain.wgsl");
+        for (name, value) in [
+            ("DAYLIGHT_FROM", DAYLIGHT_FROM),
+            ("DAYLIGHT_FULL", DAYLIGHT_FULL),
+            ("DAYLIGHT_SHARE", DAYLIGHT_SHARE),
+            ("DAYLIGHT_SKY", DAYLIGHT_SKY),
+        ] {
+            let line = format!("const {name}: f32 = {value:?};");
+            assert!(wgsl.contains(&line), "{line}");
+        }
     }
 
     #[test]

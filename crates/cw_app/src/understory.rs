@@ -1,4 +1,5 @@
-//! Harvesting the understory with the `H` key (R8 stage 3), and what was harvested in a world.
+//! Harvesting the understory with the `H` key (R8 stage 3), picking loose stones and sticks up
+//! with `E` or `H` (R11 stage 1), and what was taken in a world.
 //!
 //! The drawn shrubs have no voxels (ADR 0009); the biomass belongs to the stands of the simulated
 //! plants under them. So a harvest is a request to the plants
@@ -7,13 +8,16 @@
 //! drawing follows the result: a bush whose stand has nothing to pick keeps its berries, a shrub
 //! is cleared either way. No mass is ever made.
 //!
+//! Loose stones and sticks are part of the drawn landscape alone: their rule in `scatter.ron`
+//! says what material and mass one gives, once, when it leaves the ground.
+//!
 //! What was picked and cleared is kept in `understory_edits.ron` in the world directory; a picked
 //! bush fruits again after a season.
 
 use crate::audio::Cue;
 use crate::survival::SharedPlayer;
 use cw_audio::SfxKind;
-use cw_data::MaterialRegistry;
+use cw_data::{MaterialRegistry, ResolvedPickup};
 use cw_render_smooth::SmoothRenderer;
 use cw_render_smooth::scatter::{ScatterEdits, ScatterHit, ScatterKey};
 use cw_sim_plants::{HarvestRequest, HarvestResult, PlantsHandle};
@@ -125,6 +129,41 @@ impl UnderstoryTool {
         if let Some(request) = self.ask(hit) {
             plants.request_harvest(request);
         }
+    }
+
+    /// Picks the loose item `hit` up: its mass goes to `player` if it was still there.
+    pub fn pick_up(
+        &mut self,
+        hit: &ScatterHit,
+        player: &SharedPlayer,
+        registry: &MaterialRegistry,
+        smooth: &mut SmoothRenderer,
+    ) {
+        let rule = hit.pickup.and_then(|rule| smooth.scatter_pickup(rule));
+        let Some(pickup) = rule.cloned() else {
+            return;
+        };
+        if smooth.mark_picked_up(hit.key) {
+            self.gather(&pickup, player, registry);
+            self.save(smooth);
+        }
+    }
+
+    /// Books one picked up item: mass, message and sound.
+    fn gather(
+        &mut self,
+        pickup: &ResolvedPickup,
+        player: &SharedPlayer,
+        registry: &MaterialRegistry,
+    ) {
+        player.receive(pickup.material, pickup.mass_mg);
+        let name = registry
+            .get(pickup.material)
+            .map_or("unknown", |m| m.display_name.as_str());
+        let kg = pickup.mass_mg as f64 / cw_game::MG_PER_KG;
+        tracing::info!(item = pickup.label, material = name, kg, "picked up");
+        self.say(format!("+ {kg:.1} kg {name} ({})", pickup.label));
+        self.cues.extend(Cue::pickup(registry, pickup.material));
     }
 
     /// The request for `hit`, or `None` while one for the same item is waiting.
@@ -300,6 +339,105 @@ mod tests {
             pos_m: [1.0, 0.0, 1.0],
             distance_m: 1.0,
             fruiting,
+            pickup: None,
+        }
+    }
+
+    /// A stone and a stick lie on the generated scatter, go into the pack with the mass of their
+    /// rule, and stay gone after a reload.
+    #[test]
+    fn a_loose_stone_and_a_stick_reach_the_pack_once_and_stay_gone() {
+        use cw_core::coords::VoxelPos;
+        use cw_data::ScatterRegistry;
+        use cw_render_smooth::scatter::{ScatterCanopy, ScatterPoint, collect_scatter};
+        use cw_render_smooth::{MaterialTable, SmoothTreeInstance};
+        use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
+
+        let mats = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
+        let rules = ScatterRegistry::load_bundled().expect("scatter");
+        let rules = rules.resolve(&mats).expect("rules");
+        let table = MaterialTable::from_registry(&mats);
+        // A meadow with ditches of water, under the crowns of a few trees.
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(256, 64, 256),
+        ));
+        let soil = Voxel::from_material(mats.id_of("topsoil").expect("topsoil"));
+        let water = Voxel::from_material(mats.id_of("water").expect("water"));
+        let chunks: Vec<_> = (0..64).map(|i| ChunkPos::new(i % 8, 0, i / 8)).collect();
+        for c in &chunks {
+            world.mark_loaded_air(*c);
+        }
+        for (x, z) in (0..256).flat_map(|x| (0..256).map(move |z| (x, z))) {
+            for y in 0..10 {
+                let wet = z % 64 < 10 && y > 6;
+                world.set(VoxelPos::new(x, y, z), if wet { water } else { soil });
+            }
+        }
+        let trees =
+            [(4.0, 4.0), (9.0, 9.0), (4.0, 9.0), (18.0, 18.0)].map(|(x, z)| SmoothTreeInstance {
+                anchor_m: [x, 1.0, z],
+                yaw: 0.0,
+                height_m: 10.0,
+                crown_start_frac: 0.35,
+                crown_radius_m: 3.0,
+                trunk_radius_m: 0.3,
+                trunk_color: [0.3; 3],
+                foliage_color: [0.2; 3],
+                conical: false,
+                seed: 1,
+                species_index: 0,
+            });
+        let canopy = ScatterCanopy::from_trees(&trees);
+        let collect = |c: ChunkPos| collect_scatter(&world, &table, &rules, &canopy, c);
+        let placed: Vec<(ChunkPos, ScatterPoint)> = (chunks.iter())
+            .flat_map(|c| collect(*c).into_iter().map(move |p| (*c, p)))
+            .collect();
+
+        let player = SharedPlayer::new(crate::survival::test_player(&mats));
+        let mut tool = UnderstoryTool::default();
+        let mut edits = ScatterEdits::default();
+        let mut taken = Vec::new();
+        for tag in ["stone", "wood"] {
+            let (chunk, point, pickup) = (placed.iter())
+                .find_map(|(c, p)| {
+                    let pickup = rules[usize::from(p.pickup?)].pickup.as_ref()?;
+                    let tags = &mats.get(pickup.material)?.tags;
+                    tags.iter().any(|t| t == tag).then_some((*c, *p, pickup))
+                })
+                .unwrap_or_else(|| panic!("no loose {tag} on the ground"));
+            let key = ScatterKey::of(chunk, &point);
+            assert!(edits.clear(key));
+            tool.gather(pickup, &player, &mats);
+            assert!(tool.status.contains(&pickup.label), "{}", tool.status);
+            let held = player.with_hands(false, pickup.material, |h| {
+                h.inventory.material_mg(pickup.material)
+            });
+            let def_kg = rules[usize::from(point.pickup.expect("loose"))]
+                .rule
+                .pickup
+                .as_ref();
+            let kg = f64::from(def_kg.expect("rule").mass_kg);
+            assert_eq!(held, (kg * 1.0e6).round() as u64);
+            taken.push((chunk, key));
+        }
+        assert_eq!(
+            tool.cues.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            [SfxKind::DigHard, SfxKind::ChopWood]
+        );
+
+        let dir = std::env::temp_dir().join(format!("cw_pickup_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        store(&dir.join(SAVE_FILE), &edits).expect("writes");
+        let loaded = load(&dir.join(SAVE_FILE)).expect("reads");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        assert_eq!(loaded, edits);
+        for (chunk, key) in taken {
+            let mut again = collect(chunk);
+            let before = again.len();
+            assert!(loaded.apply(chunk, &mut again));
+            assert!(again.len() < before);
+            assert!(again.iter().all(|p| ScatterKey::of(chunk, p) != key));
         }
     }
 

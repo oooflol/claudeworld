@@ -6,7 +6,9 @@ use crate::sim_industry::{IndustryTool, corner_m, ember_temp_k, size_m};
 use cw_core::glam::{DVec3, Vec3};
 use cw_core::ids::MaterialId;
 use cw_data::{MachineDef, MachineRole, MaterialRegistry};
-use cw_render_smooth::machines::{EMBERS, MachineLook, machine_mesh, outlet_m, pipe_mesh, top_m};
+use cw_render_smooth::machines::{
+    EMBERS, MachineLook, fittings, machine_mesh, outlet_m, pipe_mesh, top_m,
+};
 use cw_render_smooth::plumes::Plume;
 use cw_render_smooth::{MaterialGlow, MicroDeviceInstance, MicroDeviceMesh, WireMeshes, WireSpan};
 use cw_sim_chem::{IndustrySnapshot, MachineId, MachineSnapshot};
@@ -146,13 +148,14 @@ pub fn plumes(industry: &IndustryTool) -> Vec<Plume> {
     let mut out = Vec::new();
     for (m, def, foot) in snap.machines.iter().filter_map(|m| placed(industry, m)) {
         let size = size_m(def);
+        let wide = fittings(size);
         let outlet = foot + outlet_m(def.role, size).as_dvec3();
         if m.lit {
             let draught = (m.burn_w as f32 / def.max_power_in_w.max(1.0)).clamp(0.0, 1.0);
             let share = BANKED_SMOKE + (1.0 - BANKED_SMOKE) * draught.sqrt();
             out.push(Plume {
                 base_m: outlet,
-                radius_m: 0.09,
+                radius_m: 0.09 * wide,
                 height_m: 2.2 + 2.6 * share,
                 density_per_m: SMOKE_PER_M * share,
                 albedo: 0.38,
@@ -173,7 +176,7 @@ pub fn plumes(industry: &IndustryTool) -> Vec<Plume> {
             };
             out.push(Plume {
                 base_m,
-                radius_m: 0.05,
+                radius_m: 0.05 * wide,
                 height_m: 0.9 + 1.5 * share,
                 density_per_m: STEAM_PER_M * share,
                 albedo: 0.93,

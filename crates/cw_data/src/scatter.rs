@@ -75,6 +75,32 @@ pub struct PhysicalProp {
     pub stamp: StampShape,
 }
 
+/// Heaviest loose item a hand may pick up, kg.
+pub const MAX_PICKUP_KG: f32 = 30.0;
+
+/// What the player gets for picking an item of a rule up by hand (loose stones, fallen sticks).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScatterPickup {
+    /// Name of the material it is made of (a solid or granular one).
+    pub material: String,
+    /// Mass of one item, kg.
+    pub mass_kg: f32,
+    /// What the prompt calls it.
+    pub label: String,
+}
+
+/// A [`ScatterPickup`] with its material resolved and its mass in the inventory's unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedPickup {
+    /// The material.
+    pub material: MaterialId,
+    /// Mass of one item, mg.
+    pub mass_mg: u64,
+    /// What the prompt calls it.
+    pub label: String,
+}
+
 /// One placement rule.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,6 +165,10 @@ pub struct ScatterRule {
     /// Stamp the props into the voxels at generation (worldgen) instead of drawing them only.
     #[serde(default)]
     pub physical: Option<PhysicalProp>,
+    /// The items can be picked up by hand, for this material (not for physical props, which are
+    /// dug as voxels).
+    #[serde(default)]
+    pub pickup: Option<ScatterPickup>,
     /// Prey that seeks shrub cover may hide in these items (dense shrubs, fern beds). The app
     /// hands them to the animal simulation as cover; nothing matches on the rule's name.
     #[serde(default)]
@@ -180,6 +210,8 @@ pub struct ResolvedScatterRule {
     pub surfaces: Vec<MaterialId>,
     /// Material of the stamped voxels of a physical rule.
     pub physical_material: Option<MaterialId>,
+    /// What picking an item up gives, for the rules of loose items.
+    pub pickup: Option<ResolvedPickup>,
 }
 
 impl ResolvedScatterRule {
@@ -371,10 +403,53 @@ impl ScatterRegistry {
                 rule: r.clone(),
                 surfaces,
                 physical_material,
+                pickup: r
+                    .pickup
+                    .as_ref()
+                    .map(|p| resolve_pickup(r, p, materials))
+                    .transpose()?,
             });
         }
         Ok(out)
     }
+}
+
+/// Checks the pickup of a rule and resolves its material.
+fn resolve_pickup(
+    r: &ScatterRule,
+    p: &ScatterPickup,
+    materials: &MaterialRegistry,
+) -> Result<ResolvedPickup, DataError> {
+    if r.physical.is_some() {
+        return Err(bad(&r.name, "a physical prop is dug, not picked up"));
+    }
+    if p.label.trim().is_empty() {
+        return Err(bad(&r.name, "the pickup label must not be empty"));
+    }
+    if !(p.mass_kg.is_finite() && p.mass_kg > 0.0 && p.mass_kg <= MAX_PICKUP_KG) {
+        return Err(bad(
+            &r.name,
+            format!(
+                "pickup mass_kg must be within (0, {MAX_PICKUP_KG}], got {}",
+                p.mass_kg
+            ),
+        ));
+    }
+    let id = materials
+        .id_of(&p.material)
+        .ok_or_else(|| bad(&r.name, format!("unknown pickup material `{}`", p.material)))?;
+    let held = |phase| matches!(phase, Phase::Solid | Phase::Granular);
+    if !materials.get(id).is_some_and(|m| held(m.phase)) {
+        return Err(bad(
+            &r.name,
+            format!("pickup material `{}` cannot be held", p.material),
+        ));
+    }
+    Ok(ResolvedPickup {
+        material: id,
+        mass_mg: (f64::from(p.mass_kg) * 1.0e6).round() as u64,
+        label: p.label.clone(),
+    })
 }
 
 /// Checks the elevation band, clustering and style fields of a rule.
@@ -572,6 +647,39 @@ mod tests {
             .expect("parse")
             .validate(&mats)
             .expect("valid");
+    }
+
+    #[test]
+    fn loose_items_resolve_to_exact_mass_and_bad_pickups_are_rejected() {
+        let mats = materials();
+        let resolved = ScatterRegistry::load_bundled()
+            .expect("scatter.ron")
+            .resolve(&mats)
+            .expect("resolved");
+        // The way out of the bare hands: loose stone and loose wood lie around.
+        for tag in ["stone", "wood"] {
+            let found = resolved.iter().filter_map(|r| r.pickup.as_ref()).any(|p| {
+                let m = mats.get(p.material).expect("material");
+                p.mass_mg > 0 && m.tags.iter().any(|t| t == tag)
+            });
+            assert!(found, "no loose {tag}");
+        }
+        let with = |pickup: &str| {
+            let text = understory_rule("Boulder", &format!("pickup: Some({pickup})"));
+            parse(&text).expect("parse").resolve(&mats)
+        };
+        let good = "(material: \"granite\", mass_kg: 1.5, label: \"loose stone\")";
+        let p = with(good).expect("valid")[0].pickup.clone().expect("loose");
+        assert_eq!((p.mass_mg, p.label.as_str()), (1_500_000, "loose stone"));
+        for (from, to) in [
+            ("granite", "unobtainium"),
+            ("granite", "water"),
+            ("1.5", "0.0"),
+            ("1.5", "1000.0"),
+            ("loose stone", " "),
+        ] {
+            assert!(with(&good.replace(from, to)).is_err(), "{from} -> {to}");
+        }
     }
 
     #[test]
