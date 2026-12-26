@@ -360,3 +360,93 @@ fn digging_the_ground_removes_the_item() {
     }
     assert!(after.len() < before, "{} -> {}", before, after.len());
 }
+
+/// Voxels of the test world whose columns a vine hangs in, from its anchor to its lowest leaf.
+fn hanging_column(world: &VoxelWorld, table: &MaterialTable, p: &ScatterPoint) -> bool {
+    let q = Quat::from_array(p.rot);
+    let vox = |v: f32| (v / VOXEL_SIZE_M).floor() as i32;
+    super::super::vine_mesh()
+        .vertices
+        .iter()
+        .map(|v| Vec3::from(v.pos))
+        // What lies on the ledge or at its edge may touch the ledge.
+        .filter(|v| v.y < -0.15)
+        .map(|v| Vec3::from(p.pos_m) + q * (v * p.scale))
+        .all(|v| {
+            let at = VoxelPos::new(vox(v.x), vox(v.y), vox(v.z));
+            let m = table.entry(world.get(at).material().index());
+            !m.solid && !m.liquid
+        })
+}
+
+#[test]
+fn vines_hang_only_where_there_is_open_air_below() {
+    let reg = MaterialRegistry::load_bundled().expect("materials");
+    let (mut world, table, _) = test_world(&reg);
+    let canopy = ScatterCanopy::default();
+    let rules = ScatterRegistry::parse(
+        "(rules: [(name: \"t\", kind: HangingVine, density_per_100m2: 700.0, surface_materials: [\"granite\"], slope_range_deg: (50.0, 90.0), scale_range: (0.5, 1.0), align_to_normal: 0.0, sink_m: 0.0, tint_srgb: (60, 90, 40), autumn_tint_srgb: Some((170, 40, 30)), roughness: 0.9)])",
+        std::path::Path::new("test.ron"),
+    )
+    .expect("parse")
+    .resolve(&reg)
+    .expect("resolve");
+    // Flat ground has no edge to hang from.
+    let granite = Voxel::from_material(reg.id_of("granite").expect("granite"));
+    let fill = |world: &mut VoxelWorld, x: [i32; 2], y: [i32; 2], z: [i32; 2], v: Voxel| {
+        for x in x[0]..x[1] {
+            for y in y[0]..y[1] {
+                for z in z[0]..z[1] {
+                    world.set(VoxelPos::new(x, y, z), v);
+                }
+            }
+        }
+    };
+    fill(&mut world, [0, 128], [9, 10], [0, 128], granite);
+    assert!(collect_all(&world, &table, &rules, &canopy).is_empty());
+    // A 0.9 m step is too low for the smallest vine (1.25 m).
+    fill(&mut world, [10, 40], [10, 19], [10, 40], granite);
+    assert!(collect_all(&world, &table, &rules, &canopy).is_empty());
+    // A 2 m block: vines all around its rim, shortened to the drop.
+    fill(&mut world, [10, 40], [19, 30], [10, 40], granite);
+    let low = collect_all(&world, &table, &rules, &canopy);
+    assert!(low.len() > 15, "{} vines", low.len());
+    assert_eq!(low, collect_all(&world, &table, &rules, &canopy));
+    for p in &low {
+        assert_eq!(usize::from(p.mesh), super::super::MESH_VINE);
+        assert!((p.pos_m[1] - 3.0).abs() < 1.0e-4, "on the rim: {p:?}");
+        assert!(p.scale >= 0.5 && p.scale * 2.5 <= 1.9, "{p:?}");
+        assert!(hanging_column(&world, &table, p), "clips: {p:?}");
+        assert!(p.season.autumn_srgb.is_some());
+    }
+    // A cave through a 3.4 m high block: its ceiling is 1.8 m up and only its mouths have daylight.
+    fill(&mut world, [60, 120], [10, 44], [60, 120], granite);
+    fill(&mut world, [80, 100], [10, 28], [60, 120], Voxel::AIR);
+    let all = collect_all(&world, &table, &rules, &canopy);
+    for p in &all {
+        assert!(hanging_column(&world, &table, p), "clips: {p:?}");
+    }
+    let ceiling: Vec<_> = all
+        .iter()
+        .filter(|p| (p.pos_m[1] - 2.8).abs() < 1.0e-3)
+        .collect();
+    assert!(ceiling.len() > 5, "{} at the cave mouths", ceiling.len());
+    for p in &ceiling {
+        let from_mouth = (p.pos_m[2] - 6.0).min(12.0 - p.pos_m[2]);
+        assert!(from_mouth < 2.6, "{from_mouth} m inside the cave");
+    }
+    // Water below is not open air, and a floor raised under the rim removes the vines.
+    let water = Voxel::from_material(reg.id_of("water").expect("water"));
+    fill(&mut world, [0, 10], [10, 22], [0, 60], water);
+    fill(&mut world, [40, 50], [10, 22], [0, 60], granite);
+    let after = collect_all(&world, &table, &rules, &canopy);
+    let at_x = |v: &[ScatterPoint], x: f32| {
+        let on =
+            |p: &&ScatterPoint| (p.pos_m[0] - x).abs() < 0.06 && (1.4..3.6).contains(&p.pos_m[2]);
+        v.iter().filter(on).count()
+    };
+    for x in [1.0, 4.0] {
+        assert!(at_x(&low, x) > 0, "vines at x = {x}");
+        assert_eq!(at_x(&after, x), 0, "vines over a filled drop at x = {x}");
+    }
+}

@@ -1,6 +1,6 @@
 //! Landscape scatter: angular boulders, cliff-foot talus, fallen logs, snags, woody shrubs and
 //! the understory (hazel, juniper, berry bushes, bracken, saplings, sedges, moss, fungi and leaf
-//! litter) that stand on the live voxel surface.
+//! litter) that stand on the live voxel surface, and vines that hang over its edges.
 //!
 //! * **Rules** are data (`assets/data/scatter.ron`, [`cw_data::ScatterRegistry`]); nothing here
 //!   names a material, a species or a rule.
@@ -39,12 +39,13 @@ pub use place::collect_scatter;
 pub use props::{boulder_mesh, log_mesh, shrub_mesh, snag_mesh};
 pub use understory::{
     berry_bush_meshes, bracken_mesh, fungi_mesh, hazel_mesh, juniper_mesh, litter_mesh, moss_mesh,
-    sapling_mesh, sedge_mesh,
+    sapling_mesh, sedge_mesh, vine_mesh,
 };
 
 use crate::botanical::BotMesh;
+use crate::foliage_season::SeasonLook;
 use cw_core::glam::{Vec2, Vec3};
-use cw_data::ScatterKind;
+use cw_data::{BarkStyle, ScatterKind};
 use std::f32::consts::TAU;
 
 /// Items are culled (and shrunk away) beyond this distance at most, m.
@@ -66,7 +67,8 @@ const MESH_SEDGE: usize = MESH_SAPLING + 1;
 const MESH_MOSS: usize = MESH_SEDGE + 1;
 const MESH_FUNGI: usize = MESH_MOSS + 1;
 const MESH_LITTER: usize = MESH_FUNGI + 1;
-const MESH_COUNT: usize = MESH_LITTER + 1;
+const MESH_VINE: usize = MESH_LITTER + 1;
+const MESH_COUNT: usize = MESH_VINE + 1;
 
 /// Vertex part: bare rock.
 pub const PART_ROCK: f32 = 0.0;
@@ -106,6 +108,7 @@ fn look(kind: ScatterKind) -> Look {
         ScatterKind::MossCushion => (MESH_MOSS, 45.0, true),
         ScatterKind::FloorFungi => (MESH_FUNGI, 40.0, true),
         ScatterKind::LeafLitter => (MESH_LITTER, 45.0, true),
+        ScatterKind::HangingVine => (MESH_VINE, 100.0, true),
     };
     Look { mesh, cull_m, thin }
 }
@@ -125,7 +128,9 @@ fn cast(slot: usize) -> Cast {
         s if s < BOULDER_VARIANTS => Cast::None,
         s if s < 2 * BOULDER_VARIANTS => Cast::Opaque,
         MESH_LOG | MESH_SNAG => Cast::Opaque,
-        MESH_SHRUB | MESH_HAZEL | MESH_JUNIPER | MESH_BERRY | MESH_SAPLING => Cast::Leafy,
+        MESH_SHRUB | MESH_HAZEL | MESH_JUNIPER | MESH_BERRY | MESH_SAPLING | MESH_VINE => {
+            Cast::Leafy
+        }
         _ => Cast::None,
     }
 }
@@ -137,6 +142,9 @@ struct Motion {
     flex: f32,
     /// Height of the dark contact band at the foot, m of the nominal mesh (0: none).
     contact_m: f32,
+    /// Whether it hangs down from its anchor (its free end is below, and its local +z faces away
+    /// from the wall it must not swing into).
+    hangs: bool,
 }
 
 fn motion(slot: usize) -> Motion {
@@ -152,9 +160,14 @@ fn motion(slot: usize) -> Motion {
         MESH_SEDGE => (1.0, 0.15),
         MESH_MOSS => (0.0, 0.06),
         MESH_FUNGI => (0.0, 0.04),
+        MESH_VINE => (0.5, 0.0),
         _ => (0.0, 0.0),
     };
-    Motion { flex, contact_m }
+    Motion {
+        flex,
+        contact_m,
+        hangs: slot == MESH_VINE,
+    }
 }
 
 /// Whether the items of a mesh slot can be cleared away by the player (the woody mid-story and
@@ -179,7 +192,7 @@ pub struct ScatterVertex {
     /// Bark (u around, v metres along), leaf-card or cut-face coordinates.
     pub uv: [f32; 2],
     /// x: part (`PART_*`), y: ambient factor (crevice AO of rock, tint of leaves), z: leaf style
-    /// layer, w: accent share of a soft part (0 the rule's tint, 1 its accent colour), or 1 on the
+    /// layer (bark: the bark style layer), w: accent share of a soft part (0 the rule's tint, 1 its accent colour), or 1 on the
     /// bark of living stems (twig bark colour instead of the tint).
     pub data: [f32; 4],
 }
@@ -301,6 +314,12 @@ impl ScatterMesh {
             )
             .normalize_or(Vec3::Y);
             let leaf = v.extra[0] > 128;
+            // Living stems are young wood in smooth bark, whatever the mesher's bark.
+            let layer = if twig_bark && !leaf {
+                BarkStyle::Smooth.layer()
+            } else {
+                v.extra[1]
+            };
             self.vertices.push(ScatterVertex {
                 pos: v.pos,
                 normal: n.to_array(),
@@ -308,7 +327,7 @@ impl ScatterMesh {
                 data: [
                     if leaf { PART_LEAF } else { PART_BARK },
                     f32::from(v.extra[2]) / 255.0 * 1.25,
-                    f32::from(v.extra[1]),
+                    f32::from(layer),
                     if twig_bark && !leaf { 1.0 } else { 0.0 },
                 ],
             });
@@ -355,6 +374,8 @@ pub struct ScatterPoint {
     pub mesh: u8,
     /// Leaf-card layer replacing the mesh's own, if the rule names one.
     pub style: Option<u8>,
+    /// Autumn and blossom colours of the leaf cards.
+    pub season: SeasonLook,
     /// Distance at which the item has shrunk away, m.
     pub fade_m: f32,
     /// Whether the companion fruit mesh is drawn with it (berry bushes until harvested).
@@ -392,6 +413,7 @@ impl ScatterPoint {
             roughness,
             mesh: variant,
             style: None,
+            season: SeasonLook::default(),
             fade_m: CULL_DISTANCE_M,
             fruit: false,
             animal_cover: false,
@@ -402,7 +424,7 @@ impl ScatterPoint {
 }
 
 /// All meshes in slot order: boulders at LOD 0 and 1, log, snag, shrub, hazel, juniper, berry
-/// bush and its fruit, bracken, sapling, sedge, moss, fungi, litter.
+/// bush and its fruit, bracken, sapling, sedge, moss, fungi, litter, hanging vine.
 pub fn scatter_meshes() -> Vec<ScatterMesh> {
     let mut v: Vec<ScatterMesh> = (0..BOULDER_VARIANTS).map(|i| boulder_mesh(i, 0)).collect();
     v.extend((0..BOULDER_VARIANTS).map(|i| boulder_mesh(i, 1)));
@@ -421,6 +443,7 @@ pub fn scatter_meshes() -> Vec<ScatterMesh> {
         moss_mesh(),
         fungi_mesh(),
         litter_mesh(),
+        vine_mesh(),
     ]);
     v
 }
@@ -450,8 +473,13 @@ mod tests {
         for (i, m) in all.iter().enumerate() {
             assert!(valid(m), "mesh {i}");
             let (lo, hi) = m.bounds();
-            // Sits on the ground plane (a log or snag has its feet at y = 0 within a hand).
-            assert!(lo.y > -0.15 && lo.y < 0.25, "mesh {i}: lowest {}", lo.y);
+            // Sits on the ground plane (a log or snag has its feet at y = 0 within a hand); a vine
+            // hangs from it.
+            if i == MESH_VINE {
+                assert!(hi.y < 0.35 && lo.y < -2.0, "mesh {i}: {lo} {hi}");
+            } else {
+                assert!(lo.y > -0.15 && lo.y < 0.25, "mesh {i}: lowest {}", lo.y);
+            }
             let t = m.triangle_count();
             let (min_t, max_t) = match i {
                 0..=2 => (800, 1500),
@@ -481,6 +509,7 @@ mod tests {
             FloorFungi,
             LeafLitter,
             SedgeClump,
+            HangingVine,
         ] {
             let l = look(kind);
             assert!(l.mesh < MESH_COUNT && l.mesh != MESH_BERRY_FRUIT);
@@ -488,7 +517,7 @@ mod tests {
         }
         // Floor clutter fades well before the shrubs; the woody mid-story casts shadows.
         assert!(look(MossCushion).cull_m < 50.0 && look(HazelShrub).cull_m >= 90.0);
-        for kind in [HazelShrub, JuniperShrub, BerryBush, Sapling] {
+        for kind in [HazelShrub, JuniperShrub, BerryBush, Sapling, HangingVine] {
             assert_eq!(cast(look(kind).mesh), Cast::Leafy);
         }
         assert_eq!(cast(MESH_BERRY_FRUIT), Cast::None);
@@ -517,8 +546,10 @@ mod tests {
         for kind in [HazelShrub, JuniperShrub, BerryBush, Bracken, Sapling] {
             assert!(clearable(look(kind).mesh as u8), "{kind:?}");
         }
+        assert!(flex(HangingVine) > 0.0 && motion(MESH_VINE).hangs);
         for slot in 0..MESH_COUNT {
             let m = motion(slot);
+            assert_eq!(m.hangs, slot == MESH_VINE);
             assert!((0.0..=1.0).contains(&m.flex) && (0.0..0.5).contains(&m.contact_m));
         }
     }

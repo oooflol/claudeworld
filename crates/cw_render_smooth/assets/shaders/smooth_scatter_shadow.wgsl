@@ -20,6 +20,7 @@ struct ScShadowIn {
     @location(6) ic: vec4<f32>,
     @location(7) ia: vec4<f32>,
     @location(8) ifade: vec4<f32>,
+    @location(9) iseason: vec2<f32>,
 }
 
 fn sc_shadow_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {

@@ -29,6 +29,12 @@
 //           shrubs add 2 to 8 kPa to the bank soil (the root-reinforced soil of a stream bank).
 //   [Jo13]  Jones et al. 2013 / Brady and Weil 2016: soil organic N 0.1 to 0.5 % of the topsoil
 //           mass, mineralisation 1 to 5 % of the organic N per year, Q10 about 2.
+//
+// Look (all optional, read by the smooth renderer only; tuned by eye, not measured):
+//   bark_style         Furrowed (default) | Peeling | Scaly | Smooth | Grooved
+//   evergreen          true keeps the foliage colour all year (excludes autumn_tint_srgb)
+//   autumn_tint_srgb   colour the foliage turns to; without it the renderer picks one by leaf type
+//   blossom_tint_srgb  colour of the spring blossom or catkins
 (
     soil: (
         days_per_year: 120.0, // M7a decision 6
@@ -105,6 +111,9 @@
             foliage_material: "foliage",
             trunk_material: Some("oak_wood"),
             fruit_material: None,
+            // Look: russet to amber-copper.
+            bark_style: Furrowed,
+            autumn_tint_srgb: Some((166, 98, 42)),
             // Architecture (sturdy flared trunk, gnarled forking limbs, broad lobed dome).
             morphology: Some((
                 form: Tree,
@@ -161,6 +170,9 @@
             foliage_material: "conifer_needles",
             trunk_material: Some("conifer_wood"),
             fruit_material: None,
+            // Look: evergreen.
+            bark_style: Scaly,
+            evergreen: true,
             // Architecture (single leader, tiered whorls tapering to a spire).
             morphology: Some((
                 form: Tree,
@@ -329,6 +341,10 @@
             foliage_material: "foliage",
             trunk_material: Some("oak_wood"),
             fruit_material: Some("berries"),
+            // Look: crimson; pale pink bramble flowers.
+            bark_style: Smooth,
+            autumn_tint_srgb: Some((156, 54, 38)),
+            blossom_tint_srgb: Some((248, 224, 228)),
             // Architecture (several stems from the base, dense leafy mound with berries).
             morphology: Some((
                 form: Shrub,
@@ -386,6 +402,9 @@
             foliage_material: "light_foliage",
             trunk_material: Some("birch_wood"),
             fruit_material: None,
+            // Look: bright golden yellow.
+            bark_style: Peeling,
+            autumn_tint_srgb: Some((234, 186, 42)),
             // Architecture (slender upright trunk, fine ascending branches with drooping tips, airy crown).
             morphology: Some((
                 form: Tree,
@@ -442,6 +461,10 @@
             foliage_material: "light_foliage",
             trunk_material: Some("willow_wood"),
             fruit_material: None,
+            // Look: pale yellow-olive; yellow catkins.
+            bark_style: Grooved,
+            autumn_tint_srgb: Some((190, 182, 92)),
+            blossom_tint_srgb: Some((222, 216, 132)),
             // Architecture (broad gnarled crown, terminal shoots weep into hanging curtains).
             morphology: Some((
                 form: Tree,
@@ -498,6 +521,8 @@
             foliage_material: "fern_frond",
             trunk_material: None,
             fruit_material: None,
+            // Look: copper.
+            autumn_tint_srgb: Some((166, 96, 44)),
             // Architecture (arching fronds from a basal rosette, pinnae along each frond).
             morphology: Some((
                 form: Herb,
@@ -555,6 +580,9 @@
             foliage_material: "conifer_needles",
             trunk_material: Some("conifer_wood"),
             fruit_material: None,
+            // Look: evergreen.
+            bark_style: Scaly,
+            evergreen: true,
             morphology: Some((
                 form: Tree,
                 max_height_m: 24.0,
@@ -610,6 +638,9 @@
             foliage_material: "light_foliage",
             trunk_material: Some("conifer_wood"),
             fruit_material: None,
+            // Look: golden amber: the needles are shed.
+            bark_style: Grooved,
+            autumn_tint_srgb: Some((222, 156, 38)),
             morphology: Some((
                 form: Tree,
                 max_height_m: 25.0,
@@ -665,6 +696,9 @@
             foliage_material: "conifer_needles",
             trunk_material: Some("conifer_wood"),
             fruit_material: None,
+            // Look: evergreen.
+            bark_style: Scaly,
+            evergreen: true,
             morphology: Some((
                 form: Tree,
                 max_height_m: 3.5,
@@ -721,6 +755,9 @@
             foliage_material: "foliage",
             trunk_material: Some("willow_wood"),
             fruit_material: None,
+            // Look: copper-orange.
+            bark_style: Smooth,
+            autumn_tint_srgb: Some((196, 110, 42)),
             morphology: Some((
                 form: Tree,
                 max_height_m: 22.0,
@@ -777,6 +814,9 @@
             foliage_material: "light_foliage",
             trunk_material: Some("birch_wood"),
             fruit_material: None,
+            // Look: clear yellow.
+            bark_style: Smooth,
+            autumn_tint_srgb: Some((242, 196, 40)),
             morphology: Some((
                 form: Tree,
                 max_height_m: 15.0,
@@ -833,6 +873,9 @@
             foliage_material: "foliage",
             trunk_material: Some("willow_wood"),
             fruit_material: None,
+            // Look: leaves fall almost green.
+            bark_style: Furrowed,
+            autumn_tint_srgb: Some((130, 124, 54)),
             morphology: Some((
                 form: Tree,
                 max_height_m: 18.0,
@@ -888,6 +931,10 @@
             foliage_material: "light_foliage",
             trunk_material: Some("oak_wood"),
             fruit_material: None,
+            // Look: butter yellow; pale yellow catkins.
+            bark_style: Smooth,
+            autumn_tint_srgb: Some((214, 176, 60)),
+            blossom_tint_srgb: Some((226, 208, 112)),
             morphology: Some((
                 form: Shrub,
                 max_height_m: 4.0,
@@ -943,6 +990,9 @@
             foliage_material: "conifer_needles",
             trunk_material: Some("conifer_wood"),
             fruit_material: Some("berries"),
+            // Look: evergreen.
+            bark_style: Grooved,
+            evergreen: true,
             morphology: Some((
                 form: Shrub,
                 max_height_m: 2.2,
@@ -998,6 +1048,9 @@
             foliage_material: "wildflower",
             trunk_material: Some("willow_wood"),
             fruit_material: None,
+            // Look: evergreen.
+            bark_style: Smooth,
+            evergreen: true,
             morphology: Some((
                 form: Shrub,
                 max_height_m: 0.7,
@@ -1053,6 +1106,8 @@
             foliage_material: "grass",
             trunk_material: None,
             fruit_material: None,
+            // Look: straw.
+            autumn_tint_srgb: Some((192, 162, 98)),
             morphology: Some((
                 form: Herb,
                 max_height_m: 2.0,

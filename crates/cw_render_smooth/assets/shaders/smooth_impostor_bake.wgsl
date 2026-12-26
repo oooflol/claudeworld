@@ -12,7 +12,7 @@ struct Tile {
 
 @group(1) @binding(0) var leaf_tex: texture_2d_array<f32>;
 @group(1) @binding(1) var leaf_samp: sampler;
-@group(1) @binding(3) var bark_albedo: texture_2d<f32>;
+@group(1) @binding(3) var bark_albedo: texture_2d_array<f32>;
 @group(1) @binding(5) var bark_samp: sampler;
 
 struct BakeIn {
@@ -34,9 +34,6 @@ struct BakeOut {
     @location(0) albedo: vec4<f32>,
     @location(1) normal: vec4<f32>,
 }
-
-// Metres of branch per repeat of the bark texture along `v` (as in smooth_trees.wgsl).
-const BARK_TILE_M: f32 = 0.9;
 
 @vertex
 fn vs_bake(v: BakeIn) -> BakeVs {
@@ -63,7 +60,7 @@ fn fs_bake(in: BakeVs) -> BakeOut {
     let t = textureSample(leaf_tex, leaf_samp, in.uv, i32(in.kind.y));
     // Wood is averaged over the bark texture: the tile is far too small for its detail.
     let buv = vec2<f32>(in.uv.x, in.uv.y / BARK_TILE_M);
-    let b = textureSampleLevel(bark_albedo, bark_samp, buv, 4.0).rgb * (1.0 / 0.85);
+    let b = textureSampleLevel(bark_albedo, bark_samp, buv, i32(in.kind.y), 4.0).rgb * BARK_GAIN;
     if (is_leaf && t.a < 0.5) {
         discard;
     }

@@ -34,7 +34,8 @@ const MAX_INSTANCES: usize = 48_000;
 
 /// Per-instance data: camera-relative position and scale, orientation, colour and roughness,
 /// accent colour and card layer override (`-1`: the mesh's own), fade distance (m),
-/// flexibility, 0, contact band height (m).
+/// flexibility, whether it hangs (1) or stands (0), contact band height (m), and the season codes
+/// of the leaf cards ([`crate::foliage_season::SeasonLook::codes`]).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ScatterInstGpu {
@@ -43,12 +44,14 @@ struct ScatterInstGpu {
     color_rough: [f32; 4],
     accent_style: [f32; 4],
     fade: [f32; 4],
+    season: [f32; 2],
 }
 
 const VERTEX_ATTRS: [wgpu::VertexAttribute; 4] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4];
-const INSTANCE_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
-    4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4
+const INSTANCE_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+    4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4,
+    9 => Float32x2
 ];
 
 /// What the last prepared frame holds.
@@ -314,10 +317,12 @@ impl ScatterGpu {
 
     /// Appends the feet of the items within about `radius_m` of `centre` (where the ground is,
     /// and what grows there: the ambient particles hover over them), as world positions with
-    /// the item's mesh slot.
+    /// the item's mesh slot. Hanging items have none.
     pub(crate) fn ground_anchors(&self, centre: DVec3, radius_m: f64, out: &mut Vec<(Vec3, u8)>) {
         self.near(centre, radius_m, |p| {
-            out.push((Vec3::from(p.pos_m), p.mesh))
+            if !motion(usize::from(p.mesh)).hangs {
+                out.push((Vec3::from(p.pos_m), p.mesh));
+            }
         });
     }
 
@@ -472,7 +477,8 @@ impl ScatterGpu {
                         p.accent[2],
                         p.style.map_or(-1.0, f32::from),
                     ],
-                    fade: [p.fade_m, m.flex, 0.0, m.contact_m],
+                    fade: [p.fade_m, m.flex, f32::from(u8::from(m.hangs)), m.contact_m],
+                    season: p.season.codes(),
                 };
                 let boulder = kind < BOULDER_VARIANTS;
                 // Boulders have a coarse twin that main and shadow draws use farther out.
@@ -821,8 +827,8 @@ mod tests {
     #[test]
     fn instance_layout_matches_the_struct() {
         let last = INSTANCE_ATTRS[INSTANCE_ATTRS.len() - 1];
-        assert_eq!(last.offset as usize + 16, size_of::<ScatterInstGpu>());
-        assert_eq!(size_of::<ScatterInstGpu>(), 80);
+        assert_eq!(last.offset as usize + 8, size_of::<ScatterInstGpu>());
+        assert_eq!(size_of::<ScatterInstGpu>(), 88);
     }
 
     #[test]

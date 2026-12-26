@@ -2136,7 +2136,7 @@ impl SmoothRenderer {
         plants: &PlantRegistry,
         materials: &MaterialRegistry,
     ) {
-        let species: Vec<(u16, cw_data::PlantMorphology)> = plants
+        let species: Vec<crate::botanical::TreeSpecies> = plants
             .iter()
             .filter(|(_, s)| {
                 s.morphology.is_some()
@@ -2145,7 +2145,7 @@ impl SmoothRenderer {
                         .as_ref()
                         .is_none_or(|t| materials.id_of(t).is_some())
             })
-            .filter_map(|(id, s)| s.morphology.clone().map(|m| (id.0, m)))
+            .filter_map(|(id, s)| crate::botanical::TreeSpecies::of(id, s))
             .collect();
         let tier = self.trees.tier();
         self.trees.init_species(&self.device, queue, species, tier);

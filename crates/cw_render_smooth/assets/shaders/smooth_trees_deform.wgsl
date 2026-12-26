@@ -113,7 +113,9 @@ fn wind_lean(w: Wind, xz: vec2<f32>) -> f32 {
 
 // ---- Botanical (species mesh) trees ----
 // Mesh space: metres divided by the skeleton height (y up, base at 0), scaled by the instance
-// height. `extra` = (part: 0 wood / 1 leaf card, style layer / 3, ambient tint / 1.25, wind weight).
+// height. `extra` = (part: 0 wood / 1 leaf card, layer / 255 of the leaf style or, on wood, of the
+// bark style, ambient tint / 1.25, wind weight); `normal.w` = 1 on dead weathered wood. The
+// instance's `ib` = (height, autumn code, blossom code, unused), see smooth_season.wgsl.
 
 struct BotIn {
     @location(0) pos: vec3<f32>,
@@ -154,7 +156,7 @@ fn bot_place(v: BotIn, w: Wind) -> vec3<f32> {
 // Instance: `ba` = camera-relative body pivot and tree height (m), `bb` = body rotation,
 // `bc` = previous pivot (relative to this frame's camera) and the lower clip height (mesh space),
 // `bd` = previous rotation, `be` = tree base in body-local metres and yaw, `bf` = bark colour and
-// the upper clip height, `bg` = foliage colour and the seed (bits).
+// the upper clip height, `bg` = foliage colour and the seed (bits), `bh` = autumn and blossom code.
 
 struct BotBodyIn {
     @location(0) pos: vec3<f32>,
@@ -168,6 +170,7 @@ struct BotBodyIn {
     @location(8) be: vec4<f32>,
     @location(9) bf: vec4<f32>,
     @location(10) bg: vec4<f32>,
+    @location(11) bh: vec2<f32>,
 }
 
 fn body_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {

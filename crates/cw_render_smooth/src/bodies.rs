@@ -258,6 +258,7 @@ struct TreeBodyInstGpu {
     e: [f32; 4],
     f: [f32; 4],
     g: [f32; 4],
+    h: [f32; 2],
 }
 
 /// An end-grain cap (mirrors `vs_cap`).
@@ -321,9 +322,9 @@ const DISC_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Flo
 const CAP_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4
 ];
-const TREE_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+const TREE_ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
     4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4,
-    8 => Float32x4, 9 => Float32x4, 10 => Float32x4
+    8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x2
 ];
 
 fn instance_layout(
@@ -768,6 +769,7 @@ impl BodiesGpu {
                             t.foliage_color[2],
                             f32::from_bits(t.seed),
                         ],
+                        h: botanical.season_codes(slot),
                     });
                     let draw = TreeDraw {
                         slot,
