@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-26 · `main` at Round 10 complete, Round 11 Stages 1 to 3 merged, Stage 4 on `feat/r11-s4-living-soundscape` · **1,332 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-26 · `main` at Round 10 complete, Round 11 Stages 1 to 4 merged, Stage 5 on `feat/r11-s5-daycycle-huts-rain` · **1,344 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -60,12 +60,11 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 - **Round 11, Stage 2:** five procedural bark styles per species (`bark_style`), buttress roots, limb collars and dead stubs within the old triangle budgets; autumn, evergreen and blossom colours per species and scatter rule; vines hanging over cliff lips and cave mouths.
 - **Round 11, Stage 3:** plants, animals and sound settings survive a restart (`plants_state.ron`, `animals_state.ron`, `audio_settings.ron`; unreadable files are set aside as `.bad`); wind, rain and wet clothes chill the player, roofs, walls and caves shelter, fires and hot machines warm and dry; food roasts at a fire (`C`); `Sheltered` and `Warm` pills.
 - **Round 11, Stage 4:** a living soundscape, still without audio files: leaves rustle with the wind and the foliage around the ears, crickets sing on mild dry evenings, birds call in the woods by day (most with a low sun), an owl hoots on calm nights, caves drip with echoes (`AmbientScheduler` in `cw_audio`, deterministic; silent when muted or scripted).
+- **Round 11, Stage 5:** the sun of a persistent world follows the climate's clock through dawn, noon, dusk and night (`day_sun.rs`; `--sun` and the debug sliders pin it); wood laid by hand is drawn in the smooth renderer (`PLACED_STATE_BIT`), natural trees still only once; no rain or snow under roofs and in caves (`roof.rs`); with the atmosphere simulation off the open air refills the oxygen store and only water takes the breath.
 
 ---
 
 ## Known Open Loops & Future Candidates
-- Wooden huts are invisible in the smooth renderer, though they shelter the player.
-- Rain and snow are drawn under roofs; the shelter counts only for the body and the sound.
-- With the atmosphere simulation off the oxygen store only drains: `Needs::step` in `cw_game` returns before the refill when no atmosphere is connected.
-- The sun stands still in persistent worlds (only the Lab clock, `--sun` and the debug slider move it), so dusk and night sounds are not reached by playing on. The climate has a solar hour that could drive it.
+- Wood laid before Round 11 Stage 5 carries no placed mark and stays invisible in the smooth renderer until it is laid again; so do logs of felled trees that return to the voxel grid (ADR 0009).
+- Smoke and steam of machines are drawn through roofs.
 - Expand `assets/data/` scientific catalog (more plant/tree species inspired by MIT `ProcThreeTree`, minerals/alloys, chemistry chains, fauna).

@@ -34,6 +34,10 @@ const BLUR_MAX_LOD: u8 = 1;
 const ISO: f32 = -0.17;
 /// Regularisation of the Dual Contouring solve towards the mass point (cell units).
 const QEF_LAMBDA: f32 = 0.05;
+/// Least density of a cell that holds a sheet of placed voxels: the blur and the box average
+/// would erode a wall one voxel thick, a post or a single block to nothing. At this value a
+/// lone voxel keeps about its size and a thin wall is a fifth thicker than it is.
+const PLACED_DENSITY: f32 = 0.35;
 /// How far outside its cell (in cell units) a Dual Contouring vertex may move. The blurred
 /// field erodes convex corners by about half a voxel, so the sharp corner can sit just outside
 /// the active cell.
@@ -173,6 +177,10 @@ pub struct MaterialTable {
     wood: Vec<bool>,
     /// Per material index: tagged `rock` (bedrock, outcrops, physical boulders).
     rock: Vec<bool>,
+    /// Per material index: meshed as terrain where it was laid by hand
+    /// ([`cw_voxel::PLACED_STATE_BIT`]), also when it is a tree material that is left out where
+    /// it grew.
+    placed_solid: Vec<bool>,
 }
 
 /// Material tags that mark tree parts (the registry has no separate category field).
@@ -198,6 +206,7 @@ impl MaterialTable {
         let granular = vec![false; entries.len()];
         let wood = vec![false; entries.len()];
         let rock = vec![false; entries.len()];
+        let placed_solid = entries.iter().map(|e| e.solid).collect();
         Self {
             entries,
             tree,
@@ -205,6 +214,7 @@ impl MaterialTable {
             granular,
             wood,
             rock,
+            placed_solid,
         }
     }
 
@@ -215,14 +225,16 @@ impl MaterialTable {
     }
 
     /// Like [`MaterialTable::from_registry`]; with `exclude_trees` the materials tagged `wood`,
-    /// `foliage` or `berries` are not terrain either (instanced trees draw them instead). Their
-    /// colours stay in the table.
+    /// `foliage` or `berries` are not terrain either where they grew (instanced trees draw them
+    /// instead); voxels of them laid by hand are, see [`MaterialTable::is_solid`]. Their colours
+    /// stay in the table.
     pub fn from_registry_opts(registry: &MaterialRegistry, exclude_trees: bool) -> Self {
         let mut tree = vec![false; registry.len()];
         let mut cover = vec![0u8; registry.len()];
         let mut granular = vec![false; registry.len()];
         let mut wood = vec![false; registry.len()];
         let mut rock = vec![false; registry.len()];
+        let mut placed_solid = vec![false; registry.len()];
         let mut entries = vec![
             MaterialEntry {
                 solid: false,
@@ -251,10 +263,10 @@ impl MaterialTable {
                 _ => 0,
             };
             let lin = |c: u8| srgb_to_linear(f32::from(c) / 255.0);
+            let ground = matches!(m.phase, Phase::Solid | Phase::Granular) && !ground_cover;
+            placed_solid[id.index()] = ground;
             *slot = MaterialEntry {
-                solid: matches!(m.phase, Phase::Solid | Phase::Granular)
-                    && !ground_cover
-                    && !(exclude_trees && is_tree),
+                solid: ground && !(exclude_trees && is_tree),
                 color: [
                     lin(m.color_srgb.0),
                     lin(m.color_srgb.1),
@@ -272,7 +284,16 @@ impl MaterialTable {
             granular,
             wood,
             rock,
+            placed_solid,
         }
+    }
+
+    /// Whether a voxel is meshed as terrain: by its material, or, for the wood and leaves the
+    /// instanced trees draw, because it was laid by hand.
+    #[inline]
+    pub fn is_solid(&self, v: Voxel) -> bool {
+        let i = v.material().index();
+        self.get(i).solid || (v.is_placed() && self.placed_solid.get(i).copied().unwrap_or(false))
     }
 
     /// Whether the material is wood (tagged `wood`: trunks, stumps, logs).
@@ -340,6 +361,8 @@ struct Window {
     density: Vec<f32>,
     /// The (up to four) most common materials of the solid voxels of every cell.
     mats: Vec<CellMats>,
+    /// Cells holding a sheet of placed voxels, whose density stays at [`PLACED_DENSITY`] or more.
+    placed: Vec<usize>,
     any_solid: bool,
     any_air: bool,
 }
@@ -427,11 +450,6 @@ impl<'a> Sampler<'a> {
     pub(crate) fn in_world(&self, c: IVec3) -> bool {
         self.bounds.contains(VoxelPos((self.pos.0 + c) * N))
     }
-
-    /// Material index of the voxel at `l` (see [`Sampler::voxel`]).
-    fn material(&self, l: IVec3) -> Option<usize> {
-        self.voxel(l).map(|v| v.material().index())
-    }
 }
 
 /// World voxels the mesher reads as air (the cells of intact physical props, which draw as
@@ -487,6 +505,7 @@ fn sample_window<W: VoxelRead + ?Sized>(
         blur: lod <= BLUR_MAX_LOD,
         density: vec![-1.0; g * g * g],
         mats: vec![CellMats::default(); g * g * g],
+        placed: Vec::new(),
         any_solid: false,
         any_air: false,
     };
@@ -501,6 +520,7 @@ fn sample_window<W: VoxelRead + ?Sized>(
                 let origin =
                     IVec3::new(sx as i32 - HALO, sy as i32 - HALO, sz as i32 - HALO) * stride;
                 let mut count = 0u32;
+                let mut placed = 0u32;
                 // Distinct materials of the cell and their voxel counts (rare extras are dropped).
                 let mut acc = [(0usize, 0u16); 8];
                 let mut kinds = 0usize;
@@ -511,21 +531,22 @@ fn sample_window<W: VoxelRead + ?Sized>(
                             if mask.is_some_and(|m| m.contains(chunk_origin + l)) {
                                 continue;
                             }
-                            let Some(mut id) = sampler.material(l) else {
+                            let Some(voxel) = sampler.voxel(l) else {
                                 continue;
                             };
-                            if !table.get(id).solid {
+                            if !table.is_solid(voxel) {
                                 continue;
                             }
+                            let mut id = voxel.material().index();
+                            placed += u32::from(voxel.is_placed());
                             // Ground cover above tints the ground it grows on.
-                            let above = sampler.material(l + IVec3::Y);
-                            let exposed = above.is_some_and(|a| {
-                                let a = table.get(a);
-                                a.cover || !a.solid
-                            });
-                            if let Some(a) = above
-                                && table.get(a).cover
-                            {
+                            let above = sampler.voxel(l + IVec3::Y);
+                            let cover = above
+                                .map(|a| a.material().index())
+                                .filter(|&a| table.get(a).cover);
+                            let exposed =
+                                cover.is_some() || above.is_some_and(|a| !table.is_solid(a));
+                            if let Some(a) = cover {
                                 id = a;
                             }
                             count += 1;
@@ -550,6 +571,11 @@ fn sample_window<W: VoxelRead + ?Sized>(
                         cell.count[k] = e.1;
                     }
                     w.mats[i] = cell;
+                }
+                // A wall one voxel thick puts `stride^2` voxels into a cell it crosses.
+                if placed >= (stride * stride) as u32 {
+                    w.placed.push(i);
+                    w.any_solid = true;
                 }
                 w.any_solid |= w.density[i] >= 0.0;
                 w.any_air |= w.density[i] < 0.0;
@@ -838,7 +864,7 @@ pub fn mesh_chunk_water_lod<W: VoxelRead + ?Sized>(
             .voxel(l)
             .filter(|v| table.get(v.material().index()).liquid)
     };
-    let solid_at = |l: IVec3| sampler.material(l).is_some_and(|m| table.get(m).solid);
+    let solid_at = |l: IVec3| sampler.voxel(l).is_some_and(|v| table.is_solid(v));
     // Surface height in voxels per cell (NaN = no exposed water), with a one-cell apron read from
     // the neighbouring chunks so border vertices average the same cells on both sides of a seam.
     let pn = n + 2;
@@ -1111,11 +1137,14 @@ fn mesh_window(w: &Window, kind: MesherKind, lod: u8, sky: &mut SkyProbe<'_>) ->
     }
     let (n, g) = (w.n, w.g);
     let iso = if w.blur { ISO } else { 0.0 };
-    let den = if w.blur {
+    let mut den = if w.blur {
         blurred_density(&w.density, g)
     } else {
         w.density.clone()
     };
+    for &i in &w.placed {
+        den[i] = den[i].max(PLACED_DENSITY);
+    }
     let cell_m = w.stride as f32 * VOXEL_SIZE_M;
     let cells = (n + 1) as usize;
     // Cell lower corner `c` (chunk-local, -1..=n-1) is grid index `c + HALO`.
@@ -1329,6 +1358,75 @@ mod tests {
                 .all(|(id, _)| without.entry(id.index()).solid);
             assert!(solid, "{tag} stays solid");
         }
+    }
+
+    #[test]
+    fn placed_wood_is_drawn_and_a_natural_trunk_is_left_to_its_tree() {
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        let table = MaterialTable::from_registry_opts(&reg, true);
+        let (wood, _) = reg
+            .iter()
+            .find(|(_, m)| m.tags.iter().any(|t| t == WOOD_TAG))
+            .expect("a wood");
+        let chunk = ChunkPos::new(1, 1, 1);
+        let mesh = |w: &VoxelWorld, kind, lod| mesh_chunk_lod(w, &table, chunk, kind, lod);
+        for kind in KINDS {
+            // The trunk of a procedural tree: unmarked wood, 0.4 m thick.
+            let mut w = empty_world();
+            let grown = Voxel::from_material(wood);
+            w.fill_box(VoxelPos::new(40, 32, 40), VoxelPos::new(44, 64, 44), grown);
+            for lod in 0..=MAX_LOD {
+                assert!(mesh(&w, kind, lod).is_empty(), "the trunk, lod {lod}");
+            }
+            let empty = crate::uniform_skip::surely_empty(&w, &table, chunk, 0);
+            assert!(empty, "nothing to mesh");
+            // One block laid elsewhere in the same chunk: it alone is drawn, at its size.
+            w.set(VoxelPos::new(54, 50, 54), Voxel::placed(wood));
+            assert!(!crate::uniform_skip::surely_empty(&w, &table, chunk, 0));
+            let block = mesh(&w, kind, 0);
+            assert!(block.triangle_count() >= 12 && block.is_valid());
+            for v in &block.vertices {
+                let p = Vec3::from(v.pos) - Vec3::new(2.25, 1.85, 2.25);
+                assert!(p.abs().max_element() < 0.12, "at the block: {p}");
+                assert_eq!(usize::from(v.mat_ids[0]), wood.index());
+            }
+            // A wall one voxel thick is visible at every level of detail.
+            let mut w = empty_world();
+            let (lo, hi) = (VoxelPos::new(34, 32, 45), VoxelPos::new(62, 60, 46));
+            w.fill_box(lo, hi, Voxel::placed(wood));
+            for lod in 0..=MAX_LOD {
+                let wall = mesh(&w, kind, lod);
+                assert!(!wall.is_empty() && wall.is_valid(), "the wall, lod {lod}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_placed_wall_across_a_chunk_seam_is_closed() {
+        let reg = MaterialRegistry::load_bundled().expect("materials");
+        let table = MaterialTable::from_registry_opts(&reg, true);
+        let wood = (0..reg.len()).find(|&i| table.is_wood(i)).expect("a wood");
+        let mut w = empty_world();
+        let (lo, hi) = (VoxelPos::new(40, 40, 45), VoxelPos::new(80, 60, 46));
+        w.fill_box(lo, hi, Voxel::placed(MaterialId(wood as u16)));
+        // Every edge of the two halves together belongs to two triangles.
+        let mut edges = std::collections::BTreeMap::new();
+        for cx in 1..=2 {
+            let pos = ChunkPos::new(cx, 1, 1);
+            let m = mesh_chunk(&w, &table, pos, MesherKind::SurfaceNets);
+            let key = |i: u32| {
+                let p = m.vertices[i as usize].pos;
+                let x = p[0] + cx as f32 * N as f32 * VOXEL_SIZE_M;
+                [x, p[1], p[2]].map(|c| (c * 1.0e4).round() as i32)
+            };
+            for t in m.indices.chunks_exact(3) {
+                for k in 0..3 {
+                    let (a, b) = (key(t[k]), key(t[(k + 1) % 3]));
+                    *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+                }
+            }
+        }
+        assert!(edges.len() > 1000 && edges.values().all(|&n| n == 2));
     }
 
     fn table() -> MaterialTable {

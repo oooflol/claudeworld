@@ -12,6 +12,15 @@ use cw_core::glam::{DVec3, Mat4, Vec3};
 /// Sun directions closer than this (as a vector difference) count as unchanged.
 pub(crate) const SUN_EPSILON: f32 = 1.0e-4;
 
+/// How far the sun may move (as a vector difference) before a cached cascade is due again: the
+/// day's sun covers it in about half a second, in which the shadow of a point 20 m up moves
+/// 2.4 cm. Without it a sun in motion would redraw a cached cascade on nearly every frame.
+pub(crate) const SUN_DRIFT: f32 = 1.2e-3;
+
+/// A sun that moved further than this since the render has jumped (a preset, a slider, a time
+/// lapse): the map is redrawn at once.
+pub(crate) const SUN_JUMP: f32 = 1.0e-2;
+
 /// Distance the centre of a cascade's slice may drift before its depth map is re-rendered, in
 /// metres, per cascade (cascade 0 is never cached). The slice centre moves when the camera
 /// moves horizontally or turns.
@@ -63,8 +72,8 @@ pub(crate) struct CachedCascade {
 }
 
 /// How overdue the re-render of cascade `index` is: `0.0` fresh, `>= 1.0` stale (larger is more
-/// overdue), `f32::INFINITY` when it must be re-rendered (never rendered, sun moved, content
-/// changed).
+/// overdue), `f32::INFINITY` when it must be re-rendered (never rendered, sun jumped,
+/// content changed).
 pub(crate) fn staleness(
     cache: Option<&CachedCascade>,
     index: usize,
@@ -75,11 +84,17 @@ pub(crate) fn staleness(
     let Some(c) = cache else {
         return f32::INFINITY;
     };
-    if c.content != content || (c.sun - live_sun).length() > SUN_EPSILON {
+    let sun = (c.sun - live_sun).length();
+    if c.content != content || sun > SUN_JUMP {
         return f32::INFINITY;
     }
+    let sun = if sun > SUN_EPSILON {
+        sun / SUN_DRIFT
+    } else {
+        0.0
+    };
     let drift = (live_centre - c.centre).length() as f32;
-    drift / CENTRE_DRIFT_M[index].max(1.0e-3)
+    sun.max(drift / CENTRE_DRIFT_M[index].max(1.0e-3))
 }
 
 /// Which of the cascades 1 and 2 to re-render this frame given their staleness: at most one,
@@ -235,7 +250,7 @@ mod tests {
     fn it_is_invalidated_by_sun_motion_drift_content_and_first_use() {
         let c = cached();
         assert!(staleness(None, 1, c.centre, c.sun, 7).is_infinite());
-        let sun = Vec3::new(0.0, 1.0, 0.001).normalize();
+        let sun = Vec3::new(0.0, 1.0, 0.02).normalize();
         assert!(staleness(Some(&c), 1, c.centre, sun, 7).is_infinite());
         // Below the sun epsilon nothing happens.
         let sun = Vec3::new(0.0, 1.0, 0.00001).normalize();
@@ -246,6 +261,24 @@ mod tests {
         // Cascade 2 tolerates 8 m.
         assert!(staleness(Some(&c), 2, moved, c.sun, 7) < 1.0);
         assert!(staleness(Some(&c), 2, c.centre + DVec3::new(9.0, 0.0, 0.0), c.sun, 7) >= 1.0);
+    }
+
+    #[test]
+    fn the_sun_of_the_day_redraws_a_cascade_about_twice_a_second() {
+        // A day of 40 minutes at 60 frames per second, ten seconds long.
+        let step = std::f32::consts::TAU / 2400.0 / 60.0;
+        let mut c = cached();
+        let mut renders = 0;
+        for frame in 1..=600 {
+            let a = step * frame as f32;
+            let sun = Vec3::new(0.0, a.cos(), a.sin());
+            if staleness(Some(&c), 1, c.centre, sun, 7) >= 1.0 {
+                c.sun = sun;
+                renders += 1;
+            }
+            assert!((c.sun - sun).length() < SUN_DRIFT);
+        }
+        assert!((15..=25).contains(&renders), "{renders}");
     }
 
     #[test]

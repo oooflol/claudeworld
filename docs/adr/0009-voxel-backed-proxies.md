@@ -124,4 +124,4 @@ it by another material, breaks it).
   log are drawn from their voxels.
 - Kept bodies beyond the cap, and every body that is re-voxelised, return to the voxel grid; wood in
   the grid is excluded from the smooth chunk mesh (trees draw it), so a re-voxelised log is not
-  drawn in smooth mode. Persisting world-voxel logs as proxies is future work.
+  drawn in smooth mode. Wood laid by hand carries `PLACED_STATE_BIT` and is drawn (R11 stage 5). Persisting world-voxel logs as proxies is future work.

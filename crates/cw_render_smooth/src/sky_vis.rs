@@ -96,7 +96,7 @@ impl<'a> SkyProbe<'a> {
         pos: ChunkPos,
     ) -> Self {
         let sampler = Sampler::new(world, pos);
-        let solid = |v: cw_voxel::Voxel| table.entry(v.material().index()).solid;
+        let solid = |v: cw_voxel::Voxel| table.is_solid(v);
         let class_of = |v| if solid(v) { Class::Solid } else { Class::Air };
         let per = N / BRICK_SIZE;
         let mut bricks = vec![Class::Mixed; (NB * NB * NB) as usize];
@@ -141,7 +141,7 @@ impl<'a> SkyProbe<'a> {
             Class::Mixed => self
                 .sampler
                 .voxel(l)
-                .is_some_and(|v| self.table.entry(v.material().index()).solid),
+                .is_some_and(|v| self.table.is_solid(v)),
         })
     }
 

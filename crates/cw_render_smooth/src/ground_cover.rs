@@ -142,7 +142,7 @@ pub fn collect_cover<W: VoxelRead + ?Sized>(
             };
             let p = pos.0 * CHUNK_SIZE + bo + local.as_ivec3();
             let below = world.get(VoxelPos::new(p.x, p.y - 1, p.z));
-            if !table.entry(below.material().index()).solid {
+            if !table.is_solid(below) {
                 continue;
             }
             let above_same = world.get(VoxelPos::new(p.x, p.y + 1, p.z)).material() == v.material();
@@ -215,7 +215,7 @@ fn collect_reeds<W: VoxelRead + ?Sized>(
             let w = pos.0 * CHUNK_SIZE + bo + local.as_ivec3();
             // Only the open surface of the water: air (neither ground nor water) above.
             let above = world.get(VoxelPos::new(w.x, w.y + 1, w.z));
-            if liquid(above) || table.entry(above.material().index()).solid {
+            if liquid(above) || table.is_solid(above) {
                 continue;
             }
             for dz in -2i32..=2 {
@@ -238,7 +238,7 @@ fn collect_reeds<W: VoxelRead + ?Sized>(
                             continue;
                         }
                         let up = world.get(VoxelPos::new(q.x, q.y + 1, q.z));
-                        if table.entry(up.material().index()).solid || liquid(up) {
+                        if table.is_solid(up) || liquid(up) {
                             continue;
                         }
                         if unit(hash(q.x, q.y, q.z, 33)) >= 0.55 {

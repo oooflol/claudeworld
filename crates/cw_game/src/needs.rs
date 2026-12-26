@@ -23,7 +23,8 @@
 //! - **O2 store.** Burnt every tick; refilled from the air through the lungs: the uptake wanted
 //!   is `eps x (use + deficit / tau)` with `eps` the partial-pressure ramp of the data (full
 //!   above `o2_pressure_full_pa`, none below `o2_pressure_min_pa`) and zero with the head under
-//!   water or in rock. A tick in which the store cannot pay the use is hypoxia.
+//!   water or in rock. A tick in which the store cannot pay the use is hypoxia. Without an
+//!   atmosphere the lungs breathe the standard air of the data, which never runs out.
 //! - **Core temperature.** `C dT/dt = M - Q_dry - Q_evaporation - heat of the gases given` plus
 //!   the sensible energy of the oxygen taken in. `Q_dry = U (T_core - T_air)` with the
 //!   conductance of the tissue, the clothing and the still-air surface in series; shivering and
@@ -613,7 +614,8 @@ pub struct StepInput {
     pub air: AirSense,
     /// The body touches a burning voxel this tick.
     pub contact_burn: bool,
-    /// An atmosphere answers requests (else nothing is exchanged and the buffers are not kept).
+    /// An atmosphere answers requests (else the lungs breathe [`StepInput::air`] without taking it
+    /// from anywhere and the buffers are not kept).
     pub connected: bool,
     /// Wind, rain, fire and water on the body.
     pub exposure: Exposure,
@@ -1047,12 +1049,6 @@ impl Needs {
         out.damage_hp[Hazard::Burning.index()] = (air_burn + contact) * dt;
 
         // ---- the request -----------------------------------------------------------------
-        if !input.connected {
-            // No atmosphere: nothing to exchange with. What the body owes is dropped, and
-            // counted, rather than kept for ever.
-            self.discard_owed(p);
-            return (out, None);
-        }
         // Oxygen wanted: the use plus a refill of the deficit, scaled by how well the air
         // allows the lungs to take it, and never more than the store has room for.
         let a = &d.air;
@@ -1068,6 +1064,15 @@ impl Needs {
         let room = p.o2_store_full_umol.saturating_sub(self.o2_store_umol);
         let take = (self.carry_o2_intake.floor().max(0.0) as u64).min(room);
         self.carry_o2_intake = (self.carry_o2_intake - take as f64).clamp(0.0, 1.0);
+        if !input.connected {
+            // No atmosphere: the lungs take the oxygen from the standard air of the data (none
+            // with the head under water). There is nothing to give to: what the body owes is
+            // dropped, and counted, rather than kept for ever.
+            self.o2_store_umol += take;
+            self.totals.o2_taken_umol += take;
+            self.discard_owed(p);
+            return (out, None);
+        }
         if !input.may_post || self.inflight.is_some() {
             return (out, None);
         }

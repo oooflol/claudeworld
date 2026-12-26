@@ -36,6 +36,7 @@ pub mod precip;
 pub mod renderer;
 mod resolve;
 mod resolve_fused;
+mod roof;
 pub mod scan_tex;
 pub mod scatter;
 pub mod seam_field;

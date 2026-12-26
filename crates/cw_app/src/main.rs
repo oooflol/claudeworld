@@ -8,6 +8,7 @@ mod camera;
 mod camera_smoother;
 mod cloud_weather;
 mod crosshair;
+mod day_sun;
 mod dyn_demo;
 mod editing;
 mod far_trees;
@@ -99,7 +100,9 @@ claudeworld [options]
   --mesher KIND              smooth renderer vertex placement: surface_nets (default) | dual_contouring
                              (switchable live in the Debug panel)
   --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5; smooth renderer 0.70)
-  --sun az,el                sun azimuth and elevation in degrees
+  --sun az,el                sun azimuth and elevation in degrees (pins the sun; without it the sun of a
+                             world follows the climate's clock, a day of 40 minutes; climate_hour=H sets the
+                             hour a new world starts at)
   --set key=value            render setting override (lod, lod_fade, lod_mid, lod_mid_fade, shadow_lod, taa, taa_history,
                              shadow_half, checker, ao, ambient, exposure, sun_intensity, fog, water); repeatable.
                              sun_elevation=D / sun_azimuth=D set the sun in degrees (also over a lab preset);
@@ -128,7 +131,7 @@ claudeworld [options]
                              boiler and a turbine that lights a micro-lamp ahead of the camera
                              shot_ui=1 keeps the HUD in a --screenshot; hud_demo=1 puts a worn sculpted axe and
                              some materials into the player's hands; hearth_demo=1 builds a hut with a burning
-                             furnace around the camera and puts raw food into the pack
+                             furnace around the camera and puts raw food into the pack (2: a hut of wood)
                              body: at a fire within 4 m C roasts food; weather_rain=0..1 also wets the player
                              saved in the world directory now and then and on exit: plants_state.ron,
                              animals_state.ron, player.ron; audio_settings.ron when the sound settings change

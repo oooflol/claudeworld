@@ -671,6 +671,19 @@ pub struct Hands<'a> {
     pub env: InteractEnv<'a>,
 }
 
+/// The voxel a hand, a brush or a dropped pile lays: solids carry the mark of the placed
+/// ([`cw_voxel::PLACED_STATE_BIT`]), loose ground and the rest do not.
+pub fn laid_voxel(registry: &MaterialRegistry, material: MaterialId) -> Voxel {
+    let solid = registry
+        .get(material)
+        .is_some_and(|m| m.phase == Phase::Solid);
+    if solid {
+        Voxel::placed(material)
+    } else {
+        Voxel::from_material(material)
+    }
+}
+
 fn place_voxel(
     hands: &mut Hands<'_>,
     request: &PlaceRequest,
@@ -739,7 +752,7 @@ fn place_voxel(
     for &(pos, v) in &writes {
         world.set(pos, v);
     }
-    world.set(cell, Voxel::from_material(material));
+    world.set(cell, laid_voxel(env.registry, material));
     let region = event_region(writes.iter().map(|&(p, _)| p).chain(std::iter::once(cell)))
         .unwrap_or_else(|| VoxelBox::single(cell));
     Ok((cell, SimEvent::VoxelsAdded { region }))

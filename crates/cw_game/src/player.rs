@@ -525,7 +525,7 @@ impl Player {
                     if self.inventory.take(material, need_mg).is_err() {
                         break 'fill;
                     }
-                    world.set(pos, cw_voxel::Voxel::from_material(material));
+                    world.set(pos, crate::interaction::laid_voxel(registry, material));
                     filled.push(pos);
                 }
             }

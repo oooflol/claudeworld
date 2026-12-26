@@ -1,6 +1,7 @@
 //! `--set hearth_demo=1` (R11 stage 3): a hut around the camera with a burning furnace in it and
-//! raw food in the pack, for pictures of the shelter, the warmth of a fire and the roasting. The
-//! hut, the charge and the food come from nothing, like the other demos.
+//! raw food in the pack, for pictures of the shelter, the warmth of a fire and the roasting; `=2`
+//! builds the hut of wood. The hut, the charge and the food come from nothing, like the other
+//! demos.
 
 use crate::camera::FlyCamera;
 use crate::industry_demo::{place_m, preheat, top_row};
@@ -41,19 +42,25 @@ enum Stage {
 }
 
 /// The scripted hut.
-pub struct HearthDemo(Stage);
+pub struct HearthDemo {
+    stage: Stage,
+    /// Tag of the material the hut is built of.
+    walls: &'static str,
+}
 
 impl HearthDemo {
     /// The demo if the `--set` overrides ask for it.
     pub fn from_overrides(overrides: &[(String, f32)]) -> Option<Self> {
-        crate::sim_hydro::override_value(overrides, DEMO_KEY)
-            .is_some_and(|v| v >= 0.5)
-            .then_some(Self(Stage::Build))
+        let mode = crate::sim_hydro::override_value(overrides, DEMO_KEY).filter(|v| *v >= 0.5)?;
+        Some(Self {
+            stage: Stage::Build,
+            walls: if mode >= 1.5 { "wood" } else { "stone" },
+        })
     }
 
     /// The fire burns and the picture can be taken.
     pub fn shot_ready(&self) -> bool {
-        matches!(self.0, Stage::Burn { s } if s >= SETTLE_S)
+        matches!(self.stage, Stage::Burn { s } if s >= SETTLE_S)
     }
 
     /// One frame with the settled world; returns what the hut changed in it.
@@ -65,14 +72,14 @@ impl HearthDemo {
         hands: &mut Hands<'_>,
         dt_s: f64,
     ) -> Option<SimEvent> {
-        match &mut self.0 {
+        match &mut self.stage {
             Stage::Build => {
                 let defs = industry.definitions();
                 let def = defs.iter().find(|d| d.role == MachineRole::Furnace)?;
                 let at = place_m(camera, RIGHT_M, AHEAD_M);
                 let spot = find_spot(world, hands.registry, def, at, top_row(camera))?;
                 match machine_ops::build(industry, &def.name, spot.min, hands) {
-                    Ok(id) => self.0 = Stage::Light(id),
+                    Ok(id) => self.stage = Stage::Light(id),
                     Err(e) => {
                         tracing::error!("hearth demo: {e}");
                         return None;
@@ -84,14 +91,14 @@ impl HearthDemo {
                 {
                     tracing::error!("hearth demo: {e}");
                 }
-                build_hut(world, hands.registry, camera, &spot)
+                build_hut(world, hands.registry, camera, &spot, self.walls)
             }
             Stage::Light(id) => {
                 industry.handle.snapshot().machine(*id)?;
                 let note = machine_ops::use_machine(industry, *id, hands);
                 tracing::info!("hearth demo: {note}");
                 preheat(industry, *id, START_K);
-                self.0 = Stage::Burn { s: 0.0 };
+                self.stage = Stage::Burn { s: 0.0 };
                 None
             }
             Stage::Burn { s } => {
@@ -102,16 +109,17 @@ impl HearthDemo {
     }
 }
 
-/// A stone hut around the camera and the furnace on `spot`: a roof, closed walls at both sides,
-/// a low one ahead and none behind.
+/// A hut of the first material tagged `walls` around the camera and the furnace on `spot`: a roof,
+/// closed walls at both sides, a low one ahead and none behind.
 fn build_hut(
     world: &mut VoxelWorld,
     registry: &MaterialRegistry,
     camera: &FlyCamera,
     spot: &Spot,
+    walls: &str,
 ) -> Option<SimEvent> {
-    // Stone: the smooth renderer takes wooden voxels for parts of trees and does not draw these.
-    let (stone, _) = (registry.iter()).find(|(_, m)| m.tags.iter().any(|t| t == "stone"))?;
+    let (material, _) = (registry.iter()).find(|(_, m)| m.tags.iter().any(|t| t == walls))?;
+    let voxel = cw_game::laid_voxel(registry, material);
     let floor = spot.min.0.y;
     let middle = VoxelPos::from_world_m(place_m(camera, 0.0, 0.5 * AHEAD_M).as_vec3()).0;
     let ahead = place_m(camera, 0.0, 1.0) - camera.position_m;
@@ -131,7 +139,7 @@ fn build_hut(
                 let up = y - floor;
                 let built = up >= ROOF || top.is_some_and(|top| up < top);
                 let pos = VoxelPos(at);
-                if built && air(world.get(pos)) && world.set(pos, Voxel::from_material(stone)) {
+                if built && air(world.get(pos)) && world.set(pos, voxel) {
                     placed += 1;
                 }
             }

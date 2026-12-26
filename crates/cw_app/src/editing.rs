@@ -149,7 +149,7 @@ pub fn place(
     if hit.distance_m <= 0.0 || hit.previous == hit.voxel {
         return 0;
     }
-    let value = Voxel::from_material(brush.material());
+    let value = cw_game::laid_voxel(registry, brush.material());
     let centre = hit.previous.center_world_m();
     // The cells the sphere takes, and whether any of them hold liquid.
     let mut cells: Vec<VoxelPos> = Vec::new();

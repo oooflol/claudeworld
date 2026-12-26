@@ -276,6 +276,86 @@ fn the_air_gets_the_physical_vapour_and_the_game_time_rest_leaves_as_liquid() {
     );
 }
 
+/// The rig with no atmosphere attached to the port.
+fn rig_without_atmosphere() -> Rig {
+    let mut r = rig(36.0, 1.0, 288.15, false);
+    r.air = AirPort::new();
+    r
+}
+
+#[test]
+fn without_an_atmosphere_the_open_air_refills_the_oxygen() {
+    let mut r = rig_without_atmosphere();
+    let full = r.params.o2_store_full_umol;
+    let life = r.player.life_mut().expect("life");
+    life.needs_mut().o2_store_umol = full / 4;
+    r.run(1200);
+    let refilled = r
+        .player
+        .life()
+        .expect("life")
+        .needs()
+        .o2_fraction(&r.params);
+    // The deficit falls by e with every `refill_time_s`; a minute is two of them.
+    assert!(refilled > 0.85, "a minute refills the store: {refilled}");
+    // Far longer than the store lasts.
+    r.run(20_000);
+    let l = r.player.life().expect("life");
+    let n = l.needs();
+    assert!(n.o2_fraction(&r.params) > 0.99);
+    assert_eq!(l.last_damage_hp()[Hazard::Hypoxia.index()], 0.0);
+    assert!(l.health_hp() > 99.0);
+    // The store's own book is exact: what was burnt was taken or had been there.
+    let t = n.totals;
+    assert_eq!(
+        full / 4 + t.o2_taken_umol,
+        n.o2_store_umol + t.o2_burnt_umol
+    );
+}
+
+#[test]
+fn without_an_atmosphere_the_breath_still_runs_out_under_water() {
+    let mut r = rig_without_atmosphere();
+    let water = Voxel::from_material(r.params.water_material);
+    let (lo, hi) = (
+        VoxelPos::new(90, FLOOR_TOP, 90),
+        VoxelPos::new(150, FLOOR_TOP + 60, 150),
+    );
+    r.world.fill_box(lo, hi, water);
+    let input = PlayerInput::default();
+    r.tick(&input);
+    // Held at the bottom.
+    let step = |r: &mut Rig, wet: bool| {
+        if wet {
+            r.world.fill_box(lo, hi, water);
+        }
+        r.tick(&input)
+    };
+    let start = r.player.life().expect("life").needs().clone();
+    for _ in 0..100 {
+        step(&mut r, true);
+    }
+    let n = r.player.life().expect("life").needs().clone();
+    assert!(n.o2_store_umol < start.o2_store_umol, "the breath drains");
+    assert_eq!(n.totals.o2_taken_umol, start.totals.o2_taken_umol);
+    assert_eq!(
+        start.o2_store_umol - n.o2_store_umol,
+        n.totals.o2_burnt_umol - start.totals.o2_burnt_umol
+    );
+    // An empty store hurts; back in the air it fills again.
+    r.player.life_mut().expect("life").needs_mut().o2_store_umol = 0;
+    step(&mut r, true);
+    let hurt = r.player.life().expect("life").last_damage_hp()[Hazard::Hypoxia.index()];
+    assert!(hurt > 0.0, "suffocating under water");
+    r.world.fill_box(lo, hi, Voxel::AIR);
+    for _ in 0..200 {
+        step(&mut r, false);
+    }
+    let l = r.player.life().expect("life");
+    assert!(l.needs().o2_fraction(&r.params) > 0.2);
+    assert_eq!(l.last_damage_hp()[Hazard::Hypoxia.index()], 0.0);
+}
+
 #[test]
 fn in_an_open_field_the_oxygen_stays_at_ambient_and_nothing_hurts() {
     let mut r = rig(36.0, 1.0, 288.15, true);

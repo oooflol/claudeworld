@@ -80,7 +80,9 @@ to 900 m) are built procedurally at startup (`trees::build_tree_mesh`) and drawn
 6 draw calls in the main pass, 4 per shadow cascade (levels 0 and 1 cast shadows). The vertex
 shader deforms the unit mesh per instance; `smooth_trees.wgsl` is appended to the terrain shader so
 trees share its lighting. In world mode `set_exclude_trees(registry, true)` leaves wood, foliage and
-berry voxels (by material tag) out of the terrain meshes. The main pass no longer uses MSAA
+berry voxels (by material tag) out of the terrain meshes, except voxels that were laid by hand
+(`Voxel::is_placed`): a hut of logs is meshed like any other solid. A cell with a placed solid keeps
+a density of at least `PLACED_DENSITY`, so walls and posts one voxel thick survive the blur. The main pass no longer uses MSAA
 (measured: about 1.3 ms of the main pass, not the 16 ms assumed).
 
 **Water, boxes, point lights (Stage 3A):** one transparent water pass (`smooth_water.wgsl`) runs
@@ -160,7 +162,8 @@ fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 
   photoscan sets on the far terrain out to 200 m (fading by 340 m) and adds its hill-scale terms
   only past 200 m, so both sides of the seam share the voxel look.
 - Shadow cascades 1 and 2 are cached (`cascade_cache`): re-rendered when the sun, their slice,
-  trees/boxes or terrain inside change, at most one per frame; cascade 0 is drawn every frame.
+  trees/boxes or terrain inside change, at most one per frame (a sun that glides with the day
+  redraws them only every `SUN_DRIFT`, 1.2e-3 rad; a jump beyond `SUN_JUMP` at once); cascade 0 is drawn every frame.
 - `CW_SMOOTH_SKIP=far,water,hydro,depthcopy,sky,trees,chunks` leaves passes out for profiling.
 
 ## Goal Stage 3 (botanical trees and ground cover)
@@ -360,6 +363,7 @@ Voxels stay the truth; meshes here are proxies of them.
   - Up to 1200 wind-slanted rain streaks and 1000 fluttering snowflakes, placed procedurally in nested camera-centred boxes (rain 12/24/48 m, snow 6/12/24 m) that wrap with a wind drift.
   - Draws nothing when nothing falls.
   - Timestamp slot `smooth_slots::PRECIP` (`GpuTimings::precip_ms`), `CW_SMOOTH_SKIP=precip`, `SmoothStats::precip_particles`.
+  - Dry under roofs, in caves and below overhangs (`roof.rs`): `RoofMap` is a wrapping 128 x 128 `R32Float` grid of 0.4 m texels with the height of the highest solid voxel, and the vertex shader drops a particle whose lower end is below it. Only chunk columns that came near or changed are read, and only while something falls. Tree crowns let the rain through. Cost (`--bench-gpu-headless`, wooden hut in rain, 3200 x 1800, 4 interleaved pairs against a build without the lookup): median difference -0.005 ms of a pass of 0.045 ms p50, so within the noise. Napkin bound: 1200 streaks x 4 vertices x one 4-byte read is 19 kB per frame, about 0.1 us at 200 GB/s.
 - Wet ground (`weather_ground` / `weather_film` in smooth_terrain.wgsl):
   - Upward faces darken (porous ones most) and get a smoother, glossy water film that mirrors the SH sky with Fresnel.
   - Level ground holds noise-placed puddles in steady rain.

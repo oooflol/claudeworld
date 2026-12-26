@@ -7,6 +7,12 @@ use cw_core::ids::MaterialId;
 /// `cw_sim_atmos`; the renderer draws a voxel with this bit set as glowing.
 pub const BURNING_STATE_BIT: u8 = 0b1000;
 
+/// Bit of the voxel `state` that marks a solid voxel laid by hand (a wall, a roof, a dropped pile)
+/// rather than grown or stamped by the world generator. It is saved with the voxel and travels
+/// with it into rigid bodies. The smooth renderer draws marked wood itself, while the wood of
+/// the procedural trees is left to their instanced meshes.
+pub const PLACED_STATE_BIT: u8 = 0b0100;
+
 const MATERIAL_MASK: u32 = 0xFFF;
 const STATE_SHIFT: u32 = 12;
 const AUX_SHIFT: u32 = 16;
@@ -39,6 +45,18 @@ impl Voxel {
             material.0
         );
         Voxel(u32::from(material.0) & MATERIAL_MASK)
+    }
+
+    /// A solid voxel of the given material laid by hand (see [`PLACED_STATE_BIT`]).
+    #[inline]
+    pub fn placed(material: MaterialId) -> Voxel {
+        Voxel::from_material(material).with_state(PLACED_STATE_BIT)
+    }
+
+    /// Whether the voxel was laid by hand (see [`PLACED_STATE_BIT`]).
+    #[inline]
+    pub const fn is_placed(self) -> bool {
+        self.state() & PLACED_STATE_BIT != 0
     }
 
     /// Reinterprets raw packed bits as a voxel.
@@ -140,6 +158,16 @@ mod tests {
         assert_eq!(v.temp_delta(), -2);
         assert!(!v.is_air());
         assert!(Voxel::from_raw(0xFFFF_F000).is_air());
+    }
+
+    #[test]
+    fn a_placed_voxel_keeps_its_material_and_its_mark_while_it_burns() {
+        let v = Voxel::placed(MaterialId(7));
+        assert!(v.is_placed() && !Voxel::from_material(MaterialId(7)).is_placed());
+        assert_eq!(v.material(), MaterialId(7));
+        let burning = v.with_state(v.state() | BURNING_STATE_BIT);
+        assert!(burning.is_placed());
+        assert_eq!(burning.with_state(burning.state() & !BURNING_STATE_BIT), v);
     }
 
     proptest! {

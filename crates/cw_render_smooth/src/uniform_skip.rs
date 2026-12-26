@@ -22,7 +22,7 @@ fn class(table: &MaterialTable, v: Voxel, centre: bool) -> Option<bool> {
     if centre && (e.liquid || table.cover_kind(i).is_some()) {
         return None;
     }
-    Some(e.solid)
+    Some(table.is_solid(v))
 }
 
 /// The common solidity of `voxels` (`None` if they differ or one rules the skip out).

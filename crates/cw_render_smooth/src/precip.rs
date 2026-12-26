@@ -6,11 +6,15 @@
 //! instance index falling through one of three nested boxes around the camera that repeat in
 //! space. The CPU only integrates the wind drift of the air ([`PrecipDrift`]) and picks the
 //! instance range from the intensities ([`instance_range`]); nothing is drawn when neither rain
-//! nor snow falls.
+//! nor snow falls. Particles under a roof or in a cave are dropped by the heights of
+//! [`crate::roof`].
 
+use crate::mesher::MaterialTable;
+use crate::roof::{RoofGpu, RoofMap};
 use crate::weather::WeatherState;
 use bytemuck::{Pod, Zeroable};
-use cw_core::glam::Vec2;
+use cw_core::glam::{DVec3, Vec2};
+use cw_voxel::VoxelRead;
 use std::ops::Range;
 
 const TERRAIN_WGSL: &str = include_str!("../assets/shaders/smooth_terrain.wgsl");
@@ -87,16 +91,28 @@ impl PrecipDrift {
     }
 }
 
-const PRECIP_BGL_ENTRIES: [wgpu::BindGroupLayoutEntry; 1] = [wgpu::BindGroupLayoutEntry {
-    binding: 0,
-    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-    ty: wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Uniform,
-        has_dynamic_offset: false,
-        min_binding_size: None,
+const PRECIP_BGL_ENTRIES: [wgpu::BindGroupLayoutEntry; 2] = [
+    wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
     },
-    count: None,
-}];
+    wgpu::BindGroupLayoutEntry {
+        binding: 1,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    },
+];
 
 /// Pipeline, uniform and the instance range of the precipitation.
 pub(crate) struct PrecipGpu {
@@ -105,6 +121,8 @@ pub(crate) struct PrecipGpu {
     bind: wgpu::BindGroup,
     drift: PrecipDrift,
     range: Option<Range<u32>>,
+    roof: RoofMap,
+    roof_gpu: RoofGpu,
 }
 
 impl PrecipGpu {
@@ -198,13 +216,20 @@ impl PrecipGpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let roof_gpu = RoofGpu::new(device);
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth precipitation"),
             layout: &bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&roof_gpu.view),
+                },
+            ],
         });
         Self {
             pipeline,
@@ -212,6 +237,28 @@ impl PrecipGpu {
             bind,
             drift: PrecipDrift::default(),
             range: None,
+            roof: RoofMap::default(),
+            roof_gpu,
+        }
+    }
+
+    /// The heights that keep the precipitation off (to tell them of changed chunks).
+    pub(crate) fn roof_mut(&mut self) -> &mut RoofMap {
+        &mut self.roof
+    }
+
+    /// Reads the roofs around the camera from the renderer's copy of the world; free while
+    /// nothing falls. Call it after [`PrecipGpu::prepare`].
+    pub(crate) fn prepare_roof<W: VoxelRead + ?Sized>(
+        &mut self,
+        queue: &wgpu::Queue,
+        world: &W,
+        table: &MaterialTable,
+        camera_m: DVec3,
+    ) {
+        if self.range.is_some() {
+            let read = self.roof.update(world, table, camera_m);
+            self.roof_gpu.upload(queue, &self.roof, &read);
         }
     }
 
@@ -327,6 +374,9 @@ mod tests {
         assert!(PRECIP_WGSL.contains(&format!("const PRECIP_SNOW_MAX: u32 = {SNOW_MAX}u;")));
         assert!(PRECIP_WGSL.contains(&format!("const PRECIP_BOX_M: f32 = {BOX_M:.1};")));
         assert_eq!(size_of::<PrecipUniform>(), 32);
+        let (texels, texel_m) = (crate::roof::TEXELS, crate::roof::TEXEL_M);
+        assert!(PRECIP_WGSL.contains(&format!("const ROOF_TEXELS: i32 = {texels};")));
+        assert!(PRECIP_WGSL.contains(&format!("const ROOF_TEXEL_M: f32 = {texel_m:.1};")));
     }
 
     #[test]
