@@ -84,6 +84,19 @@ pub fn from_climate(
     input
 }
 
+/// Air temperature of a mild summer day, where no climate runs (the lab), deg C.
+const SUMMER_AIR_C: f32 = 20.0;
+/// 0 deg C in kelvin.
+const ZERO_C_K: f32 = 273.15;
+
+/// The air temperature at a place, deg C: that of the climate's block, a summer day's without
+/// a climate.
+pub fn air_temperature_c(snapshot: Option<&ClimateSnapshot>, at_m: (f64, f64)) -> f32 {
+    snapshot
+        .and_then(|s| s.reading_at(at_m.0, at_m.1))
+        .map_or(SUMMER_AIR_C, |r| r.temperature_k - ZERO_C_K)
+}
+
 /// The weather a body stands in at a place: the wind near the ground and the rain of the climate
 /// (none without one), with the rain of `--set weather_rain` instead if given. It runs in the
 /// ticks of the simulation, so it depends on neither the frames nor the debug panel.
@@ -257,6 +270,16 @@ mod tests {
         assert_eq!(i.snow_depth_mm, None);
         assert_eq!(i.time_s, 3.0);
         assert_eq!(i.day_of_year, cw_render_smooth::weather::DEFAULT_SEASON_DAY);
+    }
+
+    #[test]
+    fn the_air_is_as_warm_as_the_climate_says_and_mild_without_one() {
+        assert_eq!(air_temperature_c(None, (0.0, 0.0)), SUMMER_AIR_C);
+        let winter = snapshot(263.15, 0.0, 0.0);
+        let at = air_temperature_c(Some(&winter), (1.0, 1.0));
+        assert!((at + 10.0).abs() < 0.01, "{at}");
+        let outside = air_temperature_c(Some(&winter), (1.0e7, 1.0e7));
+        assert_eq!(outside, SUMMER_AIR_C);
     }
 
     #[test]

@@ -187,7 +187,7 @@ A new machine links itself to the nearest partner its role goes with (boiler to 
 
 ## Sound (`audio.rs`, R10 stage 3)
 
-- The tools and the player leave `Cue`s and `Step`s; `Game::play_sounds` hands them to the `cw_audio` engine once per frame, with the listener at the camera and the ambient beds from the weather, the shelter overhead, the nearest water and the nearest machine above 600 K (`audio/surroundings.rs`: rays through the loaded voxels every 12 frames).
+- The tools and the player leave `Cue`s and `Step`s; `Game::play_sounds` hands them to the `cw_audio` engine once per frame, with the listener at the camera and the ambient beds from the weather, the sun, the air temperature, the shelter and the foliage overhead, the nearest water and the nearest machine above 600 K (`audio/surroundings.rs`: rays through the loaded voxels every 12 frames).
 - What a material sounds like comes from its phase, hardness and tags (`audio/surface.rs`), never from its name.
 - The audio device opens only in interactive play: not with `--mute`, `CW_MUTE` in the environment, screenshots, benchmarks, demos, player scripts or `perf_to_tick`. Without a device the game runs on in silence.
 - **F1** or **Esc** opens the controls card and frees the mouse; it has the volume slider and *Mute*.

@@ -1857,14 +1857,15 @@ impl Game {
         true
     }
 
-    /// Looks for shelter and water around the camera, for the ambient sound.
+    /// Looks for shelter, foliage and water around the camera, for the ambient sound.
     fn listen_around(&mut self, world: &VoxelWorld) {
         let water = self.hydro.as_ref().map(|h| h.handle.moisture_source());
         self.audio
             .look_around(world, water.as_deref(), self.camera.position_m);
     }
 
-    /// The weather that is heard: what the renderer draws, and the wind of the climate.
+    /// The weather that is heard: what the renderer draws, and the wind and the air temperature
+    /// of the climate.
     fn outdoors(&mut self) -> Outdoors {
         let snapshot = self.climate.as_ref().map(|c| c.handle.snapshot());
         let rain = self.hydro.as_ref().map(HydroTool::rain_intensity);
@@ -1879,11 +1880,14 @@ impl Game {
             rain_intensity: weather.map_or(rain.unwrap_or(0.0), |w| w.rain_intensity),
             snow_cover: drawn.snow_cover,
             snow_line_y_m: drawn.snow_line_y_m,
+            sun_elevation_deg: self.settings.sun_elevation_deg,
+            temperature_c: crate::weather::air_temperature_c(snapshot.as_deref(), at),
         }
     }
 
-    /// Plays what happened in this frame, and the ambient sound around the camera.
-    fn play_sounds(&mut self) {
+    /// Plays what happened in this frame, and the ambient sound around the camera; `dt_s` is
+    /// the time since the last frame.
+    fn play_sounds(&mut self, dt_s: f32) {
         let (step, mut cues) = self.player.take_sounds();
         cues.append(&mut self.brush_cues);
         cues.append(&mut self.micro.cues);
@@ -1892,7 +1896,7 @@ impl Game {
         let outdoors = self.outdoors();
         let ears = (self.camera.position_m, self.camera.forward());
         self.audio
-            .frame(ears, &outdoors, self.industry.as_ref(), step, &cues);
+            .frame(ears, &outdoors, self.industry.as_ref(), step, &cues, dt_s);
     }
 
     /// Looks for something with keys of its own under the crosshair.
@@ -2864,7 +2868,7 @@ impl App {
             &game.player.sculpt_hands(game.lab.is_some()),
         );
         game.micro.step(game.industry.as_ref(), demo_dt_s);
-        game.play_sounds();
+        game.play_sounds(demo_dt_s as f32);
         game.micro.append_lights(&mut point_lights);
         let mut micro_instances = game.micro.instances();
         if let Some(smooth) = game.renderer.smooth_mut() {

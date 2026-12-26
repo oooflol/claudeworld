@@ -1,5 +1,5 @@
-//! What is around the ears: how much of the sky is shut out, and where the nearest water is.
-//! Both come from a few rays through the loaded voxels, several times a second.
+//! What is around the ears: how much of the sky is shut out, how much foliage there is, and where
+//! the nearest water is. All of it comes from a few rays through the loaded voxels, several times a second.
 
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::glam::{DVec3, Vec3};
@@ -16,6 +16,11 @@ const SKY_REACH_M: f32 = 30.0;
 /// Share of blocked rays that is still open country (a trunk, a cliff), and that is a cave.
 const OPEN_SHARE: f32 = 0.35;
 const CAVE_SHARE: f32 = 0.95;
+/// Rays to the foliage: how many at which angle from the zenith, degrees, how far they look, m,
+/// and the share of them that ends in leaves in a closed forest (trunks and gaps take the rest).
+const LEAF_RAYS: [(u32, f32); 3] = [(1, 0.0), (6, 40.0), (10, 72.0)];
+const LEAF_REACH_M: f32 = 25.0;
+const FOREST_SHARE: f32 = 0.6;
 /// Rings around the ears where water is looked for, m, and the directions on each.
 const WATER_RINGS_M: [f64; 10] = [0.0, 1.0, 2.0, 3.0, 4.5, 6.5, 9.0, 12.0, 16.0, 20.0];
 const WATER_DIRECTIONS: u32 = 16;
@@ -27,8 +32,9 @@ const WATER_DEPTH_VOXELS: f32 = 1.0;
 /// What a voxel is to a sound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Matter {
-    /// Air and leaves.
     Open,
+    /// Foliage: sound and rain go through, wind makes it rustle.
+    Leaves,
     Solid,
     Liquid,
 }
@@ -38,6 +44,8 @@ pub struct Surroundings {
     matter: Vec<Matter>,
     /// Shelter, 0 (open sky) to 1 (deep in a cave).
     pub underground: f32,
+    /// Foliage around and overhead, 0 (none) to 1 (closed forest).
+    pub canopy_cover: f32,
     /// The nearest water, world metres.
     pub water_m: Option<DVec3>,
     frames: u32,
@@ -51,13 +59,14 @@ impl Surroundings {
             matter[id.index()] = match m.phase {
                 Phase::Gas => Matter::Open,
                 Phase::Liquid => Matter::Liquid,
-                Phase::Solid | Phase::Granular if m.canopy_permeable => Matter::Open,
+                Phase::Solid | Phase::Granular if m.canopy_permeable => Matter::Leaves,
                 Phase::Solid | Phase::Granular => Matter::Solid,
             };
         }
         Self {
             matter,
             underground: 0.0,
+            canopy_cover: 0.0,
             water_m: None,
             frames: 0,
         }
@@ -74,6 +83,7 @@ impl Surroundings {
 
     fn look(&mut self, world: &VoxelWorld, water: Option<&dyn SoilMoisture>, ears_m: DVec3) {
         self.underground = self.shelter(world, ears_m.as_vec3());
+        self.canopy_cover = self.foliage(world, ears_m.as_vec3());
         let frozen = water.and_then(SoilMoisture::frozen);
         self.water_m = self.nearest_water(world, frozen.as_deref().or(water), ears_m);
     }
@@ -85,20 +95,29 @@ impl Surroundings {
 
     fn shelter(&self, world: &VoxelWorld, ears_m: Vec3) -> f32 {
         let (mut blocked, mut rays) = (0.0, 0.0);
-        for (count, from_zenith_deg) in SKY_RAYS {
-            let (out, up) = from_zenith_deg.to_radians().sin_cos();
-            for i in 0..count {
-                let (sin, cos) = (std::f32::consts::TAU * i as f32 / count as f32).sin_cos();
-                let dir = Vec3::new(out * cos, up, out * sin);
-                let solid = |v| self.matter(v) == Matter::Solid;
-                let open = UnloadedPolicy::Air;
-                let hit = raycast_with(world, ears_m, dir, SKY_REACH_M, solid, open);
-                blocked += f32::from(u8::from(hit.is_some()));
-                rays += 1.0;
-            }
+        for dir in fan(&SKY_RAYS) {
+            let solid = |v| self.matter(v) == Matter::Solid;
+            let open = UnloadedPolicy::Air;
+            let hit = raycast_with(world, ears_m, dir, SKY_REACH_M, solid, open);
+            blocked += f32::from(u8::from(hit.is_some()));
+            rays += 1.0;
         }
         let t = ((blocked / rays - OPEN_SHARE) / (CAVE_SHARE - OPEN_SHARE)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The share of the rays that meet leaves before anything else, against a closed forest.
+    fn foliage(&self, world: &VoxelWorld, ears_m: Vec3) -> f32 {
+        let (mut leaves, mut rays) = (0.0, 0.0);
+        for dir in fan(&LEAF_RAYS) {
+            let stop = |v| self.matter(v) != Matter::Open;
+            let open = UnloadedPolicy::Air;
+            let hit = raycast_with(world, ears_m, dir, LEAF_REACH_M, stop, open);
+            let green = hit.is_some_and(|h| self.matter(world.get(h.voxel)) == Matter::Leaves);
+            leaves += f32::from(u8::from(green));
+            rays += 1.0;
+        }
+        (leaves / rays / FOREST_SHARE).min(1.0)
     }
 
     fn nearest_water(
@@ -125,7 +144,7 @@ impl Surroundings {
         water: Option<&dyn SoilMoisture>,
         from_m: DVec3,
     ) -> Option<DVec3> {
-        let stop = |v| self.matter(v) != Matter::Open;
+        let stop = |v| matches!(self.matter(v), Matter::Solid | Matter::Liquid);
         let hit = raycast_with(
             world,
             from_m.as_vec3(),
@@ -145,6 +164,17 @@ impl Surroundings {
         };
         Some(from_m.with_y(f64::from(surface * VOXEL_SIZE_M)))
     }
+}
+
+/// Directions upwards: `(count, angle from the zenith in degrees)` evenly around each ring.
+fn fan(rings: &[(u32, f32)]) -> impl Iterator<Item = Vec3> + '_ {
+    rings.iter().flat_map(|&(count, from_zenith_deg)| {
+        let (out, up) = from_zenith_deg.to_radians().sin_cos();
+        (0..count).map(move |i| {
+            let (sin, cos) = (std::f32::consts::TAU * i as f32 / count as f32).sin_cos();
+            Vec3::new(out * cos, up, out * sin)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -222,6 +252,19 @@ mod tests {
         s.fill([-100, 25, -100], [100, 28, 100], solid);
         let cave = s.look(None).underground;
         assert!(porch < 0.5 && cave > 0.99, "{porch} {cave}");
+    }
+
+    #[test]
+    fn foliage_counts_from_a_single_tree_to_a_forest_and_not_through_rock() {
+        let mut s = Scene::new();
+        assert_eq!(s.look(None).canopy_cover, 0.0, "a meadow");
+        s.fill([20, 30, -20], [60, 60, 20], |m| m.canopy_permeable);
+        let tree = s.look(None).canopy_cover;
+        assert!((0.15..0.7).contains(&tree), "beside a tree: {tree}");
+        s.fill([-120, 30, -120], [120, 60, 120], |m| m.canopy_permeable);
+        assert_eq!(s.look(None).canopy_cover, 1.0, "in the forest");
+        s.fill([-120, 25, -120], [120, 28, 120], solid);
+        assert_eq!(s.look(None).canopy_cover, 0.0, "in a cave below it");
     }
 
     #[test]
