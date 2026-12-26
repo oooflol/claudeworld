@@ -24,6 +24,9 @@
 //! comfortable ([`Needs::comfortable`]).
 
 use crate::death::{Stash, StashSave, drop_inventory};
+use crate::exposure::{
+    Exposure, HeatSource, LOOK_AROUND_INTERVAL_TICKS, UNDER_COVER, Weather, glow_w_m2, shelter,
+};
 use crate::interaction::Aim;
 use crate::inventory::Inventory;
 use crate::needs::{Activity, HAZARDS, Hazard, Needs, NeedsParams, NeedsSave, StepInput};
@@ -58,6 +61,19 @@ pub enum EatError {
     GutFull,
 }
 
+/// What became of a portion of raw food on a fire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Roasted {
+    /// The raw food.
+    pub raw: MaterialId,
+    /// Mass of it, mg.
+    pub raw_mg: u64,
+    /// The roasted food.
+    pub into: MaterialId,
+    /// Mass of it, mg; the difference is steam.
+    pub into_mg: u64,
+}
+
 /// The life of a player: needs, health, the water port, stashes and the spawn point.
 #[derive(Clone, Debug)]
 pub struct Life {
@@ -69,6 +85,9 @@ pub struct Life {
     lane: WaterLane,
     crush_peak_fraction: f32,
     contact_burn: bool,
+    /// Shelter and glow of the fires at the last look around.
+    shelter: f32,
+    glow_w_m2: f64,
     ticks: u64,
     deaths: u32,
     /// Damage of the last tick by hazard, and a decaying sum for the display.
@@ -92,6 +111,10 @@ pub struct LiveEnv<'a> {
     pub moisture: Option<&'a dyn SoilMoisture>,
     /// Injury data (the fall).
     pub injury: InjuryData,
+    /// The weather in the open.
+    pub weather: Weather,
+    /// Hot things near the player that are not made of voxels.
+    pub heat_sources: &'a [HeatSource],
 }
 
 /// What the player hands to its life in a tick.
@@ -159,6 +182,8 @@ impl Life {
             lane: WaterLane::new(),
             crush_peak_fraction: 0.0,
             contact_burn: false,
+            shelter: 0.0,
+            glow_w_m2: 0.0,
             ticks: 0,
             deaths: 0,
             last_damage_hp: [0.0; HAZARDS],
@@ -276,8 +301,53 @@ impl Life {
         inventory
             .take(material, take)
             .map_err(|_| EatError::NoneLeft)?;
-        self.needs.eat(material, take);
+        self.needs.eat(&p, material, take);
         Ok(take)
+    }
+
+    /// Roasts a portion (`NeedsParams::roast_mg`) of a raw food of the inventory: the roasted
+    /// food takes its place and the rest leaves as steam. Whether there is a fire is the caller's
+    /// business. Returns what became of it, or `None` when it cannot be roasted or there is not
+    /// enough of it.
+    pub fn roast(
+        &mut self,
+        inventory: &mut Inventory,
+        registry: &MaterialRegistry,
+        raw: MaterialId,
+    ) -> Option<Roasted> {
+        let roasting = registry.get(raw)?.roasts_to.as_ref()?;
+        let into = registry.id_of(&roasting.into)?;
+        let raw_mg = inventory.material_mg(raw).min(self.params.roast_mg);
+        let into_mg = (raw_mg as f64 * f64::from(roasting.mass_yield)).floor() as u64;
+        if into_mg == 0 {
+            return None;
+        }
+        inventory
+            .exchange(&[(raw, raw_mg)], &[(into, into_mg)])
+            .ok()?;
+        self.needs.totals.roasted_raw_mg += raw_mg;
+        self.needs.totals.roasted_steam_mg += raw_mg - into_mg;
+        Some(Roasted {
+            raw,
+            raw_mg,
+            into,
+            into_mg,
+        })
+    }
+
+    /// How sheltered the head is, 0 to 1 (see [`crate::shelter`]).
+    pub fn shelter(&self) -> f32 {
+        self.shelter
+    }
+
+    /// Whether there is a roof over the head that keeps the rain off.
+    pub fn is_under_cover(&self) -> bool {
+        self.shelter > UNDER_COVER
+    }
+
+    /// Whether the body feels the glow of a fire.
+    pub fn is_by_a_fire(&self) -> bool {
+        self.glow_w_m2 >= f64::from(self.params.data.exposure.fire_felt_w_m2)
     }
 
     /// Damage of the last tick by hazard (hp).
@@ -344,6 +414,12 @@ impl Life {
                 CONTACT_BURN_MARGIN_M,
             );
         }
+        if self.ticks % LOOK_AROUND_INTERVAL_TICKS == 1 {
+            let x = &p.data.exposure;
+            let middle_m = 0.5 * (input.body_box.0 + input.body_box.1);
+            self.shelter = shelter(world, env.registry, x, input.eye_m);
+            self.glow_w_m2 = glow_w_m2(world, env.registry, x, env.heat_sources, middle_m);
+        }
         let may_post = connected && !env.air.request_pending();
         let (mut step, request) = self.needs.step(
             &p,
@@ -354,6 +430,12 @@ impl Life {
                 air,
                 contact_burn: self.contact_burn,
                 connected,
+                exposure: Exposure::new(
+                    env.weather,
+                    self.shelter,
+                    self.glow_w_m2,
+                    input.report.immersion,
+                ),
                 may_post,
             },
         );
@@ -573,6 +655,8 @@ impl Life {
         self.needs.co2_owed_umol = old.co2_owed_umol;
         self.needs.vapour_owed_w = old.vapour_owed_w;
         self.needs.heat_owed_mj = old.heat_owed_mj;
+        // The new body's clothes are dry; the water of the old ones is left to dry.
+        self.needs.totals.dried_mg += old.wet_mg;
         self.needs.totals.created_w += p.reserve_w;
         self.needs.totals.discarded_energy_j += old.energy_store_j;
         self.needs.totals.created_energy_j += p.energy_store_full_j;

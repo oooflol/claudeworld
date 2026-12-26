@@ -13,7 +13,7 @@ pub use cw_data::AnimalId as AnimalSpeciesId;
 pub struct AnimalId(pub u64);
 
 /// What an animal is doing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BehaviorState {
     /// Standing still.
     Idle,

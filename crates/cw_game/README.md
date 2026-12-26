@@ -53,3 +53,13 @@ Game rules above the simulations (PLAN section 6, `docs/milestones/M6.md`, ADR 0
 - `LogItem`s count in the inventory's mass and material ledger, are saved (`InventorySave::logs`, empty in older files) and are dropped with the rest on death (`drain_all`).
 - The crate still does not depend on `cw_sim_structural`: the app passes the structural reports in.
 - **Tests** (`tests/felling.rs`): an axe stroke takes a sphere of only the hit wood and credits its exact mass; a stroke on a body becomes a reported dig that is credited exactly once (foreign or repeated reports are ignored) and the hand is refused on a harder solid; a light log is carried whole with its exact mass (save round trip, death drop) and a heavy one is refused.
+
+## R11 stage 3: exposure, fires and roasting
+
+- `exposure.rs`: `shelter(world, registry, x, eye) -> 0..1` (0.6 of it the roof, 9 rays; 0.4 the walls, 12 level rays; leaves do not count, player-built and natural cover count alike), `glow_w_m2(..)` (burning voxels and the given `HeatSource`s of at least `fire_min_k`, `sigma T^4` times a view factor, faded out at `fire_reach_m`, blocked by solids), `Exposure::new(Weather, shelter, glow, immersion)`: above `UNDER_COVER` (0.5) no rain falls, the wind is reduced by the shelter. `Life` looks around every `LOOK_AROUND_INTERVAL_TICKS`.
+- `LiveEnv` gains `weather` and `heat_sources`; the app supplies both. `Life::{shelter, is_under_cover, is_by_a_fire}` are for the display.
+- `Needs` gains `wet_mg` (water in the clothes): rain and standing in water wet, air and fire dry. Wind lowers the resistance of the air, wet clothes insulate less, drying takes heat, a fire gives it until the body is at its set point. In still air, dry and without a fire the model is the one of task C. Books: `wetted_mg == dried_mg + wet_mg`; this water is outside the water ledger of the world.
+- `Life::roast` / `PlayerAction::Roast` / `PlayerEvent::Roasted`: a portion (`food.roast_kg`) of a material with `roasts_to` becomes the roasted one; `roasted_raw_mg` = roasted food + `roasted_steam_mg`. The caller checks that there is a fire. A food with `served_k` warms the body when eaten (`meal_heat_j`).
+- `PlayerSave` is **version 5**: `wet_mg` and the new totals, all with defaults.
+- **Limits:** without an atmosphere (`AirPort` not attached) the oxygen store still runs out, as before. The humidity of the air does not change the drying.
+- Tests: `tests/exposure.rs`.

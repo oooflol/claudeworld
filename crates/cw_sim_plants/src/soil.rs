@@ -15,6 +15,7 @@
 //! organic + living + leached + co2_out + harvested + combusted + grazed`.
 
 use cw_data::{CELL_AREA_M2, SoilData};
+use serde::{Deserialize, Serialize};
 
 /// Number of tracked elements.
 pub const ELEMENTS: usize = 4;
@@ -224,7 +225,7 @@ pub struct Totals {
 }
 
 /// The sources and sinks of the nutrients, in micrograms per element (C, N, P, K).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NutrientLedger {
     /// Stocks the columns were created with.
     pub initial: [u128; ELEMENTS],

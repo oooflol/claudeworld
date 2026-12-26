@@ -16,6 +16,7 @@
 
 use crate::audio::Cue;
 use crate::survival::SharedPlayer;
+use crate::world_files;
 use cw_audio::SfxKind;
 use cw_data::{MaterialRegistry, ResolvedPickup};
 use cw_render_smooth::SmoothRenderer;
@@ -72,30 +73,17 @@ impl UnderstoryTool {
     /// to the renderer. A file that cannot be read is set aside, not overwritten.
     pub fn new(dir: Option<&Path>, smooth: Option<&mut SmoothRenderer>) -> Self {
         let save_path = dir.map(|d| d.join(SAVE_FILE));
-        if let (Some(path), Some(smooth)) = (save_path.as_deref(), smooth)
-            && path.exists()
-        {
-            match load(path) {
-                Ok(edits) => {
-                    tracing::info!(
-                        picked = edits.picked_count(),
-                        cleared = edits.cleared_count(),
-                        "understory edits loaded"
-                    );
-                    smooth.set_understory_edits(edits);
-                }
-                Err(e) => {
-                    let aside = path.with_extension("ron.bad");
-                    tracing::error!(
-                        "cannot load {}: {e:#}; moved to {}",
-                        path.display(),
-                        aside.display()
-                    );
-                    if let Err(e) = std::fs::rename(path, &aside) {
-                        tracing::error!("cannot set {} aside: {e}", path.display());
-                    }
-                }
-            }
+        if let (Some(path), Some(smooth)) = (save_path.as_deref(), smooth) {
+            world_files::load_or_set_aside(path, |text| {
+                let edits = ScatterEdits::from_ron(text)?;
+                tracing::info!(
+                    picked = edits.picked_count(),
+                    cleared = edits.cleared_count(),
+                    "understory edits loaded"
+                );
+                smooth.set_understory_edits(edits);
+                Ok(())
+            });
         }
         Self {
             save_path,
@@ -307,19 +295,12 @@ fn outcome_text(result: &HarvestResult, drawn: Drawn, registry: &MaterialRegistr
     }
 }
 
-fn load(path: &Path) -> anyhow::Result<ScatterEdits> {
-    Ok(ScatterEdits::from_ron(&std::fs::read_to_string(path)?)?)
-}
-
 /// Writes the file atomically. No edits and no file yet: nothing to write.
 fn store(path: &Path, edits: &ScatterEdits) -> anyhow::Result<()> {
     if edits.is_empty() && !path.exists() {
         return Ok(());
     }
-    let tmp = path.with_extension("ron.tmp");
-    std::fs::write(&tmp, edits.to_ron()?)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    world_files::write(path, &edits.to_ron()?)
 }
 
 #[cfg(test)]
@@ -329,6 +310,10 @@ mod tests {
     use cw_game::Inventory;
     use cw_sim_plants::{PlantLayer, PlantsConfig, SoilColumn};
     use std::sync::Arc;
+
+    fn load(path: &Path) -> anyhow::Result<ScatterEdits> {
+        Ok(ScatterEdits::from_ron(&std::fs::read_to_string(path)?)?)
+    }
 
     fn hit(item: u64, fruiting: bool) -> ScatterHit {
         ScatterHit {

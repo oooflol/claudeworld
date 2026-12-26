@@ -106,6 +106,8 @@ mod tests {
                 hydro: None,
                 moisture: None,
                 injury: self.data.injury,
+                weather: cw_game::Weather::default(),
+                heat_sources: &[],
             };
             let _ = self.player.live(input, &mut self.world, &env, DT_S);
             self.player.take_events()
@@ -221,6 +223,8 @@ mod tests {
                             hydro: None,
                             moisture: None,
                             injury: c.data.injury,
+                            weather: cw_game::Weather::default(),
+                            heat_sources: &[],
                         };
                         let t0 = std::time::Instant::now();
                         let _ = c.player.live(&idle, &mut c.world, &env, DT_S);
@@ -383,6 +387,8 @@ mod tests {
                     hydro: Some(&port),
                     moisture: Some(&*field),
                     injury: data.injury,
+                    weather: cw_game::Weather::default(),
+                    heat_sources: &[],
                 };
                 let _ = player.live(input, world, &env, DT_S);
             };

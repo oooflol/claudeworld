@@ -207,3 +207,61 @@ fn bad_recipes_are_rejected() {
         .expect_err("duplicate");
     assert!(e.to_string().contains("twice"), "{e}");
 }
+
+/// The bundled materials with `from` replaced by `to` in the file of the resources.
+fn with_resources(
+    name: &str,
+    from: &str,
+    to: &str,
+) -> Result<MaterialRegistry, cw_data::DataError> {
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/data/materials");
+    let dir = std::env::temp_dir().join(format!("cw_roast_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    for file in std::fs::read_dir(&bundled).expect("materials") {
+        let path = file.expect("entry").path();
+        let mut text = std::fs::read_to_string(&path).expect("text");
+        if path.ends_with("resources.ron") {
+            assert!(text.contains(from), "{from}");
+            text = text.replacen(from, to, 1);
+        }
+        std::fs::write(dir.join(path.file_name().expect("name")), text).expect("write");
+    }
+    let loaded = MaterialRegistry::load_dir(&dir);
+    std::fs::remove_dir_all(&dir).ok();
+    loaded
+}
+
+#[test]
+fn roasting_makes_a_known_food_of_more_energy_and_no_new_matter() {
+    let materials = registries().0;
+    let mut roasts = 0;
+    for (_, raw) in materials.iter() {
+        let Some(r) = &raw.roasts_to else { continue };
+        let into = materials.id_of(&r.into).and_then(|id| materials.get(id));
+        let into = into.expect("the product");
+        let of = |m: &cw_data::Material| m.food_energy_j_kg.expect("food");
+        assert!(of(into) * r.mass_yield > of(raw), "{}", raw.name);
+        assert!(into.served_k.is_some_and(|t| t > 310.0));
+        roasts += 1;
+    }
+    assert!(roasts > 0);
+    let rule = "roasts_to: (into: \"roasted_berries\", mass_yield: 0.65)";
+    for (name, bad) in [
+        (
+            "unknown",
+            "roasts_to: (into: \"no_such_food\", mass_yield: 0.65)",
+        ),
+        ("rock", "roasts_to: (into: \"iron_ore\", mass_yield: 0.65)"),
+        (
+            "little",
+            "roasts_to: (into: \"roasted_berries\", mass_yield: 0.3)",
+        ),
+        (
+            "matter",
+            "roasts_to: (into: \"roasted_berries\", mass_yield: 0.95)",
+        ),
+    ] {
+        let error = with_resources(name, rule, bad).expect_err(name).to_string();
+        assert!(error.contains("berries"), "{name}: {error}");
+    }
+}

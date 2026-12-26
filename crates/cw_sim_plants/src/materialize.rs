@@ -49,7 +49,7 @@ const SHRUB_BLOCK_CELLS: i32 = 2;
 /// The plan of a species weighs at most this share of the carrying capacity of a cell.
 const PLAN_MASS_SHARE: f64 = 0.5;
 /// Highest stage.
-const STAGES: usize = 3;
+pub(super) const STAGES: usize = 3;
 /// Shapes of the tree stages: trunk height as a share of the full height, and the horizontal
 /// and vertical radii of the crown in voxels (the last stage scales with the height).
 const TREE_TRUNK_SHARE: [f32; STAGES] = [0.25, 0.6, 1.0];
@@ -237,6 +237,11 @@ impl MatTables {
             plant,
             ground,
         })
+    }
+
+    /// Voxels in the plan of the species with index `species`.
+    pub(crate) fn plan_len(&self, species: usize) -> usize {
+        self.species.get(species).map_or(0, |p| p.voxels.len())
     }
 
     fn is_ash(&self, m: MaterialId) -> bool {

@@ -3,6 +3,7 @@
 
 use crate::agent::{AnimalId, AnimalSpeciesId, BehaviorState};
 use crate::ledger::{AnimalLedger, AnimalStats, ELEMENTS};
+use crate::save::AnimalsSave;
 use crate::understory::UnderstorySpot;
 use cw_data::AnimalRegistry;
 use glam::DVec3;
@@ -110,6 +111,8 @@ pub(crate) struct Shared {
     pub new_registry: Option<Arc<AnimalRegistry>>,
     pub reload_result: Option<Result<(), String>>,
     pub new_understory: Option<Vec<UnderstorySpot>>,
+    pub save_wanted: bool,
+    pub save: Option<AnimalsSave>,
 }
 
 pub(crate) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -205,6 +208,18 @@ impl AnimalsHandle {
     /// (the newest list wins if several arrive between two ticks).
     pub fn set_understory(&self, spots: Vec<UnderstorySpot>) {
         lock(&self.shared).new_understory = Some(spots);
+    }
+
+    /// Asks for the state of the animals at the end of the next tick; it comes back through
+    /// [`AnimalsHandle::take_save`]. Ask the plants between the same two ticks: then the two
+    /// saves belong together, with what is on its way from the one to the other in this one.
+    pub fn request_save(&self) {
+        lock(&self.shared).save_wanted = true;
+    }
+
+    /// The state asked for with [`AnimalsHandle::request_save`], once the tick has run.
+    pub fn take_save(&self) -> Option<AnimalsSave> {
+        lock(&self.shared).save.take()
     }
 
     /// Hands the animals reloaded species data; the subsystem applies it at its next tick if the

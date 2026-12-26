@@ -87,15 +87,21 @@ impl Prompt {
         });
     }
 
-    /// What to show: the line of a `machine`, else of what was seen, else what the `hands` can do.
+    /// What to show: the line of a `machine`, else of what was seen, else what the `hands` can do;
+    /// and after it what the `fire` there is good for.
     pub fn line<'a>(
         &'a self,
         machine: Option<&'a str>,
         hands: Option<&'a str>,
+        fire: Option<&'a str>,
     ) -> Option<Cow<'a, str>> {
-        (machine.map(Cow::Borrowed))
+        let line = (machine.map(Cow::Borrowed))
             .or_else(|| self.target.as_ref().map(Target::line))
-            .or(hands.map(Cow::Borrowed))
+            .or(hands.map(Cow::Borrowed));
+        match (line, fire) {
+            (Some(line), Some(fire)) => Some(format!("{line}   {fire}").into()),
+            (line, fire) => line.or(fire.map(Cow::Borrowed)),
+        }
     }
 }
 
@@ -135,25 +141,32 @@ mod tests {
         };
         assert!(
             look(Vec3::Z)
-                .line(None, None)
+                .line(None, None, None)
                 .is_some_and(|l| l.starts_with("[U] Flip switch"))
         );
         assert!(
             look(Vec3::NEG_Z)
-                .line(None, None)
+                .line(None, None, None)
                 .is_some_and(|l| l.starts_with("[Z] Sculpt"))
         );
         let nothing = look(Vec3::Y);
-        assert_eq!(nothing.line(None, None), None);
+        assert_eq!(nothing.line(None, None, None), None);
         assert_eq!(
-            nothing.line(None, Some("[E] Drink")).as_deref(),
+            nothing.line(None, Some("[E] Drink"), None).as_deref(),
             Some("[E] Drink")
         );
         assert_eq!(
             look(Vec3::Z)
-                .line(Some("Kiln"), Some("[E] Drink"))
+                .line(Some("Kiln"), Some("[E] Drink"), None)
                 .as_deref(),
             Some("Kiln")
+        );
+        // A fire adds its key and takes none away.
+        let fire = Some("[C] Roast berries");
+        assert_eq!(nothing.line(None, None, fire).as_deref(), fire);
+        assert_eq!(
+            nothing.line(Some("Kiln   [E] Load"), None, fire).as_deref(),
+            Some("Kiln   [E] Load   [C] Roast berries")
         );
     }
 
@@ -168,7 +181,8 @@ mod tests {
         };
         let line = |water, machine| {
             let p = prompt(water);
-            p.line(machine, Some("[E] Drink")).map(Cow::into_owned)
+            p.line(machine, Some("[E] Drink"), None)
+                .map(Cow::into_owned)
         };
         assert_eq!(
             line(false, None).as_deref(),

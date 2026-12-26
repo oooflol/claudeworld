@@ -10,6 +10,9 @@
 //!   `seeks_shrub_cover` hides in and browsers with `browses_shrubs` feed at.
 //! - [`AnimalLedger`] books every microgram: `spawned + foraged_in == living + deposited_out +
 //!   respired_out + harvested_out`, exact per element at every tick.
+//! - [`AnimalsSave`] is every animal, the books and what is on its way to the plants as a
+//!   versioned RON file (`animals_state.ron`); [`AnimalsHandle::request_save`] asks for one
+//!   between two ticks and [`Animals::restore`] puts one back.
 //! - [`AnimalsHandle`] publishes a snapshot for the renderer and takes commands from the Lab.
 //!
 //! Species are data (`assets/data/animals.ron`); nothing here names a species or a material.
@@ -23,6 +26,7 @@ pub mod config;
 pub mod handle;
 pub mod ledger;
 pub mod locomotion;
+mod save;
 mod step;
 mod subsystem;
 pub mod understory;
@@ -33,5 +37,6 @@ pub use handle::{
     AnimalView, AnimalsHandle, AnimalsSnapshot, CullMode, HarvestedAnimal, SpeciesCount,
 };
 pub use ledger::{Absorbed, AnimalLedger, AnimalStats, split_intake};
+pub use save::{AnimalsSave, AnimalsSaveError};
 pub use subsystem::Animals;
 pub use understory::{UnderstoryIndex, UnderstorySpot};

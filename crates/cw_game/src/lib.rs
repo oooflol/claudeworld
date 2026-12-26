@@ -14,6 +14,7 @@
 
 mod crafting;
 mod death;
+mod exposure;
 mod felling;
 mod interaction;
 mod inventory;
@@ -29,6 +30,9 @@ pub use crafting::{
     pick_inputs, start as start_craft,
 };
 pub use death::{DropReport, Stash, StashSave, drop_inventory};
+pub use exposure::{
+    Exposure, HeatSource, LOOK_AROUND_INTERVAL_TICKS, UNDER_COVER, Weather, glow_w_m2, shelter,
+};
 pub use felling::{BodyTarget, Felling, LiftBlock, chop_cells};
 pub use interaction::{
     ActiveTool, Aim, BodyBox, DigBlock, DigPlan, DigStatus, DisplaceLiquid, EVENT_MARGIN_VOXELS,
@@ -42,7 +46,7 @@ pub use inventory::{
 };
 pub use life::{
     CONTACT_BURN_INTERVAL_TICKS, CONTACT_BURN_MARGIN_M, EatError, Life, LifeInput, LifeOutput,
-    LifeSave, LiveEnv,
+    LifeSave, LiveEnv, Roasted,
 };
 pub use needs::{
     Activity, AirSense, FoodSpec, HAZARDS, Hazard, Needs, NeedsError, NeedsParams, NeedsSave,

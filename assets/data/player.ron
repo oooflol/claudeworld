@@ -249,6 +249,51 @@
             // Touching a burning voxel (state bit of the voxel): severe, 20 hp/s, a design value.
             contact_burn_damage_hp_per_s: 20.0,
         ),
+        // Wind, rain and fire on the clothed body (R11 stage 3). The surface of the clothes sits
+        // between the resistance of tissue and clothing and that of the air: what a fire puts on
+        // it or evaporation takes from it reaches the core in the share the two resistances give.
+        exposure: (
+            // Forced convection over a standing person: 8.3 v^0.6 W/(m2 K) (Mitchell 1974, in
+            // ASHRAE Fundamentals, CHECK). Below about 0.2 m/s the still-air value of `heat`
+            // is larger and is used.
+            wind_convection_w_m2k: 8.3,
+            wind_exponent: 0.6,
+            // Light clothes of 1 to 1.5 kg hold about a third of their mass after dripping, and
+            // the skin some tens of grams. A design value within that.
+            soaked_kg: 0.5,
+            // Head and shoulders seen from above are 0.2-0.3 m2; slanting rain finds more: 10
+            // mm/h soak the clothes in 6 minutes.
+            rain_area_m2: 0.5,
+            // Wet clothing loses 30-50 % of its insulation (Hall and Polte 1956; CHECK).
+            soaked_insulation_loss: 0.4,
+            // Lewis relation at sea level: 16.5 K/kPa (ISO 7730, Gagge).
+            lewis_k_kpa: 16.5,
+            // Saturated air at a surface of 15 C (1.7 kPa) over air of 10 C at 60 % (0.74 kPa):
+            // about 1 kPa. The humidity of the head cell is not used.
+            vapour_deficit_kpa: 1.0,
+            // A standing person seen from one side: 0.25-0.3 of the body surface (Fanger's
+            // projected area factor): 0.5 m2.
+            fire_facing_area_m2: 0.5,
+            // Design values: half of the glow on soaked clothes goes into the water, and one
+            // stops taking up warmth when the core is back at its set point.
+            fire_drying_share: 0.5,
+            fire_comfort_k: 0.3,
+            // A camp fire is felt up to some metres; the glow fades out towards the reach.
+            fire_reach_m: 4.0,
+            // The draper point of a dull glow is 798 K; 500 K is a stove too hot to touch that
+            // is still felt across a room.
+            fire_min_k: 500.0,
+            // A wood fire with its embers radiates like a grey body of 1000-1200 K with an
+            // emissivity well below one; 1000 K as a black body over the two faces of a voxel
+            // (0.01 m2 each) that see the player.
+            burning_voxel_k: 1000.0,
+            burning_voxel_area_m2: 0.02,
+            // A quarter of the solar constant is clearly felt on the skin.
+            fire_felt_w_m2: 300.0,
+            // The vault of a cave shelters from far higher than a roof, a wall only from near by.
+            roof_reach_m: 30.0,
+            wall_reach_m: 6.0,
+        ),
         water: (
             // The reserve is the water the body can lose between normal hydration and serious
             // dehydration: about 6-7 % of the 42 L of body water, 3 kg (a loss of 4 % of body
@@ -287,6 +332,8 @@
             // One eat action moves this much food: a handful of berries (at most what the scaled
             // gut has room for).
             bite_kg: 0.1,
+            // A stick or a flat stone full of food at a time.
+            roast_kg: 0.2,
             // The usable energy reserve above starvation, in MJ: glycogen and fat that the body
             // can burn before it starves. A real adult has 100-500 MJ of fat and survives
             // weeks (Keys et al. 1950, the Minnesota starvation experiment; Cahill 2006), which

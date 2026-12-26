@@ -13,6 +13,7 @@ mod editing;
 mod far_trees;
 mod fell_demo;
 mod gpu_bench;
+mod hearth_demo;
 mod hud_demo;
 mod industry_demo;
 mod lab;
@@ -27,6 +28,7 @@ mod machine_visuals;
 mod micro_sculpt;
 mod micro_wiring;
 mod micro_world;
+mod nature;
 mod needs_world;
 mod night_lights;
 mod png;
@@ -53,6 +55,7 @@ mod weather;
 mod wet_soil;
 mod workbench;
 mod world;
+mod world_files;
 
 use anyhow::{Context, Result, anyhow, bail};
 use app::{Options, StartCamera};
@@ -124,7 +127,11 @@ claudeworld [options]
                              <world>/machines.ron; industry_off=1; industry_world_demo=1 builds a bloomery, a
                              boiler and a turbine that lights a micro-lamp ahead of the camera
                              shot_ui=1 keeps the HUD in a --screenshot; hud_demo=1 puts a worn sculpted axe and
-                             some materials into the player's hands
+                             some materials into the player's hands; hearth_demo=1 builds a hut with a burning
+                             furnace around the camera and puts raw food into the pack
+                             body: at a fire within 4 m C roasts food; weather_rain=0..1 also wets the player
+                             saved in the world directory now and then and on exit: plants_state.ron,
+                             animals_state.ron, player.ron; audio_settings.ron when the sound settings change
                              voxel water: fluid_off=1, cave_at=F digs a tunnel F frames after the world is
                              ready (cave_x,cave_y,cave_z mouth floor in metres, cave_dir 0..3 = +x -x +z -z,
                              cave_len_m, cave_wait frames a screenshot waits after the dig)

@@ -918,7 +918,7 @@ fn append_machine_boxes(
 }
 
 /// Slab ray-AABB intersection in `[0, max_m]`, returning the nearest entry distance.
-fn ray_aabb(o: DVec3, d: DVec3, min: DVec3, max: DVec3, max_m: f64) -> Option<f64> {
+pub(crate) fn ray_aabb(o: DVec3, d: DVec3, min: DVec3, max: DVec3, max_m: f64) -> Option<f64> {
     let mut tmin = 0.0f64;
     let mut tmax = max_m;
     for axis in 0..3 {

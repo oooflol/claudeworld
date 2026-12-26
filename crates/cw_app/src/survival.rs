@@ -23,14 +23,14 @@ use cw_data::{
     ToolsData,
 };
 use cw_game::{
-    ActionEnv, DigBlock, DigStatus, DrinkStatus, EatError, InjuryCause, InteractEnv,
+    ActionEnv, DigBlock, DigStatus, DrinkStatus, EatError, HeatSource, InjuryCause, InteractEnv,
     InventoryError, LiveEnv, Mode, NeedsParams, PlaceBlock, Player, PlayerAction, PlayerEvent,
-    PlayerInput, PlayerSave, PlayerScript, ScriptAction, Stash, SurfaceWater, ToolItem,
+    PlayerInput, PlayerSave, PlayerScript, ScriptAction, Stash, SurfaceWater, ToolItem, Weather,
 };
 use cw_physics::{BodyObstacle, MaterialClasses};
 use cw_sim::{AirPort, CouplingPort, SimEvent, SoilMoisture};
 use cw_sim_structural::{ReportQueue, StructuralReport, StructuralView};
-use cw_voxel::{UnloadedPolicy, Voxel, VoxelWorld};
+use cw_voxel::{BURNING_STATE_BIT, UnloadedPolicy, Voxel, VoxelWorld};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -40,6 +40,10 @@ use winit::keyboard::KeyCode;
 pub const TOGGLE_KEY: KeyCode = KeyCode::KeyV;
 /// Key that picks up the body under the crosshair whole (a log, a loose rock; ADR 0009).
 pub const LIFT_KEY: KeyCode = KeyCode::KeyG;
+/// Key that roasts food at the fire under the crosshair.
+pub const ROAST_KEY: KeyCode = KeyCode::KeyC;
+/// How far away a fire can be to roast at it, m: as far as a machine can be tended.
+const ROAST_REACH_M: f32 = crate::machine_build::REACH_M as f32;
 /// Materials on the number keys.
 const PLACE_SLOTS: usize = 9;
 /// How long a notice stays, ticks.
@@ -69,6 +73,9 @@ const WADING_M: f32 = 0.1;
 /// Bodies within this distance of the player (metres, to the bounding sphere) are handed to the
 /// character controller as obstacles.
 const NEAR_BODIES_M: f64 = 5.0;
+
+/// The weather in the open at a place, world metres.
+type WeatherAt = Box<dyn Fn(f64, f64) -> Weather + Send>;
 
 /// The player and everything the app needs to drive it.
 pub struct PlayerTool {
@@ -112,6 +119,8 @@ pub struct PlayerTool {
     /// What the hands can do to the thing under the crosshair.
     hand_prompt: Option<String>,
     water_ahead: bool,
+    /// The raw food the player could roast at the fire under the crosshair.
+    roastable: Option<MaterialId>,
     /// The physics world of the structural subsystem, through its view: the bodies near the
     /// player in, the player's capsule out and the hits on it back (see [`PlayerTool::tick`]).
     structural: Option<StructuralView>,
@@ -136,6 +145,10 @@ pub struct PlayerTool {
     water_density_kg_m3: f32,
     /// Injury data of the player (the fall).
     injury: cw_data::InjuryData,
+    /// Wind and rain where the player is (none: a calm dry day).
+    weather: Option<WeatherAt>,
+    /// Scratch for the hot machines near the player.
+    fires: Vec<HeatSource>,
 }
 
 impl PlayerTool {
@@ -283,6 +296,7 @@ impl PlayerTool {
                 notice: None,
                 hand_prompt: None,
                 water_ahead: false,
+                roastable: None,
                 structural: None,
                 machines: None,
                 reports: None,
@@ -295,6 +309,8 @@ impl PlayerTool {
                 moisture: None,
                 water_density_kg_m3,
                 injury: data.injury,
+                weather: None,
+                fires: Vec::new(),
             },
             camera,
         ))
@@ -566,6 +582,11 @@ impl PlayerTool {
         self.machines = Some(machines);
     }
 
+    /// Exposes the player to a weather: `weather` gives it at a place (world metres x, z).
+    pub fn attach_weather(&mut self, weather: impl Fn(f64, f64) -> Weather + Send + 'static) {
+        self.weather = Some(Box::new(weather));
+    }
+
     /// Connects the player to the atmosphere's air port (the one given to `Atmos::set_air_port`).
     pub fn attach_air(&mut self, port: AirPort) {
         self.air = port;
@@ -692,8 +713,15 @@ impl PlayerTool {
             let hits = view.take_player_hits();
             self.player.apply_hits(&hits);
         }
+        self.fires.clear();
         if let Some(machines) = &mut self.machines {
             machines.append_near(feet, NEAR_BODIES_M, &mut self.bodies);
+            if let Some(life) = self.player.life() {
+                let x = &life.params().data.exposure;
+                let (reach_m, min_k) = (f64::from(x.fire_reach_m), f64::from(x.fire_min_k));
+                let chest = 0.5 * (feet + self.player.eye_m());
+                machines.append_heat(chest, reach_m, min_k, &mut self.fires);
+            }
         }
         {
             let water = SurfaceWater::new(
@@ -723,6 +751,9 @@ impl PlayerTool {
                 hydro: self.hydro.as_ref(),
                 moisture: self.moisture.as_deref(),
                 injury: self.injury,
+                weather: (self.weather.as_ref())
+                    .map_or_else(Weather::default, |at| at(feet.x, feet.z)),
+                heat_sources: &self.fires,
             };
             self.player.live(&self.input, world, &env, TICK_DT_S as f32)
         };
@@ -736,6 +767,7 @@ impl PlayerTool {
             TICK_DT_S as f32,
         );
         self.look_for_water(world, unloaded);
+        self.look_for_fire(world, unloaded);
         let mut input = self.input;
         let mut body_events = self.bodies_tick(world, unloaded, &mut input);
         let displace = |w: &VoxelWorld, cells: &[VoxelPos]| -> Option<Vec<(VoxelPos, Voxel)>> {
@@ -812,6 +844,20 @@ impl PlayerTool {
                     mass_g = mass_mg as f64 / 1.0e3,
                     "the player ate"
                 ),
+                PlayerEvent::Roasted(r) => {
+                    let grams = |mg: u64| mg as f64 / 1.0e3;
+                    let (raw, into) = (self.display_name(r.raw), self.display_name(r.into));
+                    let text = format!(
+                        "Roasted {:.0} g of {}: {:.0} g of {}",
+                        grams(r.raw_mg),
+                        raw.to_lowercase(),
+                        grams(r.into_mg),
+                        into.to_lowercase()
+                    );
+                    tracing::info!("{text}");
+                    self.cues.push(Cue::hand(SfxKind::Sizzle));
+                    self.notify(text);
+                }
                 PlayerEvent::CraftStarted { recipe } => {
                     tracing::info!(recipe = self.recipe_name(recipe), "crafting started")
                 }
@@ -965,8 +1011,58 @@ impl PlayerTool {
             .map_or("?", |r| r.display_name.as_str())
     }
 
-    /// Eats a bite of the first food of the inventory (the X key).
-    pub fn eat_first_food(&mut self) {
+    /// Roasts a portion of raw food at the fire under the crosshair (the C key), if there is one
+    /// and food to roast.
+    pub fn roast(&mut self) {
+        if let Some(raw) = self.roastable {
+            self.player.queue_action(PlayerAction::Roast(raw));
+        }
+    }
+
+    /// What the fire under the crosshair is good for, for the prompt.
+    pub fn roast_prompt(&self) -> Option<String> {
+        let raw = self.roastable.filter(|_| !self.is_fly())?;
+        Some(format!(
+            "[C] Roast {}",
+            self.display_name(raw).to_lowercase()
+        ))
+    }
+
+    /// Now and then: whether there is a fire along the aim, and raw food for it.
+    fn look_for_fire(&mut self, world: &VoxelWorld, unloaded: UnloadedPolicy) {
+        if !self.now_tick.is_multiple_of(LOOK_EVERY_TICKS) {
+            return;
+        }
+        let registry = &*self.registry;
+        let raw = (self.player.inventory().materials())
+            .map(|(id, _)| id)
+            .find(|id| registry.get(*id).is_some_and(|m| m.roasts_to.is_some()));
+        let life = self.player.life().filter(|_| !self.is_fly());
+        let (Some(raw), Some(life)) = (raw, life) else {
+            self.roastable = None;
+            return;
+        };
+        let min_k = f64::from(life.params().data.exposure.fire_min_k);
+        let aim = cw_game::Aim::from_view(
+            self.player.eye_m(),
+            self.input.yaw_rad,
+            self.input.pitch_rad,
+        );
+        let hit = cw_game::pick(world, registry, &aim, ROAST_REACH_M, unloaded);
+        let burns = |v: Voxel| v.state() & BURNING_STATE_BIT != 0;
+        let mut at_fire = hit.as_ref().is_some_and(|h| burns(world.get(h.voxel)));
+        let ground_m = f64::from(hit.map_or(ROAST_REACH_M, |h| h.distance_m));
+        let dir = aim.forward.as_dvec3();
+        let machine =
+            (self.machines.as_mut()).and_then(|m| m.look_at(aim.eye_m, dir, ground_m, min_k));
+        if let Some((_, hot)) = machine {
+            at_fire = hot;
+        }
+        self.roastable = at_fire.then_some(raw);
+    }
+
+    /// Eats a bite of the most nourishing food of the inventory (the X key).
+    pub fn eat_best_food(&mut self) {
         let params = self.player.life().map(cw_game::Life::params_arc);
         let Some(params) = params else {
             return;
@@ -976,7 +1072,12 @@ impl PlayerTool {
             .inventory()
             .materials()
             .map(|(id, _)| id)
-            .find(|id| params.foods.contains_key(id));
+            .filter(|id| params.foods.contains_key(id))
+            .max_by(|a, b| {
+                let j_kg = |id| self.registry.get(id).and_then(|m| m.food_energy_j_kg);
+                let (a, b) = (j_kg(*a), j_kg(*b));
+                a.unwrap_or(0.0).total_cmp(&b.unwrap_or(0.0))
+            });
         if let Some(id) = food {
             self.player.queue_action(PlayerAction::Eat(id));
         }
@@ -1046,6 +1147,8 @@ impl PlayerTool {
                 sprinting: p.is_sprinting(),
                 core_c: (n.core_k - 273.15) as f32,
                 comfort_c: (half_way(h.hypothermia_k), half_way(h.hyperthermia_k)),
+                sheltered: life.is_under_cover(),
+                warmed: life.is_by_a_fire(),
                 warnings: &warnings,
             }
         });
@@ -1233,7 +1336,7 @@ impl PlayerTool {
         let params = life.params();
         let air = params.sense(self.air.view().as_ref().filter(|_| self.air.connected()));
         ui.label(format!(
-            "Gut {:.1} g of {:.0} g  (X eats the first food)",
+            "Gut {:.1} g of {:.0} g  (X eats the richest food)",
             life.needs().gut_mg() as f64 / 1.0e3,
             params.gut_capacity_mg as f64 / 1.0e3
         ));
@@ -1250,6 +1353,11 @@ impl PlayerTool {
             "Air here: O2 {:.1} kPa, {:.0} °C",
             air.o2_pressure_pa / 1000.0,
             air.temperature_k - 273.15,
+        ));
+        ui.label(format!(
+            "Shelter {:.0} %, clothes {:.0} % wet",
+            100.0 * life.shelter(),
+            100.0 * life.needs().wetness(params)
         ));
         if !life.stashes().is_empty() {
             ui.label(format!(
@@ -1516,6 +1624,11 @@ impl SharedPlayer {
         self.tool().attach_machines(machines);
     }
 
+    /// See [`PlayerTool::attach_weather`].
+    pub fn attach_weather(&self, weather: impl Fn(f64, f64) -> Weather + Send + 'static) {
+        self.tool().attach_weather(weather);
+    }
+
     /// See [`PlayerTool::attach_air`].
     pub fn attach_air(&self, port: AirPort) {
         self.tool().attach_air(port);
@@ -1603,9 +1716,9 @@ impl SharedPlayer {
         self.tool().cycle_tool();
     }
 
-    /// See [`PlayerTool::eat_first_food`].
-    pub fn eat_first_food(&self) {
-        self.tool().eat_first_food();
+    /// See [`PlayerTool::eat_best_food`].
+    pub fn eat_best_food(&self) {
+        self.tool().eat_best_food();
     }
 
     /// See [`PlayerTool::cancel_craft`].
@@ -1631,6 +1744,16 @@ impl SharedPlayer {
         pack: bool,
     ) {
         self.tool().hud(ctx, industry, pack);
+    }
+
+    /// See [`PlayerTool::roast`].
+    pub fn roast(&self) {
+        self.tool().roast();
+    }
+
+    /// See [`PlayerTool::roast_prompt`].
+    pub fn roast_prompt(&self) -> Option<String> {
+        self.tool().roast_prompt()
     }
 
     /// See [`PlayerTool::hand_prompt`].
@@ -1886,6 +2009,7 @@ pub(crate) fn test_player(registry: &Arc<MaterialRegistry>) -> PlayerTool {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 impl PlayerTool {
     /// Where the feet are, m.
     pub(crate) fn feet_m(&self) -> DVec3 {
@@ -1901,6 +2025,47 @@ impl PlayerTool {
     /// Holds the walking keys: shares of full speed to the right and forwards.
     pub(crate) fn steer(&mut self, right: f32, forward: f32) {
         (self.input.right, self.input.forward) = (right, forward);
+    }
+
+    /// Turns the view, radians.
+    pub(crate) fn look(&mut self, yaw_rad: f32, pitch_rad: f32) {
+        (self.input.yaw_rad, self.input.pitch_rad) = (yaw_rad, pitch_rad);
+    }
+
+    /// Runs `f` with hands that need no stock.
+    pub(crate) fn with_free_hands<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::machine_ops::Hands<'_>) -> R,
+    ) -> R {
+        f(&mut crate::machine_ops::Hands {
+            free: true,
+            selected: None,
+            registry: &self.registry,
+            recipes: &self.recipes,
+            inventory: self.player.inventory_mut(),
+        })
+    }
+
+    /// Whether the player is sheltered, and warmed by a fire.
+    pub(crate) fn comfort(&self) -> (bool, bool) {
+        let life = self.player.life().expect("life");
+        (life.is_under_cover(), life.is_by_a_fire())
+    }
+
+    /// How wet the clothes are, 0 to 1.
+    pub(crate) fn wetness(&self) -> f64 {
+        let life = self.player.life().expect("life");
+        life.needs().wetness(life.params())
+    }
+
+    /// Mass of a material in the inventory, mg.
+    pub(crate) fn carried_mg(&self, id: MaterialId) -> u64 {
+        self.player.inventory().material_mg(id)
+    }
+
+    /// The last message.
+    pub(crate) fn notice(&self) -> Option<&str> {
+        self.notice.as_ref().map(|(text, _)| text.as_str())
     }
 
     /// Health, HP.

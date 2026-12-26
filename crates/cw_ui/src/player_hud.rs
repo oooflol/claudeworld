@@ -38,6 +38,10 @@ pub struct PlayerVitals<'a> {
     pub core_c: f32,
     /// The core temperatures that need no attention, degrees Celsius.
     pub comfort_c: (f32, f32),
+    /// A roof keeps the rain off.
+    pub sheltered: bool,
+    /// A fire near by warms.
+    pub warmed: bool,
     /// Warnings: what hurts, a load that slows the walk.
     pub warnings: &'a [String],
 }
@@ -57,6 +61,20 @@ impl PlayerVitals<'_> {
         } else {
             None
         }
+    }
+
+    /// The pills of what does the body good, with their colours; none out in the open.
+    fn comforts(&self) -> impl Iterator<Item = (&'static str, Color32)> {
+        [
+            (
+                self.sheltered,
+                "Sheltered",
+                Color32::from_rgb(165, 200, 175),
+            ),
+            (self.warmed, "Warm", Color32::from_rgb(255, 175, 95)),
+        ]
+        .into_iter()
+        .filter_map(|(on, label, color)| on.then_some((label, color)))
     }
 }
 
@@ -143,6 +161,7 @@ pub const CONTROLS: [(&str, &[(&str, &str)]); 4] = [
             ("G", "Pick up a log or rock"),
             ("E", "Drink, use a machine, pick up"),
             ("X", "Eat"),
+            ("C", "Roast food at a fire"),
             ("Tab", "Inventory and crafting"),
             ("B", "Cancel crafting"),
         ],
@@ -358,6 +377,13 @@ fn vitals(ui: &mut Ui, v: &PlayerVitals<'_>) {
         let text = format!("{label}  {:.1} °C", v.core_c);
         ui.label(RichText::new(text).small().color(color));
     }
+    if v.comforts().next().is_some() {
+        ui.horizontal(|ui| {
+            for (label, color) in v.comforts() {
+                pill(ui, label, color);
+            }
+        });
+    }
     if v.shows_air() {
         vital(ui, "Air", v.air, Color32::from_rgb(150, 200, 235), false);
     }
@@ -374,6 +400,16 @@ fn vitals(ui: &mut Ui, v: &PlayerVitals<'_>) {
     ] {
         vital(ui, label, share, color, active);
     }
+}
+
+/// A small rounded badge.
+fn pill(ui: &mut Ui, label: &str, color: Color32) {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.16))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.55)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(7, 1))
+        .show(ui, |ui| ui.label(RichText::new(label).small().color(color)));
 }
 
 /// `hard 7.0   3.6 kg/s`.
@@ -462,6 +498,8 @@ mod tests {
         sprinting: false,
         core_c: 37.0,
         comfort_c: (36.0, 38.5),
+        sheltered: false,
+        warmed: false,
         warnings: &[],
     };
 
@@ -514,6 +552,17 @@ mod tests {
         };
         let fine = shown(FINE);
         assert!(fine.contains("Health") && fine.contains("Water") && fine.contains("Energy"));
+        assert!(!fine.contains("Sheltered") && !fine.contains("Warm"));
+        for (sheltered, warmed) in [(true, false), (false, true), (true, true)] {
+            let v = PlayerVitals {
+                sheltered,
+                warmed,
+                ..FINE
+            };
+            let text = shown(v);
+            assert_eq!(text.contains("Sheltered"), sheltered, "{text}");
+            assert_eq!(text.contains("Warm"), warmed, "{text}");
+        }
         assert!(!fine.contains("Air") && !fine.contains("°C"), "{fine}");
         let bad = shown(bad);
         assert!(bad.contains("Air") && bad.contains("Cold  35.2"), "{bad}");

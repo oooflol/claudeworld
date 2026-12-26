@@ -1,17 +1,23 @@
-//! The placed machines as obstacles of the walking player (R11 stage 1): a box of the footprint
-//! and the body height each, fixed to the ground. Chimneys, throats and pipes are not solid.
+//! The placed machines to the body of the walking player: obstacles (R11 stage 1), a box of the
+//! footprint and the body height each, fixed to the ground (chimneys, throats and pipes are not
+//! solid), and hearths that warm and roast (R11 stage 3).
 
-use crate::sim_industry::{BURST_HEIGHT, Skin, corner_m, skins_for};
+use crate::sim_industry::{BURST_HEIGHT, Skin, corner_m, ember_temp_k, ray_aabb, skins_for};
 use cw_core::glam::{DVec3, Quat, Vec3};
 use cw_data::{MachineRegistry, MaterialRegistry};
+use cw_game::HeatSource;
 use cw_physics::{BodyObstacle, BodyPose, LocalBox};
-use cw_sim_chem::IndustryHandle;
+use cw_render_smooth::machines;
+use cw_sim_chem::{IndustryHandle, MachineSnapshot};
 use std::sync::Arc;
 
 /// Set in the obstacle ids of machines: the bodies of the physics world count up from zero.
 const MACHINE_ID_BIT: u32 = 1 << 31;
 
-/// Gives the machines near a point as obstacles.
+/// Share of the near face of a machine that glows: the fire door and the hot stones around it.
+const GLOWING_SHARE: f64 = 0.25;
+
+/// Gives the machines near a point as obstacles and as fires.
 pub struct MachineBodies {
     handle: IndustryHandle,
     materials: Arc<MaterialRegistry>,
@@ -35,20 +41,11 @@ impl MachineBodies {
     /// Appends the machines whose bounding sphere comes within `radius_m` of `centre_m`, in id
     /// order, as they were published last.
     pub fn append_near(&mut self, centre_m: DVec3, radius_m: f64, out: &mut Vec<BodyObstacle>) {
-        let machines = self.handle.machines();
-        if !Arc::ptr_eq(&machines, &self.machines) {
-            self.skins = skins_for(&machines, &self.materials);
-            self.machines = machines;
-        }
+        self.follow_reload();
         for m in &self.handle.snapshot().machines {
-            let Some(skin) = self.skins.get(usize::from(m.def_id.0)) else {
+            let Some((skin, translation_m, half_m)) = self.body(m) else {
                 continue;
             };
-            let mut half_m = skin.half_m;
-            if m.ruptured {
-                half_m.y *= BURST_HEIGHT;
-            }
-            let translation_m = corner_m(m.pos_voxel) + half_m.as_dvec3();
             let sphere_m = half_m.length();
             if (translation_m - centre_m).length() > radius_m + f64::from(sphere_m) {
                 continue;
@@ -68,6 +65,82 @@ impl MachineBodies {
                 }]),
             });
         }
+    }
+
+    /// Appends the glow of every machine within `radius_m` of `centre_m` that is at least
+    /// `min_k` hot, in id order: a part of the face that is nearest.
+    pub fn append_heat(
+        &mut self,
+        centre_m: DVec3,
+        radius_m: f64,
+        min_k: f64,
+        out: &mut Vec<HeatSource>,
+    ) {
+        self.follow_reload();
+        for m in &self.handle.snapshot().machines {
+            let Some((_, middle_m, half_m)) = self.body(m) else {
+                continue;
+            };
+            let half = half_m.as_dvec3();
+            let at_m = centre_m.clamp(middle_m - half, middle_m + half);
+            let temperature_k = self.fire_k(m);
+            if temperature_k >= min_k && (at_m - centre_m).length() <= radius_m {
+                let face_m2 = 4.0 * half.x.max(half.z) * half.y;
+                out.push(HeatSource {
+                    at_m,
+                    temperature_k,
+                    area_m2: GLOWING_SHARE * face_m2,
+                });
+            }
+        }
+    }
+
+    /// How far along the view the nearest machine is, if within `max_m`, and whether it is at
+    /// least `min_k` hot.
+    pub fn look_at(
+        &mut self,
+        eye_m: DVec3,
+        dir: DVec3,
+        max_m: f64,
+        min_k: f64,
+    ) -> Option<(f64, bool)> {
+        self.follow_reload();
+        let snap = self.handle.snapshot();
+        let seen = snap.machines.iter().filter_map(|m| {
+            // As `IndustryTool::pick`: up to the top of the stack.
+            let size = self.skins.get(usize::from(m.def_id.0))?.half_m * 2.0;
+            let top_m = machines::top_m(self.machines.get(&m.def_name)?.role, size);
+            let min = corner_m(m.pos_voxel);
+            let max = min + size.with_y(top_m).as_dvec3();
+            let t = ray_aabb(eye_m, dir, min, max, max_m)?;
+            Some((t, self.fire_k(m) >= min_k))
+        });
+        seen.min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// Takes the definitions of a hot reload.
+    fn follow_reload(&mut self) {
+        let machines = self.handle.machines();
+        if !Arc::ptr_eq(&machines, &self.machines) {
+            self.skins = skins_for(&machines, &self.materials);
+            self.machines = machines;
+        }
+    }
+
+    /// The skin, the middle and half the size of a machine.
+    fn body(&self, m: &MachineSnapshot) -> Option<(&Skin, DVec3, Vec3)> {
+        let skin = self.skins.get(usize::from(m.def_id.0))?;
+        let mut half_m = skin.half_m;
+        if m.ruptured {
+            half_m.y *= BURST_HEIGHT;
+        }
+        Some((skin, corner_m(m.pos_voxel) + half_m.as_dvec3(), half_m))
+    }
+
+    /// Temperature of the fire in a machine, or of its chamber, K.
+    fn fire_k(&self, m: &MachineSnapshot) -> f64 {
+        let max_w = (self.machines.get(&m.def_name)).map_or(0.0, |d| d.max_power_in_w);
+        f64::from(ember_temp_k(m, max_w))
     }
 }
 

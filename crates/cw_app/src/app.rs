@@ -244,6 +244,8 @@ struct Game {
     plants: Option<PlantsTool>,
     /// The animals (they graze the plants, so they exist only with them).
     animals: Option<AnimalsTool>,
+    /// Saves the two (a world with a directory only).
+    nature: Option<crate::nature::NatureSaver>,
     /// The industry: machines, pipes and tanks (its soot goes to the plants).
     industry: Option<IndustryTool>,
     /// Building and working the machines (`N`, `E`, `O`, `J`), and how they look.
@@ -251,6 +253,8 @@ struct Game {
     machine_visuals: crate::machine_visuals::MachineVisuals,
     /// `--set industry_world_demo=1`: the scripted works.
     industry_demo: Option<crate::industry_demo::IndustryDemo>,
+    /// `--set hearth_demo=1`: the scripted hut with a fire.
+    hearth_demo: Option<crate::hearth_demo::HearthDemo>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// The atmosphere window (persistent worlds only).
@@ -597,10 +601,14 @@ fn audio_enabled(opts: &Options, mute_env: bool) -> bool {
         || opts.overrides.iter().any(|(k, _)| k == PERF_TO_TICK_KEY))
 }
 
-/// The audio of a new game.
-fn start_audio(opts: &Options, registry: &Arc<MaterialRegistry>) -> GameAudio {
+/// The audio of a new game; its settings are kept in the world directory `dir`.
+fn start_audio(
+    opts: &Options,
+    registry: &Arc<MaterialRegistry>,
+    dir: Option<&std::path::Path>,
+) -> GameAudio {
     let enabled = audio_enabled(opts, std::env::var_os(MUTE_ENV).is_some());
-    GameAudio::new(Arc::clone(registry), enabled)
+    GameAudio::new(Arc::clone(registry), enabled, dir)
 }
 
 /// `--set` key: 0 submits the GPU simulation ticks as they are recorded instead of spreading them
@@ -813,9 +821,16 @@ fn shutdown_and_save(g: &mut Game) -> Result<()> {
             tracing::error!("cannot save the atmosphere state: {e:#}");
         }
     }
-    // A harvest asked for in the last frame still reaches the inventory.
-    if g.understory.is_waiting() {
+    // The last tick: a harvest asked for in the last frame still reaches the inventory, and the
+    // plants and animals give their state for the voxels saved below.
+    if let Some(nature) = g.nature.as_mut() {
+        nature.ask(&lease);
+    }
+    if g.nature.is_some() || g.understory.is_waiting() {
         lease.run_ticks(1);
+    }
+    if let Some(nature) = g.nature.as_mut() {
+        nature.finish();
     }
     g.collect_harvests();
     if let Some(smooth) = g.renderer.smooth_mut() {
@@ -823,6 +838,7 @@ fn shutdown_and_save(g: &mut Game) -> Result<()> {
     }
     g.player.save(&g.camera);
     g.micro.save();
+    g.audio.save();
     if let Some(industry) = g.industry.as_mut() {
         industry.save();
     }
@@ -945,6 +961,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_animals::KEYS.contains(&key.as_str())
             || sim_industry::KEYS.contains(&key.as_str())
             || crate::industry_demo::KEYS.contains(&key.as_str())
+            || crate::hearth_demo::KEYS.contains(&key.as_str())
             || crate::workbench::KEYS.contains(&key.as_str())
             || crate::night_lights::KEYS.contains(&key.as_str())
             || crate::micro_world::KEYS.contains(&key.as_str())
@@ -1215,6 +1232,8 @@ impl Game {
             }
             None => None,
         };
+        let weather = crate::weather::on_the_body(climate.as_ref(), &opts.overrides);
+        player.attach_weather(weather);
         // The player's lane of the coupling port and the surface of the hydro water: drinking,
         // urine and floating in the hydro window.
         if let Some(h) = hydro.as_ref() {
@@ -1271,7 +1290,14 @@ impl Game {
                     subsystem.set_climate(p.clone());
                 }
                 subsystem.set_forage(forage.clone());
-                sim_plants::populate_world(&mut subsystem, Arc::clone(&setup.plan), spawn_ground);
+                sim_plants::set_world_habitat(&mut subsystem, Arc::clone(&setup.plan));
+                if !crate::nature::restore_plants(&mut subsystem, &dir) {
+                    sim_plants::populate_world(
+                        &mut subsystem,
+                        Arc::clone(&setup.plan),
+                        spawn_ground,
+                    );
+                }
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
@@ -1289,17 +1315,24 @@ impl Game {
                 if let Some(h) = hydro.as_ref() {
                     subsystem.set_soil_moisture(h.handle.moisture_source());
                 }
-                sim_animals::populate_world(
-                    &mut subsystem,
-                    tool.registry(),
-                    &setup.plan,
-                    spawn_ground,
-                );
+                if !crate::nature::restore_animals(&mut subsystem, &dir) {
+                    sim_animals::populate_world(
+                        &mut subsystem,
+                        tool.registry(),
+                        &setup.plan,
+                        spawn_ground,
+                    );
+                }
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
             }
             None => None,
         };
+        let nature = crate::nature::NatureSaver::new(
+            &dir,
+            plants.as_ref().map(|p| p.handle.clone()),
+            animals.as_ref().map(|a| a.handle.clone()),
+        );
         // The industry runs after the plants (its soot is posted for the next tick).
         let site = sim_industry::Site {
             dir: Some(&dir),
@@ -1339,7 +1372,7 @@ impl Game {
             &opts.overrides,
         );
         let build_registry = Arc::clone(&registry);
-        let audio = start_audio(opts, &registry);
+        let audio = start_audio(opts, &registry, Some(&dir));
         Ok(Self {
             audio,
             brush_cues: Vec::new(),
@@ -1368,9 +1401,11 @@ impl Game {
             weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
             plants,
             animals,
+            nature: Some(nature),
             build: crate::machine_build::BuildTool::new(Arc::clone(&build_registry)),
             machine_visuals: Default::default(),
             industry_demo: crate::industry_demo::IndustryDemo::from_overrides(&opts.overrides),
+            hearth_demo: crate::hearth_demo::HearthDemo::from_overrides(&opts.overrides),
             industry,
             hydro,
             atmos,
@@ -1577,6 +1612,7 @@ impl Game {
             use_sim_thread(opts),
         )?;
         player.attach_structural(sim.structural().clone());
+        player.attach_weather(crate::weather::on_the_body(None, &opts.overrides));
         sim.set_after_tick(player.after_tick())?;
         sim.set_lookahead(true);
         // No hydro and no climate here: the plants use the standalone moisture and temperature
@@ -1635,7 +1671,7 @@ impl Game {
         let sculpt = crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
         let wiring = crate::micro_wiring::WiringTool::new(Arc::clone(&registry), &opts.overrides);
         let build_registry = Arc::clone(&registry);
-        let audio = start_audio(opts, &registry);
+        let audio = start_audio(opts, &registry, None);
         Ok(Self {
             audio,
             brush_cues: Vec::new(),
@@ -1664,9 +1700,11 @@ impl Game {
             weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
             plants,
             animals,
+            nature: None,
             build: crate::machine_build::BuildTool::new(Arc::clone(&build_registry)),
             machine_visuals: Default::default(),
             industry_demo: crate::industry_demo::IndustryDemo::from_overrides(&opts.overrides),
+            hearth_demo: crate::hearth_demo::HearthDemo::from_overrides(&opts.overrides),
             industry,
             hydro: None,
             atmos: None,
@@ -1897,14 +1935,24 @@ impl Game {
         }
     }
 
-    /// Works the machines at the crosshair with the loaded `world`, runs the scripted works, and
+    /// Works the machines at the crosshair with the loaded world, runs the scripted works, and
     /// saves both sides of what changed hands.
-    fn work_machines(&mut self, world: &VoxelWorld, dt_s: f64) {
+    fn work_machines(&mut self, lease: &mut Lease<'_>, dt_s: f64) {
         let settled = self.session.as_ref().is_none_or(Session::settled);
         let Some(industry) = self.industry.as_mut() else {
             return;
         };
         let free = self.lab.is_some();
+        if let Some(demo) = self.hearth_demo.as_mut().filter(|_| settled) {
+            let brush = self.brush.material();
+            let built = (self.player).with_hands(true, brush, |hands| {
+                demo.frame(lease.world(), &self.camera, industry, hands, dt_s)
+            });
+            if let Some(event) = built {
+                lease.emit(event);
+            }
+        }
+        let world = &*lease.world();
         let changed = self
             .player
             .with_hands(free, self.brush.material(), |hands| {
@@ -2763,7 +2811,10 @@ impl App {
         // run on the turbines' taps or the bench battery, and the smooth renderer draws them
         // (their glowing ones become point lights there).
         if let Some(l) = lease.as_mut() {
-            game.work_machines(l.world(), demo_dt_s);
+            game.work_machines(l, demo_dt_s);
+            if let Some(nature) = game.nature.as_mut() {
+                nature.frame(l, demo_dt_s);
+            }
             game.micro.place_demo(l.world(), &game.camera);
             game.sculpt.update_world(
                 l.world(),
@@ -3052,8 +3103,9 @@ impl App {
             if !sculpting {
                 game.build.hud(&ctx);
                 game.player.hud(&ctx, game.industry.as_mut(), self.pack_open);
-                let hands = game.player.hand_prompt();
-                if let Some(line) = game.prompt.line(game.build.line(), hands.as_deref()) {
+                let (hands, fire) = (game.player.hand_prompt(), game.player.roast_prompt());
+                let (machine, hands) = (game.build.line(), hands.as_deref());
+                if let Some(line) = game.prompt.line(machine, hands, fire.as_deref()) {
                     cw_ui::crosshair_prompt(&ctx, &line);
                 }
                 if self.controls_open {
@@ -3519,7 +3571,8 @@ impl App {
                 .is_none_or(crate::fell_demo::FellDemo::shot_ready);
         let demo_ready = demo_ready
             && (game.industry_demo.as_ref())
-                .is_none_or(crate::industry_demo::IndustryDemo::shot_ready);
+                .is_none_or(crate::industry_demo::IndustryDemo::shot_ready)
+            && (game.hearth_demo.as_ref()).is_none_or(crate::hearth_demo::HearthDemo::shot_ready);
         let screenshot_ready = demo_ready
             && match (self.bench.as_ref(), game.session.as_ref()) {
                 // World benchmark: a frame of the flight (counted from the start of the flight).
@@ -4098,7 +4151,12 @@ impl App {
             }
             KeyCode::KeyX => {
                 if let Some(g) = self.game.as_ref() {
-                    g.player.eat_first_food();
+                    g.player.eat_best_food();
+                }
+            }
+            survival::ROAST_KEY => {
+                if let Some(g) = self.game.as_ref() {
+                    g.player.roast();
                 }
             }
             KeyCode::KeyB => {

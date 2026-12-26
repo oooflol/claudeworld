@@ -75,10 +75,11 @@ fn bundled_assets_load_and_validate() {
         "light_foliage",
         "fern_frond",
         "copper",
+        "roasted_berries",
     ] {
         assert!(reg.id_of(name).is_some(), "missing bundled material {name}");
     }
-    assert_eq!(reg.len(), 36);
+    assert_eq!(reg.len(), 37);
 }
 
 #[test]

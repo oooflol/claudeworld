@@ -107,8 +107,38 @@
         // factors; CHECK). It is 432 kJ per mole of O2 the elements take, a little under the 450
         // of digestible organic matter because of the fibre. Per kg of the fresh fruit.
         food_energy_j_kg: 2.39e6,
+        // Roasting drives off 0.35 kg of the 0.84 kg of water per kg (soft, caramelised fruit
+        // with 76 % water left; a design value).
+        roasts_to: (into: "roasted_berries", mass_yield: 0.65),
         tags: ["food", "berries", "combustible", "organic"],
         detail: (pattern: Speckle, contrast: 0.16, roughness: 0.55, micro_shape: Berries),
+    ),
+    (
+        name: "roasted_berries",
+        display_name: "Roasted berries",
+        phase: Solid, // like the raw berries (the hydro carries at most eight granular materials)
+        density_kg_m3: 700.0, // collapsed fruit packs denser than the fresh berries
+        color_srgb: (92, 34, 40),
+        hardness_mohs: 0.5,
+        // Soft and self-supporting like the raw ones: the lower bounds the data accepts.
+        hydraulic: (hydraulic_conductivity_m_s: 1.0e-9, porosity: 0.35),
+        strength: (compressive_pa: 1.0e6, tensile_pa: 5.0e5),
+        thermal: (
+            specific_heat_j_kgk: 3700.0, // 76 % water, the rest like dry plant matter
+            conductivity_w_mk: 0.45,
+        ),
+        // The raw berries without 0.35 kg of water per kg, over the 0.65 kg that are left.
+        composition: [("H2O", 0.7568), ("carbohydrate", 0.2231), ("protein", 0.0114), ("fat", 0.0051), ("mineral", 0.0036)],
+        // The elements of the raw berries less those of the water (H 0.03916, O 0.31084), over
+        // 0.65: burning 1 kg takes 8.51 mol of O2.
+        elements: [("C", 0.09917), ("H", 0.10107), ("O", 0.79424), ("N", 0.00181)],
+        // Heat breaks the fibre and the cell walls down, so what the gut makes of the food rises
+        // from 432 to the 450 kJ per mol of O2 of digestible matter: 2.49 MJ per kg of raw
+        // berries, 3.83 MJ per kg roasted.
+        food_energy_j_kg: 3.83e6,
+        served_k: 333.15, // a hot meal, 60 C
+        tags: ["food", "berries", "combustible", "organic"],
+        detail: (pattern: Speckle, contrast: 0.2, roughness: 0.45, micro_shape: Berries),
     ),
     (
         name: "oak_wood",

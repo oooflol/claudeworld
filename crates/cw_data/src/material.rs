@@ -359,6 +359,16 @@ impl ElectricalProps {
     }
 }
 
+/// What roasting makes of a food. The mass that is missing afterwards left as steam.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Roasting {
+    /// Name of the roasted food.
+    pub into: String,
+    /// Mass of it per mass of the raw food, 0 to 1.
+    pub mass_yield: f32,
+}
+
 /// A material definition as authored in RON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -407,6 +417,13 @@ pub struct Material {
     /// its elements takes. `None` for everything that cannot be eaten.
     #[serde(default)]
     pub food_energy_j_kg: Option<f32>,
+    /// What roasting over a fire makes of this food (`None`: it cannot be roasted).
+    #[serde(default)]
+    pub roasts_to: Option<Roasting>,
+    /// Temperature at which this food is eaten, K, if it is served warm (`None`: as warm as the
+    /// body, so that eating it changes no body heat).
+    #[serde(default)]
+    pub served_k: Option<f32>,
     /// Close-up surface look (render only). Defaults to flat colour with rough shading.
     #[serde(default)]
     pub detail: SurfaceDetail,
@@ -664,6 +681,20 @@ impl Material {
             return Err(V::BadFood(
                 "food needs `elements` (the respiration reaction burns them)".into(),
             ));
+        }
+        if let Some(r) = &self.roasts_to
+            && !(r.mass_yield > 0.0 && r.mass_yield <= 1.0 && self.food_energy_j_kg.is_some())
+        {
+            return Err(V::BadFood(
+                "only food can roast, to a mass yield above 0 and up to 1".into(),
+            ));
+        }
+        if let Some(t) = self.served_k
+            && !((310.0..=350.0).contains(&t) && self.food_energy_j_kg.is_some())
+        {
+            return Err(V::BadFood(format!(
+                "only food is served, warmer than the body and not scalding (310 to 350 K), got {t}"
+            )));
         }
         match (&self.hydraulic, self.phase == Phase::Solid) {
             (None, true) => return Err(V::MissingHydraulic),

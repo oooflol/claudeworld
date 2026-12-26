@@ -132,6 +132,15 @@ impl ForagePort {
         }
     }
 
+    /// Animal side: the deposits the plants have not taken yet, sorted by cell (for a save).
+    pub fn pending_deposits(&self) -> Vec<(ForageCell, [u64; FORAGE_ELEMENTS])> {
+        self.lock()
+            .deposits
+            .iter()
+            .map(|(&c, &ug)| (c, ug))
+            .collect()
+    }
+
     /// Animal side: takes the graze results since the last call, sorted by cell. What a result
     /// holds left the living plants for good: the caller owns those elements now.
     pub fn take_graze_results(&self) -> Vec<GrazeResult> {
@@ -209,7 +218,9 @@ mod tests {
         p.deposit_organic((3, 3), [1, 2, 3, 4]);
         p.deposit_organic((3, 3), [1, 0, 0, 0]);
         p.deposit_organic((0, 1), [0; 4]);
+        assert_eq!(p.pending_deposits(), vec![((3, 3), [2, 2, 3, 4])]);
         assert_eq!(p.take_deposits(), vec![((3, 3), [2, 2, 3, 4])]);
+        assert!(p.pending_deposits().is_empty());
     }
 
     #[test]

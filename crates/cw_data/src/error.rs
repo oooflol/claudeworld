@@ -114,6 +114,14 @@ pub enum DataError {
         /// What is wrong.
         kind: ValidationKind,
     },
+    /// `roasts_to` names something that cannot come of the food.
+    #[error("material `{material}`: {message}")]
+    BadRoasting {
+        /// Raw food.
+        material: String,
+        /// What is wrong.
+        message: String,
+    },
     /// A material names a phase product that does not exist or leads in a circle.
     #[error("material `{material}`: {message}")]
     BadPhaseProduct {

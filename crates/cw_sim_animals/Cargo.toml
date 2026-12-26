@@ -13,6 +13,9 @@ cw_data.workspace = true
 cw_sim.workspace = true
 cw_voxel.workspace = true
 glam.workspace = true
+ron.workspace = true
+serde.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 # Tests only: the scenes graze real plants. The crate itself never depends on the plants.

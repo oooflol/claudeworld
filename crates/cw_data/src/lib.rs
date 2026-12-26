@@ -31,12 +31,12 @@ pub use gas::{
 pub use machine::{MachineDef, MachineError, MachineRegistry, MachineRole};
 pub use material::{
     DEFAULT_EMISSIVITY, DetailPattern, ElectricalProps, Granular, Hydraulic,
-    MAX_LUMINOUS_EFFICACY_LM_PER_W, Magnus, Material, MicroShape, Optics, Phase, Strength,
-    SurfaceDetail, Thermal,
+    MAX_LUMINOUS_EFFICACY_LM_PER_W, Magnus, Material, MicroShape, Optics, Phase, Roasting,
+    Strength, SurfaceDetail, Thermal,
 };
 pub use needs::{
-    ActivityFactors, AirData, FoodData, HealthData, HeatData, MetabolismData, NeedsData,
-    ReserveData, SmokeData, ToxinData, WaterData,
+    ActivityFactors, AirData, ExposureData, FoodData, HealthData, HeatData, MetabolismData,
+    NeedsData, ReserveData, SmokeData, ToxinData, WaterData,
 };
 pub use plant::{
     BarkStyle, CELL_AREA_M2, GrowthForm, PlantMorphology, PlantRegistry, PlantSpecies, PlantsError,

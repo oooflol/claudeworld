@@ -29,6 +29,11 @@
 //!   conductance of the tissue, the clothing and the still-air surface in series; shivering and
 //!   sweating are proportional controllers around the set point. Everything the body loses that
 //!   is not latent heat of vapour goes into the head cell's gas, in mJ, through the port.
+//! - **Exposure** (R11 stage 3, constants in the `exposure` section). The clothes hold rain and
+//!   the water one stood in; soaked they insulate less. Their surface sits between two
+//!   resistances, tissue with clothing and the air (which wind lowers), so what a fire puts on
+//!   the surface and what drying takes from it reach the core in the share `R_air / R_total`.
+//!   A fire warms only a body below its set point: one turns away before it gets too hot.
 //! - **Water.** The reserve drains through breath, sweat and insensible loss and the basal
 //!   urine, all at physical rates times the day length factor, which a test sets to 1. Only the
 //!   physical evaporation goes to the air as vapour (air and heat are physical, decision 1);
@@ -64,8 +69,15 @@
 //! it is booked as `reserve_burnt_mg` (a body mass) and the mass of the food that was absorbed
 //! as `absorbed_mg`, with no element-by-element account of the absorption. The latent heat of
 //! the water the body evaporates is carried off by the vapour and not booked in the cell's
-//! energy (`NeedsTotals::latent_j` counts it). Immersion does not change the heat loss.
+//! energy (`NeedsTotals::latent_j` counts it). Immersion soaks the clothes but does not itself
+//! change the heat loss.
+//!
+//! The water in the clothes is outside the water ledger of the world: neither the rain that
+//! falls nor the vapour of the air misses it (`wetted_mg = dried_mg + wet_mg` in the body's own
+//! books). The warmth of a fire is a gift to the body (`fire_heat_j`): what the fire gives to its
+//! own air is in the books of the atmosphere and is not reduced by it.
 
+use crate::exposure::Exposure;
 use cw_core::ids::MaterialId;
 use cw_data::{
     GasKind, GasRegistry, MaterialRegistry, NeedsData, Phase, PlayerData, ReactionRegistry,
@@ -284,8 +296,14 @@ pub struct NeedsParams {
     pub bladder_void_w: u64,
     /// Heat capacity of the body in J/K.
     pub heat_capacity_j_k: f64,
-    /// Whole-body conductance from the core to the air in W/K.
+    /// Whole-body conductance from the core to still air with dry clothes in W/K.
     pub conductance_w_k: f64,
+    /// Foods served warm: heat capacity in J/(mg K) and temperature in K.
+    served: BTreeMap<MaterialId, (f64, f64)>,
+    /// Water the clothes hold when soaked, in mg.
+    pub soaked_mg: u64,
+    /// Raw food roasted at a time, in mg.
+    pub roast_mg: u64,
     /// The foods: what each food material takes and gives when burnt (by material id).
     pub foods: BTreeMap<MaterialId, FoodSpec>,
     /// What the body's own reserve takes and gives when burnt.
@@ -391,7 +409,12 @@ impl NeedsParams {
             return Err(NeedsError::RespirationSpecies);
         }
         let mut foods = BTreeMap::new();
+        let mut served = BTreeMap::new();
         for (id, m) in registry.iter() {
+            if let Some(t) = m.served_k {
+                let j_mg_k = f64::from(m.thermal.specific_heat_j_kgk) * 1.0e-6;
+                served.insert(id, (j_mg_k, f64::from(t)));
+            }
             if m.food_energy_j_kg.is_some() {
                 let st = reactions
                     .food_stoichiometry(m, gases)
@@ -433,6 +456,9 @@ impl NeedsParams {
             bladder_void_w: (f64::from(n.water.bladder_void_kg) * w_per_kg).round() as u64,
             heat_capacity_j_k: f64::from(h.specific_heat_j_kgk) * f64::from(data.body.mass_kg),
             conductance_w_k: f64::from(h.body_surface_area_m2) / r_total,
+            served,
+            soaked_mg: (f64::from(n.exposure.soaked_kg) * 1.0e6).round().max(1.0) as u64,
+            roast_mg: (f64::from(n.food.roast_kg) * 1.0e6).round() as u64,
             foods,
             reserve: FoodSpec::from(&reserve),
             residue_material,
@@ -589,6 +615,8 @@ pub struct StepInput {
     pub contact_burn: bool,
     /// An atmosphere answers requests (else nothing is exchanged and the buffers are not kept).
     pub connected: bool,
+    /// Wind, rain, fire and water on the body.
+    pub exposure: Exposure,
     /// A request may be posted this tick (the port has none pending).
     pub may_post: bool,
 }
@@ -676,6 +704,24 @@ pub struct NeedsTotals {
     /// Body tissue burnt while starving (at the reserve's composition), in mg.
     #[serde(default)]
     pub tissue_burnt_mg: u64,
+    /// Water that got into the clothes, in mg.
+    #[serde(default)]
+    pub wetted_mg: u64,
+    /// Water that dried out of them, in mg.
+    #[serde(default)]
+    pub dried_mg: u64,
+    /// Heat fires gave the body, in J.
+    #[serde(default)]
+    pub fire_heat_j: f64,
+    /// Heat warm meals gave the body, in J.
+    #[serde(default)]
+    pub meal_heat_j: f64,
+    /// Raw food put on a fire, in mg.
+    #[serde(default)]
+    pub roasted_raw_mg: u64,
+    /// The part of it that left as steam, in mg.
+    #[serde(default)]
+    pub roasted_steam_mg: u64,
 }
 
 /// What a tick of the needs did.
@@ -685,6 +731,16 @@ pub struct StepOutput {
     pub damage_hp: [f64; HAZARDS],
     /// Oxygen was short this tick (the store could not pay the use).
     pub short_of_oxygen: bool,
+}
+
+/// What the clothed surface of the body passes on in a tick.
+struct Skin {
+    /// Conductance from the core to the air, W/K.
+    conductance_w_k: f64,
+    /// Warmth of the fires that reaches the core, W.
+    fire_w: f64,
+    /// What the drying of the clothes takes from the core, W.
+    drying_w: f64,
 }
 
 /// The state of the body's needs.
@@ -711,6 +767,8 @@ pub struct Needs {
     /// Residue of burning and absorbing that the body has not yet returned to the world, in mg
     /// (of `NeedsParams::residue_material`).
     pub residue_mg: u64,
+    /// Water in the clothes and on the skin, in mg.
+    pub wet_mg: u64,
     /// What is in the request that the atmosphere has not answered yet.
     inflight: Option<AirRequest>,
     // Fractions of a unit carried from tick to tick.
@@ -730,6 +788,8 @@ pub struct Needs {
     carry_residue_mg: f64,
     carry_reserve_mg: f64,
     carry_tissue_mg: f64,
+    carry_wet_mg: f64,
+    carry_dry_mg: f64,
     undelivered_ticks: u32,
     /// Totals.
     pub totals: NeedsTotals,
@@ -749,6 +809,7 @@ impl Needs {
             gut: BTreeMap::new(),
             energy_store_j: p.energy_store_full_j,
             residue_mg: 0,
+            wet_mg: 0,
             inflight: None,
             carry_o2_burnt: 0.0,
             carry_o2_intake: 0.0,
@@ -766,6 +827,8 @@ impl Needs {
             carry_residue_mg: 0.0,
             carry_reserve_mg: 0.0,
             carry_tissue_mg: 0.0,
+            carry_wet_mg: 0.0,
+            carry_dry_mg: 0.0,
             undelivered_ticks: 0,
             totals: NeedsTotals::default(),
         }
@@ -936,7 +999,8 @@ impl Needs {
         }
 
         // ---- heat ------------------------------------------------------------------------
-        let q_dry_w = p.conductance_w_k * (self.core_k - air.temperature_k);
+        let skin = self.weather_the_clothes(p, &input.exposure, dt);
+        let q_dry_w = skin.conductance_w_k * (self.core_k - air.temperature_k);
         let latent_w = f64::from(heat.latent_heat_j_kg) * evaporated_kg_s;
         // Sensible energy of what is exhaled: the CO2 and the vapour (only the physical
         // evaporation goes to the air) leave at the exhaled temperature, debited from the body.
@@ -949,8 +1013,10 @@ impl Needs {
         let cell_gas_j = body_gas_j;
         self.core_k +=
             (metabolic_w * dt - q_dry_w * dt - latent_w * dt - body_gas_j) / p.heat_capacity_j_k;
+        self.core_k += (skin.fire_w - skin.drying_w) * dt / p.heat_capacity_j_k;
         self.core_k = self.core_k.clamp(CORE_BOUNDS_K.0, CORE_BOUNDS_K.1);
-        self.totals.latent_j += latent_w * dt;
+        self.totals.latent_j += (latent_w + skin.drying_w) * dt;
+        self.totals.fire_heat_j += skin.fire_w * dt;
         self.carry_heat_mj += (q_dry_w * dt + cell_gas_j) * 1.0e3;
         let whole = self.carry_heat_mj.floor();
         self.carry_heat_mj -= whole;
@@ -1026,6 +1092,63 @@ impl Needs {
             self.undelivered_ticks = 0;
         }
         (out, Some(req))
+    }
+
+    /// Wets and dries the clothes for one tick, and what the body feels of it.
+    fn weather_the_clothes(&mut self, p: &NeedsParams, on: &Exposure, dt: f64) -> Skin {
+        let (h, x) = (&p.data.heat, &p.data.exposure);
+        let area_m2 = f64::from(h.body_surface_area_m2);
+        let wet = self.wetness(p);
+        // Two resistances: core to the surface of the clothes, and from there to the air.
+        let clothing = f64::from(h.clothing_insulation_clo) * CLO_M2K_W;
+        let r_in = f64::from(h.tissue_resistance_m2k_w)
+            + clothing * (1.0 - f64::from(x.soaked_insulation_loss) * wet);
+        let forced =
+            f64::from(x.wind_convection_w_m2k) * on.wind_m_s.powf(f64::from(x.wind_exponent));
+        let convection = f64::from(h.convection_w_m2k).max(forced);
+        let r_air = 1.0 / (convection + f64::from(h.radiation_w_m2k));
+        let to_core = r_air / (r_in + r_air);
+
+        // The glow warms the clothes, and part of it dries them.
+        let glow_w = on.glow_w_m2 * f64::from(x.fire_facing_area_m2);
+        let glow_drying_w = glow_w * f64::from(x.fire_drying_share) * wet;
+        let air_drying_w = area_m2
+            * f64::from(x.lewis_k_kpa)
+            * convection
+            * f64::from(x.vapour_deficit_kpa)
+            * wet
+            * (1.0 - on.immersion);
+        let short_k = f64::from(h.set_point_k) - self.core_k;
+        let wants_warmth = (short_k / f64::from(x.fire_comfort_k)).clamp(0.0, 1.0);
+
+        let rain_mg = on.rain_mm_h / 3600.0 * f64::from(x.rain_area_m2) * dt * 1.0e6;
+        self.carry_wet_mg += rain_mg;
+        let caught = self.carry_wet_mg.floor();
+        self.carry_wet_mg -= caught;
+        let soaked_by_water = (on.immersion * p.soaked_mg as f64) as u64;
+        let after = (self.wet_mg + caught as u64)
+            .min(p.soaked_mg)
+            .max(soaked_by_water);
+        self.totals.wetted_mg += after - self.wet_mg;
+        self.wet_mg = after;
+
+        self.carry_dry_mg +=
+            (glow_drying_w + air_drying_w) * dt / f64::from(h.latent_heat_j_kg) * 1.0e6;
+        let dried = self.carry_dry_mg.floor();
+        self.carry_dry_mg -= dried;
+        let dried = (dried as u64).min(self.wet_mg);
+        self.wet_mg -= dried;
+        self.totals.dried_mg += dried;
+        Skin {
+            conductance_w_k: area_m2 / (r_in + r_air),
+            fire_w: to_core * (glow_w - glow_drying_w) * wants_warmth,
+            drying_w: to_core * air_drying_w,
+        }
+    }
+
+    /// How soaked the clothes are, 0 (dry) to 1.
+    pub fn wetness(&self, p: &NeedsParams) -> f64 {
+        self.wet_mg as f64 / p.soaked_mg as f64
     }
 
     /// Burns what the metabolism needs for one tick. The energy drawn is `wanted_w x dt`, at the
@@ -1186,8 +1309,13 @@ impl Needs {
     }
 
     /// Puts `mg` of food into the gut (the caller took it from the inventory and asked
-    /// [`Needs::room_for`]).
-    pub fn eat(&mut self, id: MaterialId, mg: u64) {
+    /// [`Needs::room_for`]). A meal that is served warm gives its warmth to the body.
+    pub fn eat(&mut self, p: &NeedsParams, id: MaterialId, mg: u64) {
+        if let Some((j_mg_k, served_k)) = p.served.get(&id) {
+            let heat_j = mg as f64 * j_mg_k * (served_k - self.core_k).max(0.0);
+            self.core_k += heat_j / p.heat_capacity_j_k;
+            self.totals.meal_heat_j += heat_j;
+        }
         if mg > 0 {
             *self.gut.entry(id).or_insert(0) += mg;
             self.totals.eaten_mg += mg;
@@ -1246,6 +1374,7 @@ impl Needs {
                 .collect(),
             energy_store_j: Some(self.energy_store_j),
             residue_mg: self.residue_mg,
+            wet_mg: self.wet_mg,
         };
         if let Some(r) = &self.inflight {
             s.co2_owed_umol += u64::from(r.give_umol[p.slot_co2]);
@@ -1275,6 +1404,7 @@ impl Needs {
             n.energy_store_j = j.min(p.energy_store_full_j);
         }
         n.residue_mg = s.residue_mg;
+        n.wet_mg = s.wet_mg.min(p.soaked_mg);
         n.o2_store_umol = s.o2_store_umol.min(p.o2_store_full_umol);
         if s.core_k.is_finite() {
             n.core_k = s.core_k.clamp(CORE_BOUNDS_K.0, CORE_BOUNDS_K.1);
@@ -1323,4 +1453,7 @@ pub struct NeedsSave {
     /// Residue owed to the world, in mg.
     #[serde(default)]
     pub residue_mg: u64,
+    /// Water in the clothes, in mg (version 5).
+    #[serde(default)]
+    pub wet_mg: u64,
 }

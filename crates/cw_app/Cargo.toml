@@ -47,6 +47,7 @@ egui-wgpu.workspace = true
 egui-winit.workspace = true
 pollster.workspace = true
 ron.workspace = true
+serde.workspace = true
 libc.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
