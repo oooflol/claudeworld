@@ -97,6 +97,8 @@ pub struct ClimateTool {
     cfg: ClimateConfig,
     /// World height of sea level, m.
     sea_level_y_m: f64,
+    /// North to south size of the world, m.
+    size_z_m: f64,
     /// `--set climate_ui=0`: the frame thread does nothing for the climate (diagnostic).
     frame_on: bool,
 }
@@ -142,6 +144,7 @@ pub fn create(
             .with_context(|| format!("cannot parse {}", weather_path.display()))?;
     }
     let sea_level_y_m = f64::from(plan.config().sea_level_m);
+    let size_z_m = f64::from(plan.config().size_m.1);
     let climatology = Arc::new(PlanClimatology::new(plan, cfg.clone()));
     let (mut climate, handle) = Climate::new(cfg.clone(), climatology, seed);
     let port = ClimatePort::new();
@@ -182,6 +185,7 @@ pub fn create(
             texture_tick: u64::MAX,
             cfg,
             sea_level_y_m,
+            size_z_m,
             frame_on: coupling_on(overrides, "climate_ui"),
         },
         port,
@@ -261,6 +265,20 @@ impl ClimateTool {
             cfg: &self.cfg,
             sea_level_y_m: self.sea_level_y_m,
         }
+    }
+
+    /// Puts the sun of `settings` where the clock has it over world `z_m` (see
+    /// [`crate::day_sun`]).
+    pub fn move_sun(
+        &self,
+        sun: &mut crate::day_sun::DaySun,
+        settings: &mut cw_render::RenderSettings,
+        z_m: f64,
+        display_tick: f64,
+    ) {
+        let latitude_deg = self.cfg.latitude_at(z_m, self.size_z_m);
+        let snapshot = self.handle.snapshot();
+        sun.frame(settings, &self.cfg, &snapshot, latitude_deg, display_tick);
     }
 
     /// Cloud water column (mm) at which a block counts as fully clouded.

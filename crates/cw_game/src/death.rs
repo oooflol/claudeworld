@@ -116,7 +116,7 @@ pub fn drop_inventory(
         let vm = registry.voxel_mass_mg(material);
         let whole = if vm == 0 { 0 } else { mg / vm };
         for _ in 0..whole {
-            voxels.push(Voxel::from_material(material));
+            voxels.push(crate::interaction::laid_voxel(registry, material));
         }
         let rest = mg - whole * vm;
         if rest > 0 {

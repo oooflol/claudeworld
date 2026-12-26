@@ -49,6 +49,8 @@ Sparse voxel storage: the hottest data structure in the project. Depends only on
 
 `BURNING_STATE_BIT` (bit 3 of the voxel `state`) marks a burning voxel; set by the fire of `cw_sim_atmos`, drawn as a glow by `cw_render`.
 
+`PLACED_STATE_BIT` (bit 2; `Voxel::placed`, `Voxel::is_placed`) marks a voxel of a solid that somebody laid by hand. It travels through saves, bodies and fire. The smooth renderer draws such wood itself, while the wood of a natural tree is left to the tree's instanced mesh.
+
 ## Smooth async meshing
 
 - `VoxelRead` (`bounds`, `slot`, `get`): read access to loaded chunk slots. `VoxelWorld` implements it; so do copies of it (the smooth renderer's chunk mirror that worker threads mesh from).

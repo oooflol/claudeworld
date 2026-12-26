@@ -16,7 +16,7 @@ pub use chunk::Chunk;
 pub use raycast::{RayHit, raycast, raycast_with};
 pub use read::VoxelRead;
 pub use source::ChunkSource;
-pub use voxel::{BURNING_STATE_BIT, Voxel};
+pub use voxel::{BURNING_STATE_BIT, PLACED_STATE_BIT, Voxel};
 pub use world::{
     BrickRef, ChunkDelta, ChunkEdit, ChunkSlot, EditBox, UnloadedPolicy, VoxelBounds, VoxelWorld,
     WorldStats,

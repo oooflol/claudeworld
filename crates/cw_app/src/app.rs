@@ -240,6 +240,8 @@ struct Game {
     cloud_bridge: crate::cloud_weather::CloudWeatherBridge,
     /// `--set` and debug panel overrides of the weather and season the renderer draws.
     weather_bridge: crate::weather::WeatherBridge,
+    /// The sun of the climate's day, unless it is pinned.
+    day_sun: crate::day_sun::DaySun,
     /// The plants and the soil nutrients.
     plants: Option<PlantsTool>,
     /// The animals (they graze the plants, so they exist only with them).
@@ -506,6 +508,12 @@ const LAB_LAMP_PAD_VOXEL: (i32, i32) = (60, 34);
 const SUN_ELEVATION_KEY: &str = "sun_elevation";
 /// See [`SUN_ELEVATION_KEY`].
 const SUN_AZIMUTH_KEY: &str = "sun_azimuth";
+
+/// Whether the command line puts the sun somewhere (then the climate's clock does not move it).
+fn sun_is_pinned(opts: &Options) -> bool {
+    let is_sun = |key: &str| key == SUN_ELEVATION_KEY || key == SUN_AZIMUTH_KEY;
+    opts.sun.is_some() || opts.overrides.iter().any(|(key, _)| is_sun(key))
+}
 
 /// Re-applies the `--set` sun overrides (after a lab preset has set its own sun).
 fn apply_sun_overrides(settings: &mut RenderSettings, overrides: &[(String, f32)]) {
@@ -884,7 +892,7 @@ fn place_fuel_pile(
                 if (dx + dy + dz) % 2 == 0
                     && world.set(
                         VoxelPos::new(x0 + dx, y0 + dy, z0 + dz),
-                        cw_voxel::Voxel::from_material(oak),
+                        cw_voxel::Voxel::placed(oak),
                     )
                 {
                     placed += 1;
@@ -1399,6 +1407,7 @@ impl Game {
             climate,
             cloud_bridge: Default::default(),
             weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
+            day_sun: crate::day_sun::DaySun::new(sun_is_pinned(opts)),
             plants,
             animals,
             nature: Some(nature),
@@ -1698,6 +1707,7 @@ impl Game {
             climate: None,
             cloud_bridge: Default::default(),
             weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
+            day_sun: crate::day_sun::DaySun::new(sun_is_pinned(opts)),
             plants,
             animals,
             nature: None,
@@ -2391,7 +2401,9 @@ impl App {
         let stream_ms = stream_started.elapsed().as_secs_f64() * 1000.0;
         self.phases.stream_ms = stream_ms;
         if let Some(climate) = game.climate.as_mut() {
-            climate.frame(game.camera.position_m.x, game.camera.position_m.z);
+            let at = game.camera.position_m;
+            climate.frame(at.x, at.z);
+            climate.move_sun(&mut game.day_sun, &mut game.settings, at.z, display_tick);
         }
         game.collect_harvests();
         game.regrow_berries();
@@ -3263,14 +3275,8 @@ impl App {
                                 );
                             }
                         });
-                    ui.add(
-                        egui::Slider::new(&mut game.settings.sun_azimuth_deg, 0.0..=360.0)
-                            .text("sun azimuth"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut game.settings.sun_elevation_deg, -60.0..=90.0)
-                            .text("sun elevation"),
-                    );
+                    game.day_sun
+                        .ui(ui, &mut game.settings, game.climate.is_some());
                     ui.add(
                         egui::Slider::new(&mut game.settings.fov_y_deg, 40.0..=110.0).text("fov"),
                     );

@@ -200,4 +200,6 @@ A new machine links itself to the nearest partner its role goes with (boiler to 
 - **Weather on the body (`weather::on_the_body`).** Wind and rain of the climate where the player stands, read in the tick; `--set weather_rain` replaces the rain. The switches of the debug panel only change the picture. Without a climate (the Lab) it is calm and dry.
 - **Hot machines (`machine_bodies.rs`).** A machine of at least 500 K, by its fire or its chamber, warms the player within 4 m.
 - **Roasting.** With raw food in the pack and a burning voxel or a hot machine under the crosshair (4 m) the prompt adds `[C] Roast ...`; `C` roasts 0.2 kg. `X` eats the richest food first.
-- `--set hearth_demo=1` (`hearth_demo.rs`) builds a hut with a burning furnace around the camera.
+- `--set hearth_demo=1` (`hearth_demo.rs`) builds a hut with a burning furnace around the camera; `hearth_demo=2` builds it of wood.
+
+**R11 Stage 5: the day goes by (`day_sun.rs`).** In a persistent world the sun follows the climate's clock (a day is 40 minutes, a new world starts at 9:00) with the season and the latitude, gliding between the climate's updates. `--sun`, `--set sun_elevation` and `--set sun_azimuth` pin it, and so do the sliders of the debug window until *sun follows the day* is ticked again. Without a climate (the Lab, the test scene, `--set climate_off=1`) the sun stands still.

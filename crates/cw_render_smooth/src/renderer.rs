@@ -2104,8 +2104,9 @@ impl SmoothRenderer {
         self.last_batch_ms = 0.0;
     }
 
-    /// Whether wood, foliage and berry voxels are left out of the terrain meshes (the instanced
-    /// trees of [`SmoothRenderer::set_trees`] draw them instead).
+    /// Whether grown wood, foliage and berry voxels are left out of the terrain meshes (the
+    /// instanced trees of [`SmoothRenderer::set_trees`] draw them instead; what was laid by hand
+    /// is meshed either way).
     pub fn exclude_trees(&self) -> bool {
         self.exclude_trees
     }
@@ -2118,6 +2119,7 @@ impl SmoothRenderer {
         }
         self.exclude_trees = exclude;
         self.table = Arc::new(MaterialTable::from_registry_opts(registry, exclude));
+        self.precip.roof_mut().clear();
         self.mesh_ctx = None;
         self.drop_all_meshes();
         self.requeue_known();
@@ -2914,6 +2916,7 @@ impl SmoothRenderer {
         let t = Instant::now();
         for delta in &deltas {
             self.mirror.set(delta.pos, world.slot(delta.pos));
+            self.precip.roof_mut().invalidate(delta.pos);
         }
         self.profile.add(0, t);
         for delta in &deltas {
@@ -3221,7 +3224,7 @@ impl SmoothRenderer {
         match slot {
             ChunkSlot::Uniform(v) => {
                 let e = self.table.entry(v.material().index());
-                Some(if e.solid {
+                Some(if self.table.is_solid(*v) {
                     1
                 } else if e.liquid {
                     2
@@ -4252,6 +4255,8 @@ impl SmoothRenderer {
             self.wind.time_s(),
             settings.view_mode == ViewMode::Lit,
         );
+        self.precip
+            .prepare_roof(queue, &self.mirror, &self.table, cam);
         let weather_u = weather.uniform();
         let env = EnvUniform {
             cloud_map: shadow.map,

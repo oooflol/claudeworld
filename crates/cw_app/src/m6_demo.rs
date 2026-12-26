@@ -332,7 +332,7 @@ impl M6Demo {
                         break 'pile;
                     }
                     let p = VoxelPos(base + IVec3::new(dx, dy, dz));
-                    if ctx.world.get(p).is_air() && ctx.world.set(p, Voxel::from_material(oak)) {
+                    if ctx.world.get(p).is_air() && ctx.world.set(p, Voxel::placed(oak)) {
                         placed += 1;
                     }
                 }

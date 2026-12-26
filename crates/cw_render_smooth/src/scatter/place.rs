@@ -72,14 +72,14 @@ impl<W: VoxelRead + ?Sized> Ground<'_, W> {
     }
 
     fn solid(&self, p: VoxelPos) -> bool {
-        self.table.entry(self.index(p.0.x, p.0.y, p.0.z)).solid
+        self.table.is_solid(self.world.get(p))
     }
 
     /// Whether a voxel of `chunk`, given in world coordinates, is solid (without looking up the
     /// chunk again: for scans along its columns).
     fn solid_in(&self, chunk: &Chunk, x: i32, y: i32, z: i32) -> bool {
         let local = (IVec3::new(x, y, z) & IVec3::splat(CHUNK_SIZE - 1)).as_uvec3();
-        self.table.entry(chunk.get(local).material().index()).solid
+        self.table.is_solid(chunk.get(local))
     }
 
     fn liquid(&self, x: i32, y: i32, z: i32) -> bool {

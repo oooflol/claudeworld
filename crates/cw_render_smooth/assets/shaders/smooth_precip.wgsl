@@ -19,11 +19,16 @@ struct Precip {
     clock: vec4<f32>,
 }
 @group(1) @binding(0) var<uniform> precip: Precip;
+// World height (m) of the highest solid voxel per texel of world (x, z), wrapping (roof.rs).
+@group(1) @binding(1) var roof_height: texture_2d<f32>;
 
 // Keep in sync with precip.rs.
 const PRECIP_RAIN_MAX: u32 = 1200u;
 const PRECIP_SNOW_MAX: u32 = 1000u;
 const PRECIP_BOX_M: f32 = 12.0;
+// Keep in sync with roof.rs (a power of two).
+const ROOF_TEXELS: i32 = 128;
+const ROOF_TEXEL_M: f32 = 0.4;
 // Terminal fall speed of a raindrop (2 to 3 mm) and of a snowflake, m/s.
 const RAIN_FALL_M_S: f32 = 8.5;
 const SNOW_FALL_M_S: f32 = 1.1;
@@ -67,6 +72,13 @@ fn pc_wrap(p: vec3<f32>, box: f32) -> vec3<f32> {
     return p - box * floor(p / box + 0.5);
 }
 
+// Whether the camera-relative point `rel` lies under a roof, a cave ceiling or in the ground.
+fn pc_covered(rel: vec3<f32>) -> bool {
+    let p = frame.cam_pos.xyz + rel;
+    let t = vec2<i32>(floor(p.xz / ROOF_TEXEL_M)) & vec2<i32>(ROOF_TEXELS - 1);
+    return p.y < textureLoad(roof_height, t, 0).x;
+}
+
 // Sideways flutter of snowflake `i` at time `t`, m.
 fn pc_curl(i: u32, t: f32) -> vec3<f32> {
     let ph = pc_hash(i, 7u) * 6.2831853;
@@ -104,6 +116,14 @@ fn vs_precip(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -
     let depth = max(dot(centre, frame.cam_fwd.xyz), 0.05);
     let px_m = 2.0 * depth * frame.cam_fwd.w / max(frame.jitter.w, 1.0);
     let min_half = PRECIP_MIN_HALF_PX * px_m;
+    // The lower end of a streak, so that none pokes through a thin roof.
+    let low = select(centre + 0.5 * RAIN_STREAK_S * vel, centre, snow);
+    if (pc_covered(low)) {
+        // Outside the clip volume: the whole strip is dropped.
+        var none: PrecipVs;
+        none.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return none;
+    }
     var world: vec3<f32>;
     if (snow) {
         // A camera-facing disc.

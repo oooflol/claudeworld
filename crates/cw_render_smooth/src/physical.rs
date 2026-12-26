@@ -52,7 +52,7 @@ pub fn prop_intact(
             return Some(false);
         }
         let v = world.get(p);
-        if !table.entry(v.material().index()).solid {
+        if !table.is_solid(v) {
             return Some(false);
         }
         if c.y > prop.ground_j && v.material() != prop.material {

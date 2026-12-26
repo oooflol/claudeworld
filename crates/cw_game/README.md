@@ -61,5 +61,10 @@ Game rules above the simulations (PLAN section 6, `docs/milestones/M6.md`, ADR 0
 - `Needs` gains `wet_mg` (water in the clothes): rain and standing in water wet, air and fire dry. Wind lowers the resistance of the air, wet clothes insulate less, drying takes heat, a fire gives it until the body is at its set point. In still air, dry and without a fire the model is the one of task C. Books: `wetted_mg == dried_mg + wet_mg`; this water is outside the water ledger of the world.
 - `Life::roast` / `PlayerAction::Roast` / `PlayerEvent::Roasted`: a portion (`food.roast_kg`) of a material with `roasts_to` becomes the roasted one; `roasted_raw_mg` = roasted food + `roasted_steam_mg`. The caller checks that there is a fire. A food with `served_k` warms the body when eaten (`meal_heat_j`).
 - `PlayerSave` is **version 5**: `wet_mg` and the new totals, all with defaults.
-- **Limits:** without an atmosphere (`AirPort` not attached) the oxygen store still runs out, as before. The humidity of the air does not change the drying.
+- **Limits:** the humidity of the air does not change the drying.
 - Tests: `tests/exposure.rs`.
+
+## R11 stage 5: open air and laid voxels
+
+- Without an atmosphere (`AirPort` not attached) the player breathes the standard air of the gas data, so the oxygen store refills in the open; with the head under water it drains as before. No gas is taken from or given to the world. With an attached atmosphere nothing changed: a sealed chamber still runs out.
+- `laid_voxel(registry, material)` is the voxel a hand lays: a solid carries `PLACED_STATE_BIT`. Every placement goes through it (hand, brush, death drop, inventory fill).
