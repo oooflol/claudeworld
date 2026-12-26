@@ -27,6 +27,10 @@
 //                     8 berry cane, 9 berry fruit, 10 meadow plume
 // accent_tint_srgb    colour of the accent parts: berries and florets on the cards, fungus stems
 //                     and gills; defaults to tint_srgb
+// pickup              Some((material, mass_kg, label)): the player can pick an item up by hand (E or H)
+//                     and gets that mass of the material, whatever the size of the item; it stays gone
+//                     (understory_edits.ron). Not for `physical` rules, whose voxels are dug.
+// The rolls of an item depend on the position of its rule in this file: add new rules at the end.
 // Fauna (default off; read by the animals through cw_app, never by name):
 // animal_cover        prey that seeks shrub cover hides in these items (dense shrubs, fern beds)
 // browse              browsers feed at these items (leafy shrubs, bramble canes and saplings)
@@ -69,6 +73,7 @@
             sink_m: 0.10,
             tint_srgb: (112, 106, 98),
             roughness: 0.94,
+            pickup: Some((material: "granite", mass_kg: 2.0, label: "loose stone")),
         ),
         (
             name: "riverside_cobbles",
@@ -82,6 +87,7 @@
             sink_m: 0.08,
             tint_srgb: (134, 126, 114),
             roughness: 0.82,
+            pickup: Some((material: "granite", mass_kg: 1.5, label: "loose stone")),
         ),
         (
             name: "fallen_logs",
@@ -363,6 +369,22 @@
             animal_cover: true,
             cluster_count: Some((2, 4)),
             cluster_radius_m: Some(1.2),
+        ),
+        // ---- Loose wood for the first tools (last, so that the rolls above stay as they are) ----
+        (
+            // Twigs and thin branches of 0.4 to 0.9 m shed by the trees.
+            name: "fallen_sticks",
+            kind: FallenLog,
+            surface_materials: ["topsoil", "loam", "clay", "silt", "peat", "sand", "gravel"],
+            slope_range_deg: (0.0, 35.0),
+            under_canopy: Some(true),
+            density_per_100m2: 6.0,
+            scale_range: (0.10, 0.22),
+            align_to_normal: 1.0,
+            sink_m: 0.0,
+            tint_srgb: (104, 78, 54),
+            roughness: 0.95,
+            pickup: Some((material: "oak_wood", mass_kg: 0.5, label: "fallen stick")),
         ),
     ],
 )

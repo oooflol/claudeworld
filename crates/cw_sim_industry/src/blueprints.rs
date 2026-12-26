@@ -1,10 +1,10 @@
-//! Starter components: five circuits on a 1 mm grid and four tools at their world size of 1 cm
+//! Starter components: five circuits on a 1 mm grid and five tools at their world size of 1 cm
 //! per cell. Materials are chosen by property, never
 //! by name: the conductor is the lowest-resistivity material, the heater element the most
 //! resistive conductor that does not glow, the filament the one with the highest luminous
 //! efficacy and the lamp base and the relay's feet the solid insulator with the highest melting
 //! point. Tool heads are the hardest rock (picks), the toughest rock (axes) or the best conductor
-//! (metal), handles the wood with the highest tensile strength.
+//! (metal), handles and the whole shovel the wood with the highest tensile strength.
 
 use crate::error::BlueprintError;
 use crate::micro_grid::MicroGrid;
@@ -43,11 +43,13 @@ pub enum Blueprint {
     /// two blocks of the best conductor on ceramic feet. The current warms the strip, and a
     /// device of it opens at [`THERMAL_RELAY_TRIP_TEMP_K`] and closes again 30 K below.
     ThermalRelay,
+    /// A broad blade with raised sides on a handle, all of wood: loose sticks pay for it.
+    WoodenShovel,
 }
 
 impl Blueprint {
     /// Every blueprint, in menu order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ResistorBar,
         Self::FuseHeater,
         Self::MicroLamp,
@@ -57,6 +59,7 @@ impl Blueprint {
         Self::MetalBlade,
         Self::KnifeSwitch,
         Self::ThermalRelay,
+        Self::WoodenShovel,
     ];
     /// The circuits (with ports) among [`Blueprint::ALL`].
     pub const CIRCUITS: [Self; 5] = [
@@ -67,11 +70,12 @@ impl Blueprint {
         Self::ThermalRelay,
     ];
     /// The tools (without ports) among [`Blueprint::ALL`].
-    pub const TOOLS: [Self; 4] = [
+    pub const TOOLS: [Self; 5] = [
         Self::RawStoneBlank,
         Self::KnappedAxe,
         Self::StonePick,
         Self::MetalBlade,
+        Self::WoodenShovel,
     ];
 
     /// Menu label.
@@ -86,6 +90,7 @@ impl Blueprint {
             Self::MetalBlade => "Metal blade",
             Self::KnifeSwitch => "Knife switch",
             Self::ThermalRelay => "Thermal relay",
+            Self::WoodenShovel => "Wooden shovel",
         }
     }
 
@@ -106,6 +111,7 @@ impl Blueprint {
             Self::MetalBlade => metal_blade(registry),
             Self::KnifeSwitch => knife_switch(registry, false),
             Self::ThermalRelay => thermal_relay(registry),
+            Self::WoodenShovel => wooden_shovel(registry),
             Self::ResistorBar | Self::FuseHeater | Self::MicroLamp => self.build_circuit(registry),
         }
     }
@@ -285,6 +291,18 @@ fn metal_blade(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError>
     g.fill_box((18, 20, 15), (20, 28, 16), metal);
     g.fill_box((20, 21, 15), (21, 27, 16), metal);
     handle(&mut g, registry, 28)?;
+    Ok(g)
+}
+
+fn wooden_shovel(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    let mut g = MicroGrid::new(TOOL_CELL_M)?;
+    let wood = Some(best_handle(registry)?);
+    // The blade stands on its edge, its sides raised to the front to hold the earth.
+    g.fill_box((9, 0, 15), (23, 12, 16), wood);
+    g.fill_box((8, 0, 15), (9, 12, 18), wood);
+    g.fill_box((23, 0, 15), (24, 12, 18), wood);
+    // The handle overlaps the blade by a cell.
+    g.fill_box((15, 11, 16), (17, 31, 18), wood);
     Ok(g)
 }
 

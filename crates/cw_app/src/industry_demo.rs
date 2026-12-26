@@ -26,16 +26,16 @@ pub const DEMO_KEY: &str = "industry_world_demo";
 pub const KEYS: [&str; 1] = [DEMO_KEY];
 /// The machines: role, to the right of the view and beyond [`AHEAD_M`], m.
 const MACHINES: [(MachineRole, f64, f64); 3] = [
-    (MachineRole::Furnace, -1.25, 0.1),
-    (MachineRole::Boiler, 0.0, 0.5),
-    (MachineRole::Turbine, 1.15, 0.2),
+    (MachineRole::Furnace, -1.9, 0.2),
+    (MachineRole::Boiler, 0.0, 0.8),
+    (MachineRole::Turbine, 1.75, 0.3),
 ];
 /// The circuit the turbine feeds, likewise.
 const DEVICES: [(Blueprint, f64, f64); 2] = [
-    (Blueprint::KnifeSwitch, 0.72, -0.75),
-    (Blueprint::MicroLamp, 1.3, -0.8),
+    (Blueprint::KnifeSwitch, 0.8, -1.1),
+    (Blueprint::MicroLamp, 1.4, -1.15),
 ];
-const AHEAD_M: f64 = 3.1;
+const AHEAD_M: f64 = 4.2;
 /// Ground too steep or taken: the works move on by this much, this often.
 const SHIFT_M: f64 = 0.4;
 const SHIFTS: usize = 12;

@@ -70,6 +70,15 @@ impl Cue {
         let surface = Surface::of(registry.get(material)?);
         Some(Self::hand(surface.dig()))
     }
+
+    /// A loose piece of `material` lifted off the ground: its stroke, softer and higher.
+    pub fn pickup(registry: &MaterialRegistry, material: MaterialId) -> Option<Self> {
+        Some(Self {
+            gain: 0.5,
+            pitch: 1.2,
+            ..Self::stroke(registry, material)?
+        })
+    }
 }
 
 /// A foot that came down.

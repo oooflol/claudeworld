@@ -54,7 +54,8 @@ pub use recipes::{
 pub use registry::{MaterialRegistry, voxel_mass_mg};
 pub use scatter::{
     MAX_CLUSTER_COUNT, MAX_CLUSTER_RADIUS_M, MAX_NEAR_M, MAX_STYLE_LAYERS, MIN_PHYSICAL_SCALE,
-    PhysicalProp, ResolvedScatterRule, ScatterKind, ScatterRegistry, ScatterRule,
+    PhysicalProp, ResolvedPickup, ResolvedScatterRule, ScatterKind, ScatterPickup, ScatterRegistry,
+    ScatterRule,
 };
 pub use stamp::{FACETED_ROCK_VARIANTS, FacetedRock, PropStamp, StampShape};
 pub use texture_set::{TextureSetDef, TextureSetRegistry, TextureSource};

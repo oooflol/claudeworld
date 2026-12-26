@@ -17,9 +17,12 @@ const SIDES: usize = 20;
 /// Machines stand on a footing that goes this deep into uneven ground, m.
 pub const FOOTING_M: f32 = 0.6;
 /// Outer radius of a drawn pipe, m.
-const PIPE_RADIUS_M: f32 = 0.026;
+const PIPE_RADIUS_M: f32 = 0.045;
 /// Pipes run this far above the higher of the machines they join, m.
-const PIPE_CLEARANCE_M: f64 = 0.16;
+const PIPE_CLEARANCE_M: f64 = 0.22;
+/// Machines of this mean edge have fittings of the sizes given in the code; those of larger ones
+/// grow along (see [`fittings`]), m.
+const FITTED_EDGE_M: f32 = 0.4;
 
 /// How a machine definition looks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +42,11 @@ struct Skin {
     rough: f32,
     metal: bool,
     glows: bool,
+}
+
+/// Scale of the bands, frames, stacks and gauges of a machine of size `size_m`.
+pub fn fittings(size_m: Vec3) -> f32 {
+    (size_m.element_product().cbrt() / FITTED_EDGE_M).max(1.0)
 }
 
 /// Top of the drawn machine above its base, m (its chimney or throat, where smoke leaves).
@@ -68,7 +76,7 @@ pub fn outlet_m(role: MachineRole, size_m: Vec3) -> Vec3 {
 /// Where its fire is, m from the centre of its base: just behind the embers in the mouth, which
 /// hide the flame the renderer draws at every light.
 pub fn mouth_m(size_m: Vec3) -> Vec3 {
-    Vec3::new(0.0, 0.3 * size_m.y, 0.5 * size_m.z - 0.1)
+    Vec3::new(0.0, 0.3 * size_m.y, 0.5 * size_m.z - 0.1 * fittings(size_m))
 }
 
 /// Where a pipe joins a machine, m from the centre of its base.
@@ -167,6 +175,8 @@ impl Builder {
 
 /// The skins a machine is made of.
 struct Skins {
+    /// Scale of the fittings.
+    k: f32,
     body: Skin,
     /// Bands, frames and footings: the body colour, darker.
     trim: Skin,
@@ -188,6 +198,7 @@ impl Skins {
         };
         let soot = skin(Vec3::splat(0.02), 0.95, false);
         Self {
+            k: fittings(look.size_m),
             body: skin(color, if metal { 0.42 } else { 0.9 }, metal),
             trim: skin(color * 0.5, if metal { 0.5 } else { 0.95 }, metal),
             steel: skin(Vec3::new(0.35, 0.36, 0.38), 0.35, true),
@@ -204,6 +215,7 @@ impl Skins {
 pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
     let mut b = Builder::default();
     let s = Skins::of(look);
+    let k = s.k;
     let size = look.size_m.max(Vec3::splat(0.05));
     let top = top_m(look.role, size);
     let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z) * size;
@@ -232,24 +244,24 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
             let shaft = [(r * 0.96, 0.0), (r * 0.9, 0.35 * size.y), (r * 0.6, top)];
             b.turned(Vec3::ZERO, Vec3::Y, &shaft, s.body);
             for h in [0.55f32, 0.95, 1.3] {
-                let wide = r * (0.96 - 0.215 * h) + 0.012;
+                let wide = r * (0.96 - 0.215 * h) + 0.012 * k;
                 let y = h * size.y;
                 let band = [
-                    (wide - 0.03, y),
-                    (wide, y + 0.006),
-                    (wide, y + 0.03),
-                    (wide - 0.03, y + 0.036),
+                    (wide - 0.03 * k, y),
+                    (wide, y + 0.006 * k),
+                    (wide, y + 0.03 * k),
+                    (wide - 0.03 * k, y + 0.036 * k),
                 ];
                 b.turned(Vec3::ZERO, Vec3::Y, &band, s.trim);
             }
-            throat(&mut b, &s, r * 0.6, top - 0.03, top, true);
+            throat(&mut b, &s, r * 0.6, top - 0.03 * k, top, true);
             mouth(&mut b, &s, size, 0.2, 0.45);
             for side in [-1.0f32, 1.0] {
                 let nozzle = at(0.36 * side, 0.24, 0.0);
                 let out = Vec3::new(side, 0.35, 0.0).normalize();
-                b.rod(nozzle, nozzle + out * 0.16 * size.x, 0.035, s.trim);
+                b.rod(nozzle, nozzle + out * 0.16 * size.x, 0.035 * k, s.trim);
                 let end = nozzle + out * 0.16 * size.x;
-                b.rod(end, end + out * 0.004, 0.022, s.embers);
+                b.rod(end, end + out * 0.004 * k, 0.022 * k, s.embers);
             }
         }
         MachineRole::Boiler => {
@@ -266,38 +278,38 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
             let l = size.z;
             let ends = [
                 (0.0, 0.0),
-                (0.6 * drum, 0.015),
-                (drum, 0.06),
-                (drum, l - 0.06),
-                (0.6 * drum, l - 0.015),
+                (0.6 * drum, 0.015 * k),
+                (drum, 0.06 * k),
+                (drum, l - 0.06 * k),
+                (0.6 * drum, l - 0.015 * k),
                 (0.0, l),
             ];
             b.turned(centre, Vec3::Z, &ends, s.body);
             for z in [0.18f32, 0.5, 0.82] {
                 let z = z * l;
                 let hoop = [
-                    (drum, z - 0.014),
-                    (drum + 0.01, z - 0.012),
-                    (drum + 0.01, z + 0.012),
-                    (drum, z + 0.014),
+                    (drum, z - 0.014 * k),
+                    (drum + 0.01 * k, z - 0.012 * k),
+                    (drum + 0.01 * k, z + 0.012 * k),
+                    (drum, z + 0.014 * k),
                 ];
                 b.turned(centre, Vec3::Z, &hoop, s.trim);
             }
             let port = port_m(look.role, size);
             let dome = [
                 (0.3 * drum, 0.0),
-                (0.3 * drum, port.y - 0.05),
-                (0.2 * drum, port.y - 0.01),
+                (0.3 * drum, port.y - 0.05 * k),
+                (0.2 * drum, port.y - 0.01 * k),
                 (0.0, port.y),
             ];
             b.turned(port.with_y(0.0), Vec3::Y, &dome, s.steel);
             // The pressure gauge.
             let gauge = centre + Vec3::new(0.0, 0.35 * drum, l);
-            b.rod(gauge, gauge + Vec3::Z * 0.02, 0.045, s.steel);
+            b.rod(gauge, gauge + Vec3::Z * 0.02 * k, 0.045 * k, s.steel);
             b.rod(
                 gauge,
-                gauge + Vec3::Z * 0.022,
-                0.036,
+                gauge + Vec3::Z * 0.022 * k,
+                0.036 * k,
                 Skin {
                     color: Vec3::splat(0.75),
                     ..s.soot
@@ -306,11 +318,11 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
             let stack = outlet_m(look.role, size);
             b.rod(
                 stack.with_y(0.3 * size.y),
-                stack.with_y(top - 0.03),
-                0.045,
+                stack.with_y(top - 0.03 * k),
+                0.045 * k,
                 s.trim,
             );
-            throat_at(&mut b, &s, stack, 0.055, top - 0.05, top, false);
+            throat_at(&mut b, &s, stack, 0.055 * k, top - 0.05 * k, top, false);
             mouth(&mut b, &s, size, 0.26, 0.34);
         }
         MachineRole::Turbine => {
@@ -336,7 +348,7 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
             let casing = casing.map(|(a, h)| (a * size.y, h * size.x));
             let left = Vec3::new(-0.48 * size.x, axle, 0.0);
             b.turned(left, Vec3::X, &casing, s.body);
-            b.rod(left, Vec3::new(0.48 * size.x, axle, 0.0), 0.02, s.steel);
+            b.rod(left, Vec3::new(0.48 * size.x, axle, 0.0), 0.02 * k, s.steel);
             let generator = Vec3::new(0.12 * size.x, axle, 0.0);
             b.rod(
                 generator,
@@ -346,14 +358,14 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
             );
             for x in [0.2f32, 0.28, 0.36] {
                 let fin = Vec3::new(x * size.x, axle, 0.0);
-                b.rod(fin, fin + Vec3::X * 0.012, 0.3 * size.y, s.trim);
+                b.rod(fin, fin + Vec3::X * 0.012 * k, 0.3 * size.y, s.trim);
             }
             // The box the wires come out of.
             b.block(at(0.3, 0.88, 0.0), at(0.07, 0.14, 0.09), s.trim);
             let inlet = port_m(look.role, size);
-            b.rod(inlet.with_y(axle), inlet, 0.03, s.steel);
+            b.rod(inlet.with_y(axle), inlet, 0.03 * k, s.steel);
             let exhaust = outlet_m(look.role, size);
-            b.rod(exhaust.with_y(0.1 * size.y), exhaust, 0.022, s.trim);
+            b.rod(exhaust.with_y(0.1 * size.y), exhaust, 0.022 * k, s.trim);
         }
         MachineRole::Electrolyzer => {
             // A stack of cells between end plates, the two gas vessels above it.
@@ -369,12 +381,17 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
                 let y = 1.05 * size.y;
                 let a = Vec3::new(-0.34 * size.x, y, z * size.z);
                 let l = 0.68 * size.x;
-                let vessel = [(0.0, 0.0), (0.045, 0.02), (0.045, l - 0.02), (0.0, l)];
+                let vessel = [
+                    (0.0, 0.0),
+                    (0.045 * k, 0.02 * k),
+                    (0.045 * k, l - 0.02 * k),
+                    (0.0, l),
+                ];
                 b.turned(a, Vec3::X, &vessel, s.steel);
                 b.rod(
                     a + Vec3::X * 0.5 * l,
                     Vec3::new(0.0, top, z * size.z),
-                    0.012,
+                    0.012 * k,
                     s.trim,
                 );
             }
@@ -387,22 +404,22 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
                 (0.55 * r, low),
                 (0.98 * r, high),
                 (0.88 * r, high),
-                (0.45 * r, low + 0.02),
-                (0.0, low + 0.02),
+                (0.45 * r, low + 0.02 * k),
+                (0.0, low + 0.02 * k),
             ];
             b.turned(Vec3::ZERO, Vec3::Y, &hopper, s.trim);
             for side in [-1.0f32, 1.0] {
                 let hub = at(0.32 * side, 0.45, 0.0);
                 let wheel = 0.42 * size.y;
                 let rim = [
-                    (0.0, 0.01),
-                    (0.8 * wheel, 0.01),
+                    (0.0, 0.01 * k),
+                    (0.8 * wheel, 0.01 * k),
                     (0.8 * wheel, 0.0),
                     (wheel, 0.0),
-                    (wheel, 0.045),
-                    (0.8 * wheel, 0.045),
-                    (0.8 * wheel, 0.035),
-                    (0.0, 0.035),
+                    (wheel, 0.045 * k),
+                    (0.8 * wheel, 0.045 * k),
+                    (0.8 * wheel, 0.035 * k),
+                    (0.0, 0.035 * k),
                 ];
                 b.turned(hub, Vec3::X * side, &rim, s.steel);
             }
@@ -424,13 +441,13 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
                 let y = h * size.y;
                 let hoop = [
                     (0.9 * r, y),
-                    (0.94 * r, y + 0.003),
-                    (0.94 * r, y + 0.017),
-                    (0.9 * r, y + 0.02),
+                    (0.94 * r, y + 0.003 * k),
+                    (0.94 * r, y + 0.017 * k),
+                    (0.9 * r, y + 0.02 * k),
                 ];
                 b.turned(Vec3::ZERO, Vec3::Y, &hoop, s.trim);
             }
-            b.rod(Vec3::Y * high, Vec3::Y * top, 0.018, s.steel);
+            b.rod(Vec3::Y * high, Vec3::Y * top, 0.018 * k, s.steel);
         }
         MachineRole::Pipe => {
             let (h, w) = (size.y, 0.3 * size.x);
@@ -458,7 +475,7 @@ fn throat(b: &mut Builder, s: &Skins, radius: f32, low: f32, top: f32, glows: bo
 /// A collar from height `low` to `top` with a dark or glowing hole in it.
 fn throat_at(b: &mut Builder, s: &Skins, at: Vec3, radius: f32, low: f32, top: f32, glows: bool) {
     let hole = 0.78 * radius;
-    let deep = top - 0.4 * (top - low).max(0.03);
+    let deep = top - 0.4 * (top - low).max(0.03 * s.k);
     let foot = at.with_y(0.0);
     let collar = [
         (radius * 0.96, low),
@@ -475,9 +492,9 @@ fn throat_at(b: &mut Builder, s: &Skins, at: Vec3, radius: f32, low: f32, top: f
 /// the embers behind it.
 fn mouth(b: &mut Builder, s: &Skins, size: Vec3, half_x: f32, height: f32) {
     let (w, h) = (half_x * size.x, height * size.y);
-    let front = 0.5 * size.z + 0.01;
+    let front = 0.5 * size.z + 0.01 * s.k;
     let foot = 0.07 * size.y;
-    let t = 0.03;
+    let t = 0.03 * s.k;
     // The porch reaches back into the body.
     let deep = 0.16 * size.z;
     let mid = |x: f32, y: f32| Vec3::new(x, y, front - deep);
@@ -486,17 +503,25 @@ fn mouth(b: &mut Builder, s: &Skins, size: Vec3, half_x: f32, height: f32) {
     }
     b.block(
         mid(0.0, foot + h),
-        Vec3::new(w + 1.4 * t, t, deep + 0.012),
+        Vec3::new(w + 1.4 * t, t, deep + 0.012 * s.k),
         s.trim,
     );
-    b.block(mid(0.0, foot), Vec3::new(w + t, 0.012, deep + 0.03), s.trim);
-    let bed = Vec3::new(w - 0.5 * t, 0.5 * h - 0.5 * t, 0.01);
-    b.block(Vec3::new(0.0, foot + 0.5 * h, front - 0.05), bed, s.embers);
+    b.block(
+        mid(0.0, foot),
+        Vec3::new(w + t, 0.012 * s.k, deep + 0.03 * s.k),
+        s.trim,
+    );
+    let bed = Vec3::new(w - 0.5 * t, 0.5 * h - 0.5 * t, 0.01 * s.k);
+    b.block(
+        Vec3::new(0.0, foot + 0.5 * h, front - 0.05 * s.k),
+        bed,
+        s.embers,
+    );
     // Bars of the grate before them.
     for i in -1..=1 {
         let x = i as f32 * 0.5 * w;
-        let foot = Vec3::new(x, foot, front - 0.03);
-        b.rod(foot, foot + Vec3::Y * h, 0.007, s.soot);
+        let foot = Vec3::new(x, foot, front - 0.03 * s.k);
+        b.rod(foot, foot + Vec3::Y * h, 0.007 * s.k, s.soot);
     }
 }
 
@@ -621,6 +646,20 @@ mod tests {
         let top = m.vertices.iter().map(|v| v.pos[1]).fold(0.0, f32::max);
         assert!(top > 0.7 + 0.4 && top < 0.7 + 0.4 + 0.3, "{top}");
         let far = m.vertices.iter().map(|v| v.pos[0]).fold(0.0, f32::max);
-        assert!((far - 2.0).abs() < 0.06, "{far}");
+        assert!((far - 2.0).abs() < 0.1, "{far}");
+    }
+
+    #[test]
+    fn the_fittings_grow_with_the_machine_and_the_fire_stays_inside_its_body() {
+        let small = Vec3::splat(0.4);
+        assert_eq!(fittings(small), 1.0);
+        assert_eq!(fittings(0.5 * small), 1.0);
+        assert!((fittings(2.0 * small) - 2.0).abs() < 1.0e-5);
+        for size in [small, Vec3::new(0.8, 0.8, 0.8), Vec3::new(1.0, 1.0, 1.2)] {
+            let at = mouth_m(size);
+            // Behind the embers, before the middle, over the sill and under the lintel.
+            assert!(at.z > 0.0 && at.z < 0.5 * size.z - 0.04 * fittings(size));
+            assert!(at.y > 0.07 * size.y && at.y < (0.07 + 0.34) * size.y);
+        }
     }
 }

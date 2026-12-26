@@ -417,6 +417,7 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     }
     let sun_c = sun_color();
     let sky_irr = sky_irr_up();
+    let sunlit = sun_c * (max(sun.y, 0.0) * sun_i * vis);
     // Local point lights: warm light scattered back out of the water body and off the foam, and
     // their glints mirrored in the ripples.
     var pl: PointLit;
@@ -424,6 +425,9 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     pl.spec = vec3<f32>(0.0);
     if (NIGHT_FX) {
         pl = point_lights(in.rel, n, -d, 0.12);
+        let pl_k = daylight_scale(sunlit, 1.0);
+        pl.diffuse *= pl_k;
+        pl.spec *= pl_k;
     }
 
     // Inherent optics: the clear water of the material data plus the suspended sediment the
@@ -437,7 +441,7 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     let k_down = (a + bb) * (1.0 / W_MU_DOWN);
     let trans = exp(-(a + b) * path - k_down * min(depth_m, W_MAX_PATH_M));
     // Body: light scattered back out of the column (Gordon), filling in what the bed loses.
-    let down_light = sun_c * (max(sun.y, 0.0) * sun_i * vis) + sky_irr + pl.diffuse;
+    let down_light = sunlit + sky_irr + pl.diffuse;
     let body = W_GORDON_F * bb / (a + bb) * down_light * (vec3<f32>(1.0) - trans);
 
     // Wet film: where the column is thinner than a few centimetres the water has no sheen of its

@@ -532,6 +532,9 @@ fn a_player_pinned_in_a_pit_takes_crush_energy() {
     );
     // A 0.6 m cube of granite (583 kg) in the pit, 0.1 m down into the player's head.
     let at = DVec3::new(13.1, floor_m() + 1.8 - 0.1 + 0.3, 13.1);
+    // Fixed to the ground it holds the player as well, but has no weight.
+    let fixed = step_with(&mut rig, &[cube_obstacle(3, at, 0.3, f32::INFINITY)]);
+    assert!(fixed.crush.is_none() && !fixed.pushed_out);
     let report = step_with(&mut rig, &[cube_obstacle(3, at, 0.3, 583.2)]);
     let crush = report.crush.expect("pinned");
     assert!(!report.pushed_out);

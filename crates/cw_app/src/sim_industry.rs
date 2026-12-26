@@ -3,6 +3,7 @@
 //! `reactions.ron`, the "Industry" panel and `machines.ron` in the world directory. What a player
 //! does at the machines is in `machine_ops` and `machine_build`, their looks in `machine_visuals`.
 
+use crate::machine_bodies::MachineBodies;
 use anyhow::{Context, Result};
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
@@ -137,11 +138,16 @@ pub fn lay_pad(world: &mut VoxelWorld, pad: Pad, surface: MaterialId) -> i32 {
     level + 1
 }
 
+/// Height of a burst machine, as a share of what it was.
+pub const BURST_HEIGHT: f32 = 0.7;
+
 /// How one machine definition is drawn.
 #[derive(Clone, Copy, Debug)]
-struct Skin {
-    body: MaterialId,
-    half_m: Vec3,
+pub struct Skin {
+    /// Nearest material to its colour.
+    pub body: MaterialId,
+    /// Half its size, m.
+    pub half_m: Vec3,
     max_temp_k: f64,
     max_pressure_pa: f64,
 }
@@ -170,7 +176,8 @@ fn nearest_material(materials: &MaterialRegistry, rgb: (u8, u8, u8)) -> Material
         .map_or(MaterialId::AIR, |(id, _)| id)
 }
 
-fn skins_for(machines: &MachineRegistry, materials: &MaterialRegistry) -> Vec<Skin> {
+/// The skin of every definition, in order.
+pub fn skins_for(machines: &MachineRegistry, materials: &MaterialRegistry) -> Vec<Skin> {
     machines
         .iter()
         .map(|d| {
@@ -344,12 +351,12 @@ impl IndustryTool {
         let h = &self.handle;
         let (x0, z0) = pad.min_voxel;
         let at = |dx: i32, dz: i32| VoxelPos::new(x0 + dx, floor_y, z0 + dz);
-        let furnace = h.place_machine("bloomery_furnace", at(6, 24))?;
-        let boiler = h.place_machine("boiler", at(6, 6))?;
-        let turbine = h.place_machine("steam_turbine", at(16, 6))?;
-        let electrolyzer = h.place_machine("electrolyzer", at(26, 6))?;
-        let tank = h.place_machine("pressure_tank", at(34, 6))?;
-        let exhaust = h.place_machine("gas_pipe", at(16, 14))?;
+        let furnace = h.place_machine("bloomery_furnace", at(4, 24))?;
+        let boiler = h.place_machine("boiler", at(4, 4))?;
+        let turbine = h.place_machine("steam_turbine", at(20, 4))?;
+        let electrolyzer = h.place_machine("electrolyzer", at(36, 4))?;
+        let tank = h.place_machine("pressure_tank", at(50, 4))?;
+        let exhaust = h.place_machine("gas_pipe", at(23, 17))?;
         h.connect_pipe(boiler, turbine, PIPE_CONDUCTANCE);
         h.connect_pipe(turbine, exhaust, PIPE_CONDUCTANCE);
         h.connect_pipe(boiler, electrolyzer, PIPE_CONDUCTANCE);
@@ -448,6 +455,11 @@ impl IndustryTool {
                 self.save();
             }
         }
+    }
+
+    /// The placed machines as obstacles of the player.
+    pub fn bodies(&self) -> MachineBodies {
+        MachineBodies::new(self.handle.clone(), Arc::clone(&self.materials))
     }
 
     /// The machine definitions.
@@ -816,7 +828,7 @@ fn append_machine_boxes(
         if m.ruptured {
             // A burst vessel: charred, slumped and tilted.
             let mut half = skin.half_m;
-            half.y *= 0.7;
+            half.y *= BURST_HEIGHT;
             let drop = f64::from(skin.half_m.y - half.y);
             out.push(DynamicBox::new(
                 c - DVec3::new(0.0, drop, 0.0),

@@ -3,6 +3,11 @@
 // A machine knows no recipe: the reaction engine runs every rule whose conditions the chamber
 // meets. A voxel is 0.1 m, so 1 dm3 (0.001 m3); a chamber must fit in its box.
 //
+// `size_voxels` is the outer size a person works at (R11): waist to chest high. The working
+// chamber is a small part of it. The rest is firebox, frame and an insulating lining of loose ash
+// or rubble (about 0.1-0.2 W/(m K), 0.2 m thick) that stays near ambient, so `thermal_mass_j_k`
+// counts the hot inner wall alone, and the larger outer area does not add to `heat_loss_w_k`.
+//
 // `max_power_in_w`: heat of a firebox or steam (Kiln, Furnace, Boiler, Turbine), electrical power
 // (Electrolyzer), shaft power (Crusher). `max_power_out_w`: steam of a boiler, shaft of a turbine.
 // `efficiency`: share of the input passed on as output; 1 where the losses are already in the
@@ -14,8 +19,8 @@
 // (Rostoker and Bronson 1990, Pre-Industrial Iron), not fits to a particular device.
 [
     (
-        // A closed clay kiln of 0.4 m: wood goes in, charcoal and lime come out. Walls of
-        // 24 dm3 of fired clay (43 kg): 39 kJ/K. A firebox of 25 kW (a charcoal fire of 0.9 g/s)
+        // A closed clay kiln of 0.8 m around a chamber of 0.34 m: wood goes in, charcoal and
+        // lime come out. An inner wall of 24 dm3 of fired clay (43 kg): 39 kJ/K. A firebox of 25 kW (a charcoal fire of 0.9 g/s)
         // of which 60 % reaches the chamber through the wall.
         name: "kiln",
         display_name: "Kiln",
@@ -28,12 +33,12 @@
         max_power_in_w: 25000.0,
         max_power_out_w: 0.0,
         efficiency: 0.6,
-        size_voxels: (4, 4, 4),
+        size_voxels: (8, 8, 8),
         color_srgb: (150, 98, 70),
     ),
     (
-        // A bloomery of 0.5 x 0.5 x 0.6 m with a blast: the hot charcoal bed reaches 1500 K.
-        // Walls of 90 dm3 of clay (160 kg): 144 kJ/K. A fire of 40 kW (1.4 g/s of charcoal),
+        // A bloomery of 1.0 x 1.0 m, 1.0 m to the shoulder and 1.6 m to the throat, with a blast:
+        // the hot charcoal bed reaches 1500 K. An inner wall of 90 dm3 of clay (160 kg): 144 kJ/K. A fire of 40 kW (1.4 g/s of charcoal),
         // 50 % reaching the charge.
         name: "bloomery_furnace",
         display_name: "Bloomery furnace",
@@ -46,7 +51,7 @@
         max_power_in_w: 40000.0,
         max_power_out_w: 0.0,
         efficiency: 0.5,
-        size_voxels: (5, 5, 6),
+        size_voxels: (10, 10, 12),
         color_srgb: (120, 84, 66),
     ),
     (
@@ -63,7 +68,7 @@
         max_power_in_w: 60000.0,
         max_power_out_w: 48000.0,
         efficiency: 0.8,
-        size_voxels: (4, 4, 5),
+        size_voxels: (9, 9, 11),
         color_srgb: (92, 98, 106),
     ),
     (
@@ -80,7 +85,7 @@
         max_power_in_w: 48000.0,
         max_power_out_w: 12000.0,
         efficiency: 0.25,
-        size_voxels: (3, 3, 3),
+        size_voxels: (8, 7, 8),
         color_srgb: (70, 110, 130),
     ),
     (
@@ -97,7 +102,7 @@
         max_power_in_w: 12000.0,
         max_power_out_w: 0.0,
         efficiency: 1.0,
-        size_voxels: (3, 2, 3),
+        size_voxels: (7, 6, 7),
         color_srgb: (86, 150, 120),
     ),
     (
@@ -113,7 +118,7 @@
         max_power_in_w: 5000.0,
         max_power_out_w: 0.0,
         efficiency: 1.0,
-        size_voxels: (4, 3, 3),
+        size_voxels: (9, 7, 8),
         color_srgb: (110, 96, 84),
     ),
     (
@@ -129,7 +134,7 @@
         max_power_in_w: 0.0,
         max_power_out_w: 0.0,
         efficiency: 1.0,
-        size_voxels: (3, 3, 3),
+        size_voxels: (5, 11, 5),
         color_srgb: (160, 60, 54),
     ),
     (

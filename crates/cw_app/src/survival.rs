@@ -10,6 +10,7 @@ use crate::app::Options;
 use crate::audio::{Cue, Step, Surface};
 use crate::camera::FlyCamera;
 use crate::camera_smoother::{CameraSmoother, EyeTick, Stride, eye_at};
+use crate::machine_bodies::MachineBodies;
 use crate::micro_sculpt::{Mass, SculptHands};
 use anyhow::{Context, Result};
 use cw_audio::SfxKind;
@@ -63,6 +64,8 @@ const STROKE_GAIN: f32 = 0.6;
 /// of it is wood and leaves.
 const TREE_HEIGHT_VOXELS: i32 = 15;
 const TREE_SHARE: f32 = 0.7;
+/// A loose item this far under the surface still sticks out of the water, m.
+const WADING_M: f32 = 0.1;
 /// Bodies within this distance of the player (metres, to the bounding sphere) are handed to the
 /// character controller as obstacles.
 const NEAR_BODIES_M: f64 = 5.0;
@@ -112,6 +115,8 @@ pub struct PlayerTool {
     /// The physics world of the structural subsystem, through its view: the bodies near the
     /// player in, the player's capsule out and the hits on it back (see [`PlayerTool::tick`]).
     structural: Option<StructuralView>,
+    /// The placed machines, solid to the walking player.
+    machines: Option<MachineBodies>,
     /// This player's own queue of the structural reports (body digs and lifts to credit).
     reports: Option<ReportQueue>,
     /// Axe strokes into bodies and lifts in flight (ADR 0009).
@@ -279,6 +284,7 @@ impl PlayerTool {
                 hand_prompt: None,
                 water_ahead: false,
                 structural: None,
+                machines: None,
                 reports: None,
                 felling: cw_game::Felling::new(),
                 lift_pressed: false,
@@ -555,6 +561,11 @@ impl PlayerTool {
         self.structural = Some(view);
     }
 
+    /// Makes the placed machines solid: the player walks around them from now on.
+    pub fn attach_machines(&mut self, machines: MachineBodies) {
+        self.machines = Some(machines);
+    }
+
     /// Connects the player to the atmosphere's air port (the one given to `Atmos::set_air_port`).
     pub fn attach_air(&mut self, port: AirPort) {
         self.air = port;
@@ -674,11 +685,15 @@ impl PlayerTool {
                 }
             }
         }
+        let feet = self.player.body().position_m;
+        self.bodies.clear();
         if let Some(view) = &self.structural {
-            let feet = self.player.body().position_m;
             view.bodies_near(feet, NEAR_BODIES_M, &mut self.bodies);
             let hits = view.take_player_hits();
             self.player.apply_hits(&hits);
+        }
+        if let Some(machines) = &mut self.machines {
+            machines.append_near(feet, NEAR_BODIES_M, &mut self.bodies);
         }
         {
             let water = SurfaceWater::new(
@@ -1130,6 +1145,15 @@ impl PlayerTool {
         self.hand_prompt.clone().filter(|_| !self.is_fly())
     }
 
+    /// Whether walking hands reach `at_m` only through surface water, which they would drink.
+    pub fn is_under_water(&self, at_m: [f32; 3]) -> bool {
+        let voxel = |m: f32| (m / cw_core::consts::VOXEL_SIZE_M).floor() as i32;
+        let surface = (self.moisture.as_deref())
+            .and_then(|m| m.water_surface_at_voxel(voxel(at_m[0]), voxel(at_m[2])));
+        !self.is_fly()
+            && surface.is_some_and(|s| s * cw_core::consts::VOXEL_SIZE_M > at_m[1] + WADING_M)
+    }
+
     /// Now and then: whether there is water to drink along the aim.
     fn look_for_water(&mut self, world: &VoxelWorld, unloaded: UnloadedPolicy) {
         if !self.now_tick.is_multiple_of(LOOK_EVERY_TICKS) {
@@ -1487,6 +1511,11 @@ impl SharedPlayer {
         self.tool().attach_structural(view);
     }
 
+    /// See [`PlayerTool::attach_machines`].
+    pub fn attach_machines(&self, machines: MachineBodies) {
+        self.tool().attach_machines(machines);
+    }
+
     /// See [`PlayerTool::attach_air`].
     pub fn attach_air(&self, port: AirPort) {
         self.tool().attach_air(port);
@@ -1505,6 +1534,11 @@ impl SharedPlayer {
     /// See [`PlayerTool::walking_feet`].
     pub fn walking_feet(&self, eye_m: DVec3) -> Option<(DVec3, f32)> {
         self.tool().walking_feet(eye_m)
+    }
+
+    /// See [`PlayerTool::is_under_water`].
+    pub fn is_under_water(&self, at_m: [f32; 3]) -> bool {
+        self.tool().is_under_water(at_m)
     }
 
     /// See [`PlayerTool::hand_reach_m`].
@@ -1837,6 +1871,42 @@ pub enum DemoNote {
     Mark(String, u64),
     /// The run ends.
     End(u64),
+}
+
+/// A walking player at the origin with empty hands, for tests.
+#[cfg(test)]
+pub(crate) fn test_player(registry: &Arc<MaterialRegistry>) -> PlayerTool {
+    let opts = Options {
+        survival: true,
+        ..Options::default()
+    };
+    let fly = FlyCamera::new(DVec3::ZERO, 0.0, 0.0);
+    let started = PlayerTool::start(&opts, registry, DVec3::ZERO, fly, None);
+    started.expect("player").0
+}
+
+#[cfg(test)]
+impl PlayerTool {
+    /// Where the feet are, m.
+    pub(crate) fn feet_m(&self) -> DVec3 {
+        self.player.body().position_m
+    }
+
+    /// The horizontal direction walking forwards goes.
+    pub(crate) fn walk_dir(&self) -> DVec3 {
+        let yaw = f64::from(self.input.yaw_rad);
+        DVec3::new(yaw.sin(), 0.0, yaw.cos())
+    }
+
+    /// Holds the walking keys: shares of full speed to the right and forwards.
+    pub(crate) fn steer(&mut self, right: f32, forward: f32) {
+        (self.input.right, self.input.forward) = (right, forward);
+    }
+
+    /// Health, HP.
+    pub(crate) fn health_hp(&self) -> Option<f64> {
+        self.player.life().map(|l| l.health_hp())
+    }
 }
 
 #[cfg(test)]

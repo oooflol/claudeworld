@@ -686,7 +686,7 @@ pub fn step_character(
             });
             let Some((p, dir)) = way_out else {
                 let mass_kg = obs.mass_of(index);
-                report.crush = Some(Crush {
+                report.crush = mass_kg.is_finite().then(|| Crush {
                     body: obs.body_of(index),
                     mass_kg,
                     energy_j: mass_kg * GRAVITY_M_S2 * pushes[0].depth_m as f32,
